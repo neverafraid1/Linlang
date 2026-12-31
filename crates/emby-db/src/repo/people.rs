@@ -7,7 +7,8 @@ mod items;
 use crate::projections::media_item::Catalog;
 pub(crate) use credits::replace_credits;
 pub use credits::{
-    tmdb_keys_for_version, upsert_import_stubs, upsert_person_stubs_keys, upsert_stubs,
+    ResolvedCredit, tmdb_keys_for_version, upsert_import_stubs, upsert_person_stubs_keys,
+    upsert_stubs,
 };
 pub use items::{filtered_people_page, requested_person_ids};
 pub(in crate::repo) use items::{person_item_scope, profile_sort_key};
@@ -1060,12 +1061,38 @@ pub async fn complete_claimed_metadata_refresh_with_primary(
     refresh: PersonMetadataRefresh<'_>,
     primary_lookup: Option<(&str, &str)>,
 ) -> DbResult<()> {
+    complete_profile(pool, observed, refresh, primary_lookup, None).await
+}
+
+/// An import has no refresh claim but must still address the observed person.
+pub async fn import_profile(
+    pool: &PgPool,
+    person: &PersonRow,
+    refresh: PersonMetadataRefresh<'_>,
+) -> DbResult<()> {
+    let observed = PortraitSnapshot {
+        identity_key: person.identity_key.clone(),
+        ..Default::default()
+    };
+    complete_profile(pool, &observed, refresh, None, Some(person.id)).await
+}
+
+async fn complete_profile(
+    pool: &PgPool,
+    observed: &PortraitSnapshot,
+    refresh: PersonMetadataRefresh<'_>,
+    primary_lookup: Option<(&str, &str)>,
+    import_id: Option<i64>,
+) -> DbResult<()> {
     let providers = credits::provider_ids(refresh.provider_ids)?;
     let effective_primary = primary_lookup
         .and_then(|(provider, external_id)| credits::normalize_provider_pair(provider, external_id))
         .or_else(|| credits::inferred_primary_lookup(&observed.identity_key, &providers));
     let trimmed_name = refresh.name.trim();
     let mut target = Condition::all().add(Col::IdentityKey.eq(&observed.identity_key));
+    if let Some(id) = import_id {
+        target = target.add(Col::Id.eq(id));
+    }
     if let Some(id) = observed.person_id {
         // A retry must be at least an hour newer than the last attempt. A
         // completed import or refresh also supersedes the outstanding lookup.
@@ -1135,7 +1162,7 @@ pub async fn complete_claimed_metadata_refresh_with_primary(
         && !credits::primary_identity_available(
             &tx,
             &observed.identity_key,
-            observed.person_id,
+            observed.person_id.or(import_id),
             primary,
         )
         .await?
@@ -1154,6 +1181,8 @@ pub async fn complete_claimed_metadata_refresh_with_primary(
             effective_primary.as_ref(),
         )
         .await?;
+    } else if import_id.is_some() {
+        return Err(DbError::Conflict("Imported person changed".into()));
     }
     tx.commit().await.map_err(orm_err)
 }
@@ -1166,8 +1195,34 @@ pub async fn clear_missing_local_image(
     missing_path: &str,
     observed_modified: DateTime<Utc>,
 ) -> DbResult<bool> {
+    clear_observed_image(pool, identity_key, None, missing_path, observed_modified).await
+}
+
+pub async fn clear_missing_import_image(
+    pool: &PgPool,
+    person: &PersonRow,
+    path: &str,
+) -> DbResult<bool> {
+    clear_observed_image(
+        pool,
+        &person.identity_key,
+        Some(person.id),
+        path,
+        person.date_modified,
+    )
+    .await
+}
+
+async fn clear_observed_image(
+    pool: &PgPool,
+    identity_key: &str,
+    id: Option<i64>,
+    missing_path: &str,
+    observed_modified: DateTime<Utc>,
+) -> DbResult<bool> {
     let result = People::update_many()
         .filter(Col::IdentityKey.eq(identity_key))
+        .filter(Condition::all().add_option(id.map(|id| Col::Id.eq(id))))
         .filter(Col::ImagePath.eq(missing_path))
         .filter(Col::DateModified.eq(observed_modified))
         .col_expr(Col::ImagePath, Expr::val(None::<String>))
@@ -1200,6 +1255,21 @@ pub async fn set_local_image_if_unchanged(
     image_path: &str,
     primary_image_tag: &str,
 ) -> DbResult<ConditionalLocalImageUpdate> {
+    let filter = portrait_filter(
+        identity_key,
+        expected_image_path,
+        expected_image_url,
+        expected_primary_image_tag,
+    );
+    update_local_image(&orm_db(pool), filter, Some((image_path, primary_image_tag))).await
+}
+
+fn portrait_filter(
+    identity_key: &str,
+    expected_image_path: Option<&str>,
+    expected_image_url: Option<&str>,
+    expected_primary_image_tag: Option<&str>,
+) -> Condition {
     let mut filter = Condition::all().add(Col::IdentityKey.eq(identity_key));
     for (column, expected) in [
         (Col::ImagePath, expected_image_path),
@@ -1211,13 +1281,42 @@ pub async fn set_local_image_if_unchanged(
             None => column.is_null(),
         });
     }
-    update_local_image(&orm_db(pool), filter, Some((image_path, primary_image_tag))).await
+    filter
+}
+
+pub async fn import_portrait(
+    pool: &PgPool,
+    person: &PersonRow,
+    path: &str,
+    tag: &str,
+) -> DbResult<PersonRow> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let filter = portrait_filter(
+        &person.identity_key,
+        person.image_path.as_deref(),
+        person.image_url.as_deref(),
+        person.primary_image_tag.as_deref(),
+    )
+    .add(Col::Id.eq(person.id));
+    // A stale portrait returns the winning local values, never the candidate.
+    update_local_image(&tx, filter, Some((path, tag))).await?;
+    let mut select = Query::select();
+    select
+        .from_as("person_profiles", "person")
+        .and_where(person_col(Col::Id).eq(person.id))
+        .and_where(person_col(Col::IdentityKey).eq(&person.identity_key));
+    apply_person_projection(&mut select, Alias::new("person"), None);
+    let row = fetch_optional_row::<PersonQueryRow>(&tx, &select)
+        .await?
+        .ok_or_else(|| DbError::Conflict("Imported person changed".into()))?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(row.into())
 }
 
 // PostgreSQL 19 exposes the old row in RETURNING. The UPDATE rechecks the
 // snapshot predicate after waiting for any concurrent portrait writer.
 async fn update_local_image(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     filter: Condition,
     image: Option<(&str, &str)>,
 ) -> DbResult<ConditionalLocalImageUpdate> {

@@ -126,6 +126,8 @@ pub(super) struct CanonicalResolveOptions<'a> {
     /// Optional pre-remote-I/O snapshot verified under Tier 2 row locks before
     /// any split, clear, redirect, or provider-binding write.
     pub(super) observed_source: Option<&'a ObservedScrapeIdentity>,
+    pub(super) physical: Option<&'a super::MigrationTargetRow>,
+    pub(super) season_versions: &'a [i64],
 }
 
 /// Bulk pre-mutation snapshot of already-locked `media_entities` rows and
@@ -446,6 +448,8 @@ struct CanonicalLockPlan<'a> {
     item_type: &'a str,
     is_synthetic: bool,
     reset_descendants: bool,
+    season_versions: &'a [i64],
+    parents: &'a [i64],
 }
 
 struct CanonicalLocks {
@@ -518,6 +522,8 @@ async fn lock_canonical_rows(
         item_type,
         is_synthetic,
         reset_descendants,
+        season_versions,
+        parents,
     } = *plan;
     locks::pin_library_key_share(transaction, library_id).await?;
     let mut roots = vec![current_entity_id];
@@ -530,6 +536,7 @@ async fn lock_canonical_rows(
     };
     let mut update = vec![version_id];
     update.extend(target_synthetic_version_id);
+    update.extend_from_slice(season_versions);
     let merge_target = matching_entity_id.filter(|_| target_synthetic_version_id.is_some());
     let ancestors = merge_ancestors(transaction, merge_target).await?;
     let mut entities = roots.clone();
@@ -551,7 +558,7 @@ async fn lock_canonical_rows(
     if let Some(target) = matching_entity_id.filter(|&e| e != current_entity_id) {
         update.extend(locks::entity_version_ids(transaction, target).await?);
     }
-    let versions = locks::lock_catalog(transaction, &update, &[], &entities, &[]).await?;
+    let versions = locks::lock_catalog(transaction, &update, parents, &entities, &[]).await?;
     let matches = |version, entity| {
         versions
             .iter()
@@ -688,14 +695,28 @@ async fn reset_unlocked_descendants(
         .collect())
 }
 
+fn import_parents(physical: Option<&super::MigrationTargetRow>) -> Vec<i64> {
+    physical
+        .into_iter()
+        .flat_map(|row| [row.parent_id, row.series_id, row.season_id])
+        .flatten()
+        .collect()
+}
+
 async fn resolve_without_provider_change(
     transaction: &DatabaseTransaction,
     version_id: i64,
     provider_ids: Option<&JsonValue>,
-    will_sync_key: bool,
-    locks: MetadataLocks,
-    observed_source: Option<&ObservedScrapeIdentity>,
+    options: CanonicalResolveOptions<'_>,
 ) -> DbResult<CanonicalResolution> {
+    let CanonicalResolveOptions {
+        will_sync_key,
+        locks,
+        observed_source,
+        physical,
+        season_versions,
+        ..
+    } = options;
     // When updating Episode/Season coordinates (`index_number` /
     // `parent_index_number`) or `TmdbSeries` without changing normalized
     // `provider_ids`, still acquire Tier 1d cross-library key scopes BEFORE
@@ -718,7 +739,16 @@ async fn resolve_without_provider_change(
         None
     };
 
-    let entity_id = locks::lock_item_for_edit(transaction, version_id).await?;
+    let entity_id = if let Some(target) = physical {
+        locks::pin_library_key_share(transaction, target.library_id).await?;
+        let mut versions = vec![version_id];
+        versions.extend_from_slice(season_versions);
+        locks::lock_catalog(transaction, &versions, &import_parents(physical), &[], &[]).await?;
+        target.verify_locked(transaction, version_id).await?;
+        target.entity_id
+    } else {
+        locks::lock_item_for_edit(transaction, version_id).await?
+    };
     if probed.as_ref().is_some_and(|(id, _)| *id != entity_id) {
         return Ok(CanonicalResolution::TargetChanged);
     }
@@ -828,9 +858,7 @@ async fn prepare_canonical_pre_lock(
 ) -> DbResult<CanonicalPreLock> {
     let CanonicalResolveOptions {
         replace_provider_ids,
-        will_sync_key,
         expected_target,
-        locks,
         reset,
         episode_index_update,
         observed_source,
@@ -854,15 +882,8 @@ async fn prepare_canonical_pre_lock(
             .unwrap_or_default()
     };
     if bindings.is_empty() && !replace_provider_ids && expected_target.is_none() {
-        let resolved = resolve_without_provider_change(
-            transaction,
-            version_id,
-            provider_ids,
-            will_sync_key,
-            locks,
-            observed_source,
-        )
-        .await?;
+        let resolved =
+            resolve_without_provider_change(transaction, version_id, provider_ids, options).await?;
         return Ok(CanonicalPreLock::Early(resolved));
     }
 
@@ -896,15 +917,8 @@ async fn prepare_canonical_pre_lock(
         && reset == IdentityReset::None
         && expected_target.is_none()
     {
-        let resolved = resolve_without_provider_change(
-            transaction,
-            version_id,
-            provider_ids,
-            will_sync_key,
-            locks,
-            observed_source,
-        )
-        .await?;
+        let resolved =
+            resolve_without_provider_change(transaction, version_id, provider_ids, options).await?;
         return Ok(CanonicalPreLock::Early(resolved));
     }
     locks::lock_provider_identities(transaction, library_id, &item_type, &bindings).await?;
@@ -1167,12 +1181,17 @@ pub(super) async fn canonical_entity_for_version_with_options(
             item_type: &item_type,
             is_synthetic,
             reset_descendants: reset == IdentityReset::Manual,
+            season_versions: options.season_versions,
+            parents: &import_parents(options.physical),
         },
     )
     .await?
     else {
         return Ok(CanonicalResolution::TargetChanged);
     };
+    if let Some(target) = options.physical {
+        target.verify_locked(transaction, version_id).await?;
+    }
     let initial_entity_id = current_entity_id;
 
     // Load ONE bulk pre-mutation snapshot for source (and external target, if any).
@@ -1475,6 +1494,8 @@ pub(super) async fn attach_version_to_existing_entity_checked(
             reset: IdentityReset::None,
             episode_index_update: (None, None, false),
             observed_source,
+            physical: None,
+            season_versions: &[],
         },
     )
     .await?

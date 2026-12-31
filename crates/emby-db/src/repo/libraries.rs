@@ -510,6 +510,80 @@ pub(super) async fn create_external(
         .last_insert_id)
 }
 
+/// Import may adopt an unmarked physical library and rename it. Unlike the
+/// public updater this operation accepts a trusted marker, but never changes
+/// ownership based on an unlocked match. Claim new IDs before commit exposes them.
+pub struct ImportedLibrary<'a> {
+    pub expected: Option<&'a LibraryRow>,
+    pub name: &'a str,
+    pub library_type: &'a str,
+    pub paths: &'a JsonValue,
+    pub options: &'a JsonValue,
+}
+
+pub async fn upsert_imported_with<G, E>(
+    pool: &PgPool,
+    input: ImportedLibrary<'_>,
+    merge: impl FnOnce(&LibraryRow) -> Result<JsonValue, E>,
+    claim: impl FnOnce(i64) -> Result<G, E>,
+) -> Result<(i64, bool, G), E>
+where
+    E: From<crate::DbError>,
+{
+    let ImportedLibrary {
+        expected,
+        name,
+        library_type,
+        paths,
+        options,
+    } = input;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let (id, changed) = if let Some(expected) = expected {
+        let conflict = || crate::DbError::Conflict("Library changed during import".into());
+        let current = library_query()
+            .filter(Column::Id.eq(expected.id))
+            .lock_exclusive()
+            .into_model::<LibrarySnapshot>()
+            .one(&tx)
+            .await
+            .map_err(orm_err)?
+            .map(snapshot_row)
+            .ok_or_else(conflict)?;
+        if current.kind != "physical"
+            || current.kind != expected.kind
+            || current.external_list_id.is_some()
+            || is_system_boxsets_library(&current)
+            || current.r#type != library_type
+            || current.paths != expected.paths
+            || current.name != expected.name
+            || current.options.get("LinlangEmbyImport") != expected.options.get("LinlangEmbyImport")
+        {
+            return Err(conflict().into());
+        }
+        let merged = merge(&current)?;
+        let changed = current.name != name || current.paths != *paths || current.options != merged;
+        if changed {
+            Libraries::update_many()
+                .filter(Column::Id.eq(current.id))
+                .col_expr(Column::Name, Expr::val(name.to_owned()))
+                .col_expr(Column::Paths, Expr::val(paths.clone()))
+                .col_expr(Column::Options, Expr::val(merged))
+                .exec(&tx)
+                .await
+                .map_err(orm_err)?;
+        }
+        (current.id, changed)
+    } else {
+        (
+            insert_on(&tx, name, library_type, paths, options).await?,
+            true,
+        )
+    };
+    let guard = claim(id)?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok((id, changed, guard))
+}
+
 pub async fn update(
     pool: &PgPool,
     id: i64,

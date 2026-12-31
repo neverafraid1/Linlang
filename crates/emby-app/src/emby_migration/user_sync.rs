@@ -449,6 +449,9 @@ async fn sync_single_playlist_for_user(
     }
 
     let media_type = pl.media_type.as_deref().or(Some("Video"));
+    if is_cancelled(cancel_rx) {
+        return Ok(false);
+    }
     let outcome = playlists::upsert_imported_with_refs(
         &state.db,
         user.target_user_id,
@@ -787,6 +790,9 @@ pub(super) async fn sync_playback_history_for_user(
         }
 
         for chunk in entries.chunks(PLAYBACK_HISTORY_BATCH_SIZE) {
+            if is_cancelled(cancel_rx) {
+                return Ok(());
+            }
             let res = emby_db::repo::playback_reporting::insert_imported_activities_batch(
                 &state.db, chunk,
             )

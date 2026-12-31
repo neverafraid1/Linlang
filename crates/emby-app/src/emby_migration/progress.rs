@@ -42,8 +42,12 @@ impl<'a> ProgressReporter<'a> {
             return;
         }
         self.last_report = Some((now, self.progress.phase.clone()));
-        if !publish_progress(self.state, self.job_id, &self.progress).await {
-            self.already_settled = true;
+        match publish_progress(self.state, self.job_id, &self.progress).await {
+            Ok(false) => self.already_settled = true,
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(job_id=%self.job_id,%error,"Cannot persist intermediate Emby import progress")
+            }
         }
     }
 
@@ -75,27 +79,81 @@ fn progress_update<'s>(
     }
 }
 
+// A lost COMMIT acknowledgement is not evidence of a failed transition.
+// Read back the job UUID before trying the guarded update again. Never
+// regenerate the summary, or retry a permanent failure.
+async fn terminal_transition<W, WF, R, RF>(
+    mut write: W,
+    mut reconcile: R,
+) -> emby_db::DbResult<bool>
+where
+    W: FnMut() -> WF,
+    WF: Future<Output = emby_db::DbResult<bool>>,
+    R: FnMut() -> RF,
+    RF: Future<Output = emby_db::DbResult<Option<bool>>>,
+{
+    for attempt in 1..=3 {
+        let error = match write().await {
+            Ok(false) if attempt > 1 => {
+                // An earlier committed write may have lost both its ACK and
+                // the first readback. Retry only the failed observation now.
+                for read in attempt..=3 {
+                    match reconcile().await {
+                        Err(error) if read < 3 && error.is_retryable_db_error() => continue,
+                        result => return result.map(|v| v == Some(true)),
+                    }
+                }
+                unreachable!("last read returns")
+            }
+            Ok(changed) => return Ok(changed),
+            Err(error) if error.is_retryable_db_error() => error,
+            Err(error) => return Err(error),
+        };
+        match reconcile().await {
+            Ok(Some(committed)) => return Ok(committed),
+            Ok(None) => {}
+            Err(check) if check.is_retryable_db_error() && attempt < 3 => {}
+            Err(check) => return Err(check),
+        }
+        if attempt == 3 {
+            return Err(error);
+        }
+        tokio::task::yield_now().await;
+    }
+    unreachable!("final attempt always returns")
+}
+
 async fn publish_progress(
     state: &MigrationService,
     job_id: Uuid,
     progress: &MigrationProgress,
-) -> bool {
-    let summary_json = match serde_json::to_value(&progress.summary) {
-        Ok(summary) => summary,
-        Err(error) => {
-            tracing::error!(%job_id, %error, "Cannot encode Emby import summary");
-            return true;
-        }
-    };
+) -> AppResult<bool> {
+    let summary_json = serde_json::to_value(&progress.summary).map_err(|err| {
+        AppError::InternalError(format!("Cannot encode migration summary: {err}"))
+    })?;
     let update = progress_update(progress, &summary_json);
     let job_state = update.state();
-    match import_jobs::update(&state.db, job_id, &update).await {
-        Ok(true) => {}
-        Ok(false) => return false,
-        Err(error) => {
-            tracing::error!(%job_id, %error, "Cannot persist Emby import progress");
-            return true;
-        }
+    let write = || import_jobs::update(&state.db, job_id, &update);
+    let changed = if progress.done {
+        terminal_transition(write, || async {
+            let row = import_jobs::get(&state.db, job_id).await?;
+            Ok(match row {
+                Some(row) if matches!(row.state.as_str(), "Queued" | "Running") => None,
+                Some(row) => Some(
+                    row.state == job_state
+                        && row.phase == progress.phase
+                        && row.summary_json == summary_json
+                        && row.message == progress.message,
+                ),
+                None => Some(false),
+            })
+        })
+        .await?
+    } else {
+        write().await?
+    };
+    if !changed {
+        return Ok(false);
     }
     state.broadcast_admin_ws(crate::runtime::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
@@ -117,7 +175,7 @@ async fn publish_progress(
         }),
         message_id: Uuid::new_v4().to_string(),
     });
-    true
+    Ok(true)
 }
 
 async fn settle_in_order<I, P>(invalidate: I, publish: P)
@@ -138,6 +196,7 @@ pub(super) async fn settle_import_job(
     state: &MigrationService,
     job_id: Uuid,
     outcome: WorkerOutcome,
+    cancellation: (ImportCancellation, emby_core::jobs::JobCancelGuard),
 ) {
     settle_in_order(
         async {
@@ -145,14 +204,27 @@ pub(super) async fn settle_import_job(
             state.media_cache.clear_media_resource_kinds();
         },
         async {
-            match outcome {
-                WorkerOutcome::Terminal(progress) => {
-                    let _ = publish_progress(state, job_id, &progress).await;
-                }
+            // Stop accepting live-worker cancellation after invalidation.
+            // A request already acknowledged by the registry still wins.
+            let (receiver, registration) = cancellation;
+            drop(registration);
+            let mut progress = match outcome {
+                WorkerOutcome::Terminal(progress) => *progress,
                 WorkerOutcome::Fatal(reason) => {
-                    fail_job_and_broadcast(state, job_id, &reason).await;
+                    let mut progress = MigrationProgress::default();
+                    progress.fail(reason);
+                    progress
                 }
-                WorkerOutcome::AlreadySettled => {}
+                WorkerOutcome::AlreadySettled => return,
+            };
+            let reason = *receiver.borrow();
+            if let Some(reason) = reason {
+                progress.cancel(reason);
+            }
+            if let Err(error) = publish_progress(state, job_id, &progress).await {
+                tracing::error!(%job_id,%error,"Cannot settle Emby import, recording failure");
+                fail_job_and_broadcast(state, job_id, "无法持久化导入结果，请检查数据库和服务日志")
+                    .await;
             }
         },
     )
@@ -161,7 +233,21 @@ pub(super) async fn settle_import_job(
 
 async fn fail_job_and_broadcast(state: &MigrationService, job_id: Uuid, reason: &str) {
     let reason = sanitized_display(reason, MAX_DETAIL_CHARS);
-    match import_jobs::mark_failed(&state.db, job_id, &reason).await {
+    let settled = terminal_transition(
+        || import_jobs::mark_failed(&state.db, job_id, &reason),
+        || async {
+            let row = import_jobs::get(&state.db, job_id).await?;
+            Ok(match row {
+                Some(row) if matches!(row.state.as_str(), "Running" | "Queued") => None,
+                Some(row) => {
+                    Some(row.state == "Failed" && row.error.as_deref() == Some(reason.as_str()))
+                }
+                None => Some(false),
+            })
+        },
+    )
+    .await;
+    match settled {
         Ok(true) => {}
         Ok(false) => return,
         Err(update_error) => {
@@ -407,8 +493,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn supervisor_settlement_invalidates_caches_strictly_before_terminal_broadcast() {
-        use std::sync::{Arc, Mutex};
+    async fn terminal_retry_distinguishes_unknown_commit_conflict_and_permanent_errors() {
+        use std::future::ready;
+        let mut writes = 0;
+        let mut reads = 0;
+        let recovered = terminal_transition(
+            || {
+                writes += 1;
+                ready(if writes == 1 {
+                    Err(emby_db::DbError::test_sqlstate("40003"))
+                } else {
+                    Ok(false)
+                })
+            },
+            || {
+                reads += 1;
+                ready(if reads == 1 {
+                    Err(emby_db::DbError::test_sqlstate("08006"))
+                } else {
+                    Ok(Some(true))
+                })
+            },
+        )
+        .await;
+        assert!(matches!(recovered, Ok(true)));
+        assert_eq!((writes, reads), (2, 2));
+        for (code, observed, writes, success) in [
+            ("40003", Some(true), 1, true),
+            ("08006", Some(false), 1, false),
+            ("40001", None, 3, false),
+            ("23505", None, 1, false),
+            ("57014", None, 1, false),
+        ] {
+            let mut count = 0;
+            let result = terminal_transition(
+                || {
+                    count += 1;
+                    ready(Err(emby_db::DbError::test_sqlstate(code)))
+                },
+                || ready(Ok(observed)),
+            )
+            .await;
+            assert_eq!(count, writes);
+            assert_eq!(result.is_ok(), observed.is_some());
+            assert_eq!(result.is_ok_and(|ok| ok), success);
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_settlement_invalidates_caches_strictly_before_terminal_broadcast()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
         use tokio::sync::oneshot;
 
         for label in ["complete", "cancelled", "fatal", "panic"] {
@@ -424,11 +560,11 @@ mod tests {
                     async move {
                         let _ = invalidation_started_tx.send(());
                         let _ = release_invalidation_rx.await;
-                        log_inv.lock().unwrap().push("caches_invalidated");
+                        log_inv.lock().await.push("caches_invalidated");
                     },
                     async move {
-                        log_pub.lock().unwrap().push("terminal_persisted");
-                        log_pub.lock().unwrap().push("ws_done_broadcast");
+                        log_pub.lock().await.push("terminal_persisted");
+                        log_pub.lock().await.push("ws_done_broadcast");
                         let _ = done_broadcast_tx.send(());
                     },
                 )
@@ -436,16 +572,16 @@ mod tests {
             });
 
             // Even while cache invalidation is blocked, terminal publish MUST NOT run.
-            invalidation_started_rx.await.unwrap();
+            invalidation_started_rx.await?;
             assert!(
-                log.lock().unwrap().is_empty(),
+                log.lock().await.is_empty(),
                 "terminal publish fired before invalidation on {label}"
             );
             let _ = release_invalidation_tx.send(());
-            done_broadcast_rx.await.unwrap();
-            settlement.await.unwrap();
+            done_broadcast_rx.await?;
+            settlement.await?;
             assert_eq!(
-                *log.lock().unwrap(),
+                *log.lock().await,
                 vec![
                     "caches_invalidated",
                     "terminal_persisted",
@@ -454,5 +590,6 @@ mod tests {
                 "unexpected settlement order for {label}"
             );
         }
+        Ok(())
     }
 }

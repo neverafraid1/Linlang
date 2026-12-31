@@ -521,14 +521,14 @@ async fn insert_destination(
 #[derive(Clone, Copy)]
 pub(super) enum InsertMode<'a> {
     Scan(Option<&'a str>),
-    Migration,
+    Migration(&'a [crate::repo::people::ResolvedCredit]),
 }
 
 impl<'a> InsertMode<'a> {
     fn source_group(self) -> Option<&'a str> {
         match self {
             Self::Scan(group) => group,
-            Self::Migration => None,
+            Self::Migration(_) => None,
         }
     }
 }
@@ -612,7 +612,11 @@ pub(super) async fn insert_new_entity(
             .await?;
     }
     if !row.people.as_array().is_some_and(Vec::is_empty) {
-        crate::repo::people::replace_credits(tx, entity_id, &row.people).await?;
+        let known = match mode {
+            InsertMode::Migration(credits) => credits,
+            InsertMode::Scan(_) => &[],
+        };
+        crate::repo::people::replace_credits(tx, entity_id, &row.people, known).await?;
     }
     let version_id = insert_singleton(tx, row, extracted, mode, entity_id).await?;
     Ok((version_id, entity_id))
@@ -694,7 +698,7 @@ async fn insert_version(
 ) -> DbResult<i64> {
     let (id, sources) = match mode {
         InsertMode::Scan(_) => (NotSet, row.media_sources.clone()),
-        InsertMode::Migration => {
+        InsertMode::Migration(_) => {
             let mut sources = row.media_sources.as_array().cloned().unwrap_or_default();
             let id = if sources.is_empty() {
                 NotSet

@@ -43,16 +43,16 @@ async fn wait_for_job_done(app: &TestApp, token: &str, job_id: &str) -> Value {
         .get_auth("/Linlang/Import/Emby", token)
         .send()
         .await
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         .error_for_status()
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         .json()
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let job = jobs
         .into_iter()
         .find(|j| j["Id"] == job_id)
-        .expect("missing import job");
+        .unwrap_or_else(|| panic!("missing import job"));
     assert!(
         matches!(
             job["State"].as_str(),
@@ -303,7 +303,7 @@ async fn spawn_mock_emby(state: MockEmbyState) -> String {
                  AxumPath(uid): AxumPath<String>,
                  Query(q): Query<HashMap<String, String>>| async move {
                     if let Some(fields) = q.get("Fields") {
-                        st.seen_userdata_fields.lock().unwrap().push(fields.clone());
+                        st.seen_userdata_fields.lock().unwrap_or_else(|err| panic!("fixture operation failed: {err:?}")).push(fields.clone());
                     }
                     let include_types = q.get("IncludeItemTypes").map(String::as_str).unwrap_or("");
                     if include_types == "Playlist" {
@@ -532,10 +532,16 @@ async fn spawn_mock_emby(state: MockEmbyState) -> String {
         )
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     });
     format!("http://{addr}")
 }
@@ -553,35 +559,41 @@ async fn check_boxset_favorite_batch(pool: &emby_db::PgPool, user: Uuid, server:
     .bind(Uuid::new_v4().to_string())
     .fetch_all(pool)
     .await
-    .unwrap();
+    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     sqlx::query("INSERT INTO user_collection_data (user_id, collection_id) VALUES ($1, $2)")
         .bind(user)
         .bind(ids[0])
         .execute(pool)
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let batch = ["src-boxset-1", "new", "missing", "legacy", "new"].map(str::to_owned);
     let apply = async || {
         collections::import_favorites(pool, user, server, &batch)
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
     };
     // Simulate a concurrent user deletion. It must still be able to lock the
     // existing child when the new favorite waits for the parent key.
-    let mut deletion = pool.begin().await.unwrap();
+    let mut deletion = pool
+        .begin()
+        .await
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let pid: i32 =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM users WHERE id = $1 FOR UPDATE")
             .bind(user)
             .fetch_one(&mut *deletion)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let check_order = async {
         crate::common::wait_for_blocked_query(&mut deletion, pid)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         sqlx::query("SELECT 1 FROM user_collection_data WHERE user_id = $1 AND collection_id = $2 FOR UPDATE NOWAIT")
-            .bind(user).bind(ids[0]).fetch_one(&mut *deletion).await.unwrap();
-        deletion.rollback().await.unwrap();
+            .bind(user).bind(ids[0]).fetch_one(&mut *deletion).await.unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+        deletion
+            .rollback()
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     };
     let ((), count) = tokio::join!(check_order, apply());
     assert_eq!(count, 4);
@@ -593,7 +605,7 @@ async fn check_boxset_favorite_batch(pool: &emby_db::PgPool, user: Uuid, server:
         .bind(user)
         .fetch_all(pool)
         .await
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
     };
     let before = stored().await;
     assert_eq!(before.len(), 3);
@@ -603,25 +615,28 @@ async fn check_boxset_favorite_batch(pool: &emby_db::PgPool, user: Uuid, server:
     assert_eq!(apply().await, 4);
     assert_eq!(stored().await, before);
     for id in ids {
-        collections::delete(pool, id).await.unwrap();
+        collections::delete(pool, id)
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     }
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_full_migration_libraries_collections_users_userdata_playlists_and_history() {
+async fn test_emby_full_migration_libraries_collections_users_userdata_playlists_and_history()
+-> anyhow::Result<()> {
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let root = std::env::temp_dir().join(format!("linlang-emby-mig-{suffix}"));
     let movie_dir = root.join("movies");
     let tv_dir = root.join("tv");
-    std::fs::create_dir_all(movie_dir.join("MigMovie")).unwrap();
-    std::fs::create_dir_all(tv_dir.join("MigShow/Season 00")).unwrap();
-    std::fs::create_dir_all(tv_dir.join("MigShow/Season 01")).unwrap();
-    std::fs::write(movie_dir.join("MigMovie/MigMovie.1080p.mkv"), b"1080p").unwrap();
-    std::fs::write(movie_dir.join("MigMovie/MigMovie.4K.mkv"), b"4k").unwrap();
-    std::fs::write(tv_dir.join("MigShow/Season 00/MigShow.S00E01.mkv"), b"s0e1").unwrap();
-    std::fs::write(tv_dir.join("MigShow/Season 01/MigShow.S01E01.mkv"), b"s1e1").unwrap();
+    std::fs::create_dir_all(movie_dir.join("MigMovie"))?;
+    std::fs::create_dir_all(tv_dir.join("MigShow/Season 00"))?;
+    std::fs::create_dir_all(tv_dir.join("MigShow/Season 01"))?;
+    std::fs::write(movie_dir.join("MigMovie/MigMovie.1080p.mkv"), b"1080p")?;
+    std::fs::write(movie_dir.join("MigMovie/MigMovie.4K.mkv"), b"4k")?;
+    std::fs::write(tv_dir.join("MigShow/Season 00/MigShow.S00E01.mkv"), b"s0e1")?;
+    std::fs::write(tv_dir.join("MigShow/Season 01/MigShow.S01E01.mkv"), b"s1e1")?;
     let movie_dir_str = movie_dir.to_string_lossy().into_owned();
     let tv_dir_str = tv_dir.to_string_lossy().into_owned();
 
@@ -629,9 +644,8 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     let admin_name = format!("mig_admin_{suffix}");
     let (admin_id, admin_token) = create_and_login_admin(&app, &pool, &admin_name).await;
     let admin_before = emby_db::repo::users::get_by_id(&pool, admin_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
 
     let source_server_id = format!("src-emby-{suffix}");
     let source_admin_id = Uuid::new_v4().simple().to_string();
@@ -666,17 +680,15 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .json(&json!({ "ServerUrl": mock_url, "ApiKey": "mock-key" }))
         .send()
-        .await
-        .unwrap()
+        .await?
         .json()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(preview["ServerId"], source_server_id);
     assert_eq!(preview["PlaybackReportingAvailable"], true);
     assert!(
         preview["ExistingUsers"]
             .as_array()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?
             .iter()
             .any(|u| u["Id"] == admin_id.to_string())
     );
@@ -708,11 +720,12 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
             "PlaybackHistoryDays": 30
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(accept_resp.status(), StatusCode::ACCEPTED);
-    let accepted: Value = accept_resp.json().await.unwrap();
-    let job_id = accepted["Id"].as_str().unwrap();
+    let accepted: Value = accept_resp.json().await?;
+    let job_id = accepted["Id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?;
 
     let job = wait_for_job_done(&app, &admin_token, job_id).await;
     assert_eq!(job["State"], "Completed", "job failed: {job:?}");
@@ -721,7 +734,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         mock_state
             .seen_userdata_fields
             .lock()
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
             .iter()
             .any(|f| f.contains("UserDataPlayCount") && f.contains("UserDataLastPlayedDate")),
         "must request Emby 4.8+ UserDataPlayCount & UserDataLastPlayedDate"
@@ -729,9 +742,8 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
 
     // Verify existing admin account credentials, enabled state, and policy were NOT mutated.
     let admin_after = emby_db::repo::users::get_by_id(&pool, admin_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     assert_eq!(admin_after.password_hash, admin_before.password_hash);
     assert_eq!(admin_after.is_disabled, admin_before.is_disabled);
     assert_eq!(admin_after.policy, admin_before.policy);
@@ -740,16 +752,21 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     // and rewritten EnabledFolders / BlockedMediaFolders.
     let guest =
         emby_db::repo::users::find_by_source_identity(&pool, &source_server_id, &source_guest_id)
-            .await
-            .unwrap()
-            .expect("guest must carry server-managed source identity");
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("guest must carry server-managed source identity"))?;
     assert!(guest.is_disabled);
     assert_eq!(guest.policy["EnableAllFolders"], false);
-    assert_eq!(guest.policy["EnabledFolders"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        guest.policy["EnabledFolders"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?
+            .len(),
+        1
+    );
     assert!(
         guest.policy["BlockedMediaFolders"]
             .as_array()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?
             .iter()
             .any(|v| v == "CustomBlockedName")
     );
@@ -757,16 +774,14 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     // Verify collection contains BOTH Movie AND Series AND is favorited by admin!
     let collection_id =
         emby_db::repo::collections::id_by_source_identity(&pool, &source_server_id, "src-boxset-1")
-            .await
-            .unwrap()
-            .expect("BoxSet must be imported");
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("BoxSet must be imported"))?;
     let col_item_keys: Vec<i64> = sqlx::query_scalar(
         "SELECT content_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order",
     )
     .bind(collection_id)
     .fetch_all(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(col_item_keys.len(), 2);
     assert!(
         col_item_keys
@@ -776,9 +791,8 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         col_item_keys
             .contains(&content_for_alias(&pool, &format!("series:tmdb:{series_tmdb}")).await)
     );
-    let fav_cols = emby_db::repo::collections::favorite_ids(&pool, admin_id, &[collection_id])
-        .await
-        .unwrap();
+    let fav_cols =
+        emby_db::repo::collections::favorite_ids(&pool, admin_id, &[collection_id]).await?;
     assert!(fav_cols.contains(&collection_id));
     check_boxset_favorite_batch(&pool, admin_id, &source_server_id).await;
 
@@ -790,8 +804,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     .bind(admin_id)
     .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(movie_ud, (true, 3, true));
 
     let ep0_ud: (bool, i64) = sqlx::query_as(
@@ -800,8 +813,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     .bind(admin_id)
     .bind(content_for_alias(&pool, &format!("episode:tmdb:{series_tmdb}:s0:e1")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(ep0_ud, (false, 9_000_000_000));
 
     let series_fav: bool = sqlx::query_scalar(
@@ -810,8 +822,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     .bind(admin_id)
     .bind(content_for_alias(&pool, &format!("series:tmdb:{series_tmdb}")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert!(series_fav);
 
     let deferred_ud: (bool, bool) = sqlx::query_as(
@@ -820,15 +831,12 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     .bind(admin_id)
     .bind(content_for_alias(&pool, &format!("movie:tmdb:{deferred_movie_tmdb}")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(deferred_ud, (true, true));
 
     // Verify personal video playlist preserved exact [Movie, Ep1, Movie] order + duplicates,
     // while Audio playlist was skipped!
-    let user_playlists = emby_db::repo::playlists::get_by_user(&pool, admin_id, None, &[])
-        .await
-        .unwrap();
+    let user_playlists = emby_db::repo::playlists::get_by_user(&pool, admin_id, None, &[]).await?;
     assert_eq!(user_playlists.len(), 1);
     assert_eq!(user_playlists[0].name, "Weekend Watchlist");
     let pl_keys: Vec<i64> = sqlx::query_scalar(
@@ -836,8 +844,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     )
     .bind(user_playlists[0].id)
     .fetch_all(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         pl_keys,
         vec![
@@ -855,8 +862,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     )
     .bind(&admin_raw)
     .fetch_all(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(pr_rows.len(), 1);
     assert_eq!(
         pr_rows[0],
@@ -873,23 +879,31 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     )
     .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
-    emby_db::repo::playstate::mark_unplayed(&pool, admin_id, movie_ver_id)
-        .await
-        .unwrap();
+    .await?;
+    emby_db::repo::playstate::mark_unplayed(&pool, admin_id, movie_ver_id).await?;
     sqlx::query(
         "INSERT INTO playlist_items (playlist_id, entry_id, content_id, sort_order) VALUES ($1, 99, $2, 99)",
     )
     .bind(user_playlists[0].id)
     .bind(crate::common::detached_content(&pool, "Movie").await)
     .execute(&pool)
-    .await
-    .unwrap();
+    .await?;
     mock_state
         .history_duration_secs
         .store(1800, Ordering::Relaxed);
 
+    assert!(
+        emby_db::repo::collections::update_manual_metadata(
+            &pool,
+            collection_id,
+            Some("Curated local collection"),
+            Some("Protected"),
+            true,
+            None,
+            Some(true)
+        )
+        .await?
+    );
     let rerun_resp = app
         .post("/Linlang/Import/Emby")
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
@@ -913,21 +927,33 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
             "PlaybackHistoryDays": 30
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(rerun_resp.status(), StatusCode::ACCEPTED);
     let rerun_job = wait_for_job_done(
         &app,
         &admin_token,
-        rerun_resp.json::<Value>().await.unwrap()["Id"]
+        rerun_resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap(),
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(
         rerun_job["State"], "Completed",
         "rerun failed: {rerun_job:?}"
     );
+    let locked = emby_db::repo::collections::get_by_id(&pool, collection_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing locked collection"))?;
+    assert!(locked.is_locked);
+    assert_eq!(locked.name, "Curated local collection");
+    assert_eq!(locked.overview.as_deref(), Some("Protected"));
+    let preserved: Vec<i64> = sqlx::query_scalar(
+        "SELECT content_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order",
+    )
+    .bind(collection_id)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(preserved, col_item_keys);
     // Guest user was auto-linked via server-managed source identity (2 linked users total).
     assert_eq!(rerun_job["SummaryJson"]["Users"]["Linked"], 2);
 
@@ -938,8 +964,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     .bind(admin_id)
     .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         movie_ud_after,
         (false, 0),
@@ -951,8 +976,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
             .bind(user_playlists[0].id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(pl_count_after, 4);
 
     // Playback Reporting row MUST NOT duplicate and MUST update duration 600 -> 1800!
@@ -961,8 +985,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     )
     .bind(&admin_raw)
     .fetch_all(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(pr_rows_after, vec![1800]);
 
     // 4. Incomplete playlist re-run protection: even with ReplaceExistingPlaylists=true,
@@ -982,22 +1005,21 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
             "ReplaceExistingPlaylists": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(fail_pl_resp.status(), StatusCode::ACCEPTED);
     let failed_playlist = wait_for_job_done(
         &app,
         &admin_token,
-        fail_pl_resp.json::<Value>().await.unwrap()["Id"]
+        fail_pl_resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap(),
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(failed_playlist["Failed"], 1);
     assert_eq!(failed_playlist["SummaryJson"]["Playlists"]["Failed"], 1);
     let failures = failed_playlist["SummaryJson"]["Failures"]
         .as_array()
-        .unwrap();
+        .ok_or_else(|| anyhow::anyhow!("expected an array"))?;
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["Stage"], "playlist");
     assert_eq!(
@@ -1010,8 +1032,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
             .bind(user_playlists[0].id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(pl_count_after_500, 4);
 
     mock_state
@@ -1032,34 +1053,34 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
             "ReplaceExistingPlaylists": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(partial_pl_resp.status(), StatusCode::ACCEPTED);
     let _ = wait_for_job_done(
         &app,
         &admin_token,
-        partial_pl_resp.json::<Value>().await.unwrap()["Id"]
+        partial_pl_resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap(),
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     let pl_count_after_unresolved: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
             .bind(user_playlists[0].id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(
         pl_count_after_unresolved, 4,
         "unresolved source member must prevent overwriting existing playlist"
     );
 
     let _ = std::fs::remove_dir_all(&root);
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin() {
+async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin()
+-> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1091,11 +1112,9 @@ async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .json(&json!({ "ServerUrl": mock_url, "ApiKey": "mock-key" }))
         .send()
-        .await
-        .unwrap()
+        .await?
         .json()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(preview["PlaybackReportingAvailable"], false);
 
     // 2. Synchronous 400 validation checks before job creation:
@@ -1114,8 +1133,7 @@ async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 
     // (b) Non-existent target user UUID
@@ -1132,8 +1150,7 @@ async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 
     // (c) User data toggle without any selected user
@@ -1147,9 +1164,30 @@ async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // ImportAllUsers must still validate every explicit source mapping.
+    let typo = app
+        .post_auth("/Linlang/Import/Emby", &admin_token)
+        .json(&json!({
+            "ServerUrl": mock_url, "ApiKey":"mock-key", "ImportAllUsers":true,
+            "UserMappings":[{"SourceUserId":"missing-user","TargetUserId":admin_id}],
+            "ImportUserData":true
+        }))
+        .send()
+        .await?;
+    assert_eq!(typo.status(), StatusCode::ACCEPTED);
+    let typo = typo.json::<Value>().await?;
+    let failed = wait_for_job_done(
+        &app,
+        &admin_token,
+        typo["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing job ID"))?,
+    )
+    .await;
+    assert_eq!(failed["State"], "Failed", "{failed}");
 
     // 3. ExpectedServerId drift aborts job cleanly without writing user data!
     let drift_resp = app
@@ -1166,20 +1204,43 @@ async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(drift_resp.status(), StatusCode::ACCEPTED);
     let drift_job = wait_for_job_done(
         &app,
         &admin_token,
-        drift_resp.json::<Value>().await.unwrap()["Id"]
+        drift_resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap(),
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(drift_job["State"], "Failed");
     assert!(drift_job["Error"].as_str().unwrap_or("").contains("不一致"));
     assert_import_survives_disconnected_caller(&app, &mock_url).await;
+    let first: Vec<Value> = app
+        .get_auth("/Linlang/Import/Emby?limit=1", &admin_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(first.len(), 1);
+    let cursor = first[0]["Id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing cursor"))?;
+    let next: Vec<Value> = app
+        .get_auth(
+            &format!("/Linlang/Import/Emby?cursor={cursor}&limit=1"),
+            &admin_token,
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0]["Id"], cursor);
+    Ok(())
 }
 
 async fn assert_import_survives_disconnected_caller(app: &TestApp, source: &str) {
@@ -1191,7 +1252,7 @@ async fn assert_import_survives_disconnected_caller(app: &TestApp, source: &str)
         "ExpectedServerId": "wrong-server-id",
         "LibraryIds": ["lib-boxsets"]
     }))
-    .unwrap();
+    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     // No user mappings require a lookup. On this single-thread runtime the
     // first suspension is the admission acknowledgement, before the owner runs.
     let mut start = Box::pin(start_import_job(&service, request));
@@ -1203,14 +1264,16 @@ async fn assert_import_survives_disconnected_caller(app: &TestApp, source: &str)
             .wait_for_active_jobs(Duration::from_secs(15))
             .await
     );
-    let jobs = list_import_jobs(&service).await.unwrap();
+    let jobs = list_import_jobs(&service)
+        .await
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let job = jobs
         .iter()
         .find(|job| {
             job.scope == "Libraries"
                 && job.source_url.trim_end_matches('/') == source.trim_end_matches('/')
         })
-        .expect("disconnected admission must still create the import job");
+        .unwrap_or_else(|| panic!("disconnected admission must still create the import job"));
     assert!(job.started_at.is_some() && job.completed_at.is_some());
     assert!(
         job.error
@@ -1222,7 +1285,8 @@ async fn assert_import_survives_disconnected_caller(app: &TestApp, source: &str)
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() {
+async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() -> anyhow::Result<()>
+{
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1245,8 +1309,7 @@ async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() {
         &source_server_id,
         &source_user_a,
     )
-    .await
-    .unwrap();
+    .await?;
 
     // Minimal Mock Emby with users A and B having distinct watched movies.
     let srv_id = source_server_id.clone();
@@ -1324,8 +1387,8 @@ async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -1344,14 +1407,13 @@ async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() {
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
 
     // Must fail either synchronously (400) or immediately in job before writing ANY user data!
     if resp.status() == StatusCode::ACCEPTED {
-        let job_id = resp.json::<Value>().await.unwrap()["Id"]
+        let job_id = resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?
             .to_string();
         let job = wait_for_job_done(&app, &admin_token, &job_id).await;
         assert_eq!(
@@ -1369,17 +1431,229 @@ async fn test_emby_migration_rejects_explicit_and_autoresume_user_collision() {
     .bind(format!("movie:tmdb:{tmdb_a}"))
     .bind(format!("movie:tmdb:{tmdb_b}"))
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         leaked_count, 0,
         "collision must abort before writing any user data into local_x"
     );
+    Ok(())
+}
+
+async fn check_recreated_person(
+    pool: &emby_db::PgPool,
+    row: &emby_db::repo::items::MigrationTargetRow,
+    owner: &emby_db::repo::scrape_tracking::ObservedScrapeIdentity,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{items, people};
+    let mut stubs = [people::PersonStub {
+        identity_key: format!("actor-{}", Uuid::new_v4()),
+        name: "Local actor".into(),
+        provider_ids: json!({}),
+        image_url: None,
+    }];
+    let mut stale = people::upsert_import_stubs(pool, &mut stubs)
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing actor"))?;
+    let live_id = stale.id;
+    stale.id = -1;
+    assert!(matches!(
+        people::import_portrait(pool, &stale, "/tmp/stale.jpg", "stale").await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    let refresh = people::PersonMetadataRefresh {
+        name: "Stale",
+        overview: None,
+        provider_ids: &stale.provider_ids,
+        external_urls: &stale.external_urls,
+        premiere_date: None,
+        production_locations: &stale.production_locations,
+        image_url: None,
+        image_path: None,
+        primary_image_tag: None,
+    };
+    assert!(matches!(
+        people::import_profile(pool, &stale, refresh).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    let live = people::get_by_id(pool, live_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing actor"))?;
+    assert_eq!(live.name, "Local actor");
+    assert_eq!(live.image_path, None);
+    let edit = items::MediaItemUpdate {
+        people: Some(json!([{"Id":stale.identity_key, "Name":"Stale actor"}])),
+        ..Default::default()
+    };
+    let credits = [people::ResolvedCredit {
+        person_id: stale.id,
+        identity_key: stale.identity_key,
+    }];
+    let result = edit
+        .apply_imported_checked(
+            pool,
+            items::MigrationMetadata {
+                observed: owner,
+                physical: Some(row),
+                number: None,
+                media: None,
+                chapters: None,
+                credits: &credits,
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(emby_db::DbError::Conflict(_))));
+    Ok(())
+}
+
+async fn check_migration_targets(
+    pool: &emby_db::PgPool,
+    library: i64,
+    path: String,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{images, items};
+    let (mut row, observed) = items::migration_targets_by_paths(pool, library, &[path])
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing physical movie"))?;
+    assert!(row.physical);
+    check_recreated_person(pool, &row, &observed).await?;
+    row.path.push_str(".stale");
+    let edit = items::MediaItemUpdate {
+        name: Some("Stale".into()),
+        ..Default::default()
+    };
+    let stale = edit
+        .apply_imported_checked(
+            pool,
+            items::MigrationMetadata {
+                physical: Some(&row),
+                observed: &observed,
+                number: None,
+                media: None,
+                chapters: Some(&json!([])),
+                credits: &[],
+            },
+        )
+        .await;
+    assert!(matches!(stale, Err(emby_db::DbError::Conflict(_))));
+    assert_eq!(
+        items::get_by_id(pool, row.id)
+            .await?
+            .map(|r| r.name)
+            .as_deref(),
+        Some("Movie One")
+    );
+
+    let tx = emby_db::begin_tx(pool).await?;
+    let mut image = images::StagedImage {
+        image_type: "Chapter".into(),
+        image_index: 0,
+        path: "/tmp/shared.jpg".into(),
+        tag: "shared".into(),
+        width: None,
+        height: None,
+        size: None,
+        format: "jpg".into(),
+        reused_blob: true,
+    };
+    for index in [0, 1] {
+        image.image_index = index;
+        images::publish_imported_image_tx(&tx, &observed, None, &image).await?;
+        assert_eq!(
+            images::lock_owner_image_tx(&tx, "Entity", row.entity_id, &image).await?,
+            Some((image.path.clone(), image.tag.clone()))
+        );
+    }
+    image.tag = "stale".into();
+    assert!(matches!(
+        images::publish_imported_image_tx(&tx, &observed, None, &image).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    tx.rollback().await?;
+    Ok(())
+}
+
+async fn check_container_guards(
+    pool: &emby_db::PgPool,
+    server: &str,
+    version: i64,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{collections, playlists, user_data_key::ResolvedMediaRef};
+    let refs = [
+        ResolvedMediaRef::local(version),
+        ResolvedMediaRef::local(version),
+    ];
+    let providers = json!({});
+    let import = || {
+        collections::upsert_imported_checked(
+            pool, server, "guard", "Source", None, &providers, false, &refs, true,
+        )
+    };
+    let result = import().await?;
+    assert_eq!(result.unresolved_after_lock, 0);
+    let snapshot = result
+        .snapshot
+        .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
+    assert_eq!(
+        collections::get_item_ids(pool, snapshot.id).await?,
+        [version]
+    );
+    assert!(
+        collections::update_manual_metadata(
+            pool,
+            snapshot.id,
+            Some("Admin"),
+            None,
+            false,
+            None,
+            Some(true)
+        )
+        .await?
+    );
+    let tx = emby_db::begin_tx(pool).await?;
+    assert!(matches!(
+        snapshot.lock_for_import(&tx).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    tx.rollback().await?;
+    assert!(matches!(
+        snapshot.adopt_lock(pool).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert_eq!(
+        import().await?.outcome,
+        collections::CollectionUpsertOutcome::PreservedLocked { id: snapshot.id }
+    );
+    assert_eq!(
+        collections::get_by_id(pool, snapshot.id)
+            .await?
+            .map(|r| r.name)
+            .as_deref(),
+        Some("Admin")
+    );
+    assert!(matches!(
+        playlists::upsert_imported_with_refs(
+            pool,
+            Uuid::new_v4(),
+            server,
+            "missing",
+            "No user",
+            None,
+            &refs,
+            true,
+            false
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malformed_dto() {
+async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malformed_dto()
+-> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1393,8 +1667,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         &json!([format!("/tmp/cnt_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let tmdb1 = unique_tmdb().to_string();
     let tmdb2 = unique_tmdb().to_string();
     let m1 = emby_db::repo::items::insert(
@@ -1411,8 +1684,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let m2 = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -1427,30 +1699,37 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
 
     let source_server_id = format!("src-cnt-srv-{suffix}");
+    let import = app.state.indexing.begin_library_import(lib_id);
+    let response = app
+        .delete_auth(
+            &format!("/Library/VirtualFolders?Id={lib_id}"),
+            &admin_token,
+        )
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    drop(import);
+    check_migration_targets(&pool, lib_id, format!("/tmp/cnt_{suffix}/m1.mkv")).await?;
+    check_container_guards(&pool, &source_server_id, m1).await?;
     // Simulate a winning insert which cannot be seen by a preflight SELECT.
     // Wait until the second importer actually reaches the unique index.
-    let winning_content = emby_db::repo::items::content_ids_for_versions(&pool, &[m1])
-        .await
-        .unwrap()[&m1];
-    let mut winner = pool.begin().await.unwrap();
+    let winning_content = emby_db::repo::items::content_ids_for_versions(&pool, &[m1]).await?[&m1];
+    let mut winner = pool.begin().await?;
     let (col, blocker): (i64, i32) = sqlx::query_as(
         "INSERT INTO collections(name, source_server_id, source_item_id)
          VALUES ('winner', $1, 'race') RETURNING id, pg_backend_pid()",
     )
     .bind(&source_server_id)
     .fetch_one(&mut *winner)
-    .await
-    .unwrap();
+    .await?;
     sqlx::query("INSERT INTO collection_items(collection_id, content_id) VALUES ($1, $2)")
         .bind(col)
         .bind(winning_content)
         .execute(&mut *winner)
-        .await
-        .unwrap();
+        .await?;
     let providers = json!({});
     let (result, ()) = tokio::join!(
         emby_db::repo::collections::upsert_imported_with_refs(
@@ -1467,30 +1746,30 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         async {
             crate::common::wait_for_blocked_query(&mut winner, blocker)
                 .await
-                .unwrap();
-            winner.commit().await.unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+            winner
+                .commit()
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         }
     );
     assert_eq!(
-        result.unwrap(),
+        result?,
         emby_db::repo::collections::CollectionUpsertOutcome::PreservedIncomplete { id: col }
     );
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col)
-            .await
-            .unwrap(),
+        emby_db::repo::collections::get_item_ids(&pool, col).await?,
         [m1]
     );
     assert_eq!(
         emby_db::repo::collections::get_by_id(&pool, col)
-            .await
-            .unwrap()
-            .unwrap()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
             .name,
         "metadata"
     );
 
-    let mut winner = pool.begin().await.unwrap();
+    let mut winner = pool.begin().await?;
     let (pl, blocker): (i64, i32) = sqlx::query_as(
         "INSERT INTO playlists(name, user_id, source_server_id, source_item_id)
          VALUES ('winner', $1, $2, 'race') RETURNING id, pg_backend_pid()",
@@ -1498,14 +1777,12 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
     .bind(admin_id)
     .bind(&source_server_id)
     .fetch_one(&mut *winner)
-    .await
-    .unwrap();
+    .await?;
     sqlx::query("INSERT INTO playlist_items(playlist_id, entry_id, content_id) VALUES ($1, 1, $2)")
         .bind(pl)
         .bind(winning_content)
         .execute(&mut *winner)
-        .await
-        .unwrap();
+        .await?;
     let (result, ()) = tokio::join!(
         emby_db::repo::playlists::upsert_imported_with_refs(
             &pool,
@@ -1521,27 +1798,26 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         async {
             crate::common::wait_for_blocked_query(&mut winner, blocker)
                 .await
-                .unwrap();
-            winner.commit().await.unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+            winner
+                .commit()
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         }
     );
     assert_eq!(
-        result.unwrap(),
+        result?,
         emby_db::repo::playlists::PlaylistUpsertOutcome::SkippedExisting { id: pl }
     );
     assert_eq!(
         emby_db::repo::playlists::get_by_id(&pool, pl)
-            .await
-            .unwrap()
-            .unwrap()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
             .name,
         "winner"
     );
     assert_eq!(
-        emby_db::repo::playlists::get_items(&pool, pl)
-            .await
-            .unwrap()[0]
-            .content_id,
+        emby_db::repo::playlists::get_items(&pool, pl).await?[0].content_id,
         winning_content
     );
 
@@ -1560,8 +1836,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         &refs_full,
         true,
     )
-    .await
-    .unwrap();
+    .await?;
     let col_id = col_outcome.id();
     let pl_outcome = emby_db::repo::playlists::upsert_imported_with_refs(
         &pool,
@@ -1578,8 +1853,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         true,
         false,
     )
-    .await
-    .unwrap();
+    .await?;
     let pl_id = match pl_outcome {
         emby_db::repo::playlists::PlaylistUpsertOutcome::Created {
             id, member_count, ..
@@ -1610,7 +1884,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
             false,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         emby_db::repo::collections::upsert_imported_with_refs(
             &pool,
             &source_server_id,
@@ -1623,7 +1897,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
             true,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     };
     let parents = || {
         sqlx::query_as::<_, (i64, i64)>(
@@ -1644,38 +1918,37 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         "SELECT content_id, added_at, xmin::text::bigint FROM collection_items WHERE collection_id=$1 ORDER BY sort_order"
     ).bind(col_id).fetch_all(&pool)
     };
-    let versions = parents().await.unwrap();
-    let old = entries().await.unwrap();
-    let original_members = members().await.unwrap();
+    let versions = parents().await?;
+    let old = entries().await?;
+    let original_members = members().await?;
     publish(&[m1, m2, m1], "Existing PL").await;
-    assert_eq!(parents().await.unwrap(), versions);
-    assert_eq!(entries().await.unwrap(), old);
-    assert_eq!(members().await.unwrap(), original_members);
+    assert_eq!(parents().await?, versions);
+    assert_eq!(entries().await?, old);
+    assert_eq!(members().await?, original_members);
     publish(&[m1, m2, m1], "Only name changed").await;
-    let renamed = parents().await.unwrap();
+    let renamed = parents().await?;
     assert_ne!(renamed.0, versions.0);
     assert_eq!(renamed.1, versions.1);
-    assert_eq!(entries().await.unwrap(), old);
+    assert_eq!(entries().await?, old);
     publish(&[m2, m1, m1], "Only name changed").await;
-    let reordered = entries().await.unwrap();
+    let reordered = entries().await?;
     assert_eq!(reordered[0].0, old[1].0);
     assert_eq!(reordered[1].0, old[0].0);
     assert_eq!(reordered[2], old[2]);
-    let swapped = members().await.unwrap();
+    let swapped = members().await?;
     for (item, prior) in swapped.iter().zip(original_members.iter().rev()) {
         assert_eq!((item.0, item.1), (prior.0, prior.1));
     }
     publish(&[m2], "Only name changed").await;
-    assert_eq!(entries().await.unwrap(), &reordered[..1]);
-    assert_eq!(members().await.unwrap(), &swapped[..1]);
+    assert_eq!(entries().await?, &reordered[..1]);
+    assert_eq!(members().await?, &swapped[..1]);
     publish(&[], "Only name changed").await;
-    assert!(entries().await.unwrap().is_empty());
-    assert!(members().await.unwrap().is_empty());
+    assert!(entries().await?.is_empty());
+    assert!(members().await?.is_empty());
     publish(&[m1, m2, m1], "Existing PL").await;
     assert!(
         entries()
-            .await
-            .unwrap()
+            .await?
             .iter()
             .all(|item| !old.iter().any(|old| old.0 == item.0))
     );
@@ -1686,22 +1959,13 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
     )
     .bind(pl_id)
     .execute(&pool)
-    .await
-    .unwrap();
+    .await?;
     sqlx::query("UPDATE collection_items SET sort_order=sort_order+1 WHERE collection_id=$1 AND sort_order>0")
-        .bind(col_id).execute(&pool).await.unwrap();
-    let sparse = (
-        parents().await.unwrap(),
-        entries().await.unwrap(),
-        members().await.unwrap(),
-    );
+        .bind(col_id).execute(&pool).await?;
+    let sparse = (parents().await?, entries().await?, members().await?);
     publish(&[m1, m2, m1], "Existing PL").await;
     assert_eq!(
-        (
-            parents().await.unwrap(),
-            entries().await.unwrap(),
-            members().await.unwrap()
-        ),
+        (parents().await?, entries().await?, members().await?),
         sparse
     );
 
@@ -1722,8 +1986,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         &refs_with_vanished,
         true,
     )
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         col_retry,
         emby_db::repo::collections::CollectionUpsertOutcome::PreservedIncomplete { id: col_id }
@@ -1732,8 +1995,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         sqlx::query_scalar("SELECT COUNT(*) FROM collection_items WHERE collection_id = $1")
             .bind(col_id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(
         col_members, 2,
         "post-lock missing member must preserve existing collection members"
@@ -1750,8 +2012,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         true,
         false,
     )
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         pl_retry,
         emby_db::repo::playlists::PlaylistUpsertOutcome::PreservedIncomplete { id: pl_id }
@@ -1760,8 +2021,7 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
             .bind(pl_id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(
         pl_members, 3,
         "post-lock missing member must preserve existing playlist members"
@@ -1772,6 +2032,8 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
     let srv_id = source_server_id.clone();
     let src_uid = format!("src-cnt-u-{suffix}");
     let t1 = tmdb1.clone();
+    let malformed_case = Arc::new(AtomicBool::new(false));
+    let unknown_type = Arc::clone(&malformed_case);
     let router = Router::new()
         .route(
             "/System/Info",
@@ -1816,59 +2078,66 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
             "/Playlists/{pid}/Items",
             get(move || {
                 let t1 = t1.clone();
+                let malformed = if unknown_type.load(Ordering::SeqCst) {
+                    json!({"Id":"src-unknown","Type":"Movi"})
+                } else {
+                    json!({"Type":"Movie","Name":"Malformed missing Id"})
+                };
                 async move {
                     Json(json!({
                         "Items": [
                             { "Id": "src-m1", "Type": "Movie", "ProviderIds": { "Tmdb": t1 } },
-                            { "Type": "Movie", "Name": "Malformed missing Id" }
+                            malformed
                         ],
                         "TotalRecordCount": 2
                     }))
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
 
-    let resp = app
-        .post("/Linlang/Import/Emby")
-        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
-        .json(&json!({
-            "ServerUrl": mock_url,
-            "ApiKey": "mock-key",
-            "UserIds": [src_uid],
-            "UserMappings": [{ "SourceUserId": src_uid, "TargetUserId": admin_id }],
-            "ImportPlaylists": true,
-            "ReplaceExistingPlaylists": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let job_id = resp.json::<Value>().await.unwrap()["Id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let _ = wait_for_job_done(&app, &admin_token, &job_id).await;
+    for unknown in [false, true] {
+        malformed_case.store(unknown, Ordering::SeqCst);
+        let resp = app
+            .post("/Linlang/Import/Emby")
+            .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+            .json(&json!({
+                "ServerUrl": mock_url,
+                "ApiKey": "mock-key",
+                "UserIds": [src_uid],
+                "UserMappings": [{ "SourceUserId": src_uid, "TargetUserId": admin_id }],
+                "ImportPlaylists": true,
+                "ReplaceExistingPlaylists": true
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let job_id = resp.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?
+            .to_string();
+        let _ = wait_for_job_done(&app, &admin_token, &job_id).await;
 
-    let pl_members_after: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
-            .bind(pl_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        pl_members_after, 3,
-        "malformed playlist member missing Id must prevent overwriting existing playlist"
-    );
+        let pl_members_after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = $1")
+                .bind(pl_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            pl_members_after, 3,
+            "malformed playlist member must preserve playlist, unknown type = {unknown}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
+async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() -> anyhow::Result<()> {
     let _app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1879,8 +2148,7 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
         &json!([format!("/tmp/amb_a_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let lib_b = emby_db::repo::libraries::insert(
         &pool,
         &format!("AmbLibB_{suffix}"),
@@ -1888,8 +2156,7 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
         &json!([format!("/tmp/amb_b_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
 
     let shared_imdb = format!("tt{}", unique_tmdb());
     let tmdb_a = unique_tmdb().to_string();
@@ -1920,8 +2187,7 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await?;
         emby_db::repo::items::update_metadata(
             &pool,
             ver_id,
@@ -1930,14 +2196,13 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await?;
     }
 
     // Two distinct local UDKs exist for the same IMDb ID.
     // Under lock, resolve_media_refs_locked_in_tx MUST detect ambiguity and return None
     // (NOT fall back to pre-writing `movie:imdb:{shared_imdb}`).
-    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    let tx = emby_db::begin_tx(&pool).await?;
     let resolved = emby_db::repo::user_data_key::resolve_media_refs_locked_in_tx(
         &tx,
         &[
@@ -1952,20 +2217,20 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
             },
         ],
     )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    .await?;
+    tx.commit().await?;
     assert_eq!(
         resolved,
         vec![None],
         "ambiguous landed entities under lock must return None instead of pre-writing canonical_key"
     );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero_count_and_null_date()
- {
+-> anyhow::Result<()> {
     let _app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -1976,8 +2241,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
         &json!({ "IsAdministrator": false, "IsDisabled": false }),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("DefLib_{suffix}"),
@@ -1985,8 +2249,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
         &json!([format!("/tmp/def_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
 
     // Unscraped content has its own ID but no trusted alias.
     let movie_ver = emby_db::repo::items::insert(
@@ -2001,15 +2264,12 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let old_key = crate::common::content_for_version(&pool, movie_ver).await;
     crate::common::assert_no_alias(&pool, old_key).await;
 
     // 2. User explicitly Marks Unplayed at NOW() -> played=false, play_count=0, last_played_date=NULL, playback_position_updated_at=NOW().
-    emby_db::repo::playstate::mark_unplayed(&pool, user_id, movie_ver)
-        .await
-        .unwrap();
+    emby_db::repo::playstate::mark_unplayed(&pool, user_id, movie_ver).await?;
 
     // 3. Migration pre-writes an older watched + favorited record onto deferred `movie:tmdb:{tmdb}`.
     let tmdb = unique_tmdb().to_string();
@@ -2037,8 +2297,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
             hide_from_resume: None,
         }],
     )
-    .await
-    .unwrap();
+    .await?;
 
     // 4. Let the actual metadata write promote the provisional key and merge state atomically.
     emby_db::repo::items::update_metadata(
@@ -2049,8 +2308,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
 
     // 5. Final state MUST preserve manual Mark Unplayed (played=false, play_count=0, last_played_date=NULL)
     //    while merging is_favorite=true!
@@ -2061,8 +2319,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
     .bind(user_id)
     .bind(content_for_alias(&pool, &target_key).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert!(!row.0, "manual Mark Unplayed must keep played=false");
     assert_eq!(
         row.1, 0,
@@ -2074,11 +2331,12 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
         row.4, None,
         "manual Mark Unplayed must NOT resurrect old last_played_date"
     );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() {
+async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() -> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -2192,8 +2450,8 @@ async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -2212,8 +2470,7 @@ async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() {
                 &json!({ "IsAdministrator": false, "IsDisabled": false }),
                 &json!({}),
             )
-            .await
-            .unwrap()
+            .await?
         };
         let resp = app
             .post("/Linlang/Import/Emby")
@@ -2226,12 +2483,11 @@ async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() {
                 "ImportUserData": true
             }))
             .send()
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        let job_id = resp.json::<Value>().await.unwrap()["Id"]
+        let job_id = resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?
             .to_string();
         let job = wait_for_job_done(&app, &admin_token, &job_id).await;
         assert_eq!(job["State"], "Completed");
@@ -2242,18 +2498,18 @@ async fn test_emby_migration_cross_chunk_same_udk_preserves_max_play_count() {
         .bind(uid)
         .bind(content_for_alias(&pool, &format!("movie:tmdb:{shared_tmdb}")).await)
         .fetch_one(&pool)
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(
             play_count, 10,
             "run {run}: same-UDK versions split across 200-item chunks must preserve max play_count=10"
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
+async fn test_emby_migration_episode_child_provider_conflict_is_rejected() -> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -2267,8 +2523,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
         &json!([format!("/tmp/ep_conf_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let series_tmdb = unique_tmdb().to_string();
     let local_ep_tmdb = unique_tmdb().to_string();
     let src_ep_tmdb = unique_tmdb().to_string();
@@ -2285,8 +2540,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         series_id,
@@ -2295,8 +2549,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let season_id = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2312,8 +2565,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let local_ep_ver = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2330,8 +2582,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         local_ep_ver,
@@ -2340,8 +2591,7 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let local_ep_key = crate::common::content_for_version(&pool, local_ep_ver).await;
 
     // Source Emby has an Episode under the SAME Series Tmdb + S01E01,
@@ -2418,8 +2668,8 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -2435,12 +2685,11 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let job_id = resp.json::<Value>().await.unwrap()["Id"]
+    let job_id = resp.json::<Value>().await?["Id"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_string();
     let job = wait_for_job_done(&app, &admin_token, &job_id).await;
     assert_eq!(job["State"], "Completed");
@@ -2451,17 +2700,18 @@ async fn test_emby_migration_episode_child_provider_conflict_is_rejected() {
     .bind(admin_id)
     .bind(local_ep_key)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         wrongly_marked, 0,
         "episode with conflicting child Tmdb ID must NOT bind onto local episode"
     );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips() {
+async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips()
+-> anyhow::Result<()> {
     let _app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -2472,8 +2722,7 @@ async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips(
         &json!([format!("/tmp/reid_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let tmdb_100 = unique_tmdb().to_string();
     let tmdb_200 = unique_tmdb().to_string();
 
@@ -2490,12 +2739,11 @@ async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips(
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
 
     // Checked reference expecting tmdb_100 MUST return None under lock instead of
     // writing tmdb_100's watch state onto tmdb_200; legitimate enrichment (same tmdb_200) succeeds.
-    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    let tx = emby_db::begin_tx(&pool).await?;
     let resolved = emby_db::repo::user_data_key::resolve_media_refs_locked_in_tx(
         &tx,
         &[
@@ -2511,9 +2759,8 @@ async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips(
             ),
         ],
     )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    .await?;
+    tx.commit().await?;
 
     assert_eq!(resolved[0], None, "conflicting re-identify must skip");
     assert_eq!(
@@ -2524,12 +2771,13 @@ async fn test_emby_migration_local_version_concurrent_reidentify_conflict_skips(
             is_deferred: false,
         })
     );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_emby_migration_history_same_second_reversed_order_media_backfill_failed_library_summary_and_self_reject()
- {
+-> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -2547,8 +2795,7 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
         &json!([format!("/tmp/hist2_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let local_movie_ver = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2560,22 +2807,19 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let local_entity_id: i64 =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(local_movie_ver)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     sqlx::query(
         "UPDATE media_entities SET extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{LinlangEmbyImport}', $1::jsonb) WHERE id = $2",
     )
     .bind(json!({ "ServerId": srv_id, "ItemId": "src-hist-m1" }))
     .bind(local_entity_id)
     .execute(&pool)
-    .await
-    .unwrap();
+    .await?;
 
     let reverse_order = Arc::new(AtomicBool::new(false));
     let today_str = Local::now().format("%Y-%m-%d").to_string();
@@ -2667,8 +2911,8 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             "/Users/{uid}/Items",
             get(|| async { Json(json!({ "Items": [], "TotalRecordCount": 0 })) }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -2687,13 +2931,14 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             "PlaybackHistoryDays": 7
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp1.status(), StatusCode::ACCEPTED);
     let job1 = wait_for_job_done(
         &app,
         &admin_token,
-        resp1.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        resp1.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     // P2-6: Broken-path library MUST increment SummaryJson.Libraries.Failed == 1!
@@ -2710,7 +2955,7 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
     assert!(
         failure["Error"]
             .as_str()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?
             .contains("/nonexistent/linlang/path/definitely_missing_xyz")
     );
 
@@ -2728,13 +2973,14 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             "PlaybackHistoryDays": 7
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp2.status(), StatusCode::ACCEPTED);
     let _ = wait_for_job_done(
         &app,
         &admin_token,
-        resp2.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        resp2.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
 
@@ -2747,8 +2993,7 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
     )
     .bind(admin_id)
     .fetch_all(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(rows.len(), 2);
     let total_dur: i32 = rows.iter().map(|r| r.0).sum();
     assert_eq!(
@@ -2761,15 +3006,11 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
     }
 
     // 2. Self-migration guard: source ServerId == Linlang's own ServerId MUST fail cleanly!
-    let self_info: Value = app
-        .get("/System/Info/Public")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let self_server_id = self_info["Id"].as_str().unwrap().to_string();
+    let self_info: Value = app.get("/System/Info/Public").send().await?.json().await?;
+    let self_server_id = self_info["Id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
+        .to_string();
     let self_router = Router::new()
         .route(
             "/System/Info",
@@ -2787,8 +3028,8 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             "/user_usage_stats/type_filter_list",
             get(|| async { StatusCode::NOT_FOUND }),
         );
-    let self_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let self_mock_url = format!("http://{}", self_listener.local_addr().unwrap());
+    let self_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let self_mock_url = format!("http://{}", self_listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(self_listener, self_router).await;
     });
@@ -2801,23 +3042,23 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             "ImportAllUsers": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(self_resp.status(), StatusCode::ACCEPTED);
     let self_job = wait_for_job_done(
         &app,
         &admin_token,
-        self_resp.json::<Value>().await.unwrap()["Id"]
+        self_resp.json::<Value>().await?["Id"]
             .as_str()
-            .unwrap(),
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(self_job["State"], "Failed");
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
-async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
+async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() -> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -2830,20 +3071,21 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     //    parallel integration tests).
     {
         let isolated_name = format!("linlang_emby_idx_{}_test", Uuid::new_v4().simple());
-        let mut isolated_url = reqwest::Url::parse(&crate::common::test_database_url()).unwrap();
+        let mut isolated_url = reqwest::Url::parse(&crate::common::test_database_url())?;
         isolated_url.set_path(&isolated_name);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE DATABASE {isolated_name}"
         )))
         .execute(&pool)
-        .await
-        .unwrap();
+        .await?;
 
         let check_result = tokio::spawn(async move {
             let iso_pool = emby_db::pool::create_pool(isolated_url.as_str(), 2)
                 .await
-                .unwrap();
-            emby_db::pool::run_migrations(&iso_pool).await.unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+            emby_db::pool::run_migrations(&iso_pool)
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             let iso_lib = emby_db::repo::libraries::insert(
                 &iso_pool,
                 "IdxCheckLib",
@@ -2852,7 +3094,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
                 &json!({}),
             )
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             for i in 0..100 {
                 let mut row = crate::common::empty_media_insert(
                     format!("IdxCheckMovie_{i}"),
@@ -2866,21 +3108,26 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
                         "ItemId": format!("item-{i}"),
                     }
                 });
-                emby_db::repo::items::insert(&iso_pool, &row).await.unwrap();
+                emby_db::repo::items::insert(&iso_pool, &row)
+                    .await
+                    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             }
             sqlx::query("ANALYZE media_entities")
                 .execute(&iso_pool)
                 .await
-                .unwrap();
-            let mut explain_tx = iso_pool.begin().await.unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+            let mut explain_tx = iso_pool
+                .begin()
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             sqlx::query("SET LOCAL enable_seqscan = off")
                 .execute(&mut *explain_tx)
                 .await
-                .unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             sqlx::query("SET LOCAL enable_bitmapscan = off")
                 .execute(&mut *explain_tx)
                 .await
-                .unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             let plan_rows: Vec<(String,)> = sqlx::query_as(
                 r#"EXPLAIN SELECT e.extra_data->'LinlangEmbyImport'->>'ItemId' AS source_item_id,
                                   e.primary_version_id AS version_id
@@ -2893,8 +3140,11 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             .bind(vec!["item-1".to_string()])
             .fetch_all(&mut *explain_tx)
             .await
-            .unwrap();
-            explain_tx.rollback().await.unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+            explain_tx
+                .rollback()
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             let plan_text: String = plan_rows
                 .into_iter()
                 .map(|(line,)| line)
@@ -2911,8 +3161,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             "DROP DATABASE IF EXISTS {isolated_name} WITH (FORCE)"
         )))
         .execute(&pool)
-        .await
-        .unwrap();
+        .await?;
         if let Err(error) = check_result {
             std::panic::resume_unwind(error.into_panic());
         }
@@ -2927,8 +3176,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         &json!([format!("/tmp/direp_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
     let series_tmdb = unique_tmdb().to_string();
     let ep_tmdb = unique_tmdb().to_string();
 
@@ -2944,8 +3192,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         series_id,
@@ -2954,8 +3201,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let season_id = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2971,8 +3217,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let ep_ver = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -2989,8 +3234,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         ep_ver,
@@ -2999,8 +3243,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let local_ep_key = crate::common::content_for_version(&pool, ep_ver).await;
     let episode_alias = format!("episode:tmdb:{series_tmdb}:s1:e1");
     assert_eq!(
@@ -3031,11 +3274,9 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         index_number: Some(1),
         index_number_end: None,
     };
-    let tx = emby_db::begin_tx(&pool).await.unwrap();
-    let resolved = resolve_media_refs_locked_in_tx(&tx, &[direct(1), direct(2), by_series])
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    let tx = emby_db::begin_tx(&pool).await?;
+    let resolved = resolve_media_refs_locked_in_tx(&tx, &[direct(1), direct(2), by_series]).await?;
+    tx.commit().await?;
     let local = Some(ResolvedLockedKey {
         content_id: local_ep_key,
         is_deferred: false,
@@ -3097,8 +3338,8 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -3114,13 +3355,14 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let job = wait_for_job_done(
         &app,
         &admin_token,
-        resp.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        resp.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(job["State"], "Completed");
@@ -3131,19 +3373,19 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
     .bind(admin_id)
     .bind(local_ep_key)
     .fetch_optional(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         matched_on_canonical,
         Some((true, 2)),
         "episode without SeriesId must match local episode via direct Episode Tmdb ID instead of writing orphaned episode:tmdb_id key"
     );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore]
 async fn test_emby_migration_playlist_replace_history_backfill_conflict_collection_fail_summary_and_concurrent_upgrade()
- {
+-> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -3156,8 +3398,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
         &json!({ "IsAdministrator": false, "IsDisabled": false }),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
 
     let srv_id = format!("src-mut-srv-{suffix}");
     let src_uid = format!("src-mut-u-{suffix}");
@@ -3168,8 +3409,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
         &json!([format!("/tmp/mut_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
 
     // Seed two movies for playlist replace test
     let tmdb1 = unique_tmdb().to_string();
@@ -3185,8 +3425,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         m1,
@@ -3195,8 +3434,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let m2 = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -3208,8 +3446,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         m2,
@@ -3218,8 +3455,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
 
     // Pre-create imported playlist with 4 locally modified entries [m1, m2, m1, m2]
     let pl_outcome = emby_db::repo::playlists::upsert_imported_with_refs(
@@ -3238,8 +3474,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
         true,
         false,
     )
-    .await
-    .unwrap();
+    .await?;
     let pl_id = match pl_outcome {
         emby_db::repo::playlists::PlaylistUpsertOutcome::Created { id, .. } => id,
         other => panic!("expected Created, got {other:?}"),
@@ -3352,8 +3587,8 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
                 }
             }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -3377,13 +3612,14 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             "PlaybackHistoryDays": 7
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r1.status(), StatusCode::ACCEPTED);
     let job1 = wait_for_job_done(
         &app,
         &admin_token,
-        r1.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        r1.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
 
@@ -3410,8 +3646,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .bind(pl_id)
     .fetch_all(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         pl_keys,
         vec![
@@ -3428,8 +3663,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .bind(admin_id)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(before_backfill.0, None);
     assert_eq!(before_backfill.1, None);
 
@@ -3445,22 +3679,19 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let late_entity_id: i64 =
         sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id = $1")
             .bind(late_ver)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     sqlx::query(
         "UPDATE media_entities SET extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{LinlangEmbyImport}', $1::jsonb) WHERE id = $2",
     )
     .bind(json!({ "ServerId": srv_id, "ItemId": "src-late-m1" }))
     .bind(late_entity_id)
     .execute(&pool)
-    .await
-    .unwrap();
+    .await?;
 
     let r2 = app
         .post("/Linlang/Import/Emby")
@@ -3474,13 +3705,14 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             "PlaybackHistoryDays": 7
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r2.status(), StatusCode::ACCEPTED);
     let _ = wait_for_job_done(
         &app,
         &admin_token,
-        r2.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        r2.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
 
@@ -3490,8 +3722,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .bind(admin_id)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(after_backfill.0, Some(late_ver));
     assert_eq!(after_backfill.1, Some(late_entity_id));
 
@@ -3508,13 +3739,14 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             "PlaybackHistoryDays": 7
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r3.status(), StatusCode::ACCEPTED);
     let job3 = wait_for_job_done(
         &app,
         &admin_token,
-        r3.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        r3.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(
@@ -3526,8 +3758,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     )
     .bind(other_user_id)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(other_hist_count, 0);
 
     // Concurrent race: `merge_imported_user_data_batch` (with hide_from_resume=Some(true))
@@ -3544,8 +3775,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let race_old_key = crate::common::content_for_version(&pool, race_ver).await;
     let race_update = emby_db::repo::items::MediaItemUpdate {
         provider_ids: Some(json!({ "Tmdb": race_tmdb })),
@@ -3565,8 +3795,8 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
         emby_db::repo::items::update_metadata(&pool, race_ver, &race_update),
         emby_db::repo::playstate::merge_imported_user_data_batch(&pool, admin_id, &race_batch)
     );
-    res_upgrade.unwrap();
-    res_merge.unwrap();
+    res_upgrade?;
+    res_merge?;
 
     let race_canonical = content_for_alias(&pool, &format!("movie:tmdb:{race_tmdb}")).await;
     let race_row: (bool, bool, bool) = sqlx::query_as(
@@ -3575,8 +3805,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
     .bind(admin_id)
     .bind(race_canonical)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(race_row, (true, true, true));
     assert_eq!(
         race_canonical, race_old_key,
@@ -3586,6 +3815,7 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
         crate::common::content_for_version(&pool, race_ver).await,
         race_canonical
     );
+    Ok(())
 }
 
 /// End-to-end verification of two high-risk migration boundaries:
@@ -3600,19 +3830,19 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_collection_failure_preservation()
- {
+-> anyhow::Result<()> {
     let pool = test_pool().await;
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
 
     let tmp_root = std::env::temp_dir().join(format!("linlang_mig_vis_{suffix}"));
     let movie_dir = tmp_root.join("movies");
     let tv_dir = tmp_root.join("tv");
-    std::fs::create_dir_all(&movie_dir).unwrap();
-    std::fs::create_dir_all(tv_dir.join("Restricted Show/Season 1")).unwrap();
+    std::fs::create_dir_all(&movie_dir)?;
+    std::fs::create_dir_all(tv_dir.join("Restricted Show/Season 1"))?;
     let movie_file = movie_dir.join("Visible Film (2024).mkv");
     let ep_file = tv_dir.join("Restricted Show/Season 1/Restricted Show - S01E01.mkv");
-    std::fs::write(&movie_file, b"movie").unwrap();
-    std::fs::write(&ep_file, b"episode").unwrap();
+    std::fs::write(&movie_file, b"movie")?;
+    std::fs::write(&ep_file, b"episode")?;
 
     let app = TestApp::spawn().await;
     let (admin_id, admin_token) =
@@ -3623,15 +3853,9 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
     let movie_tmdb = unique_tmdb().to_string();
     let series_tmdb = unique_tmdb().to_string();
     let movies_guid_hyphen = Uuid::new_v4().hyphenated().to_string().to_uppercase();
-    let movies_guid_compact = Uuid::parse_str(&movies_guid_hyphen)
-        .unwrap()
-        .simple()
-        .to_string();
+    let movies_guid_compact = Uuid::parse_str(&movies_guid_hyphen)?.simple().to_string();
     let tv_guid_hyphen = Uuid::new_v4().hyphenated().to_string().to_uppercase();
-    let tv_guid_compact = Uuid::parse_str(&tv_guid_hyphen)
-        .unwrap()
-        .simple()
-        .to_string();
+    let tv_guid_compact = Uuid::parse_str(&tv_guid_hyphen)?.simple().to_string();
     let guest_name = format!("mig_vis_guest_{suffix}");
     let guest_src_id = format!("src-guest-{suffix}");
 
@@ -3850,9 +4074,13 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
             }),
         );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        axum::serve(listener, mock_router)
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+    });
 
     // Run 1: Import both libraries, collection, and restricted guest user.
     let resp = app
@@ -3865,13 +4093,14 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
             "ImportAllUsers": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let job1 = wait_for_job_done(
         &app,
         &admin_token,
-        resp.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        resp.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(job1["State"], "Completed", "job1: {job1}");
@@ -3879,17 +4108,12 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
     // Enable the imported guest user with an empty password so we can log in
     // and exercise REAL library-visibility routes (`/Views` and `/Items`).
     let guest_row = emby_db::repo::users::get_by_name(&pool, &guest_name)
-        .await
-        .unwrap()
-        .expect("guest user must be imported");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("guest user must be imported"))?;
     let mut guest_policy = guest_row.policy.clone();
     guest_policy["IsDisabled"] = json!(false);
-    emby_db::repo::users::update_policy(&pool, guest_row.id, &guest_policy)
-        .await
-        .unwrap();
-    emby_db::repo::users::update_password(&pool, guest_row.id, "")
-        .await
-        .unwrap();
+    emby_db::repo::users::update_policy(&pool, guest_row.id, &guest_policy).await?;
+    emby_db::repo::users::update_password(&pool, guest_row.id, "").await?;
 
     let login = app
         .post("/Users/AuthenticateByName")
@@ -3899,25 +4123,22 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
         )
         .json(&json!({ "Username": guest_name, "Pw": "" }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(login.status(), StatusCode::OK);
-    let guest_token = login.json::<Value>().await.unwrap()["AccessToken"]
+    let guest_token = login.json::<Value>().await?["AccessToken"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_string();
 
     let views_body: Value = app
         .get_auth(&format!("/Users/{}/Views", guest_row.id), &guest_token)
         .send()
-        .await
-        .unwrap()
+        .await?
         .json()
-        .await
-        .unwrap();
+        .await?;
     let view_names: Vec<&str> = views_body["Items"]
         .as_array()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected an array"))?
         .iter()
         .filter_map(|v| v["Name"].as_str())
         .collect();
@@ -3939,14 +4160,12 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
             &guest_token,
         )
         .send()
-        .await
-        .unwrap()
+        .await?
         .json()
-        .await
-        .unwrap();
+        .await?;
     let visible_names: Vec<&str> = items_body["Items"]
         .as_array()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected an array"))?
         .iter()
         .filter_map(|v| v["Name"].as_str())
         .collect();
@@ -3958,15 +4177,13 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
 
     // Verify collection was created with 1 member.
     let col_id = emby_db::repo::collections::id_by_source_identity(&pool, &srv_id, "src-vis-col1")
-        .await
-        .unwrap()
-        .expect("collection must exist");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("collection must exist"))?;
     let count_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM collection_items WHERE collection_id = $1")
             .bind(col_id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(count_before, 1);
 
     // Run 2: Collection members endpoint returns HTTP 500 -> existing members preserved & Failed == 1.
@@ -3980,13 +4197,14 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
             "LibraryIds": ["lib-boxsets"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r2.status(), StatusCode::ACCEPTED);
     let job2 = wait_for_job_done(
         &app,
         &admin_token,
-        r2.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        r2.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(
@@ -4002,8 +4220,7 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
         sqlx::query_scalar("SELECT COUNT(*) FROM collection_items WHERE collection_id = $1")
             .bind(col_id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(
         count_after_500, 1,
         "HTTP 500 on collection members MUST preserve existing collection items"
@@ -4020,13 +4237,14 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
             "LibraryIds": ["lib-boxsets"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(r3.status(), StatusCode::ACCEPTED);
     let job3 = wait_for_job_done(
         &app,
         &admin_token,
-        r3.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        r3.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(
@@ -4037,14 +4255,14 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
         sqlx::query_scalar("SELECT COUNT(*) FROM collection_items WHERE collection_id = $1")
             .bind(col_id)
             .fetch_one(&pool)
-            .await
-            .unwrap();
+            .await?;
     assert_eq!(
         count_after_unmatched, 1,
         "unresolved collection member MUST preserve existing collection items"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(())
 }
 
 /// Regression test for cross-provider / unscraped multi-version chunk boundary:
@@ -4055,7 +4273,8 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
 /// and lose the higher equal-timestamp `play_count`.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversion_merge() {
+async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversion_merge()
+-> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
@@ -4069,8 +4288,7 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
         &json!([format!("/tmp/xprov_{suffix}")]),
         &json!({}),
     )
-    .await
-    .unwrap();
+    .await?;
 
     // Entity 1: Tmdb + unscraped sibling physical version sharing one entity_id.
     let tmdb_a = unique_tmdb().to_string();
@@ -4087,8 +4305,7 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         ver_a1,
@@ -4097,8 +4314,7 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let ver_a2 = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -4110,11 +4326,8 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
-    emby_db::repo::items::merge_versions_into_primary(&pool, ver_a1, &[ver_a2])
-        .await
-        .unwrap();
+    .await?;
+    emby_db::repo::items::merge_versions_into_primary(&pool, ver_a1, &[ver_a2]).await?;
 
     // Entity 2: Tmdb (9...) + Imdb (tt9...) on local entity; source sends one Imdb-only item
     // (`k:movie:imdb:...`, sorts BEFORE `8...` fillers -> batch 1) and one Tmdb-only item
@@ -4134,8 +4347,7 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     emby_db::repo::items::update_metadata(
         &pool,
         ver_b1,
@@ -4144,8 +4356,7 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let ver_b2 = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
@@ -4157,11 +4368,8 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             ..Default::default()
         },
     )
-    .await
-    .unwrap();
-    emby_db::repo::items::merge_versions_into_primary(&pool, ver_b1, &[ver_b2])
-        .await
-        .unwrap();
+    .await?;
+    emby_db::repo::items::merge_versions_into_primary(&pool, ver_b1, &[ver_b2]).await?;
 
     let srv_id = format!("srv-xprov-{suffix}");
     let src_uid = format!("src-xprov-u1-{suffix}");
@@ -4278,9 +4486,13 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             }),
         );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        axum::serve(listener, mock_router)
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+    });
 
     let resp = app
         .post("/Linlang/Import/Emby")
@@ -4293,59 +4505,60 @@ async fn test_emby_migration_cross_chunk_cross_provider_and_unscraped_multiversi
             "ImportUserData": true
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let job = wait_for_job_done(
         &app,
         &admin_token,
-        resp.json::<Value>().await.unwrap()["Id"].as_str().unwrap(),
+        resp.json::<Value>().await?["Id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("expected a string"))?,
     )
     .await;
     assert_eq!(job["State"], "Completed", "job: {job}");
 
     let row_a = emby_db::repo::playstate::get(&pool, admin_id, ver_a1)
-        .await
-        .unwrap()
-        .expect("MultiVer A watch state must exist");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("MultiVer A watch state must exist"))?;
     assert_eq!(
         row_a.play_count, 7,
         "unscraped second physical version sharing local entity_id MUST aggregate in the same batch as Tmdb version"
     );
 
     let row_b = emby_db::repo::playstate::get(&pool, admin_id, ver_b1)
-        .await
-        .unwrap()
-        .expect("MultiVer B watch state must exist");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("MultiVer B watch state must exist"))?;
     assert_eq!(
         row_b.play_count, 9,
         "Imdb-only second physical version sharing local entity_id MUST aggregate in the same batch as Tmdb version"
     );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_cancel() {
+async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_cancel()
+-> anyhow::Result<()> {
     let pool = test_pool().await;
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
     let root = std::env::temp_dir().join(format!("linlang-direct-mig-{suffix}"));
     let movie_dir = root.join("movies");
     let tv_dir = root.join("tv");
-    std::fs::create_dir_all(movie_dir.join("Direct Film (2024)")).unwrap();
-    std::fs::create_dir_all(movie_dir.join("Strm Film (2024)")).unwrap();
-    std::fs::create_dir_all(tv_dir.join("Direct Show/Season 00")).unwrap();
-    std::fs::create_dir_all(tv_dir.join("Direct Show/Season 01")).unwrap();
+    std::fs::create_dir_all(movie_dir.join("Direct Film (2024)"))?;
+    std::fs::create_dir_all(movie_dir.join("Strm Film (2024)"))?;
+    std::fs::create_dir_all(tv_dir.join("Direct Show/Season 00"))?;
+    std::fs::create_dir_all(tv_dir.join("Direct Show/Season 01"))?;
 
     let m1080 = movie_dir.join("Direct Film (2024)/Direct Film 1080p.mkv");
     let m4k = movie_dir.join("Direct Film (2024)/Direct Film 4K.mkv");
     let mstrm = movie_dir.join("Strm Film (2024)/Strm Film.strm");
     let ep0 = tv_dir.join("Direct Show/Season 00/Direct Show S00E01.mkv");
     let ep1 = tv_dir.join("Direct Show/Season 01/Direct Show S01E01.mkv");
-    std::fs::write(&m1080, b"1080p").unwrap();
-    std::fs::write(&m4k, b"4k").unwrap();
-    std::fs::write(&mstrm, b"https://cdn.example.test/strm-film.mkv\n").unwrap();
-    std::fs::write(&ep0, b"special").unwrap();
-    std::fs::write(&ep1, b"ep1").unwrap();
+    std::fs::write(&m1080, b"1080p")?;
+    std::fs::write(&m4k, b"4k")?;
+    std::fs::write(&mstrm, b"https://cdn.example.test/strm-film.mkv\n")?;
+    std::fs::write(&ep0, b"special")?;
+    std::fs::write(&ep1, b"ep1")?;
 
     // Direct migration works without a pre-scan.
     let app = TestApp::spawn().await;
@@ -4370,8 +4583,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     .bind(admin_id)
     .bind(seed_deferred_content(&pool, "Movie", &format!("movie:imdb:{movie_imdb}")).await)
     .execute(&pool)
-    .await
-    .unwrap();
+    .await?;
     // Valid 1x1 transparent PNG (67 bytes).
     let tiny_png: Vec<u8> = vec![
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
@@ -4514,6 +4726,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         .route(
             "/Items",
             get(move |Query(q): Query<HashMap<String, String>>| {
+                let poster_tag = if stall_img_c.load(Ordering::SeqCst) { "m-changed" } else { "m-poster" };
                 let movie_tmdb = movie_tmdb_c.clone();
                 let movie_imdb = movie_imdb_c.clone();
                 let strm_tmdb = strm_tmdb_c.clone();
@@ -4562,7 +4775,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
                                     "ProductionYear": 2024,
                                     "Path": m1080,
                                     "ProviderIds": { "Tmdb": movie_tmdb, "Imdb": movie_imdb },
-                                    "ImageTags": { "Primary": "m-poster" },
+                                    "ImageTags": { "Primary": poster_tag },
                                     "People": [{ "Id": "p-actor-1", "Name": "Direct Actor", "Type": "Actor", "Role": "Lead" }],
                                     "MediaSources": [{
                                         "Id": "emby-src-1",
@@ -4715,9 +4928,26 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
             }),
         );
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        axum::serve(listener, mock_router)
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+    });
+
+    let actor_key = format!("tmdb-person-{actor_tmdb}");
+    let actors = emby_db::repo::people::upsert_stubs(
+        &pool,
+        &[emby_db::repo::people::PersonStub {
+            identity_key: actor_key.clone(),
+            name: "Direct Actor".into(),
+            provider_ids: json!({"Tmdb":actor_tmdb}),
+            image_url: Some("https://example.invalid/original.jpg".into()),
+        }],
+    )
+    .await?;
+    assert!(actors[0].image_path.is_none() && actors[0].image_url.is_some());
 
     // 1. Direct incremental migration WITHOUT any scanner!
     let start_resp = app
@@ -4730,12 +4960,11 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
             "LibraryIds": ["lib-movies", "lib-tv"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(start_resp.status(), StatusCode::ACCEPTED);
-    let job_id = start_resp.json::<Value>().await.unwrap()["Id"]
+    let job_id = start_resp.json::<Value>().await?["Id"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_owned();
     let job = wait_for_job_done(&app, &admin_token, &job_id).await;
     assert_eq!(job["State"], "Completed", "direct migration failed: {job}");
@@ -4748,13 +4977,11 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     // Multi-version movies share ONE canonical entity with proper mediasource_{id},
     // chapters stripped of Emby ImagePath, and people containing PublicId + PrimaryImageTag!
     let v1080 = emby_db::repo::items::get_by_path(&pool, &m1080_s)
-        .await
-        .unwrap()
-        .expect("1080p movie must be imported directly");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("1080p movie must be imported directly"))?;
     let v4k = emby_db::repo::items::get_by_path(&pool, &m4k_s)
-        .await
-        .unwrap()
-        .expect("4K movie must be imported directly");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("4K movie must be imported directly"))?;
     assert_eq!(
         v1080.entity_id, v4k.entity_id,
         "multi-version movies sharing Tmdb ID must merge onto one canonical entity"
@@ -4790,11 +5017,20 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         "people must carry PrimaryImageTag from PersonImportCache: {first_person}"
     );
 
+    let actor = emby_db::repo::people::get_by_identity(&pool, &actor_key)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing imported actor"))?;
+    assert_eq!(actor.id, actors[0].id);
+    assert!(actor.image_path.is_some());
+    assert_eq!(
+        first_person["PrimaryImageTag"].as_str(),
+        actor.primary_image_tag.as_deref()
+    );
+
     // STRM target parsed directly from .strm file!
     let vstrm = emby_db::repo::items::get_by_path(&pool, &mstrm_s)
-        .await
-        .unwrap()
-        .expect("strm movie must be imported directly");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("strm movie must be imported directly"))?;
     assert_eq!(
         vstrm.strm_target.as_deref(),
         Some("https://cdn.example.test/strm-film.mkv")
@@ -4803,14 +5039,12 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     // Ghost files & ghost series must NOT exist in DB!
     assert!(
         emby_db::repo::items::get_by_path(&pool, &ghost_movie_s)
-            .await
-            .unwrap()
+            .await?
             .is_none()
     );
     assert!(
         emby_db::repo::items::get_by_path(&pool, &ghost_ep_s)
-            .await
-            .unwrap()
+            .await?
             .is_none()
     );
     let ghost_series_count: i64 = sqlx::query_scalar(
@@ -4818,14 +5052,12 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     )
     .bind(
         emby_db::repo::items::get_by_path(&pool, &ep1_s)
-            .await
-            .unwrap()
-            .unwrap()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
             .library_id,
     )
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         ghost_series_count, 0,
         "ghost Series with no disk files must not be created"
@@ -4833,16 +5065,14 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
 
     // Hierarchy, stable content identity, chapters and live item counts.
     let ep1_row = emby_db::repo::items::get_by_path(&pool, &ep1_s)
-        .await
-        .unwrap()
-        .expect("Episode 1 must be imported directly");
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Episode 1 must be imported directly"))?;
     assert!(ep1_row.series_id.is_some() && ep1_row.season_id.is_some());
     assert_eq!(ep1_row.intro_start_ticks, Some(1_000_000_000));
     let ep1_udk: i64 = sqlx::query_scalar("SELECT content_id FROM media_entities WHERE id = $1")
         .bind(ep1_row.entity_id)
         .fetch_one(&pool)
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(
         ep1_udk,
         content_for_alias(&pool, &format!("episode:tmdb:{series_tmdb}:s1:e1")).await
@@ -4853,8 +5083,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     )
     .bind(v1080.library_id)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(
         movie_count, 2,
         "2 unique movie entities (Direct Film + Strm Film)"
@@ -4867,8 +5096,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     .bind(admin_id)
     .bind(content_for_alias(&pool, &format!("movie:tmdb:{movie_tmdb}")).await)
     .fetch_one(&pool)
-    .await
-    .unwrap();
+    .await?;
     assert_eq!(upgraded_ud, (true, 4, true));
 
     // Non-admin Cancel must be rejected with 403; Cancel on finished job returns 404.
@@ -4876,15 +5104,13 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         .post(&format!("/Linlang/Import/Emby/{job_id}/Cancel"))
         .header("X-Emby-Authorization", emby_auth_header(&regular_token))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(forbidden_cancel.status(), StatusCode::FORBIDDEN);
     let finished_cancel = app
         .post(&format!("/Linlang/Import/Emby/{job_id}/Cancel"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(finished_cancel.status(), StatusCode::NOT_FOUND);
 
     // 2. Idempotent re-run succeeds with 0 failures and no duplicate versions!
@@ -4898,12 +5124,11 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
             "LibraryIds": ["lib-movies", "lib-tv"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(rerun_resp.status(), StatusCode::ACCEPTED);
-    let rerun_id = rerun_resp.json::<Value>().await.unwrap()["Id"]
+    let rerun_id = rerun_resp.json::<Value>().await?["Id"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_owned();
     let rerun_job = wait_for_job_done(&app, &admin_token, &rerun_id).await;
     assert_eq!(rerun_job["State"], "Completed", "rerun failed: {rerun_job}");
@@ -4922,33 +5147,30 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
             "LibraryIds": ["lib-movies", "lib-tv"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(cancel_start.status(), StatusCode::ACCEPTED);
-    let cancel_job_id = cancel_start.json::<Value>().await.unwrap()["Id"]
+    let cancel_job_id = cancel_start.json::<Value>().await?["Id"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_owned();
 
     // Wait until the worker is actively blocked fetching /Items.
     tokio::time::timeout(Duration::from_secs(5), entered_stall.notified())
         .await
-        .expect("worker must enter stalled /Items request");
+        .map_err(|err| anyhow::anyhow!("worker must enter stalled /Items request: {err:?}"))?;
 
     let active_delete = app
         .delete(&format!("/Linlang/Import/Emby/{cancel_job_id}"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(active_delete.status(), StatusCode::NOT_FOUND);
 
     let cancel_resp = app
         .post(&format!("/Linlang/Import/Emby/{cancel_job_id}/Cancel"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
 
     let cancelled_job = wait_for_job_done(&app, &admin_token, &cancel_job_id).await;
@@ -4961,29 +5183,25 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     assert!(
         cancelled_job["Libraries"]
             .as_array()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?
             .iter()
             .any(|l| l["State"] == "Cancelled")
     );
 
     // Cancelled job can be deleted cleanly AND releases the migration semaphore!
-    let cancelled_id = Uuid::parse_str(&cancel_job_id).unwrap();
+    let cancelled_id = Uuid::parse_str(&cancel_job_id)?;
     assert!(
         !emby_db::repo::import_jobs::mark_library_completed(&pool, cancelled_id, "lib-movies")
-            .await
-            .unwrap()
+            .await?
     );
     assert!(
-        !emby_db::repo::import_jobs::mark_library_running(&pool, cancelled_id, "lib-tv")
-            .await
-            .unwrap()
+        !emby_db::repo::import_jobs::mark_library_running(&pool, cancelled_id, "lib-tv").await?
     );
     let del_resp = app
         .delete(&format!("/Linlang/Import/Emby/{cancel_job_id}"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
 
     stall_items.store(false, Ordering::SeqCst);
@@ -4998,16 +5216,15 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
             "LibraryIds": ["lib-movies"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(
         after_cancel.status(),
         StatusCode::ACCEPTED,
         "semaphore must be released after cancellation"
     );
-    let after_id = after_cancel.json::<Value>().await.unwrap()["Id"]
+    let after_id = after_cancel.json::<Value>().await?["Id"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_owned();
     let after_job = wait_for_job_done(&app, &admin_token, &after_id).await;
     assert_eq!(after_job["State"], "Completed");
@@ -5024,22 +5241,22 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
             "LibraryIds": ["lib-movies"]
         }))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(art_cancel_start.status(), StatusCode::ACCEPTED);
-    let art_cancel_id = art_cancel_start.json::<Value>().await.unwrap()["Id"]
+    let art_cancel_id = art_cancel_start.json::<Value>().await?["Id"]
         .as_str()
-        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("expected a string"))?
         .to_owned();
     tokio::time::timeout(Duration::from_secs(5), entered_image_stall.notified())
         .await
-        .expect("artwork pipeline must enter stalled image download");
+        .map_err(|err| {
+            anyhow::anyhow!("artwork pipeline must enter stalled image download: {err:?}")
+        })?;
     let art_cancel_resp = app
         .post(&format!("/Linlang/Import/Emby/{art_cancel_id}/Cancel"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
         .send()
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(art_cancel_resp.status(), StatusCode::ACCEPTED);
     // Must complete promptly BEFORE `release_image_stall` is ever notified!
     assert!(
@@ -5057,6 +5274,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     assert_cancel_finishes_started_image_write(&app, &admin_token, &mock_url, v1080.entity_id)
         .await;
     let _ = std::fs::remove_dir_all(&root);
+    Ok(())
 }
 
 async fn assert_selected_imported_file(
@@ -5072,17 +5290,21 @@ async fn assert_selected_imported_file(
         .json(&json!({"MediaSourceId":id,"IsPlayback":true}))
         .send()
         .await
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         .error_for_status()
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         .json()
         .await
-        .unwrap();
-    let sources = info["MediaSources"].as_array().unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+    let sources = info["MediaSources"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected an array"));
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0]["Id"], id);
     assert_eq!(sources[0]["ItemId"], selected.to_string());
-    let direct = sources[0]["DirectStreamUrl"].as_str().unwrap();
+    let direct = sources[0]["DirectStreamUrl"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a string"));
     for path in [
         direct,
         &format!("/Videos/{requested}/original.mkv?MediaSourceId={id}"),
@@ -5091,12 +5313,12 @@ async fn assert_selected_imported_file(
             .get_auth(path, token)
             .send()
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
             .error_for_status()
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
             .bytes()
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         assert_eq!(data.as_ref(), expected);
     }
 }
@@ -5116,36 +5338,41 @@ async fn assert_cancel_finishes_started_image_write(
     .bind(entity_id)
     .fetch_one(pool)
     .await
-    .unwrap();
+    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     sqlx::query("UPDATE images SET tag='stale' WHERE entity_id=$1 AND image_type='Primary' AND image_index=0")
         .bind(entity_id)
         .execute(pool)
         .await
-        .unwrap();
-    let mut barrier = pool.begin().await.unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+    let mut barrier = pool
+        .begin()
+        .await
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let blocker = sqlx::query_scalar(
         "SELECT pg_backend_pid() FROM images WHERE entity_id=$1 AND image_type='Primary' AND image_index=0 FOR UPDATE",
     )
     .bind(entity_id)
     .fetch_one(&mut *barrier)
     .await
-    .unwrap();
+    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
 
     let ack = app
         .post_auth("/Linlang/Import/Emby", token)
         .json(&json!({"ServerUrl":source, "ApiKey":"mock-key", "LibraryIds":["lib-movies"]}))
         .send()
         .await
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         .error_for_status()
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         .json::<Value>()
         .await
-        .unwrap();
-    let job_id = ack["Id"].as_str().unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+    let job_id = ack["Id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a string"));
     let (_, query) = crate::common::wait_for_blocked_query(&mut barrier, blocker)
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     assert!(
         query.contains("images") && query.contains("INSERT"),
         "{query}"
@@ -5154,9 +5381,12 @@ async fn assert_cancel_finishes_started_image_write(
         .post_auth(&format!("/Linlang/Import/Emby/{job_id}/Cancel"), token)
         .send()
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     assert_eq!(cancelled.status(), StatusCode::ACCEPTED);
-    barrier.commit().await.unwrap();
+    barrier
+        .commit()
+        .await
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     let job = wait_for_job_done(app, token, job_id).await;
     assert_eq!(job["State"], "Cancelled", "{job}");
     let final_tag: String = sqlx::query_scalar(
@@ -5165,7 +5395,7 @@ async fn assert_cancel_finishes_started_image_write(
     .bind(entity_id)
     .fetch_one(pool)
     .await
-    .unwrap();
+    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
     assert_eq!(
         final_tag, original,
         "accepted write must finish before cancellation settles"
@@ -5188,7 +5418,9 @@ mod lazy_tv {
     async fn poster() -> impl IntoResponse {
         (
             [("content-type", "image/png")],
-            STANDARD.decode(POSTER).unwrap(),
+            STANDARD
+                .decode(POSTER)
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}")),
         )
     }
 
@@ -5426,13 +5658,16 @@ mod lazy_tv {
             let pool = test_pool().await;
             let server_id = format!("lazy-tv-{}", Uuid::new_v4().simple());
             let (_, token) = create_and_login_admin(&app, &pool, &server_id).await;
-            let root = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir()
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             let season = root.path().join("A/Season 01");
-            tokio::fs::create_dir_all(&season).await.unwrap();
+            tokio::fs::create_dir_all(&season)
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             for n in 1..=3 {
                 tokio::fs::write(season.join(format!("E{n}.mkv")), b"episode")
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             }
             let source = Arc::new(TvSource {
                 server_id,
@@ -5500,9 +5735,20 @@ mod lazy_tv {
                     }),
                 )
                 .with_state(Arc::clone(&self.source));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
+            let url = format!(
+                "http://{}",
+                listener
+                    .local_addr()
+                    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+            );
+            tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .await
+                    .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+            });
             let response = self
                 .app
                 .post_auth("/Linlang/Import/Emby", &self.token)
@@ -5512,18 +5758,23 @@ mod lazy_tv {
                 }))
                 .send()
                 .await
-                .unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             assert_eq!(response.status(), StatusCode::ACCEPTED);
-            response.json::<Value>().await.unwrap()["Id"]
+            response
+                .json::<Value>()
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))["Id"]
                 .as_str()
-                .unwrap()
+                .unwrap_or_else(|| panic!("expected a string"))
                 .to_owned()
         }
 
         async fn wait_paused(&self) {
             tokio::time::timeout(Duration::from_secs(5), self.source.paused.notified())
                 .await
-                .expect("the expected source request did not arrive");
+                .unwrap_or_else(|err| {
+                    panic!("the expected source request did not arrive: {err:?}")
+                });
         }
 
         async fn run_episodes(&self, episodes: Vec<Value>) -> Value {
@@ -5546,10 +5797,15 @@ mod lazy_tv {
                 &self.source.server_id,
                 "tvshows",
                 &json!([self.root.path()]),
-                &json!({}),
+                &json!({
+                    "LinlangAllowMassDelete": true,
+                    "LinlangMountSentinelFile": ".mounted",
+                    "LinlangRefreshMetadataDuringLibraryScan": false,
+                    "PathInfos": [{"Path":self.root.path(),"Username":"reader"}]
+                }),
             )
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         }
 
         async fn library_id(&self) -> i64 {
@@ -5559,7 +5815,7 @@ mod lazy_tv {
             .bind(&self.source.server_id)
             .fetch_one(&self.pool)
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         }
 
         async fn hierarchy_counts(&self) -> (i64, i64) {
@@ -5573,7 +5829,7 @@ mod lazy_tv {
             .bind(self.library_id().await)
             .fetch_one(&self.pool)
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         }
 
         async fn series(&self) -> MediaItemRow {
@@ -5585,16 +5841,16 @@ mod lazy_tv {
                 &self.source.tmdb,
             )
             .await
-            .unwrap()
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+            .unwrap_or_else(|| panic!("missing fixture record"))
         }
 
         async fn episode_at(&self, library_id: i64, n: i32) -> MediaItemRow {
             let path = self.root.path().join(format!("A/Season 01/E{n}.mkv"));
             items::get_by_path_in_library(&self.pool, library_id, &path.to_string_lossy())
                 .await
-                .unwrap()
-                .unwrap()
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+                .unwrap_or_else(|| panic!("missing fixture record"))
         }
 
         async fn key_and_xmin(&self, entity_id: i64) -> (i64, i64) {
@@ -5604,7 +5860,7 @@ mod lazy_tv {
             .bind(entity_id)
             .fetch_one(&self.pool)
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         }
 
         async fn episodes(&self, series_id: i64) -> Vec<(i64, i64, i64)> {
@@ -5616,7 +5872,7 @@ mod lazy_tv {
             .bind(series_id)
             .fetch_all(&self.pool)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
             assert_eq!(rows.len(), 3);
             for (offset, (_, key, _)) in rows.iter().enumerate() {
                 assert_eq!(
@@ -5634,7 +5890,7 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn fresh_import_finalizes_series_without_rewriting_episode_keys() {
+    async fn fresh_import_finalizes_series_without_rewriting_episode_keys() -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::Fresh).await;
         let id = f.start().await;
         f.wait_paused().await;
@@ -5643,9 +5899,8 @@ mod lazy_tv {
         assert_eq!(series.people, json!([]));
         let season =
             items::find_synthetic_season_by_number(&f.pool, series.library_id, series.id, Some(1))
-                .await
-                .unwrap()
-                .unwrap();
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         assert_eq!(season.name, "First season");
         assert_eq!(season.provider_ids["Tmdb"], format!("{}:1", f.source.tmdb));
         let before = f.episodes(series.id).await;
@@ -5664,8 +5919,7 @@ mod lazy_tv {
         )
         .bind(series.library_id)
         .fetch_one(&f.pool)
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(empty_folders, 0);
         assert_eq!(
             *f.source.requests.lock().await,
@@ -5683,8 +5937,7 @@ mod lazy_tv {
             sqlx::query_scalar("SELECT xmin::text::bigint FROM media_entities WHERE id = $1")
                 .bind(finalized.entity_id)
                 .fetch_one(&f.pool)
-                .await
-                .unwrap();
+                .await?;
         let after = f.episodes(finalized.id).await;
         assert_eq!(
             before, after,
@@ -5695,7 +5948,9 @@ mod lazy_tv {
         }
 
         assert_eq!(job["Failed"], 1, "{job}");
-        let failures = job["SummaryJson"]["Failures"].as_array().unwrap();
+        let failures = job["SummaryJson"]["Failures"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?;
         assert_eq!(failures.len(), 1);
         let failure = &failures[0];
         assert_eq!(failure["Stage"], "artwork");
@@ -5704,6 +5959,7 @@ mod lazy_tv {
         assert_eq!(failure["ItemType"], "Series");
         assert_eq!(failure["Path"], json!(f.root.path().join("A")));
         assert!(failure["Error"].as_str().is_some_and(|e| !e.is_empty()));
+        Ok(())
     }
 
     async fn import_over_existing_series(same_provider: bool) {
@@ -5714,10 +5970,15 @@ mod lazy_tv {
         seed.is_synthetic = true;
         let survivor = if same_provider {
             seed.provider_ids = json!({"Tmdb": f.source.tmdb});
-            items::insert_migrated_item(&f.pool, &seed).await.unwrap().0
+            items::insert_migrated_item(&f.pool, &seed)
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+                .0
         } else {
             seed.path = Some(f.root.path().join("A").to_string_lossy().into_owned());
-            items::insert(&f.pool, &seed).await.unwrap()
+            items::insert(&f.pool, &seed)
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         };
 
         let id = f.start().await;
@@ -5725,6 +5986,16 @@ mod lazy_tv {
         assert_eq!(job["State"], "Completed", "{job}");
         assert_eq!(job["Failed"], 0, "{job}");
         let series = f.series().await;
+        let options: Value = sqlx::query_scalar("SELECT options FROM libraries WHERE id = $1")
+            .bind(library)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap_or_else(|err| panic!("read imported library: {err}"));
+        assert_eq!(options["LinlangEmbyImport"]["ServerId"], f.source.server_id);
+        assert_eq!(options["LinlangAllowMassDelete"], true);
+        assert_eq!(options["LinlangMountSentinelFile"], ".mounted");
+        assert_eq!(options["LinlangRefreshMetadataDuringLibraryScan"], false);
+        assert_eq!(options["PathInfos"][0]["Username"], "reader");
         assert_eq!(series.id, survivor);
         assert_eq!(series.provider_ids["Tmdb"], f.source.tmdb);
         assert_eq!(series.name, "Series A");
@@ -5748,7 +6019,8 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn locked_tvdb_collision_preserves_metadata_artwork_and_episode_keys() {
+    async fn locked_tvdb_collision_preserves_metadata_artwork_and_episode_keys()
+    -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::LockedCollision).await;
         let library = f.seed_library().await;
         let mut seed = empty_media_insert("Curated Locked Show".into(), "Series", library);
@@ -5758,7 +6030,7 @@ mod lazy_tv {
         seed.overview = Some("Curated overview".into());
         seed.people = json!([{"Id": "curated", "Name": "Curated Actor", "Type": "Actor"}]);
         seed.provider_ids = json!({"Tvdb": f.source.tvdb});
-        let (series_id, entity_id) = items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+        let (series_id, entity_id) = items::insert_migrated_item(&f.pool, &seed).await?;
         crate::common::set_artwork(&f.pool, series_id, &[("Logo", "curated-logo")]).await;
 
         let mut child = empty_media_insert("Existing episode".into(), "Episode", library);
@@ -5767,12 +6039,11 @@ mod lazy_tv {
         child.index_number = Some(9);
         let path = f.root.path().join("A/Existing.mkv");
         child.path = Some(path.to_string_lossy().into_owned());
-        let (_, child_entity) = items::insert_migrated_item(&f.pool, &child).await.unwrap();
+        let (_, child_entity) = items::insert_migrated_item(&f.pool, &child).await?;
         let series_before = f.key_and_xmin(entity_id).await;
         let cast_before = items::get_by_id(&f.pool, series_id)
-            .await
-            .unwrap()
-            .unwrap()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
             .people;
         assert_eq!(cast_before[0]["Id"], "curated");
         let child_before = f.key_and_xmin(child_entity).await;
@@ -5801,7 +6072,9 @@ mod lazy_tv {
                 "the preserved series must not fetch cast or artwork"
             );
             assert_eq!(f.hierarchy_counts().await, (2, 2));
-            let series = items::get_by_id(&f.pool, series_id).await.unwrap().unwrap();
+            let series = items::get_by_id(&f.pool, series_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
             assert_eq!(series.entity_id, entity_id);
             assert!(series.is_locked);
             assert_eq!(series.name, seed.name);
@@ -5821,20 +6094,25 @@ mod lazy_tv {
                 );
             }
         }
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn locked_season_on_an_existing_path_preserves_curated_fields() {
+    async fn locked_season_on_an_existing_path_preserves_curated_fields() -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::ParentFieldLocks).await;
         let episodes = vec![episode(1, "season-u", Some(7))];
         f.import_episodes(episodes.clone(), 3).await;
         let child = f.episode_at(f.library_id().await, 1).await;
-        let id = child.season_id.unwrap();
+        let id = child
+            .season_id
+            .ok_or_else(|| anyhow::anyhow!("missing season ID"))?;
         // Hierarchy is created before finalizing cast and artwork. New source
         // locks must allow their own values through on that first import.
         let series = f.series().await;
-        let season = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        let season = items::get_by_id(&f.pool, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         for row in [&series, &season] {
             assert_eq!(row.locked_fields, json!(["Cast", "Images"]));
             assert_eq!(row.people[0]["Name"], "Actor A");
@@ -5844,9 +6122,7 @@ mod lazy_tv {
             people: Some(json!([{"Name": "Local actor"}])),
             ..Default::default()
         };
-        items::update_metadata(&f.pool, series.id, &local_cast)
-            .await
-            .unwrap();
+        items::update_metadata(&f.pool, series.id, &local_cast).await?;
         crate::common::set_artwork(&f.pool, series.id, &[("Primary", "local")]).await;
         let curated = items::MediaItemUpdate {
             name: Some("Curated Volume".into()),
@@ -5855,9 +6131,11 @@ mod lazy_tv {
             people: Some(json!([{"Name": "Curated Actor"}])),
             ..Default::default()
         };
-        items::update_metadata(&f.pool, id, &curated).await.unwrap();
+        items::update_metadata(&f.pool, id, &curated).await?;
         crate::common::set_artwork(&f.pool, id, &[("Logo", "curated")]).await;
-        let before = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        let before = items::get_by_id(&f.pool, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         let key = f.key_and_xmin(before.entity_id).await;
         // The write itself must still respect a lock acquired after cast selection.
         let write = items::MediaItemUpdate {
@@ -5865,26 +6143,28 @@ mod lazy_tv {
             ..Default::default()
         }
         .apply_unlocked(&f.pool, id)
-        .await
-        .unwrap();
+        .await?;
         assert!(write.preserved_locked_target);
         f.import_episodes(episodes, 3).await;
         let reimported = f.series().await;
         assert_eq!(reimported.locked_fields, series.locked_fields);
         assert_eq!(reimported.people[0]["Name"], "Local actor");
         assert_eq!(reimported.image_tags["Primary"], "local");
-        let after = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        let after = items::get_by_id(&f.pool, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         assert!(after.is_locked);
         assert_eq!(after.name, before.name);
         assert_eq!(after.people, before.people);
         assert_eq!(after.image_tags, before.image_tags);
         assert_eq!(after.provider_ids, before.provider_ids);
         assert_eq!(f.key_and_xmin(after.entity_id).await, key);
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn finalization_redirect_to_a_locked_series_skips_artwork() {
+    async fn finalization_redirect_to_a_locked_series_skips_artwork() -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::LockedCollision).await;
         let library = f.seed_library().await;
         let mut survivor = empty_media_insert("Curated".into(), "Series", library);
@@ -5892,9 +6172,7 @@ mod lazy_tv {
         survivor.is_synthetic = true;
         survivor.is_locked = true;
         survivor.provider_ids = json!({"Tvdb": f.source.tvdb});
-        let (id, entity) = items::insert_migrated_item(&f.pool, &survivor)
-            .await
-            .unwrap();
+        let (id, entity) = items::insert_migrated_item(&f.pool, &survivor).await?;
         crate::common::set_artwork(&f.pool, id, &[("Logo", "original")]).await;
         let before = f.key_and_xmin(entity).await;
         // The direct folder path wins in the physical pass. The collision
@@ -5903,7 +6181,7 @@ mod lazy_tv {
         placeholder.is_folder = true;
         placeholder.is_synthetic = true;
         placeholder.path = Some(f.root.path().join("A").to_string_lossy().into_owned());
-        items::insert(&f.pool, &placeholder).await.unwrap();
+        items::insert(&f.pool, &placeholder).await?;
 
         let job_id = f.start().await;
         let job = wait_for_job_done(&f.app, &f.token, &job_id).await;
@@ -5911,7 +6189,9 @@ mod lazy_tv {
         assert_eq!(job["Failed"], 0, "{job}");
         assert!(!f.source.requests.lock().await.iter().any(|r| r == "Logo"));
         assert_eq!(f.hierarchy_counts().await, (2, 2));
-        let actual = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        let actual = items::get_by_id(&f.pool, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         assert_eq!(actual.name, survivor.name);
         assert_eq!(actual.people, survivor.people);
         assert_eq!(actual.image_tags, json!({"Logo":"original"}));
@@ -5926,16 +6206,17 @@ mod lazy_tv {
                     .await
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn season_provider_collision_cannot_link_episodes_across_series() {
+    async fn season_provider_collision_cannot_link_episodes_across_series() -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::SeasonCollision).await;
         let folder = f.root.path().join("B/Season 01");
-        tokio::fs::create_dir_all(&folder).await.unwrap();
+        tokio::fs::create_dir_all(&folder).await?;
         let path = folder.join("E2.mkv");
-        tokio::fs::write(&path, b"episode B").await.unwrap();
+        tokio::fs::write(&path, b"episode B").await?;
 
         for _ in 0..2 {
             let id = f.start().await;
@@ -5947,16 +6228,19 @@ mod lazy_tv {
             let library = f.library_id().await;
             let a = f.episode_at(library, 1).await;
             let b = items::get_by_path_in_library(&f.pool, library, &path.to_string_lossy())
-                .await
-                .unwrap()
-                .unwrap();
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
             assert_ne!(a.series_id, b.series_id);
             assert_ne!(a.season_id, b.season_id);
             for (child, suffix) in [(&a, "A"), (&b, "B")] {
-                let season = items::get_by_id(&f.pool, child.season_id.unwrap())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let season = items::get_by_id(
+                    &f.pool,
+                    child
+                        .season_id
+                        .ok_or_else(|| anyhow::anyhow!("missing season ID"))?,
+                )
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
                 assert_eq!(child.parent_id, Some(season.id));
                 assert_eq!(season.series_id, child.series_id);
                 assert_eq!(season.parent_id, child.series_id);
@@ -5972,6 +6256,7 @@ mod lazy_tv {
                 }
             }
         }
+        Ok(())
     }
 
     async fn assert_distinct_seasons(numbered: bool) {
@@ -5986,12 +6271,17 @@ mod lazy_tv {
         let mut season_ids = Vec::new();
         for n in 1..=2 {
             let episode = f.episode_at(series.library_id, n).await;
-            let season_id = episode.season_id.unwrap();
+            let season_id = episode
+                .season_id
+                .unwrap_or_else(|| panic!("missing season ID"));
             season_ids.push(season_id);
             assert_eq!(episode.parent_id, Some(season_id));
             assert_eq!(episode.series_id, Some(series.id));
             assert_eq!(episode.parent_index_number, numbered.then_some(n));
-            let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            let season = items::get_by_id(&f.pool, season_id)
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+                .unwrap_or_else(|| panic!("missing fixture record"));
             assert_eq!(season.r#type, "Season");
             assert_eq!(season.series_id, Some(series.id));
             assert_eq!(season.parent_id, Some(series.id));
@@ -6027,7 +6317,7 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn mixed_unnumbered_parents_keep_the_same_seasons_in_both_orders() {
+    async fn mixed_unnumbered_parents_keep_the_same_seasons_in_both_orders() -> anyhow::Result<()> {
         for explicit_first in [false, true] {
             let f = Fixture::new(Scenario::MixedUnnumbered { explicit_first }).await;
             let id = f.start().await;
@@ -6053,18 +6343,22 @@ mod lazy_tv {
                     source_id,
                 )
                 .await
-                .unwrap()
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
             };
             assert_eq!(lookup("another-server", Some("season-u")).await, None);
             for (episode, source_id) in [(&implicit, None), (&explicit, Some("season-u"))] {
-                let target = lookup(&f.source.server_id, source_id).await.unwrap();
+                let target = lookup(&f.source.server_id, source_id)
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("missing unnumbered season target"))?;
                 assert_eq!(target.index_number, None);
                 let season_id = target.id;
                 assert_eq!(episode.series_id, Some(series.id));
                 assert_eq!(episode.season_id, Some(season_id));
                 assert_eq!(episode.parent_id, Some(season_id));
                 assert_eq!(episode.parent_index_number, None);
-                let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+                let season = items::get_by_id(&f.pool, season_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
                 assert_eq!(season.r#type, "Season");
                 assert_eq!(season.series_id, Some(series.id));
                 assert_eq!(season.parent_id, Some(series.id));
@@ -6085,6 +6379,7 @@ mod lazy_tv {
                 }
             }
         }
+        Ok(())
     }
 
     fn episode(n: i32, parent: &str, number: Option<i32>) -> Value {
@@ -6100,7 +6395,8 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn reimport_preserves_incomplete_credits_and_accepts_explicit_clear() {
+    async fn reimport_preserves_incomplete_credits_and_accepts_explicit_clear() -> anyhow::Result<()>
+    {
         let f = Fixture::new(Scenario::Reimport).await;
         let mut item = episode(1, "season-u", Some(7));
         let cast = |id: &str| json!({"Id": id, "Name": id, "Type": "Actor"});
@@ -6127,30 +6423,30 @@ mod lazy_tv {
             "SELECT p.xmin::text::bigint FROM people p JOIN person_credits c ON c.person_id=p.id WHERE c.entity_id=$1 ORDER BY c.ordinal"
         ).bind(original.entity_id).fetch_all(&f.pool)
         };
-        let profiles = profile_stamps().await.unwrap();
-        let rows = credits().await.unwrap();
+        let profiles = profile_stamps().await?;
+        let rows = credits().await?;
         assert_eq!(rows.len(), 2);
         f.import_episodes(vec![item.clone()], 3).await;
-        assert_eq!(profile_stamps().await.unwrap(), profiles);
+        assert_eq!(profile_stamps().await?, profiles);
         let version_stamps = || {
             sqlx::query_as::<_, (i64,i64,i64,i64)>(
             "SELECT v.xmin::text::bigint, e.xmin::text::bigint, v.run_time_ticks, v.intro_end_ticks
              FROM media_versions v JOIN media_entities e ON e.id=v.entity_id WHERE v.id=$1"
         ).bind(original.id).fetch_one(&f.pool)
         };
-        let stable = version_stamps().await.unwrap();
+        let stable = version_stamps().await?;
         assert_eq!((stable.2, stable.3), (27_000_000_000, 10_000_000));
         f.import_episodes(vec![item.clone()], 3).await;
-        assert_eq!(version_stamps().await.unwrap(), stable);
+        assert_eq!(version_stamps().await?, stable);
         item["Chapters"][0]["StartPositionTicks"] = json!(20_000_000);
         f.import_episodes(vec![item.clone()], 3).await;
-        let changed = version_stamps().await.unwrap();
+        let changed = version_stamps().await?;
         assert_ne!(changed.0, stable.0);
         assert_eq!(changed.1, stable.1);
         assert_eq!(changed.3, 20_000_000);
         f.import_episodes(vec![episode(1, "season-u", Some(7))], 3)
             .await;
-        assert_eq!(credits().await.unwrap(), rows);
+        assert_eq!(credits().await?, rows);
         item["LockedFields"] = json!(["Cast"]);
         for id in ["unavailable", "missing"] {
             item["People"] = json!([cast("Casta"), cast(id)]);
@@ -6162,20 +6458,26 @@ mod lazy_tv {
                 job["SummaryJson"]["Failures"][0]["Stage"], "people",
                 "{job}"
             );
-            assert_eq!(credits().await.unwrap(), rows);
+            assert_eq!(credits().await?, rows);
             let existing = f.episode_at(library_id, 1).await;
             assert_eq!(existing.people, before);
             assert_eq!(existing.locked_fields, json!([]));
-            let other = f.episode_at(library_id, 2).await;
             if id == "missing" {
+                let other = f.episode_at(library_id, 2).await;
                 assert_eq!(other.people[0]["Name"], "Casta");
                 assert_eq!(other.locked_fields, json!(["People"]));
             } else {
-                assert_eq!(other.people, json!([]));
-                assert_eq!(other.locked_fields, json!([]));
+                let path = f.root.path().join("A/Season 01/E2.mkv");
+                assert!(
+                    items::get_by_path_in_library(&f.pool, library_id, &path.to_string_lossy())
+                        .await?
+                        .is_none()
+                );
             }
         }
-        item.as_object_mut().unwrap().remove("LockedFields");
+        item.as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected an object"))?
+            .remove("LockedFields");
         item["People"] = json!([cast("Castb"), cast("Casta")]);
         f.import_episodes(vec![item.clone()], 3).await;
         let reordered = f.episode_at(library_id, 1).await;
@@ -6187,7 +6489,7 @@ mod lazy_tv {
         let cleared = f.episode_at(library_id, 1).await;
         assert_eq!(cleared.people, json!([]));
         assert_eq!(cleared.locked_fields, json!(["Cast"]));
-        assert!(credits().await.unwrap().is_empty());
+        assert!(credits().await?.is_empty());
 
         let invalid = items::MediaItemUpdate {
             name: Some("Must not be applied".into()),
@@ -6210,10 +6512,8 @@ mod lazy_tv {
             locked_fields: Some(json!(["Title", "Cast"])),
             ..Default::default()
         };
-        items::update_metadata(&f.pool, original.id, &curated)
-            .await
-            .unwrap();
-        let local_credits = credits().await.unwrap();
+        items::update_metadata(&f.pool, original.id, &curated).await?;
+        let local_credits = credits().await?;
         assert_eq!(local_credits.len(), 1);
         item["Name"] = json!("Remote title");
         item["Overview"] = json!("First revision");
@@ -6221,7 +6521,7 @@ mod lazy_tv {
         f.import_episodes(vec![item.clone()], 3).await;
         let updated = f.episode_at(library_id, 1).await;
         assert_eq!(updated.name, "Local title");
-        assert_eq!(credits().await.unwrap(), local_credits);
+        assert_eq!(credits().await?, local_credits);
         assert_eq!(updated.locked_fields, json!(["Title", "Cast"]));
         assert_eq!(updated.overview.as_deref(), Some("First revision"));
 
@@ -6234,13 +6534,16 @@ mod lazy_tv {
         assert_eq!(merged.locked_fields, json!(["Title", "Cast", "Overview"]));
         assert_eq!(merged.overview.as_deref(), Some("Final revision"));
         item["Overview"] = json!("Must not replace");
-        item.as_object_mut().unwrap().remove("LockedFields");
+        item.as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected an object"))?
+            .remove("LockedFields");
         f.import_episodes(vec![item], 3).await;
         let final_row = f.episode_at(library_id, 1).await;
         assert_eq!(final_row.name, "Local title");
         assert_eq!(final_row.overview, merged.overview);
         assert_eq!(final_row.locked_fields, merged.locked_fields);
-        assert_eq!(credits().await.unwrap(), local_credits);
+        assert_eq!(credits().await?, local_credits);
+        Ok(())
     }
 
     // The response has a complete HTTP body and valid 1x1 frame dimensions,
@@ -6249,13 +6552,10 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn truncated_image_import_keeps_the_previous_poster() {
+    async fn truncated_image_import_keeps_the_previous_poster() -> anyhow::Result<()> {
         use emby_db::repo::images::get_owner_image_path_and_tag;
         use emby_metadata::images::{decode_image_with_limits, read_image_dimensions_with_limits};
-        assert_eq!(
-            read_image_dimensions_with_limits(JPEG_HEADER).unwrap(),
-            (1, 1)
-        );
+        assert_eq!(read_image_dimensions_with_limits(JPEG_HEADER)?, (1, 1));
         assert!(decode_image_with_limits(JPEG_HEADER).is_err());
         let mut f = Fixture::new(Scenario::Reimport).await;
         let mut item = episode(1, "season-u", Some(7));
@@ -6267,44 +6567,65 @@ mod lazy_tv {
             .post_auth(&format!("/Items/{}/Images/Primary", row.id), &f.token)
             .body(LOCAL_POSTER)
             .send()
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(upload.status(), StatusCode::NO_CONTENT);
         let slot = || get_owner_image_path_and_tag(&f.pool, "Entity", row.entity_id, "Primary", 0);
-        let before = slot().await.unwrap().unwrap();
+        let before = slot()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
+        item["People"] = json!([]);
+        item["LockData"] = json!(true);
         item["ImageTags"] = json!({"Logo":"valid","Primary":"truncated"});
         item["LockedFields"] = json!(["Images"]);
         let mut fresh = episode(2, "season-u", Some(7));
+        fresh["People"] = json!([]);
+        fresh["LockData"] = json!(true);
         fresh["ImageTags"] = json!({"Primary":"missing"});
         fresh["LockedFields"] = json!(["Images"]);
         f.posters_broken = true;
-        let job = f.run_episodes(vec![item.clone(), fresh.clone()]).await;
+        let mut complete = episode(3, "season-u", Some(7));
+        complete["People"] = json!([]);
+        complete["LockData"] = json!(true);
+        let job = f
+            .run_episodes(vec![item.clone(), fresh.clone(), complete])
+            .await;
         assert_eq!(job["Failed"], 2, "{job}");
+        assert!(f.episode_at(row.library_id, 3).await.is_locked);
         assert_eq!(
             job["SummaryJson"]["Failures"][0]["Stage"], "artwork",
             "{job}"
         );
-        assert_eq!(slot().await.unwrap().unwrap(), before);
-        let bytes = tokio::fs::read(&before.0).await.unwrap();
+        assert_eq!(
+            slot()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?,
+            before
+        );
+        let bytes = tokio::fs::read(&before.0).await?;
         assert!(decode_image_with_limits(&bytes).is_ok());
         let partial = f.episode_at(row.library_id, 1).await;
         assert!(partial.image_tags["Logo"].is_string());
         assert_eq!(partial.locked_fields, json!([]));
+        assert!(!partial.is_locked);
         let failed = f.episode_at(row.library_id, 2).await;
         assert!(failed.image_tags.get("Primary").is_none());
         assert_eq!(failed.locked_fields, json!([]));
+        assert!(!failed.is_locked);
 
         f.posters_broken = false;
         f.import_episodes(vec![item.clone(), fresh], 4).await;
-        let repaired = slot().await.unwrap().unwrap();
+        let repaired = slot()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         assert_ne!(repaired.1, before.1);
         assert_eq!(
-            tokio::fs::read(&repaired.0).await.unwrap(),
-            STANDARD.decode(POSTER).unwrap()
+            tokio::fs::read(&repaired.0).await?,
+            STANDARD.decode(POSTER)?
         );
         for n in [1, 2] {
             let restored = f.episode_at(row.library_id, n).await;
             assert_eq!(restored.locked_fields, json!(["Images"]));
+            assert!(restored.is_locked);
             assert_eq!(restored.image_tags["Primary"], repaired.1);
         }
 
@@ -6312,7 +6633,13 @@ mod lazy_tv {
         f.posters_broken = true;
         item["LockedFields"] = json!([]);
         f.import_episodes(vec![item], 3).await;
-        assert_eq!(slot().await.unwrap().unwrap(), repaired);
+        assert_eq!(
+            slot()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?,
+            repaired
+        );
+        Ok(())
     }
 
     fn reimport_order(parent: &str, existing_first: bool, old_number: Option<i32>) -> Vec<Value> {
@@ -6330,7 +6657,8 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn explicit_reimport_reuses_the_numbered_season_without_provider_ids() {
+    async fn explicit_reimport_reuses_the_numbered_season_without_provider_ids()
+    -> anyhow::Result<()> {
         for (existing_first, old_number) in [
             (false, Some(7)),
             (true, Some(7)),
@@ -6342,8 +6670,12 @@ mod lazy_tv {
                 .await;
             let series = f.series().await;
             let original = f.episode_at(series.library_id, 1).await;
-            let season_id = original.season_id.unwrap();
-            let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            let season_id = original
+                .season_id
+                .ok_or_else(|| anyhow::anyhow!("missing season ID"))?;
+            let season = items::get_by_id(&f.pool, season_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
             assert_eq!(season.index_number, Some(7));
             assert_eq!(season.provider_ids, json!({}));
             assert_eq!(
@@ -6358,8 +6690,7 @@ mod lazy_tv {
                          content_id = c.id FROM c WHERE media_entities.id = $1")
                 .bind(original.entity_id)
                 .execute(&f.pool)
-                .await
-                .unwrap();
+                .await?;
             }
             f.import_episodes(reimport_order("season-u", existing_first, old_number), 5)
                 .await;
@@ -6377,11 +6708,12 @@ mod lazy_tv {
                 );
             }
         }
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn explicit_reimport_adds_a_season_number_in_both_episode_orders() {
+    async fn explicit_reimport_adds_a_season_number_in_both_episode_orders() -> anyhow::Result<()> {
         reimport_respects_locks_on_missing_season_numbers().await;
         for existing_first in [false, true] {
             let f = Fixture::new(Scenario::Reimport).await;
@@ -6389,11 +6721,29 @@ mod lazy_tv {
                 .await;
             let series = f.series().await;
             let first = f.episode_at(series.library_id, 1).await;
-            let season_id = first.season_id.unwrap();
-            let season = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            let season_id = first
+                .season_id
+                .ok_or_else(|| anyhow::anyhow!("missing season ID"))?;
+            let season = items::get_by_id(&f.pool, season_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
             assert_eq!(season.index_number, None);
             assert_eq!(season.provider_ids, json!({}));
             assert_eq!(first.parent_index_number, None);
+
+            let before = f.key_and_xmin(first.entity_id).await;
+            let mut bad_insert = episode(2, "season-u", Some(7));
+            bad_insert["Name"] = malformed_episode()["Name"].clone();
+            for bad in [malformed_episode(), bad_insert] {
+                let failed = f.run_episodes(vec![bad]).await;
+                assert_eq!(failed["Failed"], 1, "{failed}");
+                assert_eq!(failed["Imported"], 0, "{failed}");
+                assert_eq!(f.key_and_xmin(first.entity_id).await, before);
+            }
+            let untouched = items::get_by_id(&f.pool, season_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing unnumbered season"))?;
+            assert_eq!(untouched.index_number, None);
 
             let mut episodes = vec![
                 episode(1, "season-u", None),
@@ -6405,7 +6755,9 @@ mod lazy_tv {
             }
             f.import_episodes(episodes, 5).await;
             assert_eq!(f.hierarchy_counts().await, (2, 2));
-            let updated = items::get_by_id(&f.pool, season_id).await.unwrap().unwrap();
+            let updated = items::get_by_id(&f.pool, season_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
             assert_eq!(updated.entity_id, season.entity_id);
             assert_eq!(updated.index_number, Some(7));
             assert_eq!(updated.provider_ids, json!({}));
@@ -6430,6 +6782,7 @@ mod lazy_tv {
                 );
             }
         }
+        Ok(())
     }
 
     async fn reimport_respects_locks_on_missing_season_numbers() {
@@ -6441,17 +6794,22 @@ mod lazy_tv {
         .await;
         let series = f.series().await;
         let child = f.episode_at(series.library_id, 1).await;
-        let season = items::get_by_id(&f.pool, child.season_id.unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+        let season = items::get_by_id(
+            &f.pool,
+            child
+                .season_id
+                .unwrap_or_else(|| panic!("missing season ID")),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+        .unwrap_or_else(|| panic!("missing fixture record"));
         let set_locks = async |id: i64, locks: Value| {
             sqlx::query("UPDATE media_entities SET locked_fields=$2 WHERE id=$1")
                 .bind(id)
                 .bind(locks)
                 .execute(&f.pool)
                 .await
-                .unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         };
         // The public projection coalesces the parent's number with the hint.
         // Check the stored hints separately, including an unlocked sibling.
@@ -6466,7 +6824,7 @@ mod lazy_tv {
             .bind(season.entity_id)
             .fetch_one(&f.pool)
             .await
-            .unwrap()
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
         };
         set_locks(season.entity_id, json!(["Episode"])).await;
         set_locks(child.entity_id, json!(["parentIndexNumber"])).await;
@@ -6482,10 +6840,13 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn missing_series_id_uses_the_prefetched_parent_on_insert_and_path_match() {
+    async fn missing_series_id_uses_the_prefetched_parent_on_insert_and_path_match()
+    -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::Reimport).await;
         let mut item = episode(1, "season-u", Some(7));
-        item.as_object_mut().unwrap().remove("SeriesId");
+        item.as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected an object"))?
+            .remove("SeriesId");
         f.import_episodes(vec![item.clone()], 3).await;
         let series = f.series().await;
         let child = f.episode_at(series.library_id, 1).await;
@@ -6506,8 +6867,7 @@ mod lazy_tv {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await?;
         f.import_episodes(vec![item], 3).await;
         let refreshed = f.series().await;
         assert_eq!(refreshed.id, series.id);
@@ -6517,6 +6877,7 @@ mod lazy_tv {
         assert_eq!(matched.series_id, child.series_id);
         assert_eq!(matched.season_id, child.season_id);
         assert_eq!(f.hierarchy_counts().await, (2, 2));
+        Ok(())
     }
 
     fn malformed_episode() -> Value {
@@ -6527,7 +6888,8 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn nul_failure_keeps_the_terminal_summary_and_the_next_valid_episode() {
+    async fn nul_failure_keeps_the_terminal_summary_and_the_next_valid_episode()
+    -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::Reimport).await;
         let job = f
             .run_episodes(vec![malformed_episode(), episode(2, "season-u", Some(7))])
@@ -6535,7 +6897,9 @@ mod lazy_tv {
         assert_eq!(job["Failed"], 1, "{job}");
         assert_eq!(job["Processed"], 4, "{job}");
         assert_eq!(job["Imported"], 3, "{job}");
-        let failures = job["SummaryJson"]["Failures"].as_array().unwrap();
+        let failures = job["SummaryJson"]["Failures"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0]["Stage"], "metadata");
         assert_eq!(
@@ -6550,12 +6914,68 @@ mod lazy_tv {
         let valid = f.episode_at(series.library_id, 2).await;
         assert_eq!(valid.series_id, Some(series.id));
         assert_eq!(valid.extra_data["LinlangEmbyImport"]["ItemId"], "ep-2");
+        let mut span = episode(2, "season-u", Some(7));
+        span["IndexNumberEnd"] = json!(4);
+        f.import_episodes(vec![span], 3).await;
+        assert_eq!(
+            f.episode_at(series.library_id, 2).await.index_number_end,
+            Some(4)
+        );
+        f.import_episodes(vec![episode(2, "season-u", Some(7))], 3)
+            .await;
+        assert_eq!(
+            f.episode_at(series.library_id, 2).await.index_number_end,
+            None
+        );
+        let mut wrong = episode(2, "season-u", Some(7));
+        wrong["Type"] = json!("Movie");
+        let rejected = f.run_episodes(vec![wrong]).await;
+        assert_eq!(rejected["Failed"], 1, "{rejected}");
+        assert_eq!(rejected["Imported"], 0, "{rejected}");
+        assert_eq!(f.episode_at(series.library_id, 2).await.r#type, "Episode");
+
+        let direct = unique_tmdb().to_string();
+        items::update_metadata(
+            &f.pool,
+            valid.id,
+            &items::MediaItemUpdate {
+                provider_ids: Some(json!({"Tmdb":direct})),
+                locked_fields: Some(json!(["UniqueId"])),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let protected = f.episode_at(series.library_id, 2).await;
+        assert_eq!(protected.provider_ids["Tmdb"], direct);
+        // Exercise the locked writer independently of the migration DTO check.
+        let span = items::MediaItemUpdate {
+            index_number_end: Some(4),
+            ..Default::default()
+        };
+        assert!(matches!(
+            span.apply_imported(&f.pool, valid.id, None, None, false)
+                .await,
+            Err(emby_db::DbError::Conflict(_))
+        ));
+        let mut conflicting = episode(2, "season-u", Some(7));
+        conflicting["IndexNumberEnd"] = json!(4);
+        let rejected = f.run_episodes(vec![conflicting]).await;
+        assert_eq!(rejected["Failed"], 1, "{rejected}");
+        assert_eq!(rejected["Imported"], 0, "{rejected}");
+        let after = f.episode_at(series.library_id, 2).await;
+        assert_eq!(after.provider_ids, protected.provider_ids);
+        assert_eq!(after.index_number, protected.index_number);
+        assert_eq!(after.index_number_end, None);
+        assert_eq!(after.content_id, protected.content_id);
+        assert_eq!(after.entity_id, protected.entity_id);
         assert_eq!(f.hierarchy_counts().await, (2, 2));
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn cancellation_after_metadata_failure_persists_the_sanitized_summary() {
+    async fn cancellation_after_metadata_failure_persists_the_sanitized_summary()
+    -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::CancelAfterFailure).await;
         let id = f.start().await;
         f.wait_paused().await;
@@ -6563,8 +6983,7 @@ mod lazy_tv {
             .app
             .post_auth(&format!("/Linlang/Import/Emby/{id}/Cancel"), &f.token)
             .send()
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let job = wait_for_job_done(&f.app, &f.token, &id).await;
         f.source.resume.notify_one();
@@ -6577,6 +6996,7 @@ mod lazy_tv {
             "Broken smb://***@host/share?token=[REDACTED]"
         );
         assert_eq!(f.hierarchy_counts().await, (2, 2));
+        Ok(())
     }
 
     #[tokio::test]
@@ -6598,7 +7018,7 @@ mod lazy_tv {
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn failed_first_episode_keeps_a_redirected_existing_series() {
+    async fn failed_first_episode_keeps_a_redirected_existing_series() -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::Reimport).await;
         let library = f.seed_library().await;
         let mut seed = empty_media_insert("Curated".into(), "Series", library);
@@ -6606,7 +7026,7 @@ mod lazy_tv {
         seed.is_synthetic = true;
         seed.is_locked = true;
         seed.provider_ids = json!({"Tmdb": f.source.tmdb});
-        let (id, entity) = items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+        let (id, entity) = items::insert_migrated_item(&f.pool, &seed).await?;
         let before = f.key_and_xmin(entity).await;
         let job = f.run_episodes(vec![malformed_episode()]).await;
         assert_eq!(job["Failed"], 1, "{job}");
@@ -6615,25 +7035,26 @@ mod lazy_tv {
         assert_eq!(f.hierarchy_counts().await, (1, 1));
         assert_eq!(f.series().await.id, id);
         assert_eq!(f.key_and_xmin(entity).await, before);
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn locked_physical_redirect_preserves_entity_but_imports_version_media_and_chapters() {
+    async fn locked_physical_redirect_preserves_entity_but_imports_version_media_and_chapters()
+    -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::Reimport).await;
         let library = f.seed_library().await;
         let ep_tmdb = unique_tmdb().to_string();
 
         // Seed an existing locked Episode entity backed by a 1080p physical file.
         let existing_path = f.root.path().join("A/Season 01/E1-1080p.mkv");
-        tokio::fs::write(&existing_path, b"1080p").await.unwrap();
+        tokio::fs::write(&existing_path, b"1080p").await?;
         let mut seed = empty_media_insert("Curated Ep 1".into(), "Episode", library);
         seed.is_locked = true;
         seed.path = Some(existing_path.to_string_lossy().into_owned());
         seed.provider_ids = json!({"Tmdb": ep_tmdb});
         seed.run_time_ticks = Some(18_000_000_000);
-        let (locked_ver_id, locked_entity_id) =
-            items::insert_migrated_item(&f.pool, &seed).await.unwrap();
+        let (locked_ver_id, locked_entity_id) = items::insert_migrated_item(&f.pool, &seed).await?;
         let before_entity = f.key_and_xmin(locked_entity_id).await;
 
         // Migrate a second physical version (4K) matching the same TMDB ID with
@@ -6686,9 +7107,8 @@ mod lazy_tv {
         assert_eq!(incoming_row.chapters.as_array().map(Vec::len), Some(1));
         // Original locked version keeps its own runtime untouched.
         let locked_ver = items::get_by_id(&f.pool, locked_ver_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         assert_eq!(locked_ver.run_time_ticks, Some(18_000_000_000));
 
         // LockData alone permits file facts. Explicit field locks must still
@@ -6701,8 +7121,7 @@ mod lazy_tv {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await?;
         incoming["MediaSources"][0]["MediaStreams"][0]["Width"] = json!(1920);
         incoming["MediaSources"][0]["RunTimeTicks"] = json!(29_000_000_000_i64);
         incoming["Chapters"][0]["Name"] = json!("Replacement");
@@ -6721,6 +7140,7 @@ mod lazy_tv {
         assert_eq!(protected.media_sources, incoming_row.media_sources);
         assert_eq!(protected.run_time_ticks, incoming_row.run_time_ticks);
         assert_eq!(protected.chapters, incoming_row.chapters);
+        Ok(())
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6748,17 +7168,22 @@ mod lazy_tv {
             let path = f.root.path().join("A/Season 01");
             sqlx::query("UPDATE media_versions SET path = $1, is_synthetic = FALSE WHERE id = $2")
                 .bind(path.to_string_lossy().as_ref())
-                .bind(original.season_id.unwrap())
+                .bind(
+                    original
+                        .season_id
+                        .unwrap_or_else(|| panic!("missing season ID")),
+                )
                 .execute(&f.pool)
                 .await
-                .unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         }
         original
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn implicit_reimport_uses_only_markerless_synthetic_unnumbered_seasons_in_both_orders() {
+    async fn implicit_reimport_uses_only_markerless_synthetic_unnumbered_seasons_in_both_orders()
+    -> anyhow::Result<()> {
         for previous in [
             PreviousSeason::Marked,
             PreviousSeason::Numbered,
@@ -6777,15 +7202,18 @@ mod lazy_tv {
                 let target = items::MigrationSeasonTarget::find_without_season_number(
                     &f.pool,
                     original.library_id,
-                    original.series_id.unwrap(),
+                    original
+                        .series_id
+                        .ok_or_else(|| anyhow::anyhow!("missing series ID"))?,
                     &f.source.server_id,
                     None,
                 )
-                .await
-                .unwrap()
-                .unwrap();
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
                 assert_eq!(target.index_number, None);
-                let season = items::get_by_id(&f.pool, target.id).await.unwrap().unwrap();
+                let season = items::get_by_id(&f.pool, target.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
                 assert_eq!(season.name, "Season Unknown");
                 assert!(season.extra_data.get("LinlangEmbyImport").is_none());
                 let eligible = previous == PreviousSeason::Eligible;
@@ -6811,11 +7239,12 @@ mod lazy_tv {
                 }
             }
         }
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn cancellation_on_second_prefetch_page_leaves_no_hierarchy() {
+    async fn cancellation_on_second_prefetch_page_leaves_no_hierarchy() -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::CancelPrefetch).await;
         let id = f.start().await;
         f.wait_paused().await;
@@ -6823,8 +7252,7 @@ mod lazy_tv {
             .app
             .post_auth(&format!("/Linlang/Import/Emby/{id}/Cancel"), &f.token)
             .send()
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let job = wait_for_job_done(&f.app, &f.token, &id).await;
         f.source.resume.notify_one();
@@ -6836,11 +7264,13 @@ mod lazy_tv {
             ["Series,Season", "Series,Season"]
         );
         assert_eq!(f.hierarchy_counts().await, (0, 0));
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
-    async fn failed_prefetch_page_records_one_error_and_finalizes_the_first_page() {
+    async fn failed_prefetch_page_records_one_error_and_finalizes_the_first_page()
+    -> anyhow::Result<()> {
         let f = Fixture::new(Scenario::FailPrefetch).await;
         let id = f.start().await;
         let job = wait_for_job_done(&f.app, &f.token, &id).await;
@@ -6848,16 +7278,24 @@ mod lazy_tv {
         assert_eq!(job["Failed"], 1, "{job}");
         assert_eq!(job["Total"], 5);
         assert_eq!(job["Processed"], 5);
-        let failures = job["SummaryJson"]["Failures"].as_array().unwrap();
+        let failures = job["SummaryJson"]["Failures"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0]["Stage"], "library");
         assert_eq!(failures[0]["LibraryName"], "TV library");
         assert_eq!(failures[0]["ItemName"], "TV library");
         assert_eq!(failures[0]["ItemType"], "Library");
-        assert!(failures[0]["Error"].as_str().unwrap().contains("500"));
+        assert!(
+            failures[0]["Error"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("expected a string"))?
+                .contains("500")
+        );
         let series = f.series().await;
         assert_eq!(series.people[0]["Name"], "Actor A");
         f.episodes(series.id).await;
+        Ok(())
     }
 }
 
@@ -6877,7 +7315,7 @@ mod verified_playback {
         let name = format!("migration_watch_{}", Uuid::new_v4().simple());
         let user = emby_db::repo::users::insert(&pool, &name, "", &json!({}), &json!({}))
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         (app, pool, user)
     }
 
@@ -6887,7 +7325,9 @@ mod verified_playback {
         let mut row = empty_media_insert(name.clone(), "Movie", library);
         row.path = Some(format!("/media/{name}.mkv"));
         row.provider_ids = json!({"Tmdb": tmdb});
-        items::insert(pool, &row).await.unwrap()
+        items::insert(pool, &row)
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
     }
 
     fn watch(media_ref: ResolvedMediaRef) -> playstate::ImportedUserItemData {
@@ -6907,26 +7347,25 @@ mod verified_playback {
         let batch = [watch(reference.clone())];
         let stats = playstate::merge_imported_user_data_batch(pool, user, &batch)
             .await
-            .unwrap();
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         assert_eq!((stats.merged, stats.skipped, stats.deferred), (0, 1, 0));
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM user_item_data WHERE user_id = $1")
                 .bind(user)
                 .fetch_one(pool)
                 .await
-                .unwrap();
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"));
         assert_eq!(count, 0);
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn test_emby_migration_rejects_disjoint_providers_and_changed_canonical_keys() {
+    async fn test_emby_migration_rejects_disjoint_providers_and_changed_canonical_keys()
+    -> anyhow::Result<()> {
         let (_app, pool, user) = fixture().await;
         let tmdb = unique_tmdb().to_string();
         let id = movie(&pool, &tmdb).await;
-        let targets = user_data_key::migration_targets_for_versions(&pool, &[id])
-            .await
-            .unwrap();
+        let targets = user_data_key::migration_targets_for_versions(&pool, &[id]).await?;
         assert_eq!(
             targets[&id].content_id,
             crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb}")).await
@@ -6945,9 +7384,8 @@ mod verified_playback {
         // Re-identification keeps the version addressable under an unrelated IMDb ID.
         let imdb = format!("tt{}", unique_tmdb());
         items::apply_manual_identification(&pool, id, &json!({"Imdb":imdb}))
-            .await
-            .unwrap()
-            .unwrap();
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         let checked = ResolvedMediaRef::local_checked(id, "Movie", providers);
         assert_rejected(&pool, user, &checked).await;
         assert_rejected(&pool, user, &pinned).await;
@@ -6955,13 +7393,15 @@ mod verified_playback {
         // Even a matching provider cannot authorize a different canonical key.
         sqlx::query("INSERT INTO media_entity_provider_ids(entity_id,library_id,media_type,provider,external_id)
             SELECT entity_id,library_id,'Movie','tmdb',$2 FROM media_versions WHERE id=$1")
-            .bind(id).bind(tmdb).execute(&pool).await.unwrap();
+            .bind(id).bind(tmdb).execute(&pool).await?;
         assert_rejected(&pool, user, &pinned).await;
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn test_emby_migration_rechecks_episode_coordinates_and_parent_series() {
+    async fn test_emby_migration_rechecks_episode_coordinates_and_parent_series()
+    -> anyhow::Result<()> {
         let (_app, pool, user) = fixture().await;
         let name = format!("Show_{}", Uuid::new_v4().simple());
         let library = insert_test_library(&pool, &name, "tvshows").await;
@@ -6976,9 +7416,7 @@ mod verified_playback {
         )
         .await;
         let id = episodes[0];
-        let targets = user_data_key::migration_targets_for_versions(&pool, &[id])
-            .await
-            .unwrap();
+        let targets = user_data_key::migration_targets_for_versions(&pool, &[id]).await?;
         let reference = ResolvedMediaRef::local_target(
             targets[&id].clone(),
             "Episode".into(),
@@ -6999,36 +7437,35 @@ mod verified_playback {
             .bind(season)
             .bind(episode)
             .execute(&pool)
-            .await
-            .unwrap();
+            .await?;
             if (season, episode) != (0, 1) {
                 assert_rejected(&pool, user, &reference).await;
             }
         }
         sqlx::query("UPDATE media_entity_provider_ids SET provider='imdb',external_id='tt999'
                   WHERE entity_id=(SELECT entity_id FROM media_versions WHERE id=$1) AND provider='tmdb'")
-            .bind(series).execute(&pool).await.unwrap();
+            .bind(series).execute(&pool).await?;
         assert_rejected(&pool, user, &reference).await;
 
         sqlx::query("INSERT INTO media_entity_provider_ids(entity_id,library_id,media_type,provider,external_id)
             SELECT entity_id,library_id,'Series','tmdb',$2 FROM media_versions WHERE id=$1")
-            .bind(series).bind(tmdb.to_string()).execute(&pool).await.unwrap();
-        let stats = playstate::merge_imported_user_data_batch(&pool, user, &[watch(reference)])
-            .await
-            .unwrap();
+            .bind(series).bind(tmdb.to_string()).execute(&pool).await?;
+        let stats =
+            playstate::merge_imported_user_data_batch(&pool, user, &[watch(reference)]).await?;
         assert_eq!((stats.merged, stats.skipped), (1, 0));
         assert!(
             playstate::get(&pool, user, id)
-                .await
-                .unwrap()
-                .unwrap()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
                 .played
         );
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn conflicting_progress_or_ratings_abort_the_entire_content_merge() {
+    async fn conflicting_progress_or_ratings_abort_the_entire_content_merge() -> anyhow::Result<()>
+    {
         let (_app, pool, user) = fixture().await;
         for (rating, into_existing) in [(true, true), (false, true), (true, false), (false, false)]
         {
@@ -7042,13 +7479,16 @@ mod verified_playback {
             sqlx::query("INSERT INTO user_item_data(user_id,content_id,playback_position_ticks,rating,playback_position_updated_at)
                VALUES ($1,$2,120,4,now()),($1,$3,$4,$5,now()-interval '1 hour')")
               .bind(user).bind(from).bind(other).bind(if rating {120_i64} else {60})
-              .bind(if rating {3_f32} else {4.0}).execute(&pool).await.unwrap();
-            let snapshot =
-                async || {
-                    sqlx::query_scalar::<_,Value>(
-                "SELECT to_jsonb(u) FROM user_item_data u WHERE user_id=$1 ORDER BY content_id"
-            ).bind(user).fetch_all(&pool).await.unwrap()
-                };
+              .bind(if rating {3_f32} else {4.0}).execute(&pool).await?;
+            let snapshot = async || {
+                sqlx::query_scalar::<_, Value>(
+                    "SELECT to_jsonb(u) FROM user_item_data u WHERE user_id=$1 ORDER BY content_id",
+                )
+                .bind(user)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+            };
             let before = snapshot().await;
             let old = if into_existing {
                 vec![from]
@@ -7063,11 +7503,13 @@ mod verified_playback {
             );
             assert_eq!(before, snapshot().await);
         }
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn test_emby_migration_alias_promotion_preserves_undated_watch_and_favorite() {
+    async fn test_emby_migration_alias_promotion_preserves_undated_watch_and_favorite()
+    -> anyhow::Result<()> {
         let (_app, pool, user) = fixture().await;
         let key = crate::common::detached_content(&pool, "Movie").await;
         let old = [
@@ -7082,25 +7524,23 @@ mod verified_playback {
         .bind(old[0])
         .bind(old[1])
         .execute(&pool)
-        .await
-        .unwrap();
-        user_data_key::merge_content_keys(&pool, &old, &[key, key])
-            .await
-            .unwrap();
+        .await?;
+        user_data_key::merge_content_keys(&pool, &old, &[key, key]).await?;
         let rows: Vec<(i64, bool, i32, bool)> = sqlx::query_as(
             "SELECT content_id, played, play_count, is_favorite
              FROM user_item_data WHERE user_id = $1",
         )
         .bind(user)
         .fetch_all(&pool)
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(rows, vec![(key, true, 3, true)]);
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn test_emby_migration_alias_ties_use_source_count_and_newer_reset_wins() {
+    async fn test_emby_migration_alias_ties_use_source_count_and_newer_reset_wins()
+    -> anyhow::Result<()> {
         let (_app, pool, user) = fixture().await;
         let mut old = Vec::new();
         for _ in 0..4 {
@@ -7124,11 +7564,8 @@ mod verified_playback {
         .bind(old[2])
         .bind(old[3])
         .execute(&pool)
-        .await
-        .unwrap();
-        user_data_key::merge_content_keys(&pool, &old, &new)
-            .await
-            .unwrap();
+        .await?;
+        user_data_key::merge_content_keys(&pool, &old, &new).await?;
         let row: (i32, bool) = sqlx::query_as(
             "SELECT play_count, hide_from_resume FROM user_item_data
              WHERE user_id = $1 AND content_id = $2",
@@ -7136,10 +7573,10 @@ mod verified_playback {
         .bind(user)
         .bind(watched)
         .fetch_one(&pool)
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(row, (3, true));
         reset_watermark(&pool, user).await;
+        Ok(())
     }
 
     async fn reset_watermark(pool: &PgPool, user: Uuid) -> DateTime<Utc> {
@@ -7152,33 +7589,28 @@ mod verified_playback {
         .bind(user)
         .fetch_one(pool)
         .await
-        .unwrap()
+        .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn test_emby_migration_delayed_start_and_progress_cannot_undo_reset() {
+    async fn test_emby_migration_delayed_start_and_progress_cannot_undo_reset() -> anyhow::Result<()>
+    {
         let (_app, pool, user) = fixture().await;
         let id = movie(&pool, &unique_tmdb().to_string()).await;
-        playstate::mark_unplayed(&pool, user, id).await.unwrap();
+        playstate::mark_unplayed(&pool, user, id).await?;
         let t30 = reset_watermark(&pool, user).await;
         let t10 = t30 - ChronoDuration::seconds(20);
         let t20 = t30 - ChronoDuration::seconds(10);
-        playstate::record_playback_started(&pool, user, id, t10)
-            .await
-            .unwrap();
+        playstate::record_playback_started(&pool, user, id, t10).await?;
         assert_eq!(reset_watermark(&pool, user).await, t30);
-        playstate::record_playback_progress(&pool, user, id, 500_000_000, None, None, t20)
-            .await
-            .unwrap();
+        playstate::record_playback_progress(&pool, user, id, 500_000_000, None, None, t20).await?;
         assert_eq!(reset_watermark(&pool, user).await, t30);
 
         // Concurrent starts on an active watch still count in either arrival order.
         let t50 = t30 + ChronoDuration::seconds(20);
         for time in [t50, t30 + ChronoDuration::seconds(10)] {
-            playstate::record_playback_started(&pool, user, id, time)
-                .await
-                .unwrap();
+            playstate::record_playback_started(&pool, user, id, time).await?;
         }
         let row: (i32, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
             "SELECT play_count, last_played_date, playback_position_updated_at
@@ -7186,40 +7618,34 @@ mod verified_playback {
         )
         .bind(user)
         .fetch_one(&pool)
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(row, (2, t50, t50));
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn test_emby_migration_direct_zero_count_reset_blocks_older_watch() {
+    async fn test_emby_migration_direct_zero_count_reset_blocks_older_watch() -> anyhow::Result<()>
+    {
         let (_app, pool, user) = fixture().await;
         let id = movie(&pool, &unique_tmdb().to_string()).await;
         let old = Utc::now() - ChronoDuration::days(1);
-        playstate::record_playback_started(&pool, user, id, old)
-            .await
-            .unwrap();
-        playstate::set_hide_from_resume(&pool, user, id, true)
-            .await
-            .unwrap();
-        playstate::update_from_user_data(&pool, user, id, Some(0), Some(false), None)
-            .await
-            .unwrap();
-        let partial = playstate::get(&pool, user, id).await.unwrap().unwrap();
+        playstate::record_playback_started(&pool, user, id, old).await?;
+        playstate::set_hide_from_resume(&pool, user, id, true).await?;
+        playstate::update_from_user_data(&pool, user, id, Some(0), Some(false), None).await?;
+        let partial = playstate::get(&pool, user, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         assert_eq!(partial.play_count, 1);
         assert!(partial.last_played_date.is_some());
-        playstate::update_from_user_data(&pool, user, id, Some(0), Some(false), Some(0))
-            .await
-            .unwrap();
+        playstate::update_from_user_data(&pool, user, id, Some(0), Some(false), Some(0)).await?;
         let reset = reset_watermark(&pool, user).await;
         assert!(reset > old);
         let mut imported = watch(ResolvedMediaRef::local(id));
         imported.last_played_date = Some(old);
-        playstate::merge_imported_user_data_batch(&pool, user, &[imported])
-            .await
-            .unwrap();
+        playstate::merge_imported_user_data_batch(&pool, user, &[imported]).await?;
         assert_eq!(reset_watermark(&pool, user).await, reset);
+        Ok(())
     }
 }
 
@@ -7255,7 +7681,9 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     episode.path = Some(format!("{root}/S01E02.mkv"));
     episode.media_sources = json!([{"Id": "old"}, {"Id": "alternate"}]);
     let (episode_id, _) = items::insert_migrated_item(&pool, &episode).await?;
-    let imported = items::get_by_id(&pool, episode_id).await?.unwrap();
+    let imported = items::get_by_id(&pool, episode_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     assert_eq!(
         imported.media_sources[0]["Id"],
         format!("mediasource_{episode_id}")
@@ -7318,7 +7746,9 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     let (scanner_pid, query) = wait_for_blocked_query(&mut gate, gate_pid).await?;
     assert!(query.contains("FOR NO KEY UPDATE"), "{query}");
     let probe_pool = pool.clone();
-    let observed = items::get_by_id(&pool, episode_id).await?.unwrap();
+    let observed = items::get_by_id(&pool, episode_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     let probe =
         tokio::spawn(
             async move { items::persist_probed_media(&probe_pool, &observed, &fields).await },
@@ -7328,13 +7758,25 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     gate.rollback().await?;
     assert!(scanner.await??);
     assert!(probe.await??);
-    let probed = items::get_by_id(&pool, episode_id).await?.unwrap();
-    assert_eq!(probed.media_streams.as_array().unwrap().len(), 2);
+    let probed = items::get_by_id(&pool, episode_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
+    assert_eq!(
+        probed
+            .media_streams
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("expected an array"))?
+            .len(),
+        2
+    );
     assert_eq!(probed.media_streams[0]["Type"], "Video");
     assert_eq!(probed.media_streams[1]["Path"], path);
     assert_eq!(probed.media_streams[1]["IsExternal"], true);
     assert_eq!(probed.media_streams[1]["Index"], 1);
-    let sources = probed.media_sources.as_array().unwrap();
+    let sources = probed
+        .media_sources
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected an array"))?;
     assert_eq!(sources.len(), 2);
     for source in sources {
         assert_eq!(source["MediaStreams"], probed.media_streams);
@@ -7703,8 +8145,13 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
     // Attach to the first movie at the second movie's path. The version
     // insert fails after the new presentation has already been inserted.
     row.provider_ids = json!({"Tmdb": suffix.to_string(), "Tvdb": suffix.to_string()});
-    let err = row.insert_migrated_with_status(&pool).await.unwrap_err();
+    let err = row
+        .insert_migrated_with_status(&pool)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted duplicate path"))?;
     assert_eq!(err.sqlstate_code().as_deref(), Some("23505"));
+    assert!(!emby_db::repo::users::is_import_identity_conflict(&err));
     assert!(
         err.to_string()
             .contains("media_versions_library_path_unique"),
@@ -7739,7 +8186,9 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
         .apply_imported(&pool, first.version_id, None, None, false)
         .await?;
     assert_eq!(migrated_identity(&pool, first.entity_id).await?, identity);
-    let current = items::get_by_id(&pool, first.version_id).await?.unwrap();
+    let current = items::get_by_id(&pool, first.version_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     assert_eq!(current.name, "Imported title");
     assert_eq!(current.locked_fields, json!(["UniqueId"]));
 
@@ -7749,7 +8198,9 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
         .apply_imported(&pool, first.version_id, None, None, false)
         .await?;
     assert!(preserved.preserved_locked_target);
-    let current = items::get_by_id(&pool, first.version_id).await?.unwrap();
+    let current = items::get_by_id(&pool, first.version_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     assert_eq!(current.entity_id, first.entity_id);
     assert_eq!(current.locked_fields, json!(["UniqueId"]));
 

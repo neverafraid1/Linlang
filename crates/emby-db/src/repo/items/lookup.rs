@@ -481,6 +481,145 @@ query_result! {
 }
 
 query_result! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MigrationTargetRow {
+        pub id: i64,
+        pub entity_id: i64,
+        pub library_id: i64,
+        pub path: String,
+        pub item_type: String,
+        pub parent_id: Option<i64>,
+        pub series_id: Option<i64>,
+        pub season_id: Option<i64>,
+        pub physical: bool,
+    }
+    #[derive(FromQueryResult)]
+    struct MigrationTargetQueryRow;
+}
+
+fn migration_targets(library_id: i64) -> SelectStatement {
+    let mut query = versions();
+    query
+        .columns(
+            [
+                VerCol::Id,
+                VerCol::EntityId,
+                VerCol::LibraryId,
+                VerCol::Path,
+            ]
+            .map(|c| (MediaVersions, c)),
+        )
+        .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
+        .columns(
+            [Catalog::ParentId, Catalog::SeriesId, Catalog::SeasonId].map(|c| (MediaEntities, c)),
+        )
+        .expr_as(
+            Expr::col((MediaVersions, VerCol::IsSynthetic))
+                .not()
+                .and(Expr::col((MediaEntities, EntCol::IsFolder)).not()),
+            "physical",
+        )
+        .and_where(VerCol::LibraryId.eq(library_id))
+        .and_where(EntCol::LibraryId.eq(library_id))
+        .and_where(VerCol::Path.is_not_null());
+    query
+}
+
+#[derive(FromQueryResult)]
+struct MigrationCandidate {
+    #[sea_orm(nested)]
+    target: MigrationTargetQueryRow,
+    provider_ids: JsonValue,
+    locked_fields: JsonValue,
+    is_locked: bool,
+    series_entity_id: Option<i64>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    index_number_end: Option<i32>,
+}
+
+pub async fn migration_targets_by_paths(
+    pool: &PgPool,
+    library_id: i64,
+    paths: &[String],
+) -> DbResult<
+    Vec<(
+        MigrationTargetRow,
+        crate::repo::scrape_tracking::ObservedScrapeIdentity,
+    )>,
+> {
+    use crate::repo::scrape_tracking::{ObservedScrapeIdentity, normalize_observed_provider_map};
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = migration_targets(library_id);
+    query
+        .and_where(col_eq_any(VerCol::Path, paths.to_vec()))
+        .columns(
+            [
+                Catalog::ProviderIds,
+                Catalog::SeriesEntityId,
+                Catalog::ParentIndexNumber,
+            ]
+            .map(|c| (MediaEntities, c)),
+        )
+        .columns(
+            [
+                EntCol::LockedFields,
+                EntCol::IsLocked,
+                EntCol::IndexNumber,
+                EntCol::IndexNumberEnd,
+            ]
+            .map(|c| (MediaEntities, c)),
+        );
+    fetch_rows::<MigrationCandidate>(&orm_db(pool), &query)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let observed = ObservedScrapeIdentity {
+                version_id: row.target.id,
+                entity_id: row.target.entity_id,
+                normalized_provider_ids: normalize_observed_provider_map(&row.provider_ids)?,
+                locked_fields: super::decode_locked_fields(&row.locked_fields)?,
+                is_locked: row.is_locked,
+                scrape_state: None,
+                series_entity_id: row.series_entity_id,
+                parent_provider_ids: None,
+                parent_index_number: row.parent_index_number,
+                index_number: row.index_number,
+                index_number_end: row.index_number_end,
+            };
+            Ok((row.target.into(), observed))
+        })
+        .collect()
+}
+
+impl MigrationTargetRow {
+    /// Caller holds the catalog locks on the entity, version and parents.
+    pub(super) async fn verify_locked(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        version: i64,
+    ) -> DbResult<()> {
+        let mut query = migration_targets(self.library_id);
+        query.and_where(VerCol::Id.eq(version));
+        if !self.physical
+            || !matches!(self.item_type.as_str(), "Movie" | "Episode" | "Video")
+            || fetch_optional_row::<MigrationTargetQueryRow>(tx, &query)
+                .await?
+                .map(Self::from)
+                .as_ref()
+                != Some(self)
+        {
+            return Err(crate::DbError::Conflict(
+                "Physical import target changed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+query_result! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MigrationSeasonTarget {
         pub id: i64,

@@ -36,7 +36,7 @@ pub(super) fn uncached_people<'a>(
 // Only a missing path or a non-file permits clearing a persisted image.
 // Propagate other errors so a transient storage outage preserves the reference.
 async fn person_image_exists(name: &str, path: &str) -> AppResult<bool> {
-    match tokio::fs::metadata(path).await {
+    match probe_metadata(Path::new(path)).await {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => {
@@ -49,6 +49,71 @@ async fn person_image_exists(name: &str, path: &str) -> AppResult<bool> {
             );
             Err(AppError::IoError(error))
         }
+    }
+}
+
+async fn live_person(
+    state: &MigrationService,
+    expected: &people_repo::PersonRow,
+) -> AppResult<people_repo::PersonRow> {
+    people_repo::get_by_id(&state.db, expected.id)
+        .await?
+        .filter(|row| row.identity_key == expected.identity_key)
+        .ok_or_else(|| AppError::Conflict("Person changed during import".into()))
+}
+
+// Keep the observed NULL/empty-string distinctions through the conditional
+// update. Never copy an uncommitted candidate tag into a credit.
+async fn publish_portrait(
+    state: &MigrationService,
+    observed: &people_repo::PersonRow,
+    path: &str,
+    tag: &str,
+) -> AppResult<people_repo::PersonRow> {
+    Ok(people_repo::import_portrait(&state.db, observed, path, tag).await?)
+}
+
+async fn portrait_candidate(
+    state: &MigrationService,
+    source: &SourceEmby,
+    source_id: &str,
+    row: &mut people_repo::PersonRow,
+    has_primary_image: bool,
+    cancel_rx: &mut ImportCancellation,
+) -> AppResult<Option<(String, String)>> {
+    if let Some(path) = row.image_path.as_deref() {
+        let check = person_image_exists(&row.name, path);
+        let Some(exists) = until_cancelled(cancel_rx, check).await else {
+            return Ok(None);
+        };
+        if exists? {
+            return Ok(None);
+        }
+        let cleared = people_repo::clear_missing_import_image(&state.db, row, path).await?;
+        *row = live_person(state, row).await?;
+        if !cleared || row.image_path.is_some() {
+            return Ok(None);
+        }
+    }
+    if !has_primary_image {
+        return Ok(None);
+    }
+    let download = source.image("Items", source_id, "Primary", 0);
+    // Stale Emby portrait routes can return 500. Keep the biography and
+    // canonical credits available and retry optional artwork on a later pass.
+    match until_cancelled(cancel_rx, download).await {
+        Some(Ok(Some(image))) => match save_person_image(state, image).await {
+            Ok(saved) => Ok(Some(saved)),
+            Err(error) => {
+                tracing::warn!(person = row.id, %error, "Cannot store imported person image");
+                Ok(None)
+            }
+        },
+        Some(Err(error)) => {
+            tracing::debug!(person = row.id, %error, "Source person image unavailable");
+            Ok(None)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -142,138 +207,83 @@ pub(super) async fn prepare_people(
                     if is_cancelled(&cancel_rx) {
                         return Ok((source_id, None, false));
                     }
-                    let overview = string_field(&detail, "Overview")
-                        .or_else(|| row.as_ref().and_then(|row| row.overview.clone()));
-                    let external_urls = detail
-                        .get("ExternalUrls")
-                        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-                        .cloned()
-                        .or_else(|| row.as_ref().map(|row| row.external_urls.clone()))
-                        .unwrap_or_else(|| json!([]));
-                    let mut image_path = None;
-                    let mut image_tag = None;
+                    let mut row = row.ok_or(AppError::MissingObject)?;
                     let has_primary_image = detail
                         .get("ImageTags")
                         .and_then(|value| value.get("Primary"))
                         .and_then(Value::as_str)
                         .or_else(|| detail.get("PrimaryImageTag").and_then(Value::as_str))
                         .is_some_and(|tag| !tag.is_empty());
-                    let mut cleared_missing_image = false;
-                    let reusable_local_image = if let Some(row) = &row
-                        && let (Some(path), Some(tag)) =
-                            (row.image_path.as_deref(), row.primary_image_tag.as_deref())
-                    {
-                        if person_image_exists(&name, path).await? {
-                            Some((path.to_owned(), tag.to_owned()))
-                        } else {
-                            cleared_missing_image = people_repo::clear_missing_local_image(
-                                &state.db,
-                                &identity,
-                                path,
-                                row.date_modified,
-                            )
-                            .await?;
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some((path, tag)) = reusable_local_image {
-                        // People are canonical across libraries. Reuse artwork
-                        // imported by an earlier title instead of downloading
-                        // the same actor image for every migration run.
-                        image_path = Some(path);
-                        image_tag = Some(tag);
-                    } else if has_primary_image && row.is_some() {
-                        let download = source.image("Items", &source_id, "Primary", 0);
-                        let Some(image) = until_cancelled(&mut cancel_rx, download).await else {
-                            return Ok((source_id, None, false));
-                        };
-                        match image {
-                            Ok(Some(image)) => match save_person_image(&state, image).await {
-                                Ok(saved) => {
-                                    image_path = Some(saved.0);
-                                    image_tag = Some(saved.1);
-                                }
-                                Err(error) => tracing::warn!(
-                                    person = %name,
-                                    %error,
-                                    "Cannot store imported person image"
-                                ),
-                            },
-                            Ok(None) => {}
-                            // Older Emby databases can advertise a person
-                            // image in one query while the image route itself
-                            // crashes with HTTP 500 for the stale record. The
-                            // biography and credits are still valid, so keep
-                            // importing the person and let a later run retry
-                            // the optional artwork without flooding WARN logs.
-                            Err(error) => tracing::debug!(
-                                person = %name,
-                                source_person_id = %source_id,
-                                %error,
-                                "Source Emby person image is unavailable"
-                            ),
-                        }
-                    }
-                    let premiere_date = date_field(&detail, "PremiereDate")
-                        .or_else(|| row.as_ref().and_then(|row| row.premiere_date));
+                    let overview =
+                        string_field(&detail, "Overview").or_else(|| row.overview.clone());
+                    let external_urls = detail
+                        .get("ExternalUrls")
+                        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+                        .cloned()
+                        .unwrap_or_else(|| row.external_urls.clone());
+                    let premiere_date = date_field(&detail, "PremiereDate").or(row.premiere_date);
                     let production_locations = detail
                         .get("ProductionLocations")
                         .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
                         .cloned()
-                        .or_else(|| row.as_ref().map(|row| row.production_locations.clone()))
-                        .unwrap_or_else(|| json!([]));
+                        .unwrap_or_else(|| row.production_locations.clone());
                     // The batch upsert has already resolved and attached provider IDs.
                     // A cold rerun must not restart the refresh schedule for each actor.
                     // An outstanding refresh claim still needs to be superseded.
-                    let current = row.as_ref().is_some_and(|r| {
-                        r.metadata_refreshed_at.is_some()
-                            && r.metadata_refresh_attempted_at <= r.metadata_refreshed_at
-                            && r.name == name.trim()
-                            && r.overview == overview
-                            && r.external_urls == external_urls
-                            && r.premiere_date == premiere_date
-                            && r.production_locations == production_locations
-                            && image_path
-                                .as_ref()
-                                .is_none_or(|p| Some(p) == r.image_path.as_ref())
-                            && image_tag
-                                .as_ref()
-                                .is_none_or(|t| Some(t) == r.primary_image_tag.as_ref())
-                            && !cleared_missing_image
-                    });
+                    let current = row.metadata_refreshed_at.is_some()
+                        && row.metadata_refresh_attempted_at <= row.metadata_refreshed_at
+                        && row.name == name.trim()
+                        && row.overview == overview
+                        && row.external_urls == external_urls
+                        && row.premiere_date == premiere_date
+                        && row.production_locations == production_locations;
                     if !current {
-                        people_repo::complete_metadata_refresh(
+                        people_repo::import_profile(
                             &state.db,
-                            &identity,
-                            &name,
-                            overview.as_deref(),
-                            &provider_ids,
-                            &external_urls,
-                            premiere_date,
-                            &production_locations,
-                            None,
-                            image_path.as_deref(),
-                            image_tag.as_deref(),
+                            &row,
+                            people_repo::PersonMetadataRefresh {
+                                name: &name,
+                                overview: overview.as_deref(),
+                                provider_ids: &provider_ids,
+                                external_urls: &external_urls,
+                                premiere_date,
+                                production_locations: &production_locations,
+                                image_url: None,
+                                image_path: None,
+                                primary_image_tag: None,
+                            },
                         )
                         .await?;
+                        row = live_person(&state, &row).await?;
                     }
-                    if let (Some(row), Some(new_path)) = (&row, image_path.as_deref())
-                        && row
-                            .image_path
-                            .as_deref()
-                            .is_some_and(|old_path| old_path != new_path)
-                        && let Some(old_path) = row.image_path.clone()
-                    {
-                        remove_unreferenced_image_paths(&state.images, &[old_path]).await;
+                    let candidate = portrait_candidate(
+                        &state,
+                        &source,
+                        &source_id,
+                        &mut row,
+                        has_primary_image,
+                        &mut cancel_rx,
+                    )
+                    .await?;
+                    if is_cancelled(&cancel_rx) && candidate.is_none() {
+                        return Ok((source_id, None, false));
                     }
-                    let complete = row.is_some() && (!has_primary_image || image_tag.is_some());
-                    let final_tag = image_tag.or_else(|| {
-                        (!cleared_missing_image)
-                            .then(|| row.and_then(|r| r.primary_image_tag))
-                            .flatten()
-                    });
+                    let committed = if let Some((path, tag)) = candidate {
+                        let result = publish_portrait(&state, &row, &path, &tag).await;
+                        if !result
+                            .as_ref()
+                            .is_ok_and(|r| r.image_path.as_ref() == Some(&path))
+                        {
+                            remove_unreferenced_image_paths(&state.images, &[path]).await;
+                        }
+                        result?
+                    } else {
+                        row
+                    };
+                    let final_tag = committed.primary_image_tag;
+                    let complete = !has_primary_image
+                        || (committed.image_path.is_some()
+                            && final_tag.as_ref().is_some_and(|t| !t.is_empty()));
                     Ok::<_, AppError>((source_id, final_tag, complete))
                 }
             },
@@ -297,6 +307,40 @@ pub(super) async fn prepare_people(
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+pub(super) fn import_credits(
+    item: &Value,
+    server: &str,
+    cache: &PersonImportCache,
+) -> AppResult<(Option<Value>, Vec<people_repo::ResolvedCredit>)> {
+    let people = normalized_people(item, server, cache)?;
+    let protected = source_lock(item)? == Some(true)
+        || item["LockedFields"].as_array().is_some_and(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| emby_core::metadata_fields::field_locked(&[name.to_owned()], "Cast"))
+        });
+    if protected && people.is_none() {
+        return Err(AppError::BadGateway(
+            "Cannot lock missing or unresolved credits".into(),
+        ));
+    }
+    // Only local cache entries supply IDs. Remote PublicId is never trusted.
+    let resolved = item["People"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|credit| {
+            let person = cache.get(&string_field(credit, "Id")?)?;
+            Some(people_repo::ResolvedCredit {
+                person_id: person.id?,
+                identity_key: person.identity.clone(),
+            })
+        })
+        .collect();
+    Ok((people, resolved))
 }
 
 /// Only an explicit, completely resolved cast may replace the current credits.
@@ -323,6 +367,9 @@ pub(super) fn normalized_people(
                 let Some(person) = cache.get(id) else {
                     return Ok(None);
                 };
+                if person.id.is_none() {
+                    return Ok(None);
+                }
                 Some(person)
             }
             None if person.get("Id").is_none() => None,

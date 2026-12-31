@@ -3993,7 +3993,8 @@ async fn delete_single_path_locked(
     interrupted: Option<&mut InterruptedScans>,
 ) {
     let library_id = library.id;
-    if state.indexing.was_recently_deleted_by_app(library_id, path)
+    if state.indexing.is_library_import_active(library_id)
+        || state.indexing.was_recently_deleted_by_app(library_id, path)
         || path_backed_off(mount_protection, path)
     {
         return;
@@ -4301,6 +4302,9 @@ async fn delete_file_batch_locked(
     jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
     mut interrupted: Option<&mut InterruptedScans>,
 ) {
+    if state.indexing.is_library_import_active(library.id) {
+        return;
+    }
     if batch.len() == 1 {
         if let Some((path, attempt)) = batch.into_iter().next() {
             delete_single_path_locked(
@@ -4731,6 +4735,9 @@ async fn delete_directory_descendants_locked(
     jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
 ) -> emby_db::DbResult<bool> {
     let library_id = library.id;
+    if state.indexing.is_library_import_active(library_id) {
+        return Ok(false);
+    }
     let prefix = dir_path.to_string_lossy();
     let chunk_size = REALTIME_DELETE_CHUNK_SIZE;
     let (mut page, mut cursor, mut has_more) =
@@ -4870,18 +4877,20 @@ async fn remove_unresolved_deleted_media_item(
             library_id: row.library_id,
         };
     }
-    let _mutation = state
-        .indexing
-        .library_scan_lock(row.library_id)
-        .lock_owned()
-        .await;
+    // Retain the handle through the path-checked delete, so import admission
+    // sees this in-flight removal even after the short gate is released.
+    let gate = state.indexing.library_scan_lock(row.library_id);
+    {
+        let _mutation = gate.lock().await;
+        if state.indexing.is_library_import_active(row.library_id) {
+            return DeletedMediaRemovalOutcome::BlockedByMountProtection;
+        }
+    }
     let library = match libraries::get_by_id(&state.db, row.library_id).await {
         Ok(Some(library)) if !library.is_virtual() => library,
         Ok(_) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
         Err(error) => return DeletedMediaRemovalOutcome::Failed(error),
     };
-    let capture_webhook =
-        capture_webhook && !state.indexing.is_library_import_active(row.library_id);
     remove_indexed_media_row_locked(
         state,
         &library,
@@ -5960,7 +5969,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_global_refresh_still_scans_coalesced_filesystem_work() {
+    async fn cancelled_global_refresh_still_scans_coalesced_filesystem_work()
+    -> Result<(), Box<dyn std::error::Error>> {
         for cancel_first in [true, false] {
             let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
             let (cancel, cancel_rx) = watch::channel(false);
@@ -5980,7 +5990,9 @@ mod tests {
             cancel.send_replace(true);
             drop(receiver);
 
-            let request = take_scan_request(&pending).await.unwrap();
+            let request = take_scan_request(&pending)
+                .await
+                .ok_or("missing scan request")?;
             assert_eq!(request.refresh.is_none(), cancel_first);
             assert!(request.library_id.is_none() && request.incremental_paths.is_none());
             let mut scanned = false;
@@ -5998,6 +6010,7 @@ mod tests {
             assert!(result.is_ok() && scanned);
             assert!(take_scan_request(&pending).await.is_none());
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -6081,7 +6094,8 @@ mod tests {
     }
 
     #[test]
-    fn root_budget_survives_a_partial_commit_below_the_size_threshold() {
+    fn root_budget_survives_a_partial_commit_below_the_size_threshold()
+    -> Result<(), Box<dyn std::error::Error>> {
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let rt = RuntimeConfig {
             delete_settings_ready: true,
@@ -6105,7 +6119,7 @@ mod tests {
                 &[inventory(local, missing)],
             )
         };
-        let mut budget = reserve(50, 10).unwrap();
+        let mut budget = reserve(50, 10)?;
         let cleanup = items::DeletedMediaCleanup {
             version_ids: (1..=9).collect(),
             media_paths: (1..=9).map(|i| format!("/cloud/{i}.mkv")).collect(),
@@ -6114,10 +6128,12 @@ mod tests {
         budget.commit(10, &cleanup, std::slice::from_ref(&root));
         assert!(reserve(41, 1).is_ok());
         assert!(reserve(41, 2).is_err());
+        Ok(())
     }
 
     #[test]
-    fn dropped_budget_releases_unwritten_slots_and_keeps_actual_deletions() {
+    fn dropped_budget_releases_unwritten_slots_and_keeps_actual_deletions()
+    -> Result<(), Box<dyn std::error::Error>> {
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let rt = RuntimeConfig {
             delete_settings_ready: true,
@@ -6126,8 +6142,7 @@ mod tests {
             ..RuntimeConfig::default()
         };
         let mut budget =
-            DeleteBudgetGuard::reserve(&protection, 1, 100, 20, rt.delete_limits(), false, &[])
-                .unwrap();
+            DeleteBudgetGuard::reserve(&protection, 1, 100, 20, rt.delete_limits(), false, &[])?;
         // Three IDs vanished concurrently and twelve slots were never used.
         let cleanup = items::DeletedMediaCleanup {
             version_ids: vec![1, 2, 3, 4, 5],
@@ -6147,6 +6162,7 @@ mod tests {
             DeleteBudgetGuard::reserve(&protection, 2, 100, 20, rt.delete_limits(), false, &[])
                 .is_ok()
         );
+        Ok(())
     }
 
     #[tokio::test]
@@ -6165,7 +6181,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_scan_queue_preserves_fifo_fairness_and_concurrent_per_library_dispatch() {
+    async fn pending_scan_queue_preserves_fifo_fairness_and_concurrent_per_library_dispatch()
+    -> Result<(), Box<dyn std::error::Error>> {
         let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
         for lib_id in [30_i64, 10, 50, 20, 40] {
             queue_scan_request(&pending, Some(lib_id), None).await;
@@ -6175,7 +6192,7 @@ mod tests {
         let mut active = HashMap::new();
         let first = take_next_runnable_scan_request(&pending, &active)
             .await
-            .unwrap();
+            .ok_or("missing scan request")?;
         assert_eq!(first.library_id, Some(30));
         active.insert(Some(30), tokio::spawn(async {}).id());
 
@@ -6185,7 +6202,7 @@ mod tests {
         // without blocking behind library 30!
         let mut concurrent_order = Vec::new();
         while let Some(req) = take_next_runnable_scan_request(&pending, &active).await {
-            let id = req.library_id.unwrap();
+            let id = req.library_id.ok_or("missing library id")?;
             concurrent_order.push(id);
             active.insert(Some(id), tokio::spawn(async {}).id());
         }
@@ -6200,13 +6217,15 @@ mod tests {
         active.remove(&Some(30));
         let follow_up = take_next_runnable_scan_request(&pending, &active)
             .await
-            .expect("follow-up scan for library 30 must run after initial scan completes");
+            .ok_or("follow-up scan for library 30 must run after initial scan completes")?;
         assert_eq!(follow_up.library_id, Some(30));
         assert!(follow_up.incremental_paths.is_some());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn bulk_sidecar_edits_over_64_are_preserved_and_partitioned_across_split_chunks() {
+    async fn bulk_sidecar_edits_over_64_are_preserved_and_partitioned_across_split_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
         let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
         let library_id = 77_i64;
 
@@ -6219,7 +6238,9 @@ mod tests {
             )
             .await;
         }
-        let single_dir_req = take_scan_request(&pending).await.unwrap();
+        let single_dir_req = take_scan_request(&pending)
+            .await
+            .ok_or("missing scan request")?;
         assert_eq!(single_dir_req.changed_sidecars.len(), 90);
 
         // 2. 100 sidecars across 100 distinct movie folders -> splits into 2 chunks,
@@ -6235,7 +6256,7 @@ mod tests {
         let mut chunk_count = 0usize;
         while let Some(req) = take_scan_request(&pending).await {
             assert!(req.collapsed);
-            let chunk_dirs = req.incremental_paths.expect("must stay incremental");
+            let chunk_dirs = req.incremental_paths.ok_or("must stay incremental")?;
             assert!(chunk_dirs.len() <= MAX_INCREMENTAL_SCAN_PATHS);
             assert_eq!(
                 req.changed_sidecars.len(),
@@ -6255,17 +6276,19 @@ mod tests {
         }
         assert_eq!(chunk_count, 2);
         assert_eq!(observed_sidecars, expected_sidecars);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn root_file_plus_over_64_subdirs_preserves_all_nested_targets_across_chunks() {
-        let temp = tempfile::tempdir().unwrap();
+    async fn root_file_plus_over_64_subdirs_preserves_all_nested_targets_across_chunks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
         let root = temp.path().join("Movies");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root)?;
         let root_file = root.join("LooseRoot.mkv");
         let root_poster = root.join("poster.jpg");
-        std::fs::write(&root_file, b"video").unwrap();
-        std::fs::write(&root_poster, b"poster").unwrap();
+        std::fs::write(&root_file, b"video")?;
+        std::fs::write(&root_poster, b"poster")?;
 
         let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
         let library_id = 88_i64;
@@ -6276,13 +6299,13 @@ mod tests {
         let mut expected_sidecars = HashSet::from([root_poster]);
         for idx in 0..70 {
             let sub = root.join(format!("Film{idx:03}"));
-            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::create_dir_all(&sub)?;
             let mkv = sub.join(format!("Film{idx:03}.mkv"));
-            std::fs::write(&mkv, b"video").unwrap();
+            std::fs::write(&mkv, b"video")?;
             queue_incremental_scan_request(&pending, library_id, mkv).await;
             if idx == 68 {
                 let nfo = sub.join("movie.nfo");
-                std::fs::write(&nfo, b"<movie/>").unwrap();
+                std::fs::write(&nfo, b"<movie/>")?;
                 expected_sidecars.insert(nfo.clone());
                 queue_incremental_scan_request(&pending, library_id, nfo).await;
             }
@@ -6294,7 +6317,7 @@ mod tests {
         let mut observed_sidecars = HashSet::new();
         let mut chunks = 0usize;
         while let Some(req) = take_scan_request(&pending).await {
-            let paths = req.incremental_paths.expect("must stay incremental");
+            let paths = req.incremental_paths.ok_or("must stay incremental")?;
             assert!(paths.len() <= MAX_INCREMENTAL_SCAN_PATHS);
             let targets =
                 incremental_scan_targets_async(std::slice::from_ref(&root), &paths, &protection)
@@ -6312,11 +6335,12 @@ mod tests {
             );
         }
         assert_eq!(observed_sidecars, expected_sidecars);
+        Ok(())
     }
 
     #[tokio::test]
     async fn full_scan_coalescing_preserves_and_rebases_changed_sidecars_and_closed_queue_fails_late_callers()
-     {
+    -> Result<(), Box<dyn std::error::Error>> {
         let pending = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
         let library_id = 42_i64;
         let nfo_before = PathBuf::from("/real/Movies/FilmA/movie.nfo");
@@ -6332,7 +6356,7 @@ mod tests {
 
         let full_req = take_next_runnable_scan_request(&pending, &HashMap::new())
             .await
-            .expect("full scan request must be runnable");
+            .ok_or("full scan request must be runnable")?;
         assert_eq!(full_req.library_id, Some(library_id));
         assert!(full_req.incremental_paths.is_none());
         assert_eq!(
@@ -6342,14 +6366,14 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir()?;
             let real_root = temp.path().join("real_movies");
             let symlink_root = temp.path().join("configured_link");
             let film_dir = real_root.join("FilmA");
-            std::fs::create_dir_all(&film_dir).unwrap();
-            std::os::unix::fs::symlink(&real_root, &symlink_root).unwrap();
+            std::fs::create_dir_all(&film_dir)?;
+            std::os::unix::fs::symlink(&real_root, &symlink_root)?;
             let watcher_nfo = film_dir.join("movie.nfo");
-            std::fs::write(&watcher_nfo, b"<movie/>").unwrap();
+            std::fs::write(&watcher_nfo, b"<movie/>")?;
 
             let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
             let configured = [symlink_root.clone()];
@@ -6383,7 +6407,7 @@ mod tests {
             HashMap::from([(Some(library_id + 1), HashSet::new())])
         );
         assert_eq!(
-            queued_rx.await.unwrap(),
+            queued_rx.await?,
             Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
         );
 
@@ -6398,15 +6422,17 @@ mod tests {
         )
         .await;
         assert_eq!(
-            late_refresh_rx.await.unwrap(),
+            late_refresh_rx.await?,
             Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string())
         );
         assert!(take_scan_request(&pending).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]
-    async fn incremental_ignore_hidden_filters_hidden_ancestors_strictly_below_library_root() {
-        let temp = tempfile::tempdir().unwrap();
+    async fn incremental_ignore_hidden_filters_hidden_ancestors_strictly_below_library_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
         // Ancestor above library root AND library root name itself start with `.` —
         // neither must ever cause visible library content below root to be rejected!
         let library_root = temp.path().join(".dot_mount").join(".movies_root");
@@ -6419,14 +6445,14 @@ mod tests {
         let hidden_ancestor_film_dir = library_root.join(".Trash-1000").join("Avatar (2009)");
         let hidden_ancestor_film = hidden_ancestor_film_dir.join("Avatar.mkv");
 
-        std::fs::create_dir_all(&visible_film_dir).unwrap();
-        std::fs::create_dir_all(&hidden_leaf_dir).unwrap();
-        std::fs::create_dir_all(&hidden_ancestor_film_dir).unwrap();
-        std::fs::write(&visible_film, b"video").unwrap();
-        std::fs::write(&root_loose_film, b"video").unwrap();
-        std::fs::write(&root_hidden_file, b"meta").unwrap();
-        std::fs::write(&nested_hidden_file, b"temp").unwrap();
-        std::fs::write(&hidden_ancestor_film, b"video").unwrap();
+        std::fs::create_dir_all(&visible_film_dir)?;
+        std::fs::create_dir_all(&hidden_leaf_dir)?;
+        std::fs::create_dir_all(&hidden_ancestor_film_dir)?;
+        std::fs::write(&visible_film, b"video")?;
+        std::fs::write(&root_loose_film, b"video")?;
+        std::fs::write(&root_hidden_file, b"meta")?;
+        std::fs::write(&nested_hidden_file, b"temp")?;
+        std::fs::write(&hidden_ancestor_film, b"video")?;
 
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let hidden_changes = HashSet::from([
@@ -6478,6 +6504,7 @@ mod tests {
         .await;
         assert!(unfiltered.contains(&ScanTarget::RecursiveDir(hidden_leaf_dir)));
         assert!(unfiltered.contains(&ScanTarget::RecursiveDir(hidden_ancestor_film_dir)));
+        Ok(())
     }
 
     #[tokio::test]
@@ -6522,9 +6549,11 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), refresh).await?,
             Ok(())
         );
-        let shared = take_scan_request(&handle.pending)
-            .await
-            .expect("coalesced non-scheduled FS work must remain queued after refresh cancel");
+        let shared = take_scan_request(&handle.pending).await.ok_or_else(|| {
+            anyhow::anyhow!(
+                "coalesced non-scheduled FS work must remain queued after refresh cancel"
+            )
+        })?;
         assert!(shared.refresh.is_none());
         assert!(shared.has_non_scheduled_work);
         assert!(shared.changed_sidecars.contains(Path::new("/media/a.nfo")));
@@ -6585,7 +6614,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_scan_queue_deduplicates_across_batches_and_bounds_backlog_without_full_scan() {
+    async fn pending_scan_queue_deduplicates_across_batches_and_bounds_backlog_without_full_scan()
+    -> Result<(), Box<dyn std::error::Error>> {
         let pending = tokio::sync::Mutex::new(PendingScanQueue::with_limits(2, 3));
         let lib1 = 10_i64;
         let lib2 = 20_i64;
@@ -6639,7 +6669,7 @@ mod tests {
         while let Some(req) = take_scan_request(&pending).await {
             let paths = req
                 .incremental_paths
-                .expect("backlog saturation must NEVER escalate to a full cloud scan");
+                .ok_or("backlog saturation must NEVER escalate to a full cloud scan")?;
             assert!(paths.len() <= MAX_INCREMENTAL_SCAN_PATHS);
             assert!(req.collapsed);
             match req.library_id {
@@ -6652,6 +6682,7 @@ mod tests {
         assert_eq!(lib2_batches.len(), 1);
         assert!(lib1_batches[0].1.contains(&batch0_nfo));
         assert!(lib1_batches[1].1.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -7031,7 +7062,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn watcher_reconcile_concurrent_and_cancelable_when_fuse_mount_hangs() {
+    async fn watcher_reconcile_concurrent_and_cancelable_when_fuse_mount_hangs()
+    -> Result<(), Box<dyn std::error::Error>> {
         let hung_root = PathBuf::from("/mnt/hung_fuse");
         let healthy_root = PathBuf::from("/media/healthy_lib");
         let (hung_started_tx, hung_started_rx) = oneshot::channel();
@@ -7108,7 +7140,7 @@ mod tests {
                 captured_cancel, ..
             }) => lock_unpoisoned(captured_cancel)
                 .clone()
-                .expect("hung worker must have received a cancel flag"),
+                .ok_or("hung worker must have received a cancel flag")?,
             _ => panic!("expected Hang behavior"),
         };
         assert!(
@@ -7149,18 +7181,23 @@ mod tests {
                 captured_cancel, ..
             }) => lock_unpoisoned(captured_cancel)
                 .clone()
-                .expect("timed-out hung worker must have received a cancel flag"),
+                .ok_or("timed-out hung worker must have received a cancel flag")?,
             _ => panic!("expected Hang behavior"),
         };
         assert!(timeout_cancel_flag.load(Ordering::Acquire));
         assert!(!state.registered.contains_key(&1));
         assert!(state.next_retry_at().is_some());
+        Ok(())
     }
 
     #[test]
-    fn automatic_refresh_initial_delay_aligns_to_last_scan_at_and_staggers_overdue_libraries() {
+    fn automatic_refresh_initial_delay_aligns_to_last_scan_at_and_staggers_overdue_libraries()
+    -> Result<(), Box<dyn std::error::Error>> {
         use chrono::TimeZone;
-        let now = chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .ok_or("invalid fixture date")?;
         let day = Duration::from_secs(86_400);
 
         // Past scan within interval -> waits exact remaining duration.
@@ -7201,12 +7238,17 @@ mod tests {
             compute_initial_automatic_refresh_delay(now, Some(future_skew), day, 0),
             day
         );
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reconcile_scheduled_refreshes_fires_overdue_promptly_and_waits_remaining_for_recent() {
+    async fn reconcile_scheduled_refreshes_fires_overdue_promptly_and_waits_remaining_for_recent()
+    -> Result<(), Box<dyn std::error::Error>> {
         use chrono::TimeZone;
-        let now = chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .ok_or("invalid fixture date")?;
         let make_lib = |id: i64, last_scan_at| LibraryRow {
             id,
             name: format!("Lib {id}"),
@@ -7231,33 +7273,31 @@ mod tests {
 
         // Library 1 (overdue slot 0) fires immediately.
         let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("overdue slot 0 must fire immediately")
-            .expect("event delivered");
+            .await?
+            .ok_or("event delivered")?;
         assert_eq!(first.library_id, Some(1));
         assert!(matches!(first.kind, FsEventKind::ManualRefresh));
 
         // Library 2 (overdue slot 1) fires at +15s; Library 3 has 1h remaining.
         tokio::time::advance(Duration::from_secs(15)).await;
         let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("overdue slot 1 must fire after 15s stagger")
-            .expect("event delivered");
+            .await?
+            .ok_or("event delivered")?;
         assert_eq!(second.library_id, Some(2));
         assert!(rx.try_recv().is_err(), "recent library 3 must still wait");
 
         // Advance remaining 59m45s -> Library 3 fires right on schedule.
         tokio::time::advance(Duration::from_secs(3600 - 15)).await;
         let third = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("recent library 3 must fire at remaining interval")
-            .expect("event delivered");
+            .await?
+            .ok_or("event delivered")?;
         assert_eq!(third.library_id, Some(3));
 
         shutdown_tx.send_replace(true);
         for (_, entry) in scheduled.drain() {
             let _ = entry.task.await;
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -7321,7 +7361,7 @@ mod tests {
         let manual_req = drained
             .iter()
             .find(|req| req.manual_metadata_refresh)
-            .expect("expected scoped manual directory refresh request");
+            .ok_or_else(|| anyhow::anyhow!("expected scoped manual directory refresh request"))?;
         assert_eq!(manual_req.library_id, Some(lib_id));
         assert!(!manual_req.collapsed);
         assert_eq!(
@@ -7332,7 +7372,9 @@ mod tests {
         let normal_req = drained
             .iter()
             .find(|req| !req.manual_metadata_refresh)
-            .expect("expected normal incremental request for unrelated file");
+            .ok_or_else(|| {
+                anyhow::anyhow!("expected normal incremental request for unrelated file")
+            })?;
         assert_eq!(normal_req.library_id, Some(lib_id));
         assert_eq!(
             normal_req.incremental_paths,
@@ -7450,7 +7492,7 @@ mod tests {
         let guard =
             RealtimeDeleteProtection::for_library_paths(&protection_state, &library, &present_refs)
                 .await
-                .expect("healthy roots initialize protection");
+                .ok_or_else(|| anyhow::anyhow!("healthy roots initialize protection"))?;
         let guard_ref = &guard;
         let stale_probed = probe_delete_candidates_with(
             present_rows,
@@ -7575,7 +7617,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_scan_queue_shallow_root_does_not_swallow_new_subdirectory_creation() {
+    async fn pending_scan_queue_shallow_root_does_not_swallow_new_subdirectory_creation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let pending = tokio::sync::Mutex::new(PendingScanQueue::with_limits(4, 8));
         let lib_id = 402_i64;
         let root_dir = PathBuf::from("/movies");
@@ -7586,8 +7629,8 @@ mod tests {
         queue_incremental_scan_request(&pending, lib_id, new_subdir.clone()).await;
         let req = take_scan_request(&pending)
             .await
-            .expect("expected incremental scan request");
-        let paths = req.incremental_paths.expect("expected incremental paths");
+            .ok_or("expected incremental scan request")?;
+        let paths = req.incremental_paths.ok_or("expected incremental paths")?;
         assert!(paths.contains(&root_dir));
         assert!(
             paths.contains(&new_subdir),
@@ -7623,6 +7666,7 @@ mod tests {
             collected.contains(&new_subdir),
             "collapsed library root must not swallow newly moved-in populated subdirectory"
         );
+        Ok(())
     }
 
     #[tokio::test]
@@ -7680,9 +7724,9 @@ mod tests {
         assert_eq!(returned_handles.len(), 1);
         drop(returned_handles);
         assert!(path_protection.is_empty());
-        let recorded_gap1 = interrupted_gap1
-            .get(&Some(lib_id))
-            .expect("unexecuted mutations must record library in InterruptedScans");
+        let recorded_gap1 = interrupted_gap1.get(&Some(lib_id)).ok_or_else(|| {
+            anyhow::anyhow!("unexecuted mutations must record library in InterruptedScans")
+        })?;
         assert!(recorded_gap1.contains(&rename_sidecar));
         assert!(recorded_gap1.contains(&deleted_sidecar));
 
@@ -7738,9 +7782,9 @@ mod tests {
             },
             &mut interrupted_gap2,
         );
-        let recorded_gap2 = interrupted_gap2
-            .get(&Some(lib_id))
-            .expect("interrupted Modified probe must record library in InterruptedScans");
+        let recorded_gap2 = interrupted_gap2.get(&Some(lib_id)).ok_or_else(|| {
+            anyhow::anyhow!("interrupted Modified probe must record library in InterruptedScans")
+        })?;
         assert!(recorded_gap2.contains(&modified_nfo));
         assert!(recorded_gap2.contains(&remaining_nfo));
         assert!(recorded_gap2.contains(&prev_classified_poster));
@@ -7795,9 +7839,9 @@ mod tests {
             &mut interrupted_gap3,
         )
         .await;
-        let recorded_gap3 = interrupted_gap3
-            .get(&Some(lib_id))
-            .expect("closed scan queue handoff must record library in InterruptedScans");
+        let recorded_gap3 = interrupted_gap3.get(&Some(lib_id)).ok_or_else(|| {
+            anyhow::anyhow!("closed scan queue handoff must record library in InterruptedScans")
+        })?;
         assert!(recorded_gap3.contains(&rescan_nfo));
         assert!(recorded_gap3.contains(&inc_poster));
         assert!(recorded_gap3.contains(&overflow_nfo));
@@ -8157,7 +8201,8 @@ mod tests {
     }
 
     #[test]
-    fn rename_handoff_ttl_descendant_dir_rewrite_and_destination_only_isolation() {
+    fn rename_handoff_ttl_descendant_dir_rewrite_and_destination_only_isolation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
         let registry = with_mount_protection(&protection, |g| g.path_protection());
         let handoffs = Arc::new(std::sync::Mutex::new(RenameHandoffStore::default()));
@@ -8260,7 +8305,8 @@ mod tests {
         let (pending_to, entry) = &descendants[0];
         assert_eq!(pending_to, &mid_ep);
         assert_eq!(entry.original_from, src_ep);
-        let rewritten = dir_c.join(pending_to.strip_prefix(&dir_b).unwrap());
+        let rewritten = dir_c.join(pending_to.strip_prefix(&dir_b)?);
         assert_eq!(rewritten, PathBuf::from("/media/ShowC/ep1.mkv"));
+        Ok(())
     }
 }

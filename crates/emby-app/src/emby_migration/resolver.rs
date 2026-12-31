@@ -356,6 +356,17 @@ impl CandidateIndex<'_> {
     }
 }
 
+// Observe every SQL result before propagating even the first failure.
+async fn join_lookups<A, B, C, D>(
+    markers: impl Future<Output = emby_db::DbResult<A>>,
+    paths: impl Future<Output = emby_db::DbResult<B>>,
+    providers: impl Future<Output = emby_db::DbResult<C>>,
+    children: impl Future<Output = emby_db::DbResult<D>>,
+) -> emby_db::DbResult<(A, B, C, D)> {
+    let (markers, paths, providers, children) = tokio::join!(markers, paths, providers, children);
+    Ok((markers?, paths?, providers?, children?))
+}
+
 /// Resolves a batch of source Emby items into [`ResolvedMediaRef`] aligned 1:1
 /// with `descriptors`.
 ///
@@ -409,12 +420,13 @@ pub(super) async fn resolve_media_batch(
     tv_series_provider_queries.sort();
     tv_series_provider_queries.dedup();
 
-    let (marker_map, path_map, provider_map, tv_children) = tokio::try_join!(
+    let (marker_map, path_map, provider_map, tv_children) = join_lookups(
         items::version_candidates_by_emby_import(&state.db, source_server_id, &marker_ids),
         items::version_candidates_by_paths(&state.db, &remapped_paths),
         items::entity_candidates_by_providers(&state.db, &direct_provider_queries),
         items::tv_child_candidates_by_series_providers(&state.db, &tv_series_provider_queries),
-    )?;
+    )
+    .await?;
 
     let mut index = CandidateIndex {
         markers: marker_map,
@@ -500,6 +512,29 @@ pub(super) fn build_deferred_provider_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failing_lookup_drains_every_started_sibling() {
+        let (release, rx) = tokio::sync::watch::channel(false);
+        let completed = &std::cell::Cell::new(0);
+        let sibling = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+            rx.changed()
+                .await
+                .map_err(|_| emby_db::DbError::Conflict("closed".into()))?;
+            completed.set(completed.get() + 1);
+            Ok(())
+        };
+        let mut query = std::pin::pin!(join_lookups(
+            std::future::ready(Err::<(), _>(emby_db::DbError::Conflict("first".into()))),
+            sibling(rx.clone()),
+            sibling(rx.clone()),
+            sibling(rx.clone())
+        ));
+        assert!(futures_util::poll!(&mut query).is_pending());
+        release.send_replace(true);
+        assert!(matches!(query.await,Err(emby_db::DbError::Conflict(message)) if message=="first"));
+        assert_eq!(completed.get(), 3);
+    }
 
     #[test]
     fn deferred_provider_ref_derives_season_zero_and_rejects_unidentified() {

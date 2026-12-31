@@ -18,6 +18,8 @@ pub enum MigrationArtwork {
 /// belongs to the caller for the purpose of rolling back an empty hierarchy.
 #[derive(Debug, Clone, Copy)]
 pub struct MigrationWrite {
+    pub numbered_season: Option<SeasonNumber>,
+    pub attachment: bool,
     pub version_id: i64,
     pub entity_id: i64,
     pub created: bool,
@@ -30,6 +32,8 @@ impl MigrationWrite {
         Self {
             version_id,
             entity_id,
+            numbered_season: None,
+            attachment: false,
             created: false,
             preserved_locked_target: true,
             artwork: MigrationArtwork::Preserve,
@@ -40,11 +44,18 @@ impl MigrationWrite {
         Self {
             version_id,
             entity_id,
+            numbered_season: None,
+            attachment: false,
             created: true,
             preserved_locked_target: false,
             artwork: MigrationArtwork::Import,
         }
     }
+}
+
+pub struct MigrationOutcome {
+    pub write: MigrationWrite,
+    pub post_bind_snapshot: crate::repo::scrape_tracking::ObservedScrapeIdentity,
 }
 
 pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> DbResult<(i64, i64)> {
@@ -54,6 +65,25 @@ pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> DbRes
 
 impl MediaItemInsert {
     pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> DbResult<MigrationWrite> {
+        Ok(self.insert_migrated_checked(pool, None, &[]).await?.write)
+    }
+
+    pub async fn insert_migrated_checked(
+        &self,
+        pool: &PgPool,
+        number: Option<SeasonNumber>,
+        credits: &[crate::repo::people::ResolvedCredit],
+    ) -> DbResult<MigrationOutcome> {
+        if let Some(request) = number
+            && (self.item_type != "Episode"
+                || self.season_id != Some(request.season_id)
+                || self.series_id != Some(request.series_id)
+                || self.parent_index_number != Some(request.number))
+        {
+            return Err(DbError::Conflict(
+                "Season does not belong to episode".into(),
+            ));
+        }
         decode_locked_fields(&self.locked_fields)?;
         let db = orm_db(pool);
         let extracted = extract_insert_fields(self);
@@ -80,17 +110,38 @@ impl MediaItemInsert {
             }
             locks::lock_provider_identities(&tx, self.library_id, &self.item_type, &bindings)
                 .await?;
+            let season = SeasonPlan::prepare(&tx, number).await?;
             let series = series_providers(&tx, series_version(self)).await?;
             let plan = MigrationPlan::read(&tx, self, &identities, series).await?;
             lock_udk_scopes_advisory_orm(&tx, &plan.scopes).await?;
             locks::pin_library_key_share(&tx, self.library_id).await?;
-            let Some(live) = plan.lock_and_verify(&tx, self, &identities).await? else {
+            let Some(live) = plan
+                .lock_and_verify(&tx, self, &identities, &season.ids)
+                .await?
+            else {
                 tx.rollback().await.map_err(orm_err)?;
                 continue;
             };
-            let write = live.apply(&tx, self, &extracted, &identities).await?;
+            let numbered_season = season
+                .reconcile(&tx, number, live.owner.as_ref().map(|owner| owner.id))
+                .await?;
+            let mut write = live
+                .apply(&tx, self, &extracted, &identities, credits)
+                .await?;
+            write.numbered_season = numbered_season;
+            let post_bind_snapshot =
+                crate::repo::scrape_tracking::load_observed_scrape_identity_tx(
+                    &tx,
+                    write.version_id,
+                    write.entity_id,
+                )
+                .await?
+                .ok_or_else(|| DbError::Conflict("Missing imported owner".into()))?;
             tx.commit().await.map_err(orm_err)?;
-            return Ok(write);
+            return Ok(MigrationOutcome {
+                write,
+                post_bind_snapshot,
+            });
         }
         Err(DbError::Conflict(
             "Migration identity changed repeatedly while acquiring locks".into(),
@@ -219,10 +270,11 @@ impl MigrationPlan {
         tx: &DatabaseTransaction,
         row: &MediaItemInsert,
         identities: &[(String, String)],
+        season_versions: &[i64],
     ) -> DbResult<Option<Self>> {
         let mut parents = parent_versions(row);
         let mut entities = self.descendants.clone();
-        let mut versions = Vec::new();
+        let mut versions = season_versions.to_vec();
         if let Some(owner) = &self.owner {
             parents.extend(owner.series_id);
             entities.push(owner.id);
@@ -240,6 +292,7 @@ impl MigrationPlan {
         row: &MediaItemInsert,
         extracted: &ExtractedInsertFields,
         identities: &[(String, String)],
+        credits: &[crate::repo::people::ResolvedCredit],
     ) -> DbResult<MigrationWrite> {
         if let Some(owner) = self.owner {
             return attach_to_owner(tx, row, extracted, owner, self.descendants).await;
@@ -253,8 +306,15 @@ impl MigrationPlan {
         )
         .await?;
         let keys = insert_keys(row, &providers, self.series.as_ref());
-        let (version_id, entity_id) =
-            insert_new_entity(tx, row, extracted, &providers, &keys, InsertMode::Migration).await?;
+        let (version_id, entity_id) = insert_new_entity(
+            tx,
+            row,
+            extracted,
+            &providers,
+            &keys,
+            InsertMode::Migration(credits),
+        )
+        .await?;
         Ok(MigrationWrite::created(version_id, entity_id))
     }
 }
@@ -273,7 +333,7 @@ async fn attach_to_owner(
             .or(owner.primary_version_id)
             .ok_or_else(|| DbError::Conflict("Migration target has no surviving version".into()))?
     } else {
-        insert_singleton(tx, row, extracted, InsertMode::Migration, owner.id).await?
+        insert_singleton(tx, row, extracted, InsertMode::Migration(&[]), owner.id).await?
     };
     let fields = decode_locked_fields(&owner.locked_fields)?;
     if !owner.is_locked {
@@ -304,7 +364,7 @@ async fn attach_to_owner(
                 .filter(|_| !field_locked(&fields, "ParentIndexNumber")),
             ..Default::default()
         };
-        write_current_metadata(tx, owner.id, &update, None, bindings_changed).await?;
+        write_current_metadata(tx, owner.id, &update, &fields, bindings_changed, &[]).await?;
         sync_locked_entities_user_data_keys_orm(
             tx,
             &[owner.id],
@@ -319,6 +379,8 @@ async fn attach_to_owner(
     Ok(MigrationWrite {
         version_id,
         entity_id: owner.id,
+        numbered_season: None,
+        attachment: !reuse,
         created: !reuse,
         preserved_locked_target: owner.is_locked,
         artwork: if owner.is_locked || field_locked(&fields, "Images") {

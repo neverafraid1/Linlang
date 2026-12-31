@@ -119,8 +119,8 @@ pub use hierarchy::{
 };
 pub use lookup::{
     CatchUpEpisodeRow, CoverCandidate, DeleteCandidateRow, MarkerEpisodeRow, MarkerSeriesRow,
-    MigrationMediaCandidate, MigrationSeasonTarget, PlaybackHistoryItemMeta, PlaylistTarget,
-    ScannerMediaItemRow, TvChildMigrationCandidate, content_ids_for_versions,
+    MigrationMediaCandidate, MigrationSeasonTarget, MigrationTargetRow, PlaybackHistoryItemMeta,
+    PlaylistTarget, ScannerMediaItemRow, TvChildMigrationCandidate, content_ids_for_versions,
     count_library_paths_under_prefix, count_library_physical_versions, cover_candidates,
     credits_for_edit, delete_candidates_by_paths, deletion_summaries,
     entity_candidates_by_providers, entity_id_for_version, entity_ids_for_versions,
@@ -138,9 +138,9 @@ pub use lookup::{
     item_type_for_version, list_episode_intros, list_library_paths_under_prefix,
     list_library_physical_paths_after, list_library_video_items_after, list_marker_episodes,
     list_marker_series, list_recent_episodes_for_catch_up_page, list_scoped_physical_paths_after,
-    locked_hierarchy_targets, now_playing_titles, path_in_library_exists,
-    playback_history_item_meta_by_versions, playback_versions, playlist_targets,
-    playlist_targets_with_policy, removal_candidates, removal_is_visible,
+    locked_hierarchy_targets, migration_targets_by_paths, now_playing_titles,
+    path_in_library_exists, playback_history_item_meta_by_versions, playback_versions,
+    playlist_targets, playlist_targets_with_policy, removal_candidates, removal_is_visible,
     tv_child_candidates_by_series_providers, version_candidates_by_emby_import,
     version_candidates_by_paths, version_paths_by_ids, version_paths_for_entity,
     visible_version_ids,
@@ -163,8 +163,9 @@ pub use versions::{
 pub(crate) use write::decode_locked_fields;
 pub use write::{
     DeletedMediaCleanup, EpisodeStructureUpdate, ManualIdentificationOutcome, MediaItemInsert,
-    MediaItemUpdate, MigrationArtwork, MigrationWrite, RemovalScope, RenamedPathOutcome,
-    ScanUpdate, ScanWrite, ScannedEpisode, StagedDeletion, TagAction, apply_manual_identification,
+    MediaItemUpdate, MigrationArtwork, MigrationMetadata, MigrationOutcome, MigrationWrite,
+    RemovalScope, RenamedPathOutcome, ScanUpdate, ScanWrite, ScannedEpisode, SeasonNumber,
+    StagedDeletion, TagAction, apply_manual_identification,
     apply_manual_identification_with_transfer, delete, delete_many, delete_many_matching_paths,
     delete_orphaned_synthetic_tv_containers, detach_library_root, edit_media_streams,
     edit_media_streams_and_check_paths, has_stream_path, insert, insert_independent_scan_files,

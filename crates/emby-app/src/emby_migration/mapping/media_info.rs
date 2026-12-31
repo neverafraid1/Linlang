@@ -168,10 +168,11 @@ pub(super) async fn fill_file_fields(
     source: &Value,
     path: &str,
     mappings: &[PathMapping],
+    root: &Path,
 ) -> AppResult<()> {
     let file = Path::new(path);
     let media = media_info_for_insert(source, file, mappings);
-    row.strm_target = resolve_strm_target_if_applicable(file).await;
+    row.strm_target = resolve_strm_target_if_applicable(root, file).await?;
     row.chapters = extract_sanitized_chapters(source)?.unwrap_or_else(|| json!([]));
     row.path = Some(path.to_owned());
     row.run_time_ticks = media.run_time_ticks;
@@ -233,21 +234,29 @@ pub(super) fn media_info_for_insert(
     }
 }
 
-pub(super) async fn resolve_strm_target_if_applicable(target_path: &Path) -> Option<String> {
+async fn resolve_strm_target_if_applicable(
+    root: &Path,
+    target_path: &Path,
+) -> AppResult<Option<String>> {
     if !emby_scanner::formats::is_strm_file(target_path) {
-        return None;
+        return Ok(None);
     }
-    let content = match emby_media::strm::read_strm_file(target_path).await {
-        Ok(content) => content,
-        Err(error) => {
-            tracing::warn!(path = %target_path.display(), %error, "Cannot read STRM file during Emby import");
-            return None;
+    let path = target_path.to_owned();
+    let bytes = mount_probe(root, move || {
+        if !real_directory(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)? {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
-    };
-    emby_media::strm::resolve_strm_target(target_path, &content).map(|src| match src {
-        emby_media::strm::MediaSource::Local { path } => path.to_string_lossy().into_owned(),
-        emby_media::strm::MediaSource::Remote { url } => url,
+        read_regular_file(&path, emby_media::strm::MAX_STRM_FILE_BYTES)
     })
+    .await?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| AppError::ValidationError("Invalid STRM encoding".into()))?;
+    Ok(
+        emby_media::strm::resolve_strm_target(target_path, &content).map(|src| match src {
+            emby_media::strm::MediaSource::Local { path } => path.to_string_lossy().into_owned(),
+            emby_media::strm::MediaSource::Remote { url } => url,
+        }),
+    )
 }
 
 impl From<PreparedMediaInfo> for emby_core::media_info::ProbedMediaFields {
@@ -312,17 +321,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chapter_offsets_roundtrip_through_the_existing_dto() {
+    fn chapter_offsets_roundtrip_through_the_existing_dto() -> Result<(), Box<dyn std::error::Error>>
+    {
         let source = |ticks: Value| {
             json!({"Chapters":[
                 {"StartPositionTicks":0}, {"StartPositionTicks":ticks}
             ]})
         };
-        let chapters = extract_sanitized_chapters(&source(json!("9000000000")))
-            .unwrap()
-            .unwrap();
-        let decoded: Vec<emby_dto::media_source::ChapterInfo> =
-            serde_json::from_value(chapters).unwrap();
+        let chapters = extract_sanitized_chapters(&source(json!("9000000000")))?
+            .ok_or("missing fixture value")?;
+        let decoded: Vec<emby_dto::media_source::ChapterInfo> = serde_json::from_value(chapters)?;
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[1].start_position_ticks, 9_000_000_000);
         for bad in [
@@ -335,26 +343,36 @@ mod tests {
         ] {
             assert!(extract_sanitized_chapters(&source(bad)).is_err());
         }
+        Ok(())
     }
 
     #[test]
-    fn ungrouped_import_keeps_only_the_current_files_streams() {
+    fn ungrouped_import_keeps_only_the_current_files_streams()
+    -> Result<(), Box<dyn std::error::Error>> {
         let row = json!({"Id":"8", "Path":"/movies/UHD.mkv", "RunTimeTicks":72_000_000_000_i64, "MediaSources":[
             {"ItemId":"7","Path":"/movies/HD.mkv","Size":10,"Bitrate":10,
              "MediaStreams":[{"Type":"Video","Codec":"h264"}]},
             {"ItemId":"8","Path":"/movies/UHD.mkv","Size":20,"Bitrate":20,"RunTimeTicks":0,
              "MediaStreams":[{"Type":"Video","Codec":"hevc"}]}
         ]});
-        let info = prepare_media_info(&row, Some(42), &[]).unwrap();
-        assert_eq!(info.sources.as_array().unwrap().len(), 1);
+        let info = prepare_media_info(&row, Some(42), &[]).ok_or("missing fixture value")?;
+        assert_eq!(
+            info.sources
+                .as_array()
+                .ok_or("missing fixture value")?
+                .len(),
+            1
+        );
         assert_eq!(info.sources[0]["ItemId"], "42");
         assert_eq!(info.video_codec.as_deref(), Some("hevc"));
         assert_eq!(info.size, Some(20));
         assert_eq!(info.run_time_ticks, Some(72_000_000_000));
+        Ok(())
     }
 
     #[test]
-    fn strm_import_uses_the_unique_wrapper_path_without_item_ids() {
+    fn strm_import_uses_the_unique_wrapper_path_without_item_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
         let item = json!({"Id":"8", "Path":"/movies/UHD.strm", "MediaSources":[
             {"Path":"/movies/HD.strm","Size":10,"Bitrate":10,
              "MediaStreams":[{"Type":"Video","Codec":"h264"}]},
@@ -362,28 +380,37 @@ mod tests {
              "MediaStreams":[{"Type":"Video","Codec":"hevc"}]}
         ]});
         for target in [None, Some(42)] {
-            let info = prepare_media_info(&item, target, &[]).unwrap();
-            assert_eq!(info.sources.as_array().unwrap().len(), 1);
+            let info = prepare_media_info(&item, target, &[]).ok_or("missing fixture value")?;
+            assert_eq!(
+                info.sources
+                    .as_array()
+                    .ok_or("missing fixture value")?
+                    .len(),
+                1
+            );
             assert_eq!(info.sources[0]["Path"], "/movies/UHD.strm");
             assert_eq!(info.size, Some(20));
             assert_eq!(info.video_codec.as_deref(), Some("hevc"));
         }
+        Ok(())
     }
 
     #[test]
-    fn strm_import_keeps_a_single_resolved_url() {
+    fn strm_import_keeps_a_single_resolved_url() -> Result<(), Box<dyn std::error::Error>> {
         let url = "https://cdn.example.invalid/movie.mkv";
         let item = json!({"Id":"8", "Path":"/movies/Movie.strm", "MediaSources":[{
             "Path":url,"Size":10,"Bitrate":10,"MediaStreams":[{"Type":"Video","Codec":"h264"}]
         }]});
-        let info = prepare_media_info(&item, Some(42), &[]).unwrap();
+        let info = prepare_media_info(&item, Some(42), &[]).ok_or("missing fixture value")?;
         assert_eq!(info.sources[0]["Path"], url);
         assert_eq!(info.sources[0]["ItemId"], "42");
         assert_eq!(info.size, Some(10));
+        Ok(())
     }
 
     #[test]
-    fn nested_stream_fallback_applies_root_mapping_exactly_once() {
+    fn nested_stream_fallback_applies_root_mapping_exactly_once()
+    -> Result<(), Box<dyn std::error::Error>> {
         let item = json!({"MediaSources": [{
             "Size": 1024, "Bitrate": 256, "Path": "/movie.mkv",
             "MediaStreams": [
@@ -396,9 +423,10 @@ mod tests {
             to: "/mnt".into(),
         }];
         for id in [None, Some(42)] {
-            let media = prepare_media_info(&item, id, &mappings).unwrap();
+            let media = prepare_media_info(&item, id, &mappings).ok_or("missing fixture value")?;
             assert_eq!(media.streams[2]["Path"], "/mnt/subs/a.srt");
             assert_eq!(media.streams, media.sources[0]["MediaStreams"]);
         }
+        Ok(())
     }
 }

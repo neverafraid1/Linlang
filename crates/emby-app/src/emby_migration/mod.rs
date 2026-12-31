@@ -81,6 +81,7 @@ use emby_db::repo::{
     import_jobs,
     items::{self, MediaItemUpdate},
     people::PersonStub,
+    scrape_tracking::ObservedScrapeIdentity,
 };
 use emby_dto::admin::{
     EmbyImportAccepted, EmbyImportAcceptedState, EmbyImportJob, EmbyImportJobLibrary,
@@ -108,11 +109,11 @@ const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const PREVIEW_IMAGE_SIZE: u32 = 96;
 #[doc(hidden)]
 pub const MAX_PREVIEW_IMAGE_BYTES: usize = 512 * 1024;
-const SOURCE_ITEM_FIELDS: &str = "Path,ParentId,SeriesId,SeriesName,SeasonName,ProviderIds,Overview,Taglines,OriginalTitle,SortName,ForcedSortName,DateCreated,PremiereDate,EndDate,ProductionYear,ProductionLocations,CommunityRating,CriticRating,OfficialRating,Status,AirDays,AirTime,RunTimeTicks,IndexNumber,IndexNumberEnd,ParentIndexNumber,People,Genres,Studios,Tags,ExternalUrls,RemoteTrailers,LockedFields,MediaSources,MediaStreams,Chapters,Width,Height,Size,Container,ImageTags,BackdropImageTags";
+const SOURCE_ITEM_FIELDS: &str = "Path,ParentId,SeriesId,SeriesName,SeasonName,ProviderIds,Overview,Taglines,OriginalTitle,SortName,ForcedSortName,DateCreated,PremiereDate,EndDate,ProductionYear,ProductionLocations,CommunityRating,CriticRating,OfficialRating,Status,AirDays,AirTime,RunTimeTicks,IndexNumber,IndexNumberEnd,ParentIndexNumber,People,Genres,Studios,Tags,ExternalUrls,RemoteTrailers,LockedFields,LockData,MediaSources,MediaStreams,Chapters,Width,Height,Size,Container,ImageTags,BackdropImageTags";
 const SOURCE_PERSON_FIELDS: &str =
     "ProviderIds,Overview,ExternalUrls,ImageTags,DateCreated,PremiereDate,ProductionLocations";
 const SOURCE_COLLECTION_FIELDS: &str =
-    "ProviderIds,Overview,LockedFields,ImageTags,BackdropImageTags";
+    "ProviderIds,Overview,LockedFields,LockData,ImageTags,BackdropImageTags";
 const SOURCE_COLLECTION_MEMBER_FIELDS: &str =
     "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd";
 
@@ -341,9 +342,9 @@ pub async fn populate_missing_locations(libraries: &mut [SourceLibrary]) {
             if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
                 continue;
             }
-            let is_dir = tokio::fs::metadata(trimmed)
+            let is_dir = probe_metadata(Path::new(trimmed))
                 .await
-                .is_ok_and(|meta| meta.is_dir());
+                .is_ok_and(|meta: std::fs::Metadata| meta.is_dir());
             if !is_dir {
                 library.missing_locations.push(trimmed.to_owned());
             }
@@ -356,8 +357,7 @@ pub async fn preview_source(
     request: EmbyMigrationPreviewRequest,
 ) -> AppResult<MigrationPreview> {
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
-    let mut preview = source.preview_with_images().await?;
-    reject_self_source_server(&preview.server_id, &state.server_id)?;
+    let mut preview = source.preview_with_images(&state.server_id).await?;
     populate_missing_locations(&mut preview.libraries).await;
     let existing_users = emby_db::repo::users::list_migration_targets(&state.db)
         .await?
@@ -385,16 +385,23 @@ pub fn preview_image_data_url(image: DownloadedImage) -> Option<String> {
     if image.bytes.is_empty() || image.bytes.len() > MAX_PREVIEW_IMAGE_BYTES {
         return None;
     }
-    let content_type = match image.content_type.as_deref() {
-        Some("image/png") => "image/png",
-        Some("image/webp") => "image/webp",
-        Some("image/gif") => "image/gif",
-        Some("image/avif") => "image/avif",
-        _ => "image/jpeg",
-    };
+    // Decode the raster, then encode only pixels. Neither the source MIME nor
+    // trailing data or metadata are trustworthy in an inline response.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(image.bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let preview = decoded.thumbnail(PREVIEW_IMAGE_SIZE, PREVIEW_IMAGE_SIZE);
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    preview.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
     Some(format!(
-        "data:{content_type};base64,{}",
-        STANDARD.encode(image.bytes)
+        "data:image/png;base64,{}",
+        STANDARD.encode(bytes.into_inner())
     ))
 }
 
@@ -551,8 +558,17 @@ async fn validate_effective_user_targets(
 /// supervisor holds it and the job guards until all terminal writes finish.
 pub async fn start_import_job(
     state: &MigrationService,
-    request: MigrationRequest,
+    mut request: MigrationRequest,
 ) -> AppResult<EmbyImportAccepted> {
+    let mut seen = HashSet::new();
+    for id in &mut request.user_ids {
+        *id = id.trim().to_owned();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            return Err(AppError::ValidationError(
+                "Empty or duplicate source user ID".into(),
+            ));
+        }
+    }
     let scope = import_scope(&request)?;
     validate_user_mappings(state, &request).await?;
     let source = SourceEmby::new(&request.server_url, &request.api_key)?;
@@ -565,7 +581,7 @@ pub async fn start_import_job(
     let supervisor_state = state.clone();
     state.jobs.spawn_owned(async move {
         let _permit = permit;
-        let (cancel_rx, _cancel_guard) = supervisor_state
+        let (cancel_rx, cancel_guard) = supervisor_state
             .jobs
             .register_job_cancellation(format!("import:{job_id}"));
         if let Err(error) =
@@ -593,7 +609,7 @@ pub async fn start_import_job(
             request,
             mappings,
             job_id,
-            cancel_rx,
+            cancel_rx.clone(),
         ));
         let outcome = match handle.await {
             Ok(outcome) => outcome,
@@ -610,7 +626,13 @@ pub async fn start_import_job(
         // Single authoritative supervisor settlement: invalidate caches FIRST,
         // and THEN persist terminal DB state and broadcast WS `Done=true` across
         // normal completion, cancellation, error, and worker panic.
-        settle_import_job(&supervisor_state, job_id, outcome).await;
+        settle_import_job(
+            &supervisor_state,
+            job_id,
+            outcome,
+            (cancel_rx, cancel_guard),
+        )
+        .await;
     })?;
     acknowledgement.await.map_err(|_| {
         AppError::InternalError(
@@ -706,7 +728,15 @@ fn job_details(
 }
 
 pub async fn list_import_jobs(state: &MigrationService) -> AppResult<Vec<EmbyImportJob>> {
-    let jobs = import_jobs::list(&state.db).await?;
+    list_import_jobs_page(state, None, 100).await
+}
+
+pub async fn list_import_jobs_page(
+    state: &MigrationService,
+    cursor: Option<Uuid>,
+    limit: u64,
+) -> AppResult<Vec<EmbyImportJob>> {
+    let jobs = import_jobs::list_page(&state.db, cursor, limit).await?;
     let job_ids: Vec<_> = jobs.iter().map(|job| job.id).collect();
     let mut libraries_by_job = HashMap::<Uuid, Vec<_>>::new();
     for library in import_jobs::list_libraries(&state.db, &job_ids).await? {
@@ -791,7 +821,8 @@ mod tests {
     }
 
     #[test]
-    fn failure_and_progress_fields_strip_nuls_and_redact_before_truncation() {
+    fn failure_and_progress_fields_strip_nuls_and_redact_before_truncation()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mut progress = MigrationProgress::default();
         let text = format!(
             " \0 https://host/item?X-Amz-Signature=signed&to\0ken=private {}",
@@ -803,19 +834,28 @@ mod tests {
         let label = "https://host/item?X-Amz-Signature=[REDACTED]&token=[REDACTED]";
         for field in [
             &failure.stage,
-            failure.library_name.as_ref().unwrap(),
+            failure
+                .library_name
+                .as_ref()
+                .ok_or("missing fixture value")?,
             &failure.item_name,
-            failure.item_type.as_ref().unwrap(),
+            failure.item_type.as_ref().ok_or("missing fixture value")?,
             &progress.phase,
-            progress.current_name.as_ref().unwrap(),
-            progress.current_type.as_ref().unwrap(),
+            progress
+                .current_name
+                .as_ref()
+                .ok_or("missing fixture value")?,
+            progress
+                .current_type
+                .as_ref()
+                .ok_or("missing fixture value")?,
         ] {
             assert!(field.starts_with(label) && field.ends_with('…'));
             assert_eq!(field.chars().count(), 256);
         }
         for field in [
             &failure.error,
-            failure.path.as_ref().unwrap(),
+            failure.path.as_ref().ok_or("missing fixture value")?,
             &progress.message,
         ] {
             assert!(field.starts_with(label) && field.ends_with('…'));
@@ -826,6 +866,7 @@ mod tests {
         assert!(progress.message.starts_with(label));
         assert_eq!(progress.message.chars().count(), 500);
         assert!(!json!(progress).to_string().contains("\\u0000"));
+        Ok(())
     }
 
     #[test]

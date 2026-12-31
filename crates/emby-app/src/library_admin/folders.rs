@@ -392,6 +392,15 @@ pub async fn delete_virtual_folder(
     let id_str = q.id.as_deref().ok_or(AppError::MissingObject)?;
     let library = virtual_folder_by_id(state, id_str).await?;
     use emby_catalog::library_admin::{LibraryAdminService, LibraryDeleteIntent};
+    // Keep the scan handle registered through deletion. Import admission
+    // rejects other handles, so the gate itself is free during database I/O.
+    let gate = state.indexing.library_scan_lock(library.id);
+    {
+        let _mutation = gate.lock().await;
+        if state.indexing.is_library_import_active(library.id) {
+            return Err(AppError::Conflict("Library import in progress".into()));
+        }
+    }
     let deleted = LibraryAdminService::new(&state.db)
         .delete(library.id, LibraryDeleteIntent::Administrator)
         .await?;
@@ -1059,32 +1068,39 @@ mod tests {
     }
 
     #[test]
-    fn refresh_library_query_accepts_an_explicit_library_id() {
+    fn refresh_library_query_accepts_an_explicit_library_id() -> anyhow::Result<()> {
         let query: RefreshLibraryQuery =
-            serde_urlencoded::from_str("LibraryId=42&Directory=%2Fmedia%2Ftv").unwrap();
+            serde_urlencoded::from_str("LibraryId=42&Directory=%2Fmedia%2Ftv")?;
 
         assert_eq!(query.library_id.as_deref(), Some("42"));
         assert_eq!(query.directory.as_deref(), Some("/media/tv"));
+        Ok(())
     }
 
     #[test]
-    fn refresh_library_query_preserves_public_library_id() {
-        let query: RefreshLibraryQuery = serde_urlencoded::from_str("LibraryId=106070").unwrap();
+    fn refresh_library_query_preserves_public_library_id() -> anyhow::Result<()> {
+        let query: RefreshLibraryQuery = serde_urlencoded::from_str("LibraryId=106070")?;
 
         assert_eq!(query.library_id.as_deref(), Some("106070"));
+        Ok(())
     }
 
     #[test]
-    fn emby_date_uses_reference_tick_precision() {
-        let midnight = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    fn emby_date_uses_reference_tick_precision() -> anyhow::Result<()> {
+        let midnight = Utc
+            .with_ymd_and_hms(2026, 4, 1, 0, 0, 0)
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("invalid date"))?;
         assert_eq!(emby_date(midnight), "2026-04-01T00:00:00.0000000Z");
 
         let with_fraction = Utc
             .with_ymd_and_hms(2026, 7, 11, 0, 54, 5)
-            .unwrap()
+            .single()
+            .ok_or_else(|| anyhow::anyhow!("invalid date"))?
             .with_nanosecond(57_224_100)
-            .unwrap();
+            .ok_or_else(|| anyhow::anyhow!("invalid time"))?;
         assert_eq!(emby_date(with_fraction), "2026-07-11T00:54:05.0572241Z");
+        Ok(())
     }
 
     #[test]
@@ -1096,7 +1112,7 @@ mod tests {
                 "EnableRealtimeMonitor": false
             }
         }))?
-        .expect("normalized options");
+        .ok_or(crate::error::AppError::MissingObject)?;
         assert!(cleared.get("LinlangAllowMassDelete").is_none());
         assert!(cleared.get("LinlangMountSentinelFile").is_none());
         assert_eq!(cleared["EnableRealtimeMonitor"], json!(false));
@@ -1111,7 +1127,7 @@ mod tests {
                 "LinlangMountSentinelFile": ".ready"
             }
         }))?
-        .expect("validated options");
+        .ok_or(crate::error::AppError::MissingObject)?;
         let created = create_library_options(Some(&with_policy), "movies");
         assert_eq!(created["LinlangAllowMassDelete"], json!(true));
         assert_eq!(created["LinlangMountSentinelFile"], json!(".ready"));
@@ -1150,7 +1166,7 @@ mod tests {
             "NetworkPath": "smb://nas/share/movies"
         })))
         .apply(&row, "/media/b")?
-        .expect("valid physical path with arbitrary NetworkPath");
+        .ok_or(crate::error::AppError::MissingObject)?;
         assert_eq!(added.0, Some(vec!["/media/a".into(), "/media/b".into()]));
         assert_eq!(
             added.1["PathInfos"][1]["NetworkPath"],

@@ -280,3 +280,20 @@
   - 新增 `admin-ui/src/pages/useBackupMonitor.ts`：备份按 `Operation + StartedAt` 匹配（兼容启动时 `BackupName: null` 到成功填充文件名的完整周期），恢复保留文件名匹配；提交恢复 POST 前即登记恢复意图并锁写其他设置页、对模糊响应走状态 GET 对账不重发 POST，先分类终态再决定是否清空草稿（确认恢复前校验失败保留未保存草稿）；
   - `ScrobbleProviderPage.tsx` 记录重授权前已有绑定状态，拒绝把旧账号误判为新授权成功；`LogsPage.tsx` / `logsLogic.ts` 区分跟随活跃日志与主动浏览历史文件，跨 UTC 午夜自动切向新日志文件并做有界目录复查；`MetadataManagerPage.tsx` 跨筛选与重试保留按 ID 维度的未决结果；`MediaPage.tsx` WS 重连对账期间保留待完成刷新 ID 直至事件或超时；`PosterizarrPage.tsx` 保存成功后显式 `refresh(true)` 恢复暂停的轮询并仅在权威读取成功后清除轮询报错；`coverGeneratorLogic.ts` 与后端 M5 Wave 3 统一默认副标题解析保持一致。
 - **验证（M8）**：Codex 6.3 Astra Ultra Fast 预合入审查 17 项（4 P1 · 13 P2）全部闭环；`admin-ui` `tsc --noEmit` 0 错误、`npm test` 153/153 全过、工作树 Chromium `npm run test:browser` 32/32 全过、`vite build` 1.24s 通过（不污染 `web/`）；Rust `fmt` / `check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy -p emby-app --all-targets --locked -j 3 -- -D warnings` 0 警告、`library_admin` 单元测试 25/25 全过、独立临时 PG 19.0 `library_test` 29/29 全过。
+
+---
+
+## 九、M7：Emby 迁移全链路原子性、锁序与性能优化
+
+经多角度对抗审查 + Codex 6.3 Astra Ultra 交叉复审 + Codex 6.3 Astra Ultra Fast 预合入深度审计（全部 22 项：14 P1 · 8 P2 彻底闭环，38 个源码与测试文件）：
+- **事务内身份校验、层级原子提交与锁保护**（`M7-#1..#10` / `M7-#13` / `M7-#15` / `M7-#16`）：
+  - 新增 `apply_imported_checked` / `insert_migrated_checked`：在事务行锁内完整校验物理版本归属、媒体库、物理标记、路径、类型、实体及父级后再写元数据、技术信息与章节；在事务内按锁过滤后计算有效剧集跨度，拒绝删除受保护的 `ProviderIds` 绑定；将季编号、同辈 content key 更新与子集写入合入单事务，提交后再发布层级映射；
+  - 每次迁移写入返回权威 `post_bind_snapshot` 并沿文件夹定稿、图片发布与延迟加锁全链路透传（并在 Series 定稿升级/重定向时同步更新 `committed_folders` 与 `LockPlans` 下子集快照）；独立建模附件处置标记，禁止版本附加触发整实体加锁；受保护 `Cast` 缺失/未解析时拒绝冻结合并（保留显式 `People: []` 合法清空）；
+  - 合集重导在排他行锁下读取 `is_locked` 返回 `PreservedLocked`，并在图片发布与采纳加锁事务内复验源身份、provider 绑定、修改时间与未锁状态；用显式 `unresolved_after_lock` 代替去重后计数；
+  - 图片发布改为按精确槽位比对观察到的 `(path, tag)`（支持不同索引共享同内容章节缩略图且拒绝覆盖管理员新上传本地海报）；`emby-metadata/src/images.rs` 在写锁守卫下按内容字节校验并原子替换同长度损坏文件；人物肖像/缺失清理/简介更新全链路带 `person_id` CAS 谓词；按实体维度独立追踪失败与延迟加锁，避免单条失败压制无关成功实体的锁保护。
+- **文件系统边界、活跃导入互斥、用户锁钉与查询优化**（`M7-#11` / `M7-#12` / `M7-#14` / `M7-#17..#22`）：
+  - 根目录及子目录逐段实时 `symlink_metadata` 探测（`NotFound`/`NotADirectory` 准确映射为 `LibraryPathMissing`），仅允许叶节点常规文件符号链接；
+  - 导入准入与 `library_admin/folders.rs` / `indexing/mod.rs` 删除所有权协同，活跃导入期间拒绝管理员删库/删路径并守护实时删除；
+  - 播放列表与历史回填在事务内先解内容再 `pin_users_ordered` 校验完整用户集后写入；用户导入 `23505` 冲突恢复严格限定于 `users_name_key` / `idx_users_name_lower_unique` / `users_source_identity_unique`；终态对账对模糊提交后的 0 行更新先核验再发广播；
+  - 任务历史下推 SQL 有界排序分页与 UUID 直查对账；物理目标发现替换为单次库级批量路径投影消除稀疏 ID N+1；已解析人物通过类型化内部结构直接钉住 `(person_id, identity_key)`，消除冗余 stub 重复查写。
+- **验证（M7）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；单元测试 427/427 全过（`emby-db` 164、`emby-metadata` 160、`emby-app::emby_migration` 91、`emby-api::emby_migration` 12）；独立临时 PG 19.0 库 4 套集成（`emby_migration_test` 52、`storage_cache_hardening_test`、`user_data_decoupling_test`、`seaorm_batch3_people_test`）85/85 全过。

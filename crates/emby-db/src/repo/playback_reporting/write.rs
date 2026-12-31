@@ -5,7 +5,7 @@ use crate::projections::media_item::Catalog;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Statement,
+    QueryOrder, QuerySelect, QueryTrait, Statement, TransactionTrait,
     sea_query::{Expr, LockType, Query},
 };
 use sqlx::PgPool;
@@ -196,7 +196,10 @@ pub async fn insert_imported_activities_batch(
     }
     let (entries, conflicts) = deduplicate_imports(entries);
     let total = entries.len();
-    let payload = serde_json::to_value(entries)
+    let mut users: Vec<_> = entries.iter().map(|e| e.user_id).collect();
+    users.sort_unstable();
+    users.dedup();
+    let payload = serde_json::to_value(&entries)
         .map_err(|e| DbError::InternalError(format!("serialize playback imports: {e}")))?;
     // arch-guard: allow-raw-sql(PG jsonb_to_recordset upsert with partial import key conflict and OLD outcome)
     let stmt = Statement::from_sql_and_values(
@@ -246,7 +249,33 @@ pub async fn insert_imported_activities_batch(
            UNION ALL SELECT NULL FROM incoming WHERE unchanged"#,
         [payload.into()],
     );
-    let outcomes = fetch_all::<ImportOutcome>(&orm_db(pool), stmt).await?;
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    // Unmatched history can legitimately have no local media. Revalidate
+    // resolved version/owner pairs before pinning the dependent users.
+    let ids: Vec<_> = entries.iter().filter_map(|e| e.item_id).collect();
+    if !ids.is_empty() {
+        let owners: BTreeMap<_, _> =
+            crate::repo::user_data_key::lock_version_entity_ids_orm(&tx, &ids)
+                .await?
+                .into_iter()
+                .collect();
+        if entries
+            .iter()
+            .filter_map(|e| e.item_id.zip(e.entity_id))
+            .any(|(v, e)| owners.get(&v) != Some(&e))
+        {
+            return Err(DbError::Conflict(
+                "Playback item changed during import".into(),
+            ));
+        }
+    }
+    if crate::repo::locks::pin_users_ordered(&tx, &users).await? != users {
+        return Err(DbError::Conflict(
+            "Playback user disappeared during import".into(),
+        ));
+    }
+    let outcomes = fetch_all::<ImportOutcome>(&tx, stmt).await?;
+    tx.commit().await.map_err(orm_err)?;
     let inserted = outcomes
         .iter()
         .filter(|row| row.inserted == Some(true))

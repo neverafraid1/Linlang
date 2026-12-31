@@ -136,7 +136,11 @@ async fn import_preview(
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> Option<MigrationPreview> {
-    let preview_result = until_cancelled(cancel_rx, source.preview()).await?;
+    let preview_result = until_cancelled(
+        cancel_rx,
+        source.checked_preview(Some(&reporter.state.server_id)),
+    )
+    .await?;
     let source_preview = match preview_result {
         Ok(preview) => preview,
         Err(error) => {
@@ -145,11 +149,6 @@ async fn import_preview(
             return None;
         }
     };
-    let own_id = &reporter.state.server_id;
-    if let Err(error) = reject_self_source_server(&source_preview.server_id, own_id) {
-        reporter.fail(error.to_string());
-        return None;
-    }
     if let Some(expected) = request
         .expected_server_id
         .as_deref()
@@ -258,9 +257,7 @@ async fn prepare_import_job<'a>(
         .into_iter()
         .partition(|library| library.collection_type == "boxsets");
 
-    let source_library_targets = match imported_library_id_map(state, &source_preview.server_id)
-        .await
-    {
+    let source_library_targets = match imported_library_id_map(state, source_preview).await {
         Ok(map) => map,
         Err(error) => {
             tracing::warn!(error = %error, "Emby import could not load existing library mappings");

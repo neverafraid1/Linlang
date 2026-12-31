@@ -49,12 +49,7 @@ pub fn derive_episode_hierarchy_paths(
     (Some(parent.to_string_lossy().into_owned()), None)
 }
 
-pub(in crate::emby_migration) struct ExistingPhysicalTarget {
-    pub(in crate::emby_migration) id: i64,
-    pub(in crate::emby_migration) item_type: String,
-    pub(in crate::emby_migration) series_id: Option<i64>,
-    pub(in crate::emby_migration) season_id: Option<i64>,
-}
+pub(in crate::emby_migration) type ExistingPhysicalTarget = items::MigrationTargetRow;
 
 struct EpisodeSeason {
     source_series_id: Option<String>,
@@ -157,42 +152,81 @@ impl EpisodeSeason {
     }
 }
 
-pub(in crate::emby_migration) async fn record_episode_hierarchy_context(
+pub(in crate::emby_migration) struct ExistingHierarchy {
+    season: EpisodeSeason,
+    series_id: i64,
+    target: Option<MigrationSeasonTarget>,
+}
+
+impl ExistingHierarchy {
+    pub(in crate::emby_migration) fn number(&self) -> Option<items::SeasonNumber> {
+        number_request(&self.season, self.series_id, self.target?)
+    }
+
+    pub(in crate::emby_migration) fn publish(
+        self,
+        context: &mut LibraryImportContext,
+    ) -> Option<i32> {
+        self.season.record_series(self.series_id, context);
+        let mut target = self.target?;
+        target.index_number = target.index_number.or(self.season.number);
+        self.season.record_source_target(target, context);
+        target.index_number
+    }
+}
+
+fn number_request(
+    season: &EpisodeSeason,
+    series_id: i64,
+    target: MigrationSeasonTarget,
+) -> Option<items::SeasonNumber> {
+    if target.index_number.is_some() {
+        return None;
+    }
+    Some(items::SeasonNumber {
+        series_id,
+        season_id: target.id,
+        number: season.number?,
+    })
+}
+
+pub(in crate::emby_migration) async fn plan_episode_hierarchy(
     pool: &emby_db::PgPool,
     library_id: i64,
     source_server_id: &str,
     source_item: &Value,
     existing: &ExistingPhysicalTarget,
-    context: &mut LibraryImportContext,
-) -> AppResult<Option<i32>> {
+    context: &LibraryImportContext,
+) -> AppResult<Option<ExistingHierarchy>> {
     let Some(series_id) = existing.series_id else {
         return Ok(None);
     };
     let season = EpisodeSeason::resolve(source_item, context);
-    season.record_series(series_id, context);
-    let Some(id) = existing.season_id else {
-        return Ok(None);
+    let target = if let Some(id) = existing.season_id
+        && !season.is_implicit_unnumbered()
+    {
+        let Some(target) = match_direct_season(
+            pool,
+            library_id,
+            series_id,
+            source_server_id,
+            &season,
+            context,
+            Some(id),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        Some(target)
+    } else {
+        None
     };
-    // A path match says nothing about the eligibility of an implicit season.
-    // Leave that choice to the first new episode and the ordered SQL lookup.
-    if season.is_implicit_unnumbered() {
-        return Ok(None);
-    }
-    let Some(target) = match_direct_season(
-        pool,
-        library_id,
+    Ok(Some(ExistingHierarchy {
+        season,
         series_id,
-        source_server_id,
-        &season,
-        context,
-        Some(id),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    season.record_source_target(target, context);
-    Ok(target.index_number)
+        target,
+    }))
 }
 
 pub fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> Option<i64> {
@@ -328,20 +362,14 @@ async fn match_direct_season(
     };
     // Validate the existing path's parent before writing any new number.
     let target = target.filter(|target| existing_parent.is_none_or(|id| id == target.id));
-    match (target, season.number) {
-        (Some(target), Some(number)) if target.index_number.is_none() => target
-            .supply_number(pool, series_id, number)
-            .await
-            .map(Some)
-            .map_err(Into::into),
-        _ => Ok(target),
-    }
+    Ok(target)
 }
 
 /// The job owns the pending parent IDs so cancellation can finish cleanup
 /// even if shutdown drops the physical write future.
 #[derive(Default)]
 pub(in crate::emby_migration) struct PendingHierarchy {
+    snapshots: Vec<ObservedScrapeIdentity>,
     library_id: i64,
     created_series_id: Option<i64>,
     created_season_id: Option<i64>,
@@ -353,7 +381,9 @@ impl PendingHierarchy {
         pool: &emby_db::PgPool,
         row: &items::MediaItemInsert,
     ) -> AppResult<i64> {
-        let write = row.insert_migrated_with_status(pool).await?;
+        let outcome = row.insert_migrated_checked(pool, None, &[]).await?;
+        self.snapshots.push(outcome.post_bind_snapshot);
+        let write = outcome.write;
         self.library_id = row.library_id;
         let created = write.created.then_some(write.version_id);
         match row.item_type.as_str() {
@@ -550,7 +580,8 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
     people_cache: &PersonImportCache,
     context: &mut LibraryImportContext,
     pending: &mut PendingHierarchy,
-) -> AppResult<(ExistingPhysicalTarget, items::MigrationWrite)> {
+    cancel_rx: &mut ImportCancellation,
+) -> AppResult<(ExistingPhysicalTarget, items::MigrationOutcome)> {
     let target_fs_path = Path::new(target_path);
     let item_type = match string_field(source_item, "Type").as_deref() {
         Some("Movie") => "Movie",
@@ -565,26 +596,27 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "未命名媒体".into());
-    let index_number = i32_field(source_item, "IndexNumber");
-    let index_number_end = emby_core::episode_range::EpisodeSpan::normalize_end(
-        item_type,
-        index_number,
-        i32_field(source_item, "IndexNumberEnd"),
-    );
+    let (index_number, index_number_end, _) = import_span(source_item, item_type, None)?;
+    let (people, credits) = import_credits(source_item, source_server_id, people_cache)?;
     let mut row = items::MediaItemInsert {
         library_id,
         item_type: item_type.to_owned(),
         index_number,
         index_number_end,
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
-        ..build_migrated_metadata(
-            source_item,
-            source_server_id,
-            name,
-            normalized_people(source_item, source_server_id, people_cache)?,
-        )
+        ..build_migrated_metadata(source_item, source_server_id, name, people)
     };
-    fill_file_fields(&mut row, source_item, target_path, mappings).await?;
+    let root = emby_library::mount::containing_library_root(allowed_roots, target_fs_path)
+        .ok_or_else(|| AppError::ValidationError("File outside library".into()))?;
+    until_cancelled(
+        cancel_rx,
+        fill_file_fields(&mut row, source_item, target_path, mappings, root),
+    )
+    .await
+    .ok_or_else(|| AppError::Conflict("Import cancelled".into()))??;
+    if is_cancelled(cancel_rx) {
+        return Err(AppError::Conflict("Import cancelled".into()));
+    }
     let hierarchy = if item_type == "Episode" {
         let hierarchy = ensure_direct_episode_hierarchy(
             state,
@@ -600,32 +632,63 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         row.series_id = Some(hierarchy.series_id);
         row.season_id = Some(hierarchy.target.id);
         row.parent_id = row.season_id;
-        row.parent_index_number = hierarchy.target.index_number;
+        row.parent_index_number = hierarchy.target.index_number.or(hierarchy.season.number);
         Some(hierarchy)
     } else {
         None
     };
 
-    let write = row.insert_migrated_with_status(&state.db).await?;
-    *pending = PendingHierarchy::default();
+    let number = hierarchy
+        .as_ref()
+        .and_then(|h| number_request(&h.season, h.series_id, h.target));
+    let outcome = row
+        .insert_migrated_checked(&state.db, number, &credits)
+        .await?;
+    let write = outcome.write;
     // Only a committed child makes either container eligible for finalization.
-    if let Some(parent) = hierarchy {
+    for observed in std::mem::take(pending).snapshots {
+        context
+            .committed_folders
+            .insert(observed.version_id, observed);
+    }
+    if let Some(mut parent) = hierarchy {
+        parent.target.index_number = row.parent_index_number;
         parent
             .season
             .record_direct_target(parent.series_id, parent.target, context);
     }
     let target = ExistingPhysicalTarget {
+        library_id,
+        physical: true,
+        path: target_path.to_owned(),
         id: write.version_id,
+        entity_id: write.entity_id,
         item_type: row.item_type,
+        parent_id: row.parent_id,
         series_id: row.series_id,
         season_id: row.season_id,
     };
-    Ok((target, write))
+    Ok((target, outcome))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn record_episode_hierarchy_context(
+        pool: &emby_db::PgPool,
+        library: i64,
+        server: &str,
+        item: &Value,
+        existing: &ExistingPhysicalTarget,
+        context: &mut LibraryImportContext,
+    ) -> AppResult<Option<i32>> {
+        Ok(
+            plan_episode_hierarchy(pool, library, server, item, existing, context)
+                .await?
+                .and_then(|plan| plan.publish(context)),
+        )
+    }
 
     fn season_target(id: i64, index_number: Option<i32>) -> MigrationSeasonTarget {
         MigrationSeasonTarget { id, index_number }
@@ -769,8 +832,13 @@ mod tests {
             .map_err(emby_db::DbError::from)?;
         pool.close().await;
         let existing = ExistingPhysicalTarget {
+            physical: true,
+            path: "/tv/ep".into(),
+            library_id: 1,
+            entity_id: 100,
             id: 1,
             item_type: "Episode".into(),
+            parent_id: Some(12),
             series_id: Some(10),
             season_id: Some(12),
         };
@@ -811,8 +879,13 @@ mod tests {
             .map_err(emby_db::DbError::from)?;
         pool.close().await;
         let existing = ExistingPhysicalTarget {
+            physical: true,
+            path: "/tv/ep".into(),
+            library_id: 1,
+            entity_id: 100,
             id: 1,
             item_type: "Episode".into(),
+            parent_id: Some(11),
             series_id: Some(10),
             season_id: Some(11),
         };

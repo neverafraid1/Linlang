@@ -1,4 +1,43 @@
 use super::*;
+use emby_db::repo::collections as collection_repo;
+
+struct CollectionArtwork {
+    item: Value,
+    server_id: String,
+    lock: bool,
+    snapshot: AppResult<(ArtworkOwner, ArtworkPlan)>,
+}
+
+impl CollectionArtwork {
+    async fn capture(
+        state: &MigrationService,
+        snapshot: Option<collection_repo::CollectionSnapshot>,
+        item: &Value,
+    ) -> AppResult<(ArtworkOwner, ArtworkPlan)> {
+        let owner = ArtworkOwner::Collection(snapshot.ok_or(AppError::MissingObject)?);
+        let plan = ArtworkPlan::capture(state, owner.clone(), item).await?;
+        Ok((owner, plan))
+    }
+
+    async fn finish(
+        self,
+        state: &MigrationService,
+        source: &SourceEmby,
+        images: &ImportedImageCache,
+        cancel_rx: ImportCancellation,
+    ) -> AppResult<()> {
+        let (owner, plan) = self.snapshot?;
+        plan.import(state, source, &self.server_id, images, cancel_rx.clone())
+            .await?;
+        if self.lock && !is_cancelled(&cancel_rx) {
+            let ArtworkOwner::Collection(snapshot) = owner else {
+                return Err(AppError::MissingObject);
+            };
+            snapshot.adopt_lock(&state.db).await?;
+        }
+        Ok(())
+    }
+}
 
 async fn next_collection_page(
     source: &SourceEmby,
@@ -52,7 +91,7 @@ async fn import_single_collection(
     import_cache: &mut MigrationImportCache,
     budget: &mut LibraryProgressBudget,
     library_failed: &mut bool,
-    page_artwork: &mut Vec<(Value, i64)>,
+    page_artwork: &mut Vec<CollectionArtwork>,
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> bool {
@@ -113,32 +152,37 @@ async fn import_single_collection(
             .get("ProviderIds")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let is_locked = source_collection
-            .get("LockData")
-            .or_else(|| source_collection.get("IsLocked"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let is_locked = source_lock(&source_collection)? == Some(true);
+        if is_cancelled(cancel_rx) {
+            return Ok(None);
+        }
         let replace_existing_members = unmatched == 0;
-        let outcome = emby_db::repo::collections::upsert_imported_with_refs(
+        let outcome = collection_repo::upsert_imported_checked(
             &state.db,
             source_server_id,
             &source_id,
             &name,
             string_field(&source_collection, "Overview").as_deref(),
             &provider_ids,
-            is_locked,
+            false, // Only the completion step can establish a source lock.
             &member_refs,
             replace_existing_members,
         )
         .await?;
-        Ok::<_, AppError>(Some((outcome, unmatched)))
+        Ok::<_, AppError>(Some((outcome, unmatched, is_locked)))
     }
     .await;
 
     match result {
-        Ok(None) => return false,
-        Ok(Some((outcome, unmatched))) => {
-            let collection_id = outcome.id();
+        Ok(None) => return !is_cancelled(cancel_rx),
+        Ok(Some((result, unmatched, is_locked))) => {
+            let collection_repo::CollectionImport {
+                outcome,
+                snapshot,
+                unresolved_after_lock,
+            } = result;
+            let lock = is_locked && unmatched == 0 && unresolved_after_lock == 0;
+            let unmatched = unmatched + unresolved_after_lock;
             match outcome {
                 emby_db::repo::collections::CollectionUpsertOutcome::Created {
                     member_count,
@@ -160,7 +204,13 @@ async fn import_single_collection(
                     } else {
                         format!("已导入合集：{name}（{member_count} 部，{unmatched} 部未匹配）")
                     });
-                    page_artwork.push((source_collection, collection_id));
+                    page_artwork.push(CollectionArtwork {
+                        snapshot: CollectionArtwork::capture(state, snapshot, &source_collection)
+                            .await,
+                        item: source_collection,
+                        server_id: source_server_id.into(),
+                        lock,
+                    });
                 }
                 emby_db::repo::collections::CollectionUpsertOutcome::PreservedIncomplete {
                     ..
@@ -170,7 +220,21 @@ async fn import_single_collection(
                     reporter
                         .progress
                         .set_message(format!("合集 {name} 存在未解析成员，已保留现有成员"));
-                    page_artwork.push((source_collection, collection_id));
+                    page_artwork.push(CollectionArtwork {
+                        snapshot: CollectionArtwork::capture(state, snapshot, &source_collection)
+                            .await,
+                        item: source_collection,
+                        server_id: source_server_id.into(),
+                        lock: false,
+                    });
+                }
+                collection_repo::CollectionUpsertOutcome::PreservedLocked { .. } => {
+                    reporter.progress.skipped += 1;
+                    reporter.progress.summary.collections.skipped += 1;
+                    budget.record_item_processed(&mut reporter.progress);
+                    reporter
+                        .progress
+                        .set_message(format!("合集 {name} 已锁定，保留本地内容"));
                 }
                 emby_db::repo::collections::CollectionUpsertOutcome::PreservedManaged {
                     ..
@@ -208,7 +272,7 @@ async fn import_single_collection(
 async fn import_collection_page_artwork(
     source_library: &SourceLibrary,
     source: &SourceEmby,
-    page_artwork: Vec<(Value, i64)>,
+    page_artwork: Vec<CollectionArtwork>,
     imported_images: &Arc<ImportedImageCache>,
     pass_total: usize,
     collection_artwork_done: &mut usize,
@@ -218,29 +282,19 @@ async fn import_collection_page_artwork(
     reporter: &mut ProgressReporter<'_>,
 ) {
     let state = reporter.state;
-    let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(
-        |(source_collection, collection_id)| {
-            let state = state.clone();
-            let source = source.clone();
-            let imported_images = Arc::clone(imported_images);
-            let cancel_rx = cancel_rx.clone();
-            let name =
-                string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
-            async move {
-                let result = import_artwork(
-                    &state,
-                    &source,
-                    &source_collection,
-                    "Collection",
-                    (collection_id, false),
-                    &imported_images,
-                    cancel_rx,
-                )
+    let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(|task| {
+        let state = state.clone();
+        let source = source.clone();
+        let imported_images = Arc::clone(imported_images);
+        let cancel_rx = cancel_rx.clone();
+        let name = string_field(&task.item, "Name").unwrap_or_else(|| "未命名合集".into());
+        async move {
+            let result = task
+                .finish(&state, &source, &imported_images, cancel_rx)
                 .await;
-                (name, result)
-            }
-        },
-    ))
+            (name, result)
+        }
+    }))
     .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
     tokio::pin!(artwork_results);
     while let Some((name, result)) = artwork_results.next().await {

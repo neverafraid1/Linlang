@@ -1,7 +1,14 @@
 use super::*;
 
 #[test]
-fn path_mapping_uses_longest_boundary_match() {
+fn path_mapping_uses_longest_boundary_match() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(
+        validate_path_mappings(vec![PathMapping {
+            from: "/media".into(),
+            to: "/mount/../private".into(),
+        }])
+        .is_err()
+    );
     let mappings = validate_path_mappings(vec![
         PathMapping {
             from: "/media".into(),
@@ -11,8 +18,7 @@ fn path_mapping_uses_longest_boundary_match() {
             from: "/media/movies".into(),
             to: "/library/films".into(),
         },
-    ])
-    .unwrap();
+    ])?;
     assert_eq!(
         remap_path("/media/movies/A/A.strm", &mappings),
         "/library/films/A/A.strm"
@@ -21,6 +27,7 @@ fn path_mapping_uses_longest_boundary_match() {
         remap_path("/mediabox/A.strm", &mappings),
         "/mediabox/A.strm"
     );
+    Ok(())
 }
 
 #[test]
@@ -49,19 +56,20 @@ fn imported_options_ignore_unknown_source_settings() {
 }
 
 #[test]
-fn person_identity_prefers_global_provider_ids() {
+fn person_identity_prefers_global_provider_ids() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
-        person_identity(&json!({ "Tmdb": "1892" }), "server", "42").unwrap(),
+        person_identity(&json!({ "Tmdb": "1892" }), "server", "42")?,
         "tmdb-person-1892"
     );
     assert_eq!(
-        person_identity(&json!({ "Tvdb": "99" }), "server", "42").unwrap(),
+        person_identity(&json!({ "Tvdb": "99" }), "server", "42")?,
         "tvdb-person-99"
     );
+    Ok(())
 }
 
 #[test]
-fn source_library_keeps_all_identifiers_used_by_emby() {
+fn source_library_keeps_all_identifiers_used_by_emby() -> Result<(), Box<dyn std::error::Error>> {
     let library = source_library(&json!({
         "Id": "28902",
         "Guid": "26e9e0fc043c4d31b26778d582c4464b",
@@ -73,7 +81,7 @@ fn source_library_keeps_all_identifiers_used_by_emby() {
         "Locations": ["/source/movies"],
         "LibraryOptions": {},
     }))
-    .unwrap();
+    .ok_or("missing fixture value")?;
     assert_eq!(library.id, "28902");
     assert_eq!(
         library.guid.as_deref(),
@@ -86,10 +94,12 @@ fn source_library_keeps_all_identifiers_used_by_emby() {
     );
     assert_eq!(library.primary_image_tag.as_deref(), Some("poster-tag"));
     assert!(library.supported);
+    Ok(())
 }
 
 #[test]
-fn source_boxset_library_is_selectable_without_a_media_path() {
+fn source_boxset_library_is_selectable_without_a_media_path()
+-> Result<(), Box<dyn std::error::Error>> {
     let library = source_library(&json!({
         "Id": "collections",
         "ItemId": "2861",
@@ -98,21 +108,31 @@ fn source_boxset_library_is_selectable_without_a_media_path() {
         "Locations": [],
         "LibraryOptions": {},
     }))
-    .unwrap();
+    .ok_or("missing fixture value")?;
     assert_eq!(library.collection_type, "boxsets");
     assert!(library.locations.is_empty());
     assert!(library.supported);
+    Ok(())
 }
 
 #[test]
-fn preview_image_is_embedded_as_a_safe_data_url() {
-    let image = DownloadedImage {
-        bytes: vec![0xff, 0xd8, 0xff],
-        content_type: Some("image/jpeg".into()),
+fn preview_image_is_embedded_as_a_safe_data_url() -> Result<(), Box<dyn std::error::Error>> {
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")?;
+    let preview = |bytes| {
+        preview_image_data_url(DownloadedImage {
+            bytes,
+            content_type: Some("image/jpeg".into()),
+        })
     };
+    assert!(preview(vec![0xff, 0xd8, 0xff]).is_none());
+    assert!(preview(png[..40].to_vec()).is_none());
+    let encoded = preview(png.clone()).ok_or("missing fixture value")?;
+    assert!(encoded.starts_with("data:image/png;base64,"));
+    let mut with_suffix = png;
+    with_suffix.extend_from_slice(b"private suffix");
     assert_eq!(
-        preview_image_data_url(image).as_deref(),
-        Some("data:image/jpeg;base64,/9j/")
+        preview(with_suffix).ok_or("missing fixture value")?,
+        encoded
     );
 
     let oversized = DownloadedImage {
@@ -120,6 +140,7 @@ fn preview_image_is_embedded_as_a_safe_data_url() {
         content_type: Some("image/jpeg".into()),
     };
     assert!(preview_image_data_url(oversized).is_none());
+    Ok(())
 }
 
 #[test]
@@ -226,7 +247,7 @@ fn user_folder_permissions_are_rewritten_to_linlang_library_ids() {
 
 #[test]
 fn conflicting_path_mappings_are_rejected() {
-    let err = validate_path_mappings(vec![
+    let Err(err) = validate_path_mappings(vec![
         PathMapping {
             from: "/media/movies".into(),
             to: "/target/a".into(),
@@ -235,8 +256,9 @@ fn conflicting_path_mappings_are_rejected() {
             from: "/MEDIA/MOVIES/".into(),
             to: "/target/b".into(),
         },
-    ])
-    .unwrap_err();
+    ]) else {
+        panic!("accepted conflicting path mappings");
+    };
     assert!(err.to_string().contains("Conflicting PathMappings"));
 }
 
@@ -281,7 +303,8 @@ fn image_descriptors_include_each_backdrop_once() {
 }
 
 #[test]
-fn media_stream_paths_follow_the_same_mapping_as_media_files() {
+fn media_stream_paths_follow_the_same_mapping_as_media_files()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut streams = json!([
         { "Type": "Subtitle", "Path": "D:\\Media\\Movie\\Movie.zh.srt" },
         { "Type": "Audio" }
@@ -289,11 +312,11 @@ fn media_stream_paths_follow_the_same_mapping_as_media_files() {
     let mappings = validate_path_mappings(vec![PathMapping {
         from: "D:\\Media".into(),
         to: "/media".into(),
-    }])
-    .unwrap();
+    }])?;
     remap_media_stream_paths(&mut streams, &mappings);
     assert_eq!(streams[0]["Path"], "/media/Movie/Movie.zh.srt");
     assert!(streams[1].get("Path").is_none());
+    Ok(())
 }
 
 #[test]
@@ -340,25 +363,29 @@ fn rewrite_user_library_policy_and_configuration_normalize_guid_case_and_hyphens
 }
 
 #[test]
-fn strict_value_items_page_tracker_and_self_source_guard_avoid_500() {
-    let missing_items =
-        strict_value_items(&json!({"error": "unexpected"}), "library items").unwrap_err();
+fn strict_value_items_page_tracker_and_self_source_guard_avoid_500()
+-> Result<(), Box<dyn std::error::Error>> {
+    let missing_items = strict_value_items(&json!({"error": "unexpected"}), "library items")
+        .err()
+        .ok_or("unexpected valid source page")?;
     assert!(matches!(missing_items, AppError::BadGateway(_)));
 
     let mut tracker = PageTracker::new("library items");
-    tracker.next_start().unwrap();
-    let truncated = tracker.record_page(&[], Some(5)).unwrap_err();
+    tracker.next_start()?;
+    let truncated = tracker
+        .record_page(&[], Some(5))
+        .err()
+        .ok_or("unexpected valid source page")?;
     assert!(matches!(truncated, AppError::BadGateway(_)));
 
     let mut dup_tracker = PageTracker::new("library items");
-    dup_tracker.next_start().unwrap();
-    dup_tracker
-        .record_page(&[json!({"Id": "1"})], Some(2))
-        .unwrap();
-    dup_tracker.next_start().unwrap();
+    dup_tracker.next_start()?;
+    dup_tracker.record_page(&[json!({"Id": "1"})], Some(2))?;
+    dup_tracker.next_start()?;
     let repeated = dup_tracker
         .record_page(&[json!({"Id": "1"})], Some(2))
-        .unwrap_err();
+        .err()
+        .ok_or("unexpected valid source page")?;
     assert!(matches!(repeated, AppError::BadGateway(_)));
 
     assert!(matches!(
@@ -366,16 +393,17 @@ fn strict_value_items_page_tracker_and_self_source_guard_avoid_500() {
         Err(AppError::ValidationError(_))
     ));
     assert!(reject_self_source_server("source-123", "local-456").is_ok());
+    Ok(())
 }
 
 #[tokio::test]
 async fn populate_missing_locations_reports_only_missing_or_non_directory_paths_for_supported_libraries()
- {
-    let temp = tempfile::tempdir().unwrap();
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
     let existing_dir = temp.path().join("movies");
-    tokio::fs::create_dir_all(&existing_dir).await.unwrap();
+    tokio::fs::create_dir_all(&existing_dir).await?;
     let regular_file = temp.path().join("not-a-dir.txt");
-    tokio::fs::write(&regular_file, b"hello").await.unwrap();
+    tokio::fs::write(&regular_file, b"hello").await?;
     let missing_dir = temp.path().join("missing-tv");
 
     let existing_str = existing_dir.to_string_lossy().into_owned();
@@ -423,8 +451,15 @@ async fn populate_missing_locations_reports_only_missing_or_non_directory_paths_
     assert_eq!(libraries[0].missing_locations, vec![file_str, missing_str]);
     assert!(libraries[1].missing_locations.is_empty());
 
-    let serialized = serde_json::to_value(&libraries[0]).unwrap();
-    assert_eq!(serialized["MissingLocations"].as_array().unwrap().len(), 2);
+    let serialized = serde_json::to_value(&libraries[0])?;
+    assert_eq!(
+        serialized["MissingLocations"]
+            .as_array()
+            .ok_or("missing fixture value")?
+            .len(),
+        2
+    );
+    Ok(())
 }
 
 #[test]
@@ -508,7 +543,8 @@ fn global_progress_messages_avoid_page_local_counts_and_phase_transition_clears_
 }
 
 #[tokio::test]
-async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_results() {
+async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_results()
+-> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let active = Arc::new(AtomicUsize::new(0));
@@ -547,7 +583,7 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
     while let Some(result) = pipeline.recv().await {
         seen.push(result);
     }
-    pipeline.join().await.unwrap();
+    pipeline.join().await?;
 
     assert_eq!(seen.len(), 100);
     assert!(
@@ -560,6 +596,7 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
     );
     let errors: Vec<_> = seen.iter().filter_map(|r| r.as_ref().err()).collect();
     assert_eq!(errors, vec![&"boom-7".to_string()]);
+    Ok(())
 }
 
 #[test]
@@ -630,7 +667,8 @@ fn migration_progress_shutdown_cancellation_preserves_reason() {
 }
 
 #[test]
-fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunks() {
+fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunks()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut cache = PersonImportCache::default();
     let items = vec![json!({
         "People": [
@@ -639,24 +677,14 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
         ]
     })];
     assert_eq!(uncached_people(&items, &cache).len(), 2);
-    assert!(
-        normalized_people(&items[0], "srv-1", &cache)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        normalized_people(&json!({}), "srv-1", &cache)
-            .unwrap()
-            .is_none()
-    );
+    assert!(normalized_people(&items[0], "srv-1", &cache)?.is_none());
+    assert!(normalized_people(&json!({}), "srv-1", &cache)?.is_none());
     assert_eq!(
-        normalized_people(&json!({"People":[]}), "srv-1", &cache).unwrap(),
+        normalized_people(&json!({"People":[]}), "srv-1", &cache)?,
         Some(json!([]))
     );
     let identified = json!({"People":[{"Name":"Actor","ProviderIds":{"Tmdb":"1234"}}]});
-    let actor = normalized_people(&identified, "srv-1", &cache)
-        .unwrap()
-        .unwrap();
+    let actor = normalized_people(&identified, "srv-1", &cache)?.ok_or("missing fixture value")?;
     assert_eq!(actor[0]["Id"], "tmdb-person-1234");
     assert!(normalized_people(&json!({"People":[{"Name":"Actor"}]}), "srv-1", &cache).is_err());
     for invalid in [json!(null), json!({}), json!([null]), json!([{"Id":"a"}])] {
@@ -672,11 +700,7 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
         },
     );
     assert_eq!(uncached_people(&items, &cache).len(), 1);
-    assert!(
-        normalized_people(&items[0], "srv-1", &cache)
-            .unwrap()
-            .is_none()
-    );
+    assert!(normalized_people(&items[0], "srv-1", &cache)?.is_none());
     cache.insert(
         "p2".into(),
         CachedPerson {
@@ -687,14 +711,15 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
         },
     );
     assert!(uncached_people(&items, &cache).contains_key("p2"));
-    cache.get_mut("p2").unwrap().completed = true;
+    cache
+        .get_mut("p2")
+        .ok_or("missing fixture value")?
+        .completed = true;
     assert!(uncached_people(&items, &cache).is_empty());
     assert!(uncached_people(&[json!({"Name": "NoPeople"})], &cache).is_empty());
 
-    let people = normalized_people(&items[0], "srv-1", &cache)
-        .unwrap()
-        .unwrap();
-    let arr = people.as_array().unwrap();
+    let people = normalized_people(&items[0], "srv-1", &cache)?.ok_or("missing fixture value")?;
+    let arr = people.as_array().ok_or("missing fixture value")?;
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["Id"], "tmdb-person-608");
     assert_eq!(arr[0]["PublicId"], "101");
@@ -702,47 +727,42 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
     assert_eq!(arr[1]["Id"], "tmdb-person-609");
     assert_eq!(arr[1]["PublicId"], "102");
     assert!(arr[1].get("PrimaryImageTag").is_none());
+    Ok(())
 }
 
 #[tokio::test]
-async fn directory_presence_cache_checks_files_within_roots_and_caches_readdir() {
-    let root = tempfile::tempdir().unwrap();
+async fn file_probes_require_regular_files_within_roots() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
     let lib_root = root.path().join("tv");
     let season_dir = lib_root.join("Show").join("Season 01");
-    tokio::fs::create_dir_all(&season_dir).await.unwrap();
+    tokio::fs::create_dir_all(&season_dir).await?;
     let ep1 = season_dir.join("S01E01.mkv");
     let ep2 = season_dir.join("S01E02.strm");
     let outside = root.path().join("outside.mkv");
-    tokio::fs::write(&ep1, b"video").await.unwrap();
-    tokio::fs::write(&ep2, b"http://example.test/video.mkv")
-        .await
-        .unwrap();
-    tokio::fs::write(&outside, b"outside").await.unwrap();
+    tokio::fs::write(&ep1, b"video").await?;
+    tokio::fs::write(&ep2, b"http://example.test/video.mkv").await?;
+    tokio::fs::write(&outside, b"outside").await?;
 
     let allowed_roots = vec![lib_root.clone()];
-    let mut cache = DirectoryPresenceCache::default();
 
-    assert!(cache.file_exists(&ep1, &allowed_roots).await);
-    assert!(cache.file_exists(&ep2, &allowed_roots).await);
-    assert!(
-        !cache
-            .file_exists(&season_dir.join("S01E03.mkv"), &allowed_roots)
-            .await
-    );
-    assert_eq!(cache.cached_dir_count(), 1);
-    assert!(!cache.file_exists(&season_dir, &allowed_roots).await);
-    assert!(!cache.file_exists(&outside, &allowed_roots).await);
+    assert!(probe_media_file(&ep1, &allowed_roots).await?);
+    assert!(probe_media_file(&ep2, &allowed_roots).await?);
+    assert!(!probe_media_file(&season_dir.join("S01E03.mkv"), &allowed_roots).await?);
+
+    assert!(!probe_media_file(&season_dir, &allowed_roots).await?);
+    assert!(!probe_media_file(&outside, &allowed_roots).await?);
     let traversal = lib_root
         .join("Show")
         .join("..")
         .join("..")
         .join("outside.mkv");
-    assert!(!cache.file_exists(&traversal, &allowed_roots).await);
+    assert!(!probe_media_file(&traversal, &allowed_roots).await?);
     assert!(!path_is_within_roots(
         Path::new("tv/Show/S01E01.mkv"),
         &allowed_roots
     ));
-    assert_eq!(cache.cached_dir_count(), 2);
+
+    Ok(())
 }
 
 #[test]
@@ -781,4 +801,165 @@ fn derive_episode_hierarchy_paths_handles_season_flat_and_root_layouts() {
         derive_episode_hierarchy_paths(Path::new("/media/tv/Loose S01E01.mkv"), &roots),
         (None, None)
     );
+}
+
+#[test]
+fn migration_origin_and_segments_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    for ip in [
+        "169.254.169.254",
+        "100.100.100.200",
+        "[fd00:ec2::254]",
+        "[::ffff:169.254.169.254]",
+    ] {
+        assert!(SourceEmby::new(&format!("http://{ip}"), "k").is_err());
+    }
+    for host in ["localhost", "127.0.0.1", "192.168.1.8"] {
+        let source = SourceEmby::new(&format!("http://{host}"), "k")?;
+        for bad in ["", " ", ".", "..", "a/b", "a\\b", "a\n"] {
+            assert!(source.endpoint(&["Items", bad]).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_f32_rejects_nonfinite_and_overflow() {
+    for v in [json!("NaN"), json!("inf"), json!("-inf"), json!(1e100)] {
+        assert_eq!(f32_field(&json!({"Rating":v}), "Rating"), None);
+    }
+    assert_eq!(f32_field(&json!({"Rating":"3.5"}), "Rating"), Some(3.5));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_regular_file_symlinks_are_media() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("root");
+    tokio::fs::create_dir(&root).await?;
+    let outside = tmp.path().join("outside.mkv");
+    tokio::fs::write(&outside, b"media").await?;
+    tokio::fs::symlink(&outside, root.join("linked.mkv")).await?;
+    tokio::fs::symlink(tmp.path(), root.join("directory")).await?;
+    tokio::fs::symlink(root.join("missing"), root.join("dangling")).await?;
+    let _socket = tokio::net::UnixListener::bind(root.join("socket"))?;
+    assert!(
+        tokio::process::Command::new("mkfifo")
+            .arg(root.join("pipe.strm"))
+            .status()
+            .await?
+            .success()
+    );
+    let roots = std::slice::from_ref(&root);
+
+    assert!(probe_media_file(&root.join("linked.mkv"), roots).await?);
+    let dir = root.join("was-real");
+    tokio::fs::create_dir(&dir).await?;
+    let leaf = dir.join("outside.mkv");
+    tokio::fs::write(&leaf, b"old").await?;
+    assert!(probe_media_file(&leaf, roots).await?);
+    tokio::fs::rename(&dir, root.join("moved")).await?;
+    tokio::fs::symlink(tmp.path(), &dir).await?;
+    assert!(!probe_media_file(&leaf, roots).await?);
+    assert!(!probe_media_file(&leaf, std::slice::from_ref(&dir)).await?);
+    for name in [
+        "directory",
+        "directory/outside.mkv",
+        "dangling",
+        "socket",
+        "pipe.strm",
+    ] {
+        assert!(!probe_media_file(&root.join(name), roots).await?, "{name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_probe_keeps_ownership_until_the_os_returns() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let (cancel, mut rx) = tokio::sync::watch::channel(None);
+    let path = root.path().to_owned();
+    let probe = tokio::spawn(async move {
+        until_cancelled(
+            &mut rx,
+            mount_probe(&path, move || {
+                let _ = start.send(());
+                wait.blocking_recv().map_err(std::io::Error::other)
+            }),
+        )
+        .await
+    });
+    started.await?;
+    cancel.send_replace(Some(CancelReason::UserRequested));
+    assert!(probe.await?.is_none());
+    let blocked = mount_probe(root.path(), || Ok(())).await;
+    let _ = release.send(());
+    assert_eq!(
+        blocked
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("duplicate probe admitted"))?
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn library_aliases_and_playlist_members_fail_closed() -> anyhow::Result<()> {
+    let guid = Uuid::new_v4();
+    let first = source_library(&json!({"Id":"one","Guid":guid}))
+        .ok_or_else(|| anyhow::anyhow!("missing first fixture library"))?;
+    let mut second = source_library(&json!({"Id":"two","ItemId":guid.simple().to_string()}))
+        .ok_or_else(|| anyhow::anyhow!("missing second fixture library"))?;
+    assert!(validate_library_aliases(&[first.clone(), second.clone()]).is_err());
+    second.item_id = "tv".into();
+    let libraries = [first, second];
+    validate_library_aliases(&libraries)?;
+    let mut persisted = HashMap::from([("one".into(), 1), ("two".into(), 1)]);
+    assert!(bind_preview_aliases(&mut persisted, &libraries).is_err());
+    assert!(source_library(&json!({"Id":"one","Guid":42})).is_none());
+    for bad in [
+        json!({"Id":"x","Type":"Movi"}),
+        json!({"Id":"x"}),
+        json!({"Type":"Movie"}),
+    ] {
+        assert!(playlist_member(&bad).is_none());
+    }
+    assert!(playlist_member(&json!({"Type":"Audio","Id":"track"})).is_some());
+    Ok(())
+}
+
+#[test]
+fn protected_cast_requires_complete_local_identities() -> AppResult<()> {
+    let mut cache = PersonImportCache::default();
+    for mut item in [
+        json!({"LockData":true}),
+        json!({"LockedFields":["Cast"]}),
+        json!({"LockedFields":["People"]}),
+    ] {
+        assert!(import_credits(&item, "s", &cache).is_err());
+        item["People"] = json!([{"Id":"remote", "PublicId":"1234", "Name":"A"}]);
+        assert!(import_credits(&item, "s", &cache).is_err());
+        item["People"] = json!([]);
+        assert_eq!(import_credits(&item, "s", &cache)?.0, Some(json!([])));
+    }
+    cache.insert(
+        "remote".into(),
+        CachedPerson {
+            id: Some(7),
+            identity: "local".into(),
+            tag: None,
+            completed: true,
+        },
+    );
+    let (_, pins) = import_credits(
+        &json!({"LockData":true,"People":[{"Id":"remote","PublicId":"1234","Name":"A"}]}),
+        "s",
+        &cache,
+    )?;
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].person_id, 7);
+    assert_eq!(pins[0].identity_key, "local");
+    Ok(())
 }

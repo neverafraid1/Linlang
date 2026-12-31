@@ -732,23 +732,69 @@ struct Credit {
     extra: serde_json::Map<String, Value>,
 }
 
+#[derive(Debug)]
+pub struct ResolvedCredit {
+    pub person_id: i64,
+    pub identity_key: String,
+}
+
+async fn pin_resolved(
+    tx: &DatabaseTransaction,
+    known: &[ResolvedCredit],
+) -> DbResult<BTreeMap<String, i64>> {
+    if known.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ids: Vec<_> = known.iter().map(|p| p.person_id).collect();
+    let query = Query::select()
+        .columns([people::Column::IdentityKey, people::Column::Id])
+        .from(people::Entity)
+        .and_where(col_eq_any(people::Column::Id, ids))
+        .order_by(people::Column::Id, sea_orm::Order::Asc)
+        .lock(sea_orm::sea_query::LockType::Share)
+        .take();
+    let live: BTreeMap<_, _> = fetch_values::<(String, i64)>(tx, &query)
+        .await?
+        .into_iter()
+        .collect();
+    if known
+        .iter()
+        .any(|p| live.get(&p.identity_key) != Some(&p.person_id))
+    {
+        return Err(DbError::Conflict(
+            "Resolved person changed during import".into(),
+        ));
+    }
+    Ok(live)
+}
+
 pub(crate) async fn replace_credits(
     tx: &DatabaseTransaction,
     entity_id: i64,
     value: &Value,
+    known: &[ResolvedCredit],
 ) -> DbResult<bool> {
     let credits: Vec<Credit> = serde_json::from_value(value.clone())
         .map_err(|err| DbError::ValidationError(format!("Invalid credits: {err}")))?;
-    let stubs = credits
+    let trusted: BTreeSet<_> = known.iter().map(|p| p.identity_key.as_str()).collect();
+    let keys: Vec<_> = credits
         .iter()
-        .map(|credit| PersonStub {
-            identity_key: credit
+        .map(|credit| {
+            credit
                 .id
                 .as_deref()
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                .unwrap_or_else(|| Uuid::new_v4().to_string())
+        })
+        .collect();
+    let stubs: Vec<_> = credits
+        .iter()
+        .zip(&keys)
+        .filter(|(_, key)| !trusted.contains(key.as_str()))
+        .map(|(credit, key)| PersonStub {
+            identity_key: key.clone(),
             name: credit.name.clone(),
             provider_ids: credit
                 .provider_ids
@@ -756,17 +802,23 @@ pub(crate) async fn replace_credits(
                 .unwrap_or_else(|| serde_json::json!({})),
             image_url: credit.image_url.clone(),
         })
-        .collect::<Vec<_>>();
+        .collect();
     let resolved = resolve_stubs(tx, &stubs).await?;
+    let pinned = pin_resolved(tx, known).await?;
     let mut models = Vec::with_capacity(credits.len());
-    for (index, (mut credit, stub)) in credits.into_iter().zip(stubs).enumerate() {
+    for (index, (mut credit, key)) in credits.into_iter().zip(keys).enumerate() {
+        let person_id = pinned
+            .get(&key)
+            .copied()
+            .or_else(|| resolved.get(&key).map(|p| p.1))
+            .ok_or_else(|| DbError::Conflict("Missing resolved credit".into()))?;
         let ordinal =
             i32::try_from(index).map_err(|_| DbError::ValidationError("Cast too large".into()))?;
         credit.extra.remove("PrimaryImageTag");
         credit.extra.remove("PublicId");
         models.push(serde_json::json!({
             "ordinal": ordinal,
-            "person_id": resolved[&stub.identity_key].1,
+            "person_id": person_id,
             "credited_name": credit.name.trim(),
             "person_type": credit.kind.as_deref().unwrap_or("Actor"),
             "role": credit.role.unwrap_or_default(),

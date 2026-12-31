@@ -330,6 +330,11 @@ pub async fn upsert_imported_with_refs(
 ) -> DbResult<PlaylistUpsertOutcome> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
+    if super::locks::pin_users_ordered(&tx, &[user_id]).await? != [user_id] {
+        return Err(DbError::Conflict(
+            "Playlist user disappeared during import".into(),
+        ));
+    }
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
 
     let mut deferred_count = 0usize;
@@ -843,29 +848,27 @@ mod entry_tests {
     use super::*;
 
     #[tokio::test]
-    async fn empty_membership_changes_skip_the_transaction() {
-        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    async fn empty_membership_changes_skip_the_transaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
         assert!(
             get_by_user(&pool, Uuid::new_v4(), Some(&[]), &[])
-                .await
-                .unwrap()
+                .await?
                 .is_empty()
         );
-        assert_eq!(add_items(&pool, 1, &[]).await.unwrap(), 0);
-        remove_entries(&pool, 1, &[]).await.unwrap();
-        reorder_entries(&pool, 1, &[]).await.unwrap();
-        assert!(
-            !move_visible_entry(&pool, 1, 2, 0, &[], VisibilityPolicy::default())
-                .await
-                .unwrap()
-        );
+        assert_eq!(add_items(&pool, 1, &[]).await?, 0);
+        remove_entries(&pool, 1, &[]).await?;
+        reorder_entries(&pool, 1, &[]).await?;
+        assert!(!move_visible_entry(&pool, 1, 2, 0, &[], VisibilityPolicy::default()).await?);
+        Ok(())
     }
 
     #[test]
-    fn visible_playlist_reorder_pins_all_hidden_slots_across_all_small_permutations() {
+    fn visible_playlist_reorder_pins_all_hidden_slots_across_all_small_permutations()
+    -> Result<(), Box<dyn std::error::Error>> {
         // Explicit middle-offline example: [A(1), X_offline(2), B(3)] -> move A to visible index 1
-        let moved =
-            reorder_visible_playlist_entries(&[(1, true), (2, false), (3, true)], 1, 1).unwrap();
+        let moved = reorder_visible_playlist_entries(&[(1, true), (2, false), (3, true)], 1, 1)
+            .ok_or("expected visible move")?;
         assert_eq!(moved, vec![3, 2, 1]);
 
         // Exhaustively verify all 702 non-trivial visible moves for lengths 2..=6:
@@ -893,7 +896,7 @@ mod entry_tests {
                         }
                         let reordered =
                             reorder_visible_playlist_entries(&slots, visible[from], to as i32)
-                                .expect("distinct visible indices must produce reordered list");
+                                .ok_or("distinct visible indices must produce reordered list")?;
                         // Every hidden entry remains at its exact original slot index.
                         for (idx, &entry) in all.iter().enumerate() {
                             if (mask & (1 << idx)) == 0 {
@@ -916,11 +919,13 @@ mod entry_tests {
             }
         }
         assert_eq!(checked, 702);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn nil_owner_is_rejected_before_hitting_database() {
-        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    async fn nil_owner_is_rejected_before_hitting_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
         assert!(matches!(
             insert(&pool, "Unbound", Uuid::nil(), None).await,
             Err(DbError::ValidationError(_))
@@ -929,6 +934,7 @@ mod entry_tests {
             insert_with_items(&pool, "Unbound", Uuid::nil(), None, &[]).await,
             Err(DbError::ValidationError(_))
         ));
+        Ok(())
     }
 
     #[test]

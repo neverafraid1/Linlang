@@ -154,17 +154,94 @@ impl MediaItemUpdate {
         chapters: Option<&JsonValue>,
         hierarchy: bool,
     ) -> DbResult<MigrationWrite> {
-        update_metadata_with_status(
+        // Compatibility callers only supply a version. Capture its identity
+        // now and use the same locked writer as the page-based importer.
+        use super::super::{MediaItemFields, MigrationTargetRow, get_by_id_projected};
+        let row = get_by_id_projected(
+            pool,
+            id,
+            MediaItemFields {
+                images: false,
+                provider_ids: true,
+                locked_fields: true,
+                ..MediaItemFields::BASIC
+            },
+        )
+        .await?
+        .ok_or_else(|| DbError::Conflict("Import target disappeared".into()))?;
+        let observed = ObservedScrapeIdentity::from_row(&row)?;
+        let physical = if hierarchy {
+            None
+        } else {
+            Some(MigrationTargetRow {
+                id,
+                entity_id: row.entity_id,
+                library_id: row.library_id,
+                path: row
+                    .path
+                    .ok_or_else(|| DbError::Conflict("Missing physical path".into()))?,
+                physical: !row.is_folder,
+                item_type: row.r#type,
+                parent_id: row.parent_id,
+                series_id: row.series_id,
+                season_id: row.season_id,
+            })
+        };
+        Ok(self
+            .apply_imported_checked(
+                pool,
+                MigrationMetadata {
+                    observed: &observed,
+                    physical: physical.as_ref(),
+                    media,
+                    chapters,
+                    number: None,
+                    credits: &[],
+                },
+            )
+            .await?
+            .write)
+    }
+
+    pub async fn apply_imported_checked(
+        &self,
+        pool: &PgPool,
+        input: MigrationMetadata<'_>,
+    ) -> DbResult<MigrationOutcome> {
+        let id = input.observed.version_id;
+        if let Some(request) = input.number
+            && input.physical.is_none_or(|row| {
+                row.item_type != "Episode"
+                    || row.season_id != Some(request.season_id)
+                    || row.series_id != Some(request.series_id)
+                    || self.parent_index_number != Some(request.number)
+            })
+        {
+            return Err(DbError::Conflict("Invalid episode numbering target".into()));
+        }
+        if input.physical.is_none() && (input.media.is_some() || input.chapters.is_some()) {
+            return Err(DbError::ValidationError(
+                "File fields require a physical target".into(),
+            ));
+        }
+        let source = MetadataSource::Import(input);
+        let Some((write, Some(post_bind_snapshot), _)) = update_metadata_with_status_checked(
             &orm_db(pool),
             id,
             self,
-            MetadataSource::Import {
-                media,
-                chapters,
-                hierarchy,
-            },
+            source,
+            Some(input.observed),
         )
-        .await
+        .await?
+        else {
+            return Err(DbError::Conflict(
+                "Media identity changed during import".into(),
+            ));
+        };
+        Ok(MigrationOutcome {
+            write,
+            post_bind_snapshot,
+        })
     }
 
     /// Use the locks of the owner selected under the transaction's row locks.
@@ -294,15 +371,21 @@ impl MediaItemUpdate {
 }
 
 #[derive(Clone, Copy)]
+pub struct MigrationMetadata<'a> {
+    pub observed: &'a ObservedScrapeIdentity,
+    pub physical: Option<&'a super::super::MigrationTargetRow>,
+    pub number: Option<SeasonNumber>,
+    pub credits: &'a [crate::repo::people::ResolvedCredit],
+    pub media: Option<&'a ProbedMediaFields>,
+    pub chapters: Option<&'a JsonValue>,
+}
+
+#[derive(Clone, Copy)]
 enum MetadataSource<'a> {
     Manual,
     Background,
     TitleSearch,
-    Import {
-        media: Option<&'a ProbedMediaFields>,
-        chapters: Option<&'a JsonValue>,
-        hierarchy: bool,
-    },
+    Import(MigrationMetadata<'a>),
 }
 
 async fn write_version_fields(
@@ -319,9 +402,9 @@ async fn write_version_fields(
     let protect_media = ["Runtime", "MediaSources", "MediaStreams"]
         .iter()
         .any(|field| field_locked(local, field));
-    if let MetadataSource::Import {
+    if let MetadataSource::Import(MigrationMetadata {
         media: Some(media), ..
-    } = source
+    }) = source
         && !protect_media
     {
         streams::set_media_info(tx, id, &mut update, media, None).await?;
@@ -338,10 +421,10 @@ async fn write_version_fields(
             ),
         );
     }
-    if let MetadataSource::Import {
+    if let MetadataSource::Import(MigrationMetadata {
         chapters: Some(entries),
         ..
-    } = source
+    }) = source
         && !field_locked(local, "Chapters")
     {
         chapters::set_chapters(
@@ -480,9 +563,15 @@ async fn update_metadata_with_status_checked(
 ) -> DbResult<Option<CheckedMetadataWrite>> {
     let locks = match source {
         MetadataSource::Manual => MetadataLocks::ManualEdit,
-        MetadataSource::Import { .. } => MetadataLocks::Import,
+        MetadataSource::Import(_) => MetadataLocks::Import,
         _ => MetadataLocks::RespectItem,
     };
+    let checked = match source {
+        MetadataSource::Import(input) => Some(input),
+        _ => None,
+    };
+    let number = checked.and_then(|input| input.number);
+    let physical = checked.and_then(|input| input.physical);
     let incoming = match (locks, &row.locked_fields) {
         (MetadataLocks::Import | MetadataLocks::RespectItem, Some(fields)) => {
             decode_locked_fields(fields)?
@@ -493,7 +582,7 @@ async fn update_metadata_with_status_checked(
     let title_search = matches!(source, MetadataSource::TitleSearch);
     let replace_provider_ids =
         (row.replace_provider_ids || title_search) && provider_ids_obj.is_some();
-    let will_sync_key = row.affects_identity();
+    let will_sync_key = row.affects_identity() || number.is_some();
 
     let track_manual_provider_confirmation = matches!(source, MetadataSource::Manual)
         && row.clear_needs_confirmation_on_provider_change
@@ -501,6 +590,7 @@ async fn update_metadata_with_status_checked(
 
     for _attempt in 0..4 {
         let transaction = db.begin().await.map_err(orm_err)?;
+        let season = SeasonPlan::prepare(&transaction, number).await?;
         let canonical = match canonical_entity_for_version_with_options(
             &transaction,
             id,
@@ -522,6 +612,8 @@ async fn update_metadata_with_status_checked(
                     row.clear_index_number_end,
                 ),
                 observed_source: observed_bind,
+                physical,
+                season_versions: &season.ids,
             },
         )
         .await?
@@ -536,31 +628,54 @@ async fn update_metadata_with_status_checked(
                 return Ok(None);
             }
             CanonicalResolution::SourceLocked(entity_id, local) => {
-                let post_snapshot =
-                    load_post_scrape_snapshot_tx(&transaction, observed_bind, id, entity_id, true)
-                        .await?;
+                let numbered_season = season.reconcile(&transaction, number, None).await?;
+                let post_snapshot = load_post_scrape_snapshot_tx(
+                    &transaction,
+                    observed_bind,
+                    id,
+                    entity_id,
+                    checked.is_none(),
+                )
+                .await?;
                 // LockData protects shared metadata. A physical file may still
                 // receive its own tracks and chapters, never those of a sibling.
-                if matches!(
-                    source,
-                    MetadataSource::Import {
-                        hierarchy: false,
-                        ..
-                    }
-                ) {
+                if physical.is_some() {
                     write_version_fields(&transaction, id, None, source, &local).await?;
                     transaction.commit().await.map_err(orm_err)?;
                 } else {
                     transaction.rollback().await.map_err(orm_err)?;
                 }
                 return Ok(Some((
-                    MigrationWrite::preserved(id, entity_id),
+                    MigrationWrite {
+                        numbered_season,
+                        ..MigrationWrite::preserved(id, entity_id)
+                    },
                     post_snapshot,
                     TransferredScrapeQueue::None,
                 )));
             }
         };
         let entity_id = canonical.entity_id;
+        if checked.is_some()
+            && physical.is_none()
+            && !matches!(canonical.item_type.as_str(), "Series" | "Season")
+        {
+            return Err(DbError::Conflict(
+                "Expected an import hierarchy target".into(),
+            ));
+        }
+        if let Some(expected) = physical
+            && entity_id != expected.entity_id
+        {
+            let mut survivor = expected.clone();
+            survivor.entity_id = entity_id;
+            survivor
+                .verify_locked(&transaction, canonical.version_id)
+                .await?;
+        }
+        let numbered_season = season
+            .reconcile(&transaction, number, Some(entity_id))
+            .await?;
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
         let local = &canonical.import_locks;
@@ -577,8 +692,9 @@ async fn update_metadata_with_status_checked(
                 &transaction,
                 entity_id,
                 row,
-                None,
+                local,
                 canonical.bindings_changed,
+                checked.map_or(&[], |input| input.credits),
             )
             .await?
         {
@@ -637,6 +753,8 @@ async fn update_metadata_with_status_checked(
                 version_id: canonical.version_id,
                 entity_id,
                 created: false,
+                numbered_season,
+                attachment: canonical.redirected_to_existing_entity && physical.is_some(),
                 preserved_locked_target,
                 artwork: if preserved_locked_target || field_locked(local, "Images") {
                     MigrationArtwork::Preserve
@@ -752,8 +870,8 @@ async fn apply_episode_index_update(
     tx: &DatabaseTransaction,
     entity_id: i64,
     item_type: &str,
-    current_index: Option<i32>,
-    current_index_end: Option<i32>,
+    (current_index, current_index_end): (Option<i32>, Option<i32>),
+    local: &[String],
     row: &MediaItemUpdate,
     update: &mut UpdateStatement,
 ) -> DbResult<bool> {
@@ -771,6 +889,19 @@ async fn apply_episode_index_update(
         update.value(EntCol::IndexNumberEnd, value);
     }
     if item_type == "Episode" && effective_end.is_some() {
+        if field_locked(local, "ProviderIds") {
+            let binding = media_entity_provider_ids::Entity::find()
+                .filter(media_entity_provider_ids::Column::EntityId.eq(entity_id))
+                .one(tx)
+                .await
+                .map_err(orm_err)?;
+            if binding.is_some() {
+                return Err(DbError::Conflict(
+                    "Episode range would remove protected provider IDs".into(),
+                ));
+            }
+            return Ok(false);
+        }
         let deleted = media_entity_provider_ids::Entity::delete_many()
             .filter(media_entity_provider_ids::Column::EntityId.eq(entity_id))
             .exec(tx)
@@ -786,8 +917,9 @@ pub(super) async fn write_current_metadata(
     tx: &DatabaseTransaction,
     entity_id: i64,
     row: &MediaItemUpdate,
-    observed: Option<&crate::models::MediaItemRow>,
+    local: &[String],
     bindings_changed: bool,
+    credits: &[crate::repo::people::ResolvedCredit],
 ) -> DbResult<bool> {
     let (mut update, patch) = metadata_fields(row);
     // The first scrape step only resolves ownership. Do not recalculate
@@ -801,18 +933,8 @@ pub(super) async fn write_current_metadata(
     let index_changed =
         row.index_number.is_some() || row.index_number_end.is_some() || row.clear_index_number_end;
     let mut cleared_multi_episode_bindings = false;
-    if needs_search || observed.is_some() || index_changed {
-        let mut query = MediaEntities::find_by_id(entity_id);
-        if let Some(snapshot) = observed {
-            if snapshot.entity_id != entity_id {
-                return Ok(false);
-            }
-            query = query.filter(EntCol::LockedFields.eq(snapshot.locked_fields.clone()));
-            query = query.filter(crate::repo::items::provider_snapshot_matches(
-                &snapshot.provider_ids,
-            ));
-        }
-        let current = query
+    if needs_search || index_changed {
+        let current = MediaEntities::find_by_id(entity_id)
             .select_only()
             .columns([
                 EntCol::Type,
@@ -853,8 +975,8 @@ pub(super) async fn write_current_metadata(
                 tx,
                 entity_id,
                 &item_type,
-                current_index,
-                current_index_end,
+                (current_index, current_index_end),
+                local,
                 row,
                 &mut update,
             )
@@ -893,7 +1015,9 @@ pub(super) async fn write_current_metadata(
         }
     }
     let credits_changed = match &row.people {
-        Some(people) => crate::repo::people::replace_credits(tx, entity_id, people).await?,
+        Some(people) => {
+            crate::repo::people::replace_credits(tx, entity_id, people, credits).await?
+        }
         None => false,
     };
     if !bindings_changed && !cleared_multi_episode_bindings && !credits_changed {
@@ -964,6 +1088,8 @@ pub async fn apply_manual_identification_with_transfer(
                 reset: IdentityReset::Manual,
                 episode_index_update: (None, None, false),
                 observed_source: None,
+                physical: None,
+                season_versions: &[],
             },
         )
         .await?

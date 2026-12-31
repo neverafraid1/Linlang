@@ -14,6 +14,18 @@ pub(super) enum UserImportOutcome {
     Skipped,
 }
 
+fn imported_configuration(raw: &Value) -> AppResult<Value> {
+    if !raw.is_null() && !raw.is_object() {
+        return Err(AppError::ValidationError(
+            "Expected user configuration object".into(),
+        ));
+    }
+    let configuration = effective_user_configuration(raw);
+    emby_playback::track_selection::validate_user_tracks(&configuration)
+        .map_err(|field| AppError::ValidationError(format!("Invalid track preference: {field}")))?;
+    Ok(configuration)
+}
+
 pub(super) async fn import_user(
     state: &MigrationService,
     source: &SourceEmby,
@@ -56,7 +68,7 @@ pub(super) async fn import_user(
     }
 
     let policy = prepare_imported_user_policy(&source_user.policy, source_library_targets)?;
-    let mut configuration = effective_user_configuration(&source_user.configuration);
+    let mut configuration = imported_configuration(&source_user.configuration)?;
     rewrite_user_library_configuration(&mut configuration, source_library_targets);
     if let Some(configuration) = configuration.as_object_mut() {
         configuration.insert(
@@ -70,7 +82,10 @@ pub(super) async fn import_user(
         .map_err(|error| {
             AppError::InternalError(format!("Imported user password task failed: {error}"))
         })??;
-    let user_id = emby_db::repo::users::insert_imported(
+    if is_cancelled(cancel_rx) {
+        return Ok(UserImportOutcome::Skipped);
+    }
+    let user_id = match emby_db::repo::users::insert_imported(
         &state.db,
         &source_user.name,
         &password_hash,
@@ -79,7 +94,31 @@ pub(super) async fn import_user(
         source_server_id,
         &source_user.id,
     )
-    .await?;
+    .await
+    {
+        Ok(id) => id,
+        Err(error) if emby_db::repo::users::is_import_identity_conflict(&error) => {
+            // Verify a concurrent source winner first. A name match alone
+            // never authorizes importing data into the matching account.
+            if let Some(existing) = emby_db::repo::users::find_by_source_identity(
+                &state.db,
+                source_server_id,
+                &source_user.id,
+            )
+            .await?
+            {
+                return Ok(UserImportOutcome::LinkedExisting {
+                    target_user_id: existing.id,
+                    target_name: existing.name,
+                });
+            }
+            if emby_db::repo::users::name_exists(&state.db, &source_user.name).await? {
+                return Ok(UserImportOutcome::Skipped);
+            }
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     if source_user.primary_image_tag.is_some()
         && let Err(error) = import_user_image(state, source, source_user, user_id, cancel_rx).await
     {
@@ -125,16 +164,21 @@ fn prepare_imported_user_policy(
             "Invalid imported user policy: expected JSON object".into(),
         ));
     };
-    if let Some(raw_folders) = raw_obj.get("EnabledFolders") {
-        let Some(entries) = raw_folders.as_array() else {
-            return Err(AppError::ValidationError(
-                "Invalid imported user policy field EnabledFolders: expected array".into(),
-            ));
-        };
-        if !entries.iter().all(Value::is_string) {
-            return Err(AppError::ValidationError(
-                "Invalid imported user policy field EnabledFolders: entries must be strings".into(),
-            ));
+    for key in [
+        "EnabledFolders",
+        "EnableContentDeletionFromFolders",
+        "BlockedMediaFolders",
+    ] {
+        if let Some(raw) = raw_obj.get(key)
+            && !raw.as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            })
+        {
+            return Err(AppError::ValidationError(format!(
+                "Invalid imported user policy field {key}: expected string array"
+            )));
         }
     }
     let mut candidate = raw_policy.clone();
@@ -495,7 +539,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imported_user_policy_validates_fail_closed_while_keeping_emby_compat_fields() {
+    fn imported_tracks_require_valid_configuration() {
+        for raw in [
+            json!([]),
+            json!({"SubtitleMode":"invalid"}),
+            json!({"PlayDefaultAudioTrack":17}),
+        ] {
+            assert!(imported_configuration(&raw).is_err(), "{raw}");
+        }
+        for raw in [Value::Null, json!({"SubtitleMode":null})] {
+            assert!(imported_configuration(&raw).is_ok());
+        }
+    }
+
+    #[test]
+    fn imported_user_policy_validates_fail_closed_while_keeping_emby_compat_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
         let mappings = HashMap::from([("guid-movies".to_owned(), 10_i64)]);
         let valid = prepare_imported_user_policy(
             &json!({
@@ -512,8 +571,7 @@ mod tests {
                 "AuthenticationProviderId": "Emby.Server.Implementations.Library.DefaultAuthenticationProvider",
             }),
             &mappings,
-        )
-        .unwrap();
+        )?;
         assert_eq!(valid["IsDisabled"], json!(true));
         assert_eq!(valid["EnabledFolders"], json!(["10"]));
         assert!(valid.get("AuthenticationProviderId").is_none());
@@ -523,6 +581,8 @@ mod tests {
             json!({"EnableAllFolders": null}),
             json!({"EnabledFolders": "guid-movies"}),
             json!({"EnabledFolders": [123]}),
+            json!({"EnableContentDeletionFromFolders":[1]}),
+            json!({"BlockedMediaFolders":[null]}),
             json!({"BlockedTags": "NSFW"}),
             json!({"BlockedTags": ["  "]}),
             json!({"EnabledDevices": [" "]}),
@@ -534,5 +594,6 @@ mod tests {
                 "expected fail-closed error for {corrupt}"
             );
         }
+        Ok(())
     }
 }

@@ -358,6 +358,14 @@ async fn insert_user_id(conn: &impl ConnectionTrait, model: ActiveModel) -> DbRe
     Ok(inserted.last_insert_id)
 }
 
+pub fn is_import_identity_conflict(error: &crate::DbError) -> bool {
+    error.sqlstate_code().as_deref() == Some("23505")
+        && matches!(
+            error.constraint_name(),
+            Some("users_name_key" | "idx_users_name_lower_unique" | "users_source_identity_unique")
+        )
+}
+
 pub async fn insert_imported(
     pool: &PgPool,
     name: &str,

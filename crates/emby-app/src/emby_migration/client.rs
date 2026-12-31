@@ -14,6 +14,7 @@ pub struct SourceEmby {
 pub(super) static SOURCE_EMBY_HTTP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
         .no_proxy()
+        .dns_resolver(emby_media::strm::metadata_blocking_dns_resolver())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
         // Never forward the source API key through an arbitrary redirect.
@@ -26,6 +27,8 @@ pub(super) static SOURCE_EMBY_HTTP_CLIENT: LazyLock<Result<Client, String>> = La
 
 pub(super) static SOURCE_IMAGE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(IMPORT_IMAGE_CONCURRENCY)));
+
+static PREVIEW_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
 pub(super) const MAX_SOURCE_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_PAGINATION_PAGES: usize = 2_000;
@@ -64,6 +67,7 @@ pub struct SourcePlaybackHistoryRow {
 
 #[derive(Debug)]
 pub enum JsonFetchError {
+    Http(StatusCode, AppError),
     TooLarge,
     Timeout(String),
     Other(AppError),
@@ -76,7 +80,7 @@ impl From<JsonFetchError> for AppError {
                 AppError::BadGateway("源 Emby 返回的数据超过 32 MiB 限制".into())
             }
             JsonFetchError::Timeout(msg) => AppError::GatewayTimeout(msg),
-            JsonFetchError::Other(err) => err,
+            JsonFetchError::Other(err) | JsonFetchError::Http(_, err) => err,
         }
     }
 }
@@ -170,18 +174,8 @@ impl SourceEmby {
         if api_key.is_empty() {
             return Err(AppError::ValidationError("ApiKey is required".into()));
         }
-        let mut base_url = Url::parse(server_url.trim())
+        let mut base_url = emby_core::outbound::validate_http_url(server_url.trim())
             .map_err(|_| AppError::ValidationError("ServerUrl is not a valid URL".into()))?;
-        if !matches!(base_url.scheme(), "http" | "https") {
-            return Err(AppError::ValidationError(
-                "ServerUrl must use http or https".into(),
-            ));
-        }
-        if !base_url.username().is_empty() || base_url.password().is_some() {
-            return Err(AppError::ValidationError(
-                "ServerUrl must not contain credentials".into(),
-            ));
-        }
         if base_url.host_str().is_none()
             || base_url.query().is_some()
             || base_url.fragment().is_some()
@@ -215,6 +209,14 @@ impl SourceEmby {
             })?;
             path.pop_if_empty();
             for segment in segments {
+                if matches!(segment.trim(), "" | "." | "..")
+                    || segment.contains(['/', '\\'])
+                    || segment.chars().any(char::is_control)
+                {
+                    return Err(AppError::ValidationError(
+                        "Invalid source Emby endpoint segment".into(),
+                    ));
+                }
                 path.push(segment);
             }
         }
@@ -228,6 +230,14 @@ impl SourceEmby {
         operation: &str,
         timeout_override: Option<Duration>,
     ) -> Result<Value, JsonFetchError> {
+        if url.origin() != self.base_url.origin()
+            || emby_core::outbound::validate_http_url(url.as_str()).is_err()
+            || !url.path().starts_with(self.base_url.path())
+        {
+            return Err(JsonFetchError::Other(AppError::ValidationError(
+                "Invalid source request URL".into(),
+            )));
+        }
         let mut req = self
             .client
             .get(url)
@@ -241,11 +251,10 @@ impl SourceEmby {
             .await
             .map_err(|error| classify_source_transport_error(operation, error, &self.base_url))?;
         if !response.status().is_success() {
-            return Err(JsonFetchError::Other(classify_source_http_status(
-                operation,
+            return Err(JsonFetchError::Http(
                 response.status(),
-                &self.base_url,
-            )));
+                classify_source_http_status(operation, response.status(), &self.base_url),
+            ));
         }
         if response
             .content_length()
@@ -353,64 +362,118 @@ impl SourceEmby {
             .await
     }
 
-    pub async fn preview(&self) -> AppResult<MigrationPreview> {
-        let system = self
-            .get_json(self.endpoint(&["System", "Info"])?, "system info")
-            .await?;
+    async fn preview_users(&self) -> AppResult<Vec<SourceUser>> {
+        let mut users = Vec::new();
+        let mut ids = HashSet::new();
+        let mut tracker = PageTracker::new("user listing");
+        loop {
+            let start = tracker.next_start()?;
+            let mut url = self.endpoint(&["Users", "Query"])?;
+            url.query_pairs_mut()
+                .append_pair("StartIndex", &start.to_string())
+                .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+            let (value, legacy) = match self.get_json_bounded(url, "user listing", None).await {
+                Ok(value) => (value, false),
+                Err(JsonFetchError::Http(
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED,
+                    _,
+                )) if start == 0 => (
+                    self.get_json(self.endpoint(&["Users"])?, "user listing")
+                        .await?,
+                    true,
+                ),
+                Err(error) => return Err(error.into()),
+            };
+            let page = strict_value_items(&value, "user listing")?;
+            let total = usize_field(&value, "TotalRecordCount");
+            if total.is_none() && value.get("TotalRecordCount").is_some_and(|v| !v.is_null()) {
+                return Err(AppError::BadGateway("Invalid user listing count".into()));
+            }
+            let decision = tracker.record_page(page, total)?;
+            for item in page {
+                let user = source_user(item)
+                    .filter(|user| ids.insert(user.id.clone()))
+                    .ok_or_else(|| {
+                        AppError::BadGateway("Invalid or duplicate source user identity".into())
+                    })?;
+                users.push(user);
+            }
+            if legacy
+                && tracker
+                    .expected_total()
+                    .is_some_and(|total| total != users.len())
+            {
+                return Err(AppError::BadGateway(
+                    "Incomplete legacy user listing".into(),
+                ));
+            }
+            if legacy || decision == PageDecision::Done {
+                return Ok(users);
+            }
+        }
+    }
+
+    async fn preview_libraries(&self) -> AppResult<Vec<SourceLibrary>> {
         let folders = self
             .get_json(
                 self.endpoint(&["Library", "VirtualFolders"])?,
                 "library listing",
             )
             .await?;
-        let users_items = match self
-            .fetch_paginated_items("user listing", |start| {
-                let mut url = self.endpoint(&["Users", "Query"])?;
-                url.query_pairs_mut()
-                    .append_pair("StartIndex", &start.to_string())
-                    .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
-                Ok(url)
-            })
-            .await
-        {
-            Ok(items) => items,
-            Err(_) => {
-                let fallback = self
-                    .get_json(self.endpoint(&["Users"])?, "user listing")
-                    .await?;
-                value_items(&fallback).to_vec()
-            }
-        };
-
-        let playback_reporting_available = self.has_playback_reporting().await;
-        let libraries = value_items(&folders)
+        let libraries = strict_value_items(&folders, "library listing")?
             .iter()
-            .filter_map(source_library)
-            .collect();
-        let users = users_items.iter().filter_map(source_user).collect();
+            .map(|item| {
+                source_library(item)
+                    .ok_or_else(|| AppError::BadGateway("Invalid source library identity".into()))
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        validate_library_aliases(&libraries)?;
+        Ok(libraries)
+    }
+
+    pub async fn preview(&self) -> AppResult<MigrationPreview> {
+        self.checked_preview(None).await
+    }
+
+    pub(super) async fn checked_preview(
+        &self,
+        own_id: Option<&str>,
+    ) -> AppResult<MigrationPreview> {
+        let system = self
+            .get_json(self.endpoint(&["System", "Info"])?, "system info")
+            .await?;
+        let server_id = string_field(&system, "Id")
+            .ok_or_else(|| AppError::BadGateway("Missing source Emby System/Info.Id".into()))?;
+        if let Some(own_id) = own_id {
+            reject_self_source_server(&server_id, own_id)?;
+        }
+        let (libraries, users, playback_reporting_available) = tokio::join!(
+            self.preview_libraries(),
+            self.preview_users(),
+            self.has_playback_reporting()
+        );
         Ok(MigrationPreview {
             server_name: string_field(&system, "ServerName")
                 .or_else(|| string_field(&system, "Name"))
                 .unwrap_or_else(|| "Emby".into()),
             server_version: string_field(&system, "Version").unwrap_or_default(),
-            server_id: string_field(&system, "Id")
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| stable_identity(self.base_url.as_str())),
-            libraries,
-            users,
+            server_id,
+            libraries: libraries?,
+            users: users?,
             existing_users: Vec::new(),
             playback_reporting_available,
             current_playback_retention_days: 0,
         })
     }
 
-    pub(super) async fn preview_with_images(&self) -> AppResult<MigrationPreview> {
-        let mut preview = self.preview().await?;
+    pub(super) async fn preview_with_images(&self, own_id: &str) -> AppResult<MigrationPreview> {
+        let mut preview = self.checked_preview(Some(own_id)).await?;
         let thumbnail_jobs = preview
             .libraries
             .iter()
             .enumerate()
             .filter(|(_, library)| library.primary_image_tag.is_some())
+            .take(64)
             .map(|(index, library)| {
                 (
                     index,
@@ -427,6 +490,9 @@ impl SourceEmby {
                 .map(|(index, item_id)| {
                     let source = self.clone();
                     async move {
+                        let Ok(permit) = PREVIEW_BUDGET.clone().acquire_owned().await else {
+                            return (index, None);
+                        };
                         let image = source
                             .image_resized(
                                 "Items",
@@ -434,10 +500,14 @@ impl SourceEmby {
                                 "Primary",
                                 0,
                                 Some(PREVIEW_IMAGE_SIZE),
+                                MAX_PREVIEW_IMAGE_BYTES,
                             )
                             .await;
                         let data_url = match image {
-                            Ok(Some(image)) => preview_image_data_url(image),
+                            Ok(Some(image)) => tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                preview_image_data_url(image)
+                            }).await.ok().flatten(),
                             Ok(None) => None,
                             Err(error) => {
                                 tracing::debug!(%error, source_item_id = %item_id, "Cannot load Emby library preview image");
@@ -688,7 +758,7 @@ impl SourceEmby {
         Ok(parsed.into_iter().flatten().collect())
     }
 
-    /// Returns `(valid_members, malformed_missing_id_count)` so incomplete DTOs
+    /// Returns `(valid_members, malformed_count)` so incomplete DTOs
     /// are counted as unresolved instead of silently dropped before container replacement.
     pub(super) async fn playlist_items(
         &self,
@@ -709,7 +779,7 @@ impl SourceEmby {
                         .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
                     Ok(url)
                 },
-                |item| Ok(SourceMediaDescriptor::from_value(item)),
+                |item| Ok(playlist_member(item)),
             )
             .await?;
         let mut members = Vec::with_capacity(parsed.len());
@@ -800,8 +870,19 @@ impl SourceEmby {
         image_type: &str,
         index: i32,
     ) -> AppResult<Option<DownloadedImage>> {
-        self.image_resized(prefix, item_id, image_type, index, None)
-            .await
+        let _permit =
+            self.image_semaphore.acquire().await.map_err(|_| {
+                AppError::ServiceUnavailable("源 Emby 图片下载并发队列暂不可用".into())
+            })?;
+        self.image_resized(
+            prefix,
+            item_id,
+            image_type,
+            index,
+            None,
+            MAX_SOURCE_IMAGE_BYTES,
+        )
+        .await
     }
 
     pub(super) async fn image_resized(
@@ -811,11 +892,8 @@ impl SourceEmby {
         image_type: &str,
         index: i32,
         max_size: Option<u32>,
+        max_bytes: usize,
     ) -> AppResult<Option<DownloadedImage>> {
-        let _permit =
-            self.image_semaphore.acquire().await.map_err(|_| {
-                AppError::ServiceUnavailable("源 Emby 图片下载并发队列暂不可用".into())
-            })?;
         let index_text = index.to_string();
         let indexed_image = image_type.eq_ignore_ascii_case("Backdrop")
             || image_type.eq_ignore_ascii_case("Chapter");
@@ -854,11 +932,11 @@ impl SourceEmby {
         }
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_SOURCE_IMAGE_BYTES as u64)
+            .is_some_and(|length| length > max_bytes as u64)
         {
-            return Err(AppError::ValidationError(
-                "Source image exceeds the 64 MiB limit".into(),
-            ));
+            return Err(AppError::ValidationError(format!(
+                "Source image exceeds {max_bytes} bytes"
+            )));
         }
         let content_type = response
             .headers()
@@ -880,11 +958,11 @@ impl SourceEmby {
             if bytes
                 .len()
                 .checked_add(chunk.len())
-                .is_none_or(|size| size > MAX_SOURCE_IMAGE_BYTES)
+                .is_none_or(|size| size > max_bytes)
             {
-                return Err(AppError::ValidationError(
-                    "Source image exceeds the 64 MiB limit".into(),
-                ));
+                return Err(AppError::ValidationError(format!(
+                    "Source image exceeds {max_bytes} bytes"
+                )));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -898,6 +976,17 @@ impl SourceEmby {
             bytes,
             content_type,
         }))
+    }
+}
+
+pub(super) fn playlist_member(item: &Value) -> Option<SourceMediaDescriptor> {
+    match string_field(item, "Type")?.as_str() {
+        // Recognized non-video members are intentionally ignored later.
+        "Movie" | "Episode" | "Video" | "Audio" | "MusicAlbum" | "MusicArtist" | "MusicVideo"
+        | "Photo" | "PhotoAlbum" | "AudioBook" | "Book" | "Trailer" | "Series" | "Season"
+        | "Folder" | "BoxSet" | "Playlist" | "Channel" | "LiveTvChannel" | "Program"
+        | "Recording" => SourceMediaDescriptor::from_value(item),
+        _ => None,
     }
 }
 
@@ -926,7 +1015,7 @@ pub struct PageTracker {
     start_index: usize,
     pages_fetched: usize,
     expected_total: Option<usize>,
-    seen_sigs: HashSet<Vec<(String, String)>>,
+    seen_sigs: HashSet<[u8; 32]>,
 }
 
 impl PageTracker {
@@ -974,15 +1063,15 @@ impl PageTracker {
             }
             return Ok(PageDecision::Done);
         }
-        let sig: Vec<(String, String)> = items
-            .iter()
-            .map(|item| {
-                (
-                    string_field(item, "Id").unwrap_or_default(),
-                    string_field(item, "PlaylistItemId").unwrap_or_default(),
-                )
-            })
-            .collect();
+        let mut hash = Sha256::new();
+        for item in items {
+            for field in ["Id", "PlaylistItemId"] {
+                let id = string_field(item, field).unwrap_or_default();
+                hash.update((id.len() as u64).to_be_bytes());
+                hash.update(id.as_bytes());
+            }
+        }
+        let sig = hash.finalize().into();
         if !self.seen_sigs.insert(sig) {
             return Err(AppError::BadGateway(format!(
                 "源 Emby {} 在 StartIndex={} 返回了重复分页",
@@ -1083,25 +1172,14 @@ fn parse_source_playback_history_row(row: &Value) -> Option<SourcePlaybackHistor
     })
 }
 
-pub(super) type ImportedImageKey = (String, i64, String, i32);
-
+#[derive(Default)]
 pub(super) struct ImportedImageCache {
-    // Cache an advertised 404 per job too, without treating it as a saved image.
-    pub(super) completed: Mutex<HashMap<ImportedImageKey, bool>>,
-    pub(super) locks: emby_core::concurrency::KeyedAsyncLocks<ImportedImageKey>,
-}
-
-impl Default for ImportedImageCache {
-    fn default() -> Self {
-        Self {
-            completed: Mutex::default(),
-            locks: emby_core::concurrency::KeyedAsyncLocks::with_prune_threshold(1024),
-        }
-    }
+    pub(super) locks: emby_core::concurrency::KeyedAsyncLocks<(&'static str, i64)>,
 }
 
 #[derive(Default)]
 pub struct LibraryImportContext {
+    pub(super) committed_folders: HashMap<i64, ObservedScrapeIdentity>,
     pub source_series_targets: HashMap<String, i64>,
     pub source_season_targets: HashMap<String, items::MigrationSeasonTarget>,
     pub source_series_season_targets: HashMap<(String, i32), i64>,
@@ -1126,7 +1204,20 @@ impl LibraryImportContext {
             .get(*self.source_season_items.get(id)?)
     }
 
-    pub fn record_prefetched_hierarchy_item(&mut self, item: Value) {
+    pub fn record_prefetched_hierarchy_item(&mut self, mut item: Value) {
+        // Keep all fields consumed by hierarchy resolution and finalization.
+        // Folder metadata never uses per-file tracks or alternate sources.
+        if let Some(object) = item.as_object_mut() {
+            for field in [
+                "MediaSources",
+                "MediaStreams",
+                "UserData",
+                "UserDataList",
+                "ChildItems",
+            ] {
+                object.remove(field);
+            }
+        }
         let position = self.prefetched_hierarchy_items.len();
         match string_field(&item, "Type").as_deref() {
             Some("Series") => {
@@ -1153,6 +1244,35 @@ impl LibraryImportContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_enforces_the_byte_budget_even_without_content_length() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = SourceEmby::new(&format!("http://{}", listener.local_addr()?), "test")?;
+        let server = async {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let len = stream.read_line(&mut line).await?;
+                if len == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream.get_mut().write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n1\r\ne\r\n0\r\n\r\n",
+            ).await
+        };
+        let request = client.image_resized("Items", "id", "Primary", 0, Some(96), 4);
+        let (sent, result) = tokio::join!(server, request);
+        sent?;
+        assert!(
+            matches!(result, Err(AppError::ValidationError(msg)) if msg.contains("exceeds 4 bytes"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn prefetch_indexes_hierarchy_without_creating_targets_or_reordering_items() {

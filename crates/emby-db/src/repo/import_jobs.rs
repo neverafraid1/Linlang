@@ -6,7 +6,8 @@ use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, EntityTrait, ExprTrait, Order, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, OnConflict},
 };
@@ -303,9 +304,52 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: &ProgressUpdate<'_>) -> D
 }
 
 pub async fn list(pool: &PgPool) -> DbResult<Vec<EmbyImportJobRow>> {
+    list_page(pool, None, 100).await
+}
+
+pub async fn get(pool: &PgPool, id: Uuid) -> DbResult<Option<EmbyImportJobRow>> {
+    Ok(EmbyImportJobs::find_by_id(id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
+        .map(Into::into))
+}
+
+/// Use the last returned UUID as the exclusive cursor. Active jobs lead
+/// the first page even when their creation date predates the history window.
+pub async fn list_page(
+    pool: &PgPool,
+    cursor: Option<Uuid>,
+    limit: u64,
+) -> DbResult<Vec<EmbyImportJobRow>> {
     let db = orm_db(pool);
-    let rows = EmbyImportJobs::find()
+    let active = JobCol::State.is_in(["Queued", "Running"]);
+    let mut query = EmbyImportJobs::find();
+    if let Some(id) = cursor {
+        let (date, state) = EmbyImportJobs::find_by_id(id)
+            .select_only()
+            .columns([JobCol::CreatedAt, JobCol::State])
+            .into_tuple::<(DateTimeWithTimeZone, String)>()
+            .one(&db)
+            .await
+            .map_err(orm_err)?
+            .ok_or_else(|| {
+                crate::DbError::ValidationError("Invalid import history cursor".into())
+            })?;
+        let older = JobCol::CreatedAt
+            .lt(date)
+            .or(JobCol::CreatedAt.eq(date).and(JobCol::Id.lt(id)));
+        query = query.filter(if matches!(state.as_str(), "Running" | "Queued") {
+            active.clone().not().or(older)
+        } else {
+            active.clone().not().and(older)
+        });
+    }
+    let rows = query
+        .order_by(active, Order::Desc)
         .order_by_desc(JobCol::CreatedAt)
+        .order_by_desc(JobCol::Id)
+        .limit(limit.clamp(1, 100))
         .all(&db)
         .await
         .map_err(orm_err)?;

@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::{AuthenticatedUser, MigrationService, router};
+use super::{MigrationService, router};
+use crate::middleware::auth::AuthenticatedUser;
 
 async fn migration_router(
     is_admin: bool,
@@ -36,7 +37,8 @@ async fn migration_router(
         web_dir: None,
     };
     // These paths must return before any database access.
-    let app = ServiceFactory::isolated(config).unwrap();
+    let app = ServiceFactory::isolated(config)
+        .unwrap_or_else(|err| panic!("isolated migration service: {err:?}"));
     app.db.close().await;
     let state = app.migration_service(Arc::default());
     let auth = AuthenticatedUser {
@@ -63,6 +65,8 @@ async fn all_migration_routes_require_admin() -> Result<(), Box<dyn std::error::
         (Method::POST, root.to_owned()),
         (Method::GET, root.to_owned()),
         (Method::DELETE, format!("{root}/{id}")),
+        (Method::DELETE, format!("{root}/bad")),
+        (Method::POST, format!("{root}/bad/Cancel")),
         (Method::POST, format!("{root}/{id}/Cancel")),
     ] {
         let body = json!({"ServerUrl": "http://localhost", "ApiKey": "key"});
@@ -74,6 +78,17 @@ async fn all_migration_routes_require_admin() -> Result<(), Box<dyn std::error::
         let response = routes.clone().oneshot(request).await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
+    for uri in [root.to_owned(), format!("{root}/Preview")] {
+        for body in ["{".to_owned(), "x".repeat(600 * 1024)] {
+            let request = Request::post(&uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))?;
+            assert_eq!(
+                routes.clone().oneshot(request).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
     Ok(())
 }
 
@@ -81,6 +96,15 @@ async fn all_migration_routes_require_admin() -> Result<(), Box<dyn std::error::
 async fn import_validates_defaults_before_permit() -> Result<(), Box<dyn std::error::Error>> {
     let (routes, state, _) = migration_router(true).await?;
     let _permit = state.try_begin_emby_migration()?;
+    for (suffix, max) in [("/Preview", 16 * 1024), ("", 512 * 1024)] {
+        let request = Request::post(format!("/Linlang/Import/Emby{suffix}"))
+            .header("content-type", "application/json")
+            .body(Body::from(" ".repeat(max + 1)))?;
+        assert_eq!(
+            routes.clone().oneshot(request).await?.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
     let mut payload = json!({"ServerUrl": "http://localhost", "ApiKey": "key"});
     for expected in [
         "Select at least one library or user",
@@ -118,12 +142,17 @@ async fn cancel_returns_accepted_and_signals_the_job() -> Result<(), Box<dyn std
 }
 
 async fn spawn_mock_source(router: axum::Router) -> SourceEmby {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|err| panic!("mock source setup: {err}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|err| panic!("mock source setup: {err}"));
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    SourceEmby::new(&format!("http://{addr}"), "test-key").unwrap()
+    SourceEmby::new(&format!("http://{addr}"), "test-key")
+        .unwrap_or_else(|err| panic!("mock source setup: {err}"))
 }
 
 #[tokio::test]
@@ -150,7 +179,7 @@ async fn paginator_rejects_early_empty_page_when_total_not_reached() {
         }),
     );
     let source = spawn_mock_source(router).await;
-    let err = source
+    let Err(err) = source
         .fetch_paginated_items("early empty test", |start| {
             let mut url = source.endpoint(&["Items"])?;
             url.query_pairs_mut()
@@ -158,7 +187,9 @@ async fn paginator_rejects_early_empty_page_when_total_not_reached() {
             Ok(url)
         })
         .await
-        .expect_err("early empty page before TotalRecordCount must fail");
+    else {
+        panic!("early empty page before TotalRecordCount must fail");
+    };
     assert!(
         err.to_string().contains("TotalRecordCount") || err.to_string().contains("truncated"),
         "unexpected error: {err}"
@@ -166,7 +197,8 @@ async fn paginator_rejects_early_empty_page_when_total_not_reached() {
 }
 
 #[tokio::test]
-async fn paginator_continues_when_total_omitted_and_page_smaller_than_limit() {
+async fn paginator_continues_when_total_omitted_and_page_smaller_than_limit()
+-> Result<(), Box<dyn std::error::Error>> {
     use axum::{Json, extract::Query, routing::get};
     let router = axum::Router::new().route(
         "/Items",
@@ -190,9 +222,9 @@ async fn paginator_continues_when_total_omitted_and_page_smaller_than_limit() {
                 .append_pair("StartIndex", &start.to_string());
             Ok(url)
         })
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(items.len(), 4);
+    Ok(())
 }
 
 #[tokio::test]
@@ -213,7 +245,7 @@ async fn paginator_rejects_non_adjacent_cycle() {
         }),
     );
     let source = spawn_mock_source(router).await;
-    let err = source
+    let Err(err) = source
         .fetch_paginated_items("non-adjacent cycle test", |start| {
             let mut url = source.endpoint(&["Items"])?;
             url.query_pairs_mut()
@@ -221,7 +253,9 @@ async fn paginator_rejects_non_adjacent_cycle() {
             Ok(url)
         })
         .await
-        .expect_err("non-adjacent repeated page must fail");
+    else {
+        panic!("non-adjacent repeated page must fail");
+    };
     assert!(
         matches!(err, emby_app::AppError::BadGateway(_)) && err.to_string().contains("重复分页"),
         "unexpected error: {err}"
@@ -240,7 +274,8 @@ async fn item_page_rejects_missing_items_field() {
 }
 
 #[tokio::test]
-async fn playback_history_bisection_clips_each_subwindow_so_clamped_days_zero_never_duplicates() {
+async fn playback_history_bisection_clips_each_subwindow_so_clamped_days_zero_never_duplicates()
+-> Result<(), Box<dyn std::error::Error>> {
     use axum::{
         Json,
         body::Body,
@@ -270,7 +305,8 @@ async fn playback_history_bisection_clips_each_subwindow_so_clamped_days_zero_ne
                 *resp.status_mut() = StatusCode::OK;
                 return resp;
             }
-            let end = chrono::NaiveDate::parse_from_str(&end_date, "%Y-%m-%d").unwrap();
+            let end = chrono::NaiveDate::parse_from_str(&end_date, "%Y-%m-%d")
+                .unwrap_or_else(|err| panic!("mock history date: {err}"));
             let clamped_days = days.max(1);
             let start = end - chrono::Duration::days(clamped_days);
             let mut rows = Vec::new();
@@ -292,12 +328,11 @@ async fn playback_history_bisection_clips_each_subwindow_so_clamped_days_zero_ne
     );
 
     let source = spawn_mock_source(router).await;
-    let win_start = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
-    let win_end = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let win_start = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).ok_or("missing fixture value")?;
+    let win_end = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).ok_or("missing fixture value")?;
     let rows = source
         .user_playback_history_window("u1", win_start, win_end)
-        .await
-        .unwrap();
+        .await?;
     let dates: Vec<String> = rows.into_iter().map(|r| r.date).collect();
     assert_eq!(
         dates,
@@ -308,10 +343,12 @@ async fn playback_history_bisection_clips_each_subwindow_so_clamped_days_zero_ne
         ],
         "bisected sub-window must clip rows to its own [start, end] so clamped days=0 never duplicates Dec 21"
     );
+    Ok(())
 }
 
 #[tokio::test]
-async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500() {
+async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500()
+-> Result<(), Box<dyn std::error::Error>> {
     use axum::http::header;
 
     let unauth_source = spawn_mock_source(axum::Router::new().route(
@@ -319,15 +356,17 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         axum::routing::get(|| async { StatusCode::UNAUTHORIZED }),
     ))
     .await;
-    let err = unauth_source.preview().await.unwrap_err();
+    let err = unauth_source
+        .preview()
+        .await
+        .err()
+        .ok_or("unexpected successful upstream request")?;
     let resp = ApiError::from(err).into_response();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let msg = serde_json::from_slice::<Value>(&body).unwrap()["message"]
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+    let msg = serde_json::from_slice::<Value>(&body)?["message"]
         .as_str()
-        .unwrap()
+        .ok_or("missing fixture value")?
         .to_owned();
     assert!(msg.contains("401"), "unexpected message: {msg}");
     assert!(
@@ -335,7 +374,7 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         "loopback 401 should hint Docker host.docker.internal: {msg}"
     );
 
-    let remote_url = Url::parse("http://192.168.50.10:8096/").unwrap();
+    let remote_url = Url::parse("http://192.168.50.10:8096/")?;
     let remote_401 =
         classify_source_http_status("system info", StatusCode::UNAUTHORIZED, &remote_url);
     assert!(matches!(remote_401, emby_app::AppError::ValidationError(_)));
@@ -347,7 +386,11 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     ))
     .await;
     assert!(matches!(
-        forbidden_source.preview().await.unwrap_err(),
+        forbidden_source
+            .preview()
+            .await
+            .err()
+            .ok_or("unexpected successful upstream request")?,
         emby_app::AppError::ValidationError(_)
     ));
 
@@ -361,7 +404,11 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         }),
     ))
     .await;
-    let redirect_err = redirect_source.preview().await.unwrap_err();
+    let redirect_err = redirect_source
+        .preview()
+        .await
+        .err()
+        .ok_or("unexpected successful upstream request")?;
     assert!(matches!(
         redirect_err,
         emby_app::AppError::ValidationError(_)
@@ -374,7 +421,11 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     ))
     .await;
     assert!(matches!(
-        not_found_source.preview().await.unwrap_err(),
+        not_found_source
+            .preview()
+            .await
+            .err()
+            .ok_or("unexpected successful upstream request")?,
         emby_app::AppError::ValidationError(_)
     ));
 
@@ -384,7 +435,11 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
     ))
     .await;
     assert!(matches!(
-        rate_limited_source.preview().await.unwrap_err(),
+        rate_limited_source
+            .preview()
+            .await
+            .err()
+            .ok_or("unexpected successful upstream request")?,
         emby_app::AppError::ServiceUnavailable(_)
     ));
 
@@ -393,7 +448,14 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         axum::routing::get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
     ))
     .await;
-    let resp_502 = ApiError::from(upstream_500_source.preview().await.unwrap_err()).into_response();
+    let resp_502 = ApiError::from(
+        upstream_500_source
+            .preview()
+            .await
+            .err()
+            .ok_or("unexpected successful upstream request")?,
+    )
+    .into_response();
     assert_eq!(resp_502.status(), StatusCode::BAD_GATEWAY);
 
     let html_source = spawn_mock_source(axum::Router::new().route(
@@ -401,18 +463,31 @@ async fn preview_maps_source_auth_redirect_and_upstream_http_errors_without_500(
         axum::routing::get(|| async { (StatusCode::OK, "<html><body>Login</body></html>") }),
     ))
     .await;
-    let resp_html = ApiError::from(html_source.preview().await.unwrap_err()).into_response();
+    let resp_html = ApiError::from(
+        html_source
+            .preview()
+            .await
+            .err()
+            .ok_or("unexpected successful upstream request")?,
+    )
+    .into_response();
     assert_eq!(resp_html.status(), StatusCode::BAD_GATEWAY);
+    Ok(())
 }
 
 #[tokio::test]
-async fn source_transport_connection_refused_and_timeout_never_return_500() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = listener.local_addr().unwrap();
+async fn source_transport_connection_refused_and_timeout_never_return_500()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let closed_addr = listener.local_addr()?;
     drop(listener);
 
-    let refused_source = SourceEmby::new(&format!("http://{closed_addr}"), "test-key").unwrap();
-    let refused_err = refused_source.preview().await.unwrap_err();
+    let refused_source = SourceEmby::new(&format!("http://{closed_addr}"), "test-key")?;
+    let refused_err = refused_source
+        .preview()
+        .await
+        .err()
+        .ok_or("unexpected successful upstream request")?;
     assert!(matches!(refused_err, emby_app::AppError::BadGateway(_)));
     assert!(
         refused_err.to_string().contains("host.docker.internal"),
@@ -424,21 +499,24 @@ async fn source_transport_connection_refused_and_timeout_never_return_500() {
         axum::routing::get(std::future::pending::<StatusCode>),
     ))
     .await;
-    let url = slow_source.endpoint(&["System", "Info"]).unwrap();
+    let url = slow_source.endpoint(&["System", "Info"])?;
     let timeout_err: emby_app::AppError = slow_source
         .get_json_bounded(url, "system info", Some(Duration::from_millis(30)))
         .await
-        .unwrap_err()
+        .err()
+        .ok_or("unexpected successful upstream request")?
         .into();
     assert!(matches!(timeout_err, emby_app::AppError::GatewayTimeout(_)));
     assert_eq!(
         ApiError::from(timeout_err).into_response().status(),
         StatusCode::GATEWAY_TIMEOUT
     );
+    Ok(())
 }
 
 #[tokio::test]
-async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop() {
+async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop()
+-> Result<(), Box<dyn std::error::Error>> {
     use axum::{Json, extract::Query, routing::get};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -478,11 +556,16 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
     let mut collected_ids = Vec::new();
     let mut starts = Vec::new();
     while let Some(page) = rx.recv().await {
-        let page = page.expect("prefetched page should succeed");
+        let page = page?;
         starts.push(page.start);
         assert_eq!(page.expected_total, Some(5));
         for item in page.items {
-            collected_ids.push(item["Id"].as_str().unwrap().to_owned());
+            collected_ids.push(
+                item["Id"]
+                    .as_str()
+                    .ok_or("missing fixture value")?
+                    .to_owned(),
+            );
         }
     }
     assert_eq!(starts, vec![0, 2, 4]);
@@ -498,7 +581,7 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
         "Movie,Episode,Video",
         cancel_rx,
     );
-    let first = rx_short.recv().await.unwrap().unwrap();
+    let first = rx_short.recv().await.ok_or("missing first page")??;
     assert_eq!(first.start, 0);
     drop(rx_short);
     // The prefetch task owns the last cancellation receiver.
@@ -507,4 +590,67 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
         requests.load(Ordering::SeqCst) <= 2,
         "dropping page stream should bound prefetched pages to at most 1 ahead"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_an_unsupported_first_user_query_can_use_legacy_users() {
+    use axum::{Json, routing::get};
+    let base = Router::new()
+        .route(
+            "/System/Info",
+            get(|| async { Json(json!({"Id":"source"})) }),
+        )
+        .route("/Library/VirtualFolders", get(|| async { Json(json!([])) }))
+        .route(
+            "/Users",
+            get(|| async { Json(json!([{"Id":"legacy","Name":"Legacy"}])) }),
+        );
+    for code in [
+        StatusCode::NOT_FOUND,
+        StatusCode::METHOD_NOT_ALLOWED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let source = spawn_mock_source(
+            base.clone()
+                .route("/Users/Query", get(move || async move { code })),
+        )
+        .await;
+        assert_eq!(
+            source.preview().await.is_ok(),
+            matches!(code, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            "{code}"
+        );
+    }
+    for dto in [
+        json!({}),
+        json!({"Items":[{"Name":"missing-id"}]}),
+        json!({"Items":[{"Id":"x"},{"Id":"x"}]}),
+    ] {
+        let source = spawn_mock_source(base.clone().route(
+            "/Users/Query",
+            get(move || {
+                let dto = dto.clone();
+                async move { Json(dto) }
+            }),
+        ))
+        .await;
+        assert!(source.preview().await.is_err());
+    }
+    let source = spawn_mock_source(base.route(
+        "/Users/Query",
+        get(
+            |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                if q.get("StartIndex").is_some_and(|n| n == "0") {
+                    Json(json!({"Items":[{"Id":"p1","Name":"User"}],"TotalRecordCount":2}))
+                        .into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            },
+        ),
+    ))
+    .await;
+    assert!(source.preview().await.is_err());
 }

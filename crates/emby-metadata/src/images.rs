@@ -362,13 +362,13 @@ fn publish_blob(path: &Path, bytes: &[u8]) -> io::Result<bool> {
                 "image cache target is not a regular file",
             ));
         }
-        Ok(meta) if meta.len() == bytes.len() as u64 => {
+        Ok(meta) if meta.len() == bytes.len() as u64 && std::fs::read(path)? == bytes => {
             // Reuse and pruning check the same file under the same owner.
             let file = std::fs::OpenOptions::new().write(true).open(path)?;
             file.set_modified(SystemTime::now())?;
             return Ok(true);
         }
-        Ok(_) => {} // Repair a truncated blob.
+        Ok(_) => {} // Repair truncated or corrupt content by atomic replacement.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
@@ -766,16 +766,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn identical_content_reuses_one_blob_and_signature_controls_extension() {
+    async fn identical_content_reuses_one_blob_and_signature_controls_extension()
+    -> anyhow::Result<()> {
         let cache_dir =
             std::env::temp_dir().join(format!("linlang-image-blob-{}", uuid::Uuid::new_v4()));
         let png = b"\x89PNG\r\n\x1a\nnot-a-decoded-image";
-        let first = store_image_blob(&cache_dir, png, Some("image/jpeg"), Some("jpg"))
-            .await
-            .unwrap();
-        let second = store_image_blob(&cache_dir, png, Some("image/png"), Some("png"))
-            .await
-            .unwrap();
+        let first = store_image_blob(&cache_dir, png, Some("image/jpeg"), Some("jpg")).await?;
+        let second = store_image_blob(&cache_dir, png, Some("image/png"), Some("png")).await?;
 
         assert_eq!(first.tag, image_content_tag(png));
         assert_eq!(first.path, second.path);
@@ -783,82 +780,83 @@ mod tests {
         assert!(!first.already_existed);
         assert!(second.already_existed);
         assert_eq!(first.format, "png");
-        tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+        tokio::fs::remove_dir_all(cache_dir).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn publishing_repairs_truncation_and_excludes_pruning_for_this_blob_only() {
-        let cache = tempfile::tempdir().unwrap();
+    async fn publishing_repairs_truncation_and_excludes_pruning_for_this_blob_only()
+    -> anyhow::Result<()> {
+        let cache = tempfile::tempdir()?;
         let bytes = b"test original image";
         let store = || store_image_blob(cache.path(), bytes, None, Some("jpg"));
         let (first, second) = tokio::join!(store(), store());
-        let first = first.unwrap();
-        assert_ne!(first.already_existed, second.unwrap().already_existed);
+        let first = first?;
+        assert_ne!(first.already_existed, second?.already_existed);
         let path = first.path;
-        let other = store_image_blob(cache.path(), b"other", None, Some("jpg"))
-            .await
-            .unwrap();
+        let other = store_image_blob(cache.path(), b"other", None, Some("jpg")).await?;
         let guard = BLOB_WRITES
-            .lock_for(path.file_name().unwrap().to_owned())
+            .lock_for(
+                path.file_name()
+                    .ok_or_else(|| anyhow::anyhow!("missing blob path component"))?
+                    .to_owned(),
+            )
             .lock_owned()
             .await;
         let cutoff = SystemTime::now() + std::time::Duration::from_secs(60);
-        assert_eq!(prune_unreferenced_image(&path, cutoff).unwrap(), None);
-        assert_eq!(
-            prune_unreferenced_image(&other.path, cutoff).unwrap(),
-            Some(5)
-        );
+        assert_eq!(prune_unreferenced_image(&path, cutoff)?, None);
+        assert_eq!(prune_unreferenced_image(&other.path, cutoff)?, Some(5));
         drop(guard);
-        tokio::fs::write(&path, b"partial").await.unwrap();
-        let repaired = store().await.unwrap();
+        tokio::fs::write(&path, vec![0; bytes.len()]).await?;
+        assert!(!store().await?.already_existed);
+        assert_eq!(tokio::fs::read(&path).await?, bytes);
+        tokio::fs::write(&path, b"partial").await?;
+        let repaired = store().await?;
         assert!(!repaired.already_existed);
-        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        assert_eq!(tokio::fs::read(&path).await?, bytes);
         assert_eq!(
-            prune_unreferenced_image(&path, SystemTime::UNIX_EPOCH).unwrap(),
+            prune_unreferenced_image(&path, SystemTime::UNIX_EPOCH)?,
             None
         );
         assert_eq!(
-            prune_unreferenced_image(&path, cutoff).unwrap(),
+            prune_unreferenced_image(&path, cutoff)?,
             Some(bytes.len() as u64)
         );
         assert_eq!(
-            tokio::fs::read_dir(path.parent().unwrap())
-                .await
-                .unwrap()
-                .next_entry()
-                .await
-                .unwrap()
-                .map(|e| e.path()),
+            tokio::fs::read_dir(
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing blob path component"))?
+            )
+            .await?
+            .next_entry()
+            .await?
+            .map(|e| e.path()),
             None
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn reusing_old_blob_refreshes_mtime_for_orphan_grace_window() {
+    async fn reusing_old_blob_refreshes_mtime_for_orphan_grace_window() -> anyhow::Result<()> {
         let cache_dir =
             std::env::temp_dir().join(format!("linlang-image-mtime-{}", uuid::Uuid::new_v4()));
         let png = b"\x89PNG\r\n\x1a\nreused-blob-mtime-test";
-        let first = store_image_blob(&cache_dir, png, Some("image/png"), Some("png"))
-            .await
-            .unwrap();
+        let first = store_image_blob(&cache_dir, png, Some("image/png"), Some("png")).await?;
         let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&first.path)
-            .unwrap()
-            .set_modified(stale_time)
-            .unwrap();
+            .open(&first.path)?
+            .set_modified(stale_time)?;
 
-        let reused = store_image_blob(&cache_dir, png, Some("image/png"), Some("png"))
-            .await
-            .unwrap();
+        let reused = store_image_blob(&cache_dir, png, Some("image/png"), Some("png")).await?;
         assert!(reused.already_existed);
-        let refreshed_mtime = std::fs::metadata(&reused.path).unwrap().modified().unwrap();
+        let refreshed_mtime = std::fs::metadata(&reused.path)?.modified()?;
         assert!(
             refreshed_mtime > stale_time + std::time::Duration::from_secs(3600),
             "reusing a stale blob must refresh mtime so the daily orphan pruner grace window protects it"
         );
-        tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+        tokio::fs::remove_dir_all(cache_dir).await?;
+        Ok(())
     }
 
     #[test]
@@ -872,18 +870,15 @@ mod tests {
     }
 
     #[test]
-    fn read_image_dimensions_with_limits_parses_valid_headers_and_rejects_invalid() {
+    fn read_image_dimensions_with_limits_parses_valid_headers_and_rejects_invalid()
+    -> anyhow::Result<()> {
         let mut png_bytes = Vec::new();
         let img = image::RgbaImage::new(17, 29);
         img.write_to(
             &mut std::io::Cursor::new(&mut png_bytes),
             image::ImageFormat::Png,
-        )
-        .unwrap();
-        assert_eq!(
-            read_image_dimensions_with_limits(&png_bytes).unwrap(),
-            (17, 29)
-        );
+        )?;
+        assert_eq!(read_image_dimensions_with_limits(&png_bytes)?, (17, 29));
 
         assert!(read_image_dimensions_with_limits(&[]).is_err());
         assert!(read_image_dimensions_with_limits(b"not an image").is_err());
@@ -892,10 +887,11 @@ mod tests {
         let mut oversized = png_bytes.clone();
         oversized[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
         assert!(read_image_dimensions_with_limits(&oversized).is_err());
+        Ok(())
     }
 
     #[test]
-    fn jpeg_dimensions_skip_large_exif_and_stop_at_the_frame_header() {
+    fn jpeg_dimensions_skip_large_exif_and_stop_at_the_frame_header() -> anyhow::Result<()> {
         use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 
         struct CountedReader {
@@ -918,9 +914,7 @@ mod tests {
         }
 
         let mut encoded = Cursor::new(Vec::new());
-        image::RgbImage::new(321, 479)
-            .write_to(&mut encoded, image::ImageFormat::Jpeg)
-            .unwrap();
+        image::RgbImage::new(321, 479).write_to(&mut encoded, image::ImageFormat::Jpeg)?;
         // Insert a maximum-length APP1 segment immediately after SOI.
         let mut jpeg = b"\xff\xd8\xff\xe1\xff\xffExif\0\0".to_vec();
         jpeg.resize(4 + usize::from(u16::MAX), 0);
@@ -930,17 +924,15 @@ mod tests {
             bytes_read: 0,
         };
         let mut reader = BufReader::with_capacity(super::IMAGE_HEADER_BUFFER_BYTES, source);
-        assert_eq!(
-            super::read_image_dimensions(&mut reader).unwrap(),
-            (321, 479)
-        );
+        assert_eq!(super::read_image_dimensions(&mut reader)?, (321, 479));
         assert!(reader.get_ref().bytes_read <= 4096);
 
-        let end = reader.stream_position().unwrap() as usize;
+        let end = reader.stream_position()? as usize;
         let jpeg = reader.get_ref().source.get_ref();
         assert_eq!(&jpeg[end - 4..end - 2], &479_u16.to_be_bytes());
         assert_eq!(&jpeg[end - 2..end], &321_u16.to_be_bytes());
         assert!(read_image_dimensions_with_limits(&jpeg[..end - 1]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -965,12 +957,12 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_dimensions_bound_markers_and_fill_bytes_separately() {
+    fn jpeg_dimensions_bound_markers_and_fill_bytes_separately() -> anyhow::Result<()> {
         let frame = b"\xff\xff\xc2\x00\x0b\x08\x00\x1d\x00\x11";
         let mut jpeg = b"\xff\xd8".to_vec();
         jpeg.extend([0xff, 0x01].repeat(super::MAX_JPEG_MARKERS - 1));
         jpeg.extend_from_slice(frame);
-        assert_eq!(read_image_dimensions_with_limits(&jpeg).unwrap(), (17, 29));
+        assert_eq!(read_image_dimensions_with_limits(&jpeg)?, (17, 29));
 
         jpeg.splice(2..2, [0xff, 0xd0]);
         assert!(read_image_dimensions_with_limits(&jpeg).is_err());
@@ -978,6 +970,7 @@ mod tests {
         fill.resize(2 + super::MAX_JPEG_FILL_BYTES, 0xff);
         fill.extend_from_slice(frame);
         assert!(read_image_dimensions_with_limits(&fill).is_err());
+        Ok(())
     }
 
     #[test]
@@ -987,28 +980,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn file_header_reader_rejects_special_files_before_open() {
+    fn file_header_reader_rejects_special_files_before_open() -> anyhow::Result<()> {
         // Opening a socket would return an OS error, so this catches a missing
         // preflight check without risking a blocked test on a FIFO.
         let path = std::env::temp_dir().join(format!("{}.sock", uuid::Uuid::new_v4()));
-        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let socket = std::os::unix::net::UnixListener::bind(&path)?;
         let result = read_image_dimensions_from_file_with_limits(&path);
         drop(socket);
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&path)?;
         assert!(matches!(
             result,
             Err(image::ImageError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound
         ));
+        Ok(())
     }
 
     #[test]
-    fn read_image_dimensions_from_file_with_limits_handles_valid_missing_directory_and_oversized() {
+    fn read_image_dimensions_from_file_with_limits_handles_valid_missing_directory_and_oversized()
+    -> anyhow::Result<()> {
         use image::ImageError;
         use std::io::ErrorKind;
 
         let dir =
             std::env::temp_dir().join(format!("linlang-image-header-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&dir)?;
         let path = dir.join("poster.png");
         for missing in [&path, &dir] {
             assert!(matches!(
@@ -1017,65 +1012,66 @@ mod tests {
             ));
         }
 
-        image::RgbaImage::new(19, 27).save(&path).unwrap();
+        image::RgbaImage::new(19, 27).save(&path)?;
         assert_eq!(
-            read_image_dimensions_from_file_with_limits(&path).unwrap(),
+            read_image_dimensions_from_file_with_limits(&path)?,
             (19, 27)
         );
 
-        let mut png = std::fs::read(&path).unwrap();
+        let mut png = std::fs::read(&path)?;
         png[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
-        std::fs::write(&path, png).unwrap();
+        std::fs::write(&path, png)?;
         assert!(read_image_dimensions_from_file_with_limits(&path).is_err());
         // Also exercise the dimension limit with a valid IHDR checksum.
-        image::RgbaImage::new(1, MAX_RENDER_DIMENSION + 1)
-            .save(&path)
-            .unwrap();
+        image::RgbaImage::new(1, MAX_RENDER_DIMENSION + 1).save(&path)?;
         assert!(read_image_dimensions_from_file_with_limits(&path).is_err());
 
-        std::fs::write(&path, b"not an image").unwrap();
+        std::fs::write(&path, b"not an image")?;
         assert!(matches!(
             read_image_dimensions_from_file_with_limits(&path),
             Err(ImageError::Unsupported(_))
         ));
         for len in [0, MAX_STORED_IMAGE_BYTES + 1] {
-            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            std::fs::File::create(&path)?.set_len(len)?;
             assert!(matches!(
                 read_image_dimensions_from_file_with_limits(&path),
                 Err(ImageError::IoError(error)) if error.kind() == ErrorKind::InvalidData
             ));
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
-    fn valid_test_png() -> Vec<u8> {
+    fn valid_test_png() -> image::ImageResult<Vec<u8>> {
         let mut png = Vec::new();
         image::RgbaImage::new(3, 5)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        png
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        Ok(png)
     }
 
-    async fn read_test_http_head(stream: &mut tokio::net::TcpStream) -> String {
+    async fn read_test_http_head(stream: &mut tokio::net::TcpStream) -> std::io::Result<String> {
         use tokio::io::{AsyncBufReadExt, BufReader};
 
         let mut reader = BufReader::new(stream);
         let mut req = String::new();
         while !req.ends_with("\r\n\r\n") {
-            assert_ne!(reader.read_line(&mut req).await.unwrap(), 0);
+            assert_ne!(reader.read_line(&mut req).await?, 0);
         }
-        req
+        Ok(req)
     }
 
-    async fn write_png_response(stream: &mut tokio::net::TcpStream, png: &[u8]) {
+    async fn write_png_response(
+        stream: &mut tokio::net::TcpStream,
+        png: &[u8],
+    ) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
 
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             png.len()
         );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(png).await.unwrap();
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(png).await
     }
 
     #[tokio::test]
@@ -1103,14 +1099,15 @@ mod tests {
 
         let server = tokio::spawn(async move {
             for status_line in statuses {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let (mut stream, _) = listener.accept().await?;
                 server_hits.fetch_add(1, Ordering::SeqCst);
-                let _ = read_test_http_head(&mut stream).await;
+                let _ = read_test_http_head(&mut stream).await?;
                 let reply = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
-                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.write_all(reply.as_bytes()).await?;
             }
+            Ok::<_, std::io::Error>(())
         });
 
         let client = shared_http_client_with_policy(
@@ -1162,7 +1159,7 @@ mod tests {
             assert!(!err.to_string().contains("SUPER_SECRET_IMG_TOKEN"));
         }
 
-        server.await?;
+        server.await??;
         assert_eq!(hits.load(Ordering::SeqCst), 6);
 
         // Server is now closed; both 404 and 410 must hit the negative cache as NotFound.
@@ -1183,8 +1180,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = read_test_http_head(&mut stream).await;
+            let (mut stream, _) = listener.accept().await?;
+            let _ = read_test_http_head(&mut stream).await?;
             // Promise 4096 bytes, write only 8 bytes, then drop the socket.
             let _ = stream
                 .write_all(
@@ -1192,6 +1189,7 @@ mod tests {
                 )
                 .await;
             drop(stream);
+            Ok::<_, std::io::Error>(())
         });
 
         let client = shared_http_client_with_policy(
@@ -1208,7 +1206,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        server.await?;
+        server.await??;
 
         assert!(
             matches!(err, MetadataError::TransientGateway(_)),
@@ -1240,7 +1238,7 @@ mod tests {
             super::download_image(&client, "http://127.0.0.1:9/poster.png", cache.path()).await;
         assert!(matches!(blocked, Err(MetadataError::ValidationError(_))));
 
-        let png = valid_test_png();
+        let png = valid_test_png()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (seen_tx, seen_rx) = oneshot::channel();
@@ -1249,12 +1247,13 @@ mod tests {
         let server_hits = std::sync::Arc::clone(&hits);
 
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await?;
             server_hits.fetch_add(1, Ordering::SeqCst);
-            let _ = read_test_http_head(&mut stream).await;
+            let _ = read_test_http_head(&mut stream).await?;
             let _ = seen_tx.send(());
             let _ = release_rx.await;
-            write_png_response(&mut stream, &png).await;
+            write_png_response(&mut stream, &png).await?;
+            Ok::<_, std::io::Error>(())
         });
 
         let shared_url = format!("http://{addr}/shared.png?token=same-token");
@@ -1284,7 +1283,7 @@ mod tests {
         let _ = release_tx.send(());
         let first = leader.await??;
         let second = follower.await?;
-        server.await?;
+        server.await??;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(first.tag, second.tag);
         assert_eq!((first.width, first.height), (Some(3), Some(5)));
@@ -1305,30 +1304,30 @@ mod tests {
             std::time::Duration::from_secs(5),
             OutboundPolicy::AllowLoopbackForTests,
         )?;
-        let png = valid_test_png();
+        let png = valid_test_png()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (valid_seen_tx, valid_seen_rx) = oneshot::channel();
         let (valid_release_tx, valid_release_rx) = oneshot::channel();
 
         let server = tokio::spawn(async move {
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let req1 = read_test_http_head(&mut s1).await;
+            let (mut s1, _) = listener.accept().await?;
+            let req1 = read_test_http_head(&mut s1).await?;
             assert!(req1.contains("token=valid"));
             let _ = valid_seen_tx.send(());
 
             // Accept the unauthorized caller while the authorized flight is still in progress.
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let req2 = read_test_http_head(&mut s2).await;
+            let (mut s2, _) = listener.accept().await?;
+            let req2 = read_test_http_head(&mut s2).await?;
             assert!(req2.contains("token=invalid"));
             s2.write_all(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )
-            .await
-            .unwrap();
+            .await?;
 
             let _ = valid_release_rx.await;
-            write_png_response(&mut s1, &png).await;
+            write_png_response(&mut s1, &png).await?;
+            Ok::<_, std::io::Error>(())
         });
 
         let authed = tokio::spawn({
@@ -1356,7 +1355,7 @@ mod tests {
         let _ = valid_release_tx.send(());
         let authed_blob = authed.await??;
         assert_eq!((authed_blob.width, authed_blob.height), (Some(3), Some(5)));
-        server.await?;
+        server.await??;
         Ok(())
     }
 
@@ -1369,7 +1368,7 @@ mod tests {
         let sem = Arc::new(Semaphore::new(1));
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let png = valid_test_png();
+        let png = valid_test_png()?;
 
         let first = tokio::spawn(super::run_bounded_image_decode(
             png.clone(),
@@ -1430,12 +1429,13 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel();
 
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await?;
             server_hits.fetch_add(1, Ordering::SeqCst);
-            let _ = read_test_http_head(&mut stream).await;
+            let _ = read_test_http_head(&mut stream).await?;
             let _ = seen_tx.send(());
             let _ = release_rx.await;
             drop(stream);
+            Ok::<_, std::io::Error>(())
         });
 
         let (_pre_tx, pre_rx) = watch::channel(true);
@@ -1481,7 +1481,7 @@ mod tests {
         );
         let _ = release_tx.send(());
 
-        server.await?;
+        server.await??;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         Ok(())
     }
@@ -1507,8 +1507,8 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel();
 
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = read_test_http_head(&mut stream).await;
+            let (mut stream, _) = listener.accept().await?;
+            let _ = read_test_http_head(&mut stream).await?;
             let _ = stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n",
@@ -1518,6 +1518,7 @@ mod tests {
             let _ = started_tx.send(());
             let _ = release_rx.await;
             drop(stream);
+            Ok::<_, std::io::Error>(())
         });
 
         let (tx, rx) = watch::channel(false);
@@ -1543,7 +1544,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MetadataError::Cancelled(_)), "{err:?}");
         let _ = release_tx.send(());
-        server.await?;
+        server.await??;
         Ok(())
     }
 
@@ -1558,7 +1559,7 @@ mod tests {
         let sem = Arc::new(Semaphore::new(1));
         let held = Arc::clone(&sem).acquire_owned().await?;
         let (tx, rx) = watch::channel(false);
-        let png = valid_test_png();
+        let png = valid_test_png()?;
 
         let waiter =
             super::run_bounded_image_decode_cancelable(png, Arc::clone(&sem), Some(&rx), |_| {
@@ -1593,7 +1594,7 @@ mod tests {
             Duration::from_secs(5),
             OutboundPolicy::AllowLoopbackForTests,
         )?;
-        let png = valid_test_png();
+        let png = valid_test_png()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let hits = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1602,12 +1603,13 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel();
 
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await?;
             server_hits.fetch_add(1, Ordering::SeqCst);
-            let _ = read_test_http_head(&mut stream).await;
+            let _ = read_test_http_head(&mut stream).await?;
             let _ = seen_tx.send(());
             let _ = release_rx.await;
-            write_png_response(&mut stream, &png).await;
+            write_png_response(&mut stream, &png).await?;
+            Ok::<_, std::io::Error>(())
         });
 
         let url = format!("http://{addr}/follower-cancel.png");
@@ -1647,7 +1649,7 @@ mod tests {
         let _ = release_tx.send(());
         let leader_blob = tokio::time::timeout(Duration::from_secs(2), leader).await???;
         assert_eq!((leader_blob.width, leader_blob.height), (Some(3), Some(5)));
-        server.await?;
+        server.await??;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         Ok(())
     }
@@ -1666,22 +1668,23 @@ mod tests {
             Duration::from_secs(5),
             OutboundPolicy::AllowLoopbackForTests,
         )?;
-        let png = valid_test_png();
+        let png = valid_test_png()?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (first_seen_tx, first_seen_rx) = oneshot::channel();
         let (first_release_tx, first_release_rx) = oneshot::channel();
 
         let server = tokio::spawn(async move {
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let _ = read_test_http_head(&mut s1).await;
+            let (mut s1, _) = listener.accept().await?;
+            let _ = read_test_http_head(&mut s1).await?;
             let _ = first_seen_tx.send(());
             let _ = first_release_rx.await;
             drop(s1);
 
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let _ = read_test_http_head(&mut s2).await;
-            write_png_response(&mut s2, &png).await;
+            let (mut s2, _) = listener.accept().await?;
+            let _ = read_test_http_head(&mut s2).await?;
+            write_png_response(&mut s2, &png).await?;
+            Ok::<_, std::io::Error>(())
         });
 
         let url = format!("http://{addr}/leader-cancel.png");
@@ -1725,7 +1728,7 @@ mod tests {
             (elected_blob.width, elected_blob.height),
             (Some(3), Some(5))
         );
-        server.await?;
+        server.await??;
         Ok(())
     }
 
@@ -1740,28 +1743,28 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let png = valid_test_png();
+        let png = valid_test_png()?;
         let hits = std::sync::Arc::new(AtomicUsize::new(0));
         let server_hits = std::sync::Arc::clone(&hits);
 
         let server = tokio::spawn(async move {
             // Request 1: expired token -> 404 Not Found.
-            let (mut s1, _) = listener.accept().await.unwrap();
+            let (mut s1, _) = listener.accept().await?;
             server_hits.fetch_add(1, Ordering::SeqCst);
-            let req1 = read_test_http_head(&mut s1).await;
+            let req1 = read_test_http_head(&mut s1).await?;
             assert!(req1.contains("token=EXPIRED_TOKEN_1"));
             s1.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )
-            .await
-            .unwrap();
+            .await?;
 
             // Request 2: valid replacement token on the exact same path -> 200 OK.
-            let (mut s2, _) = listener.accept().await.unwrap();
+            let (mut s2, _) = listener.accept().await?;
             server_hits.fetch_add(1, Ordering::SeqCst);
-            let req2 = read_test_http_head(&mut s2).await;
+            let req2 = read_test_http_head(&mut s2).await?;
             assert!(req2.contains("token=VALID_TOKEN_2"));
-            write_png_response(&mut s2, &png).await;
+            write_png_response(&mut s2, &png).await?;
+            Ok::<_, std::io::Error>(())
         });
 
         let client = shared_http_client_with_policy(
@@ -1794,7 +1797,7 @@ mod tests {
         )
         .await?;
         assert_eq!((stored.width, stored.height), (Some(3), Some(5)));
-        server.await?;
+        server.await??;
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         // Repeating the expired token URL (even with a different `#fragment`) hits negative cache.
@@ -1816,7 +1819,7 @@ mod tests {
     async fn tagged_image_from_bytes_async_handles_inline_and_offloaded_payloads()
     -> anyhow::Result<()> {
         let cache = tempfile::tempdir()?;
-        let small = valid_test_png();
+        let small = valid_test_png()?;
         let tagged_small = super::TaggedImage::from_bytes_async(small.clone()).await?;
         assert_eq!(tagged_small.tag(), image_content_tag(&small));
         let stored_small = tagged_small
@@ -1825,7 +1828,7 @@ mod tests {
         assert_eq!(stored_small.tag, image_content_tag(&small));
         assert_eq!(tokio::fs::read(&stored_small.path).await?, small);
 
-        let mut large = valid_test_png();
+        let mut large = valid_test_png()?;
         large.resize(super::IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES + 2048, 0x5a);
         let tagged_large =
             super::TaggedImage::from_bytes_async(std::sync::Arc::<[u8]>::from(large.clone()))

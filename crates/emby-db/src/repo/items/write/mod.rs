@@ -25,8 +25,8 @@ use std::path::Path;
 use crate::error::{DbError, DbResult};
 use crate::repo::NEXT_MODIFIED;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, ExprTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
     sea_query::{Expr, LockType, Query, SelectStatement, UnionType},
 };
 use serde_json::Value as JsonValue;
@@ -169,69 +169,139 @@ fn unnumbered_episodes(season_id: i64) -> Expr {
         .and(Expr::col((MediaEntities, EntCol::IsLocked)).not())
 }
 
-impl super::lookup::MigrationSeasonTarget {
-    /// A later episode may be the first source of a number. Upgrade the
-    /// season and its still-unnumbered children together, including children
-    /// imported on previous pages, and migrate their fallback keys once.
-    pub async fn supply_number(self, pool: &PgPool, series_id: i64, number: i32) -> DbResult<Self> {
-        use emby_core::metadata_fields::field_locked;
+/// Only requested for a previously unnumbered synthetic season.
+#[derive(Clone, Copy, Debug)]
+pub struct SeasonNumber {
+    pub series_id: i64,
+    pub season_id: i64,
+    pub number: i32,
+}
 
+impl super::lookup::MigrationSeasonTarget {
+    pub async fn supply_number(self, pool: &PgPool, series_id: i64, number: i32) -> DbResult<Self> {
         let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-        // Keep the two indexed lookups separate, then lock all show scopes
-        // before taking any version or entity row locks.
-        let mut base = Query::select()
-            .column((MediaVersions, VerCol::Id))
-            .from(MediaVersions)
-            .inner_join(
-                MediaEntities,
-                Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
-            )
-            .take();
-        let candidates = |mut query: SelectStatement| {
-            let mut children = query.clone();
-            children.and_where(unnumbered_episodes(self.id));
-            query
-                .and_where(VerCol::Id.is_in([self.id, series_id]))
-                .union(UnionType::All, children)
-                .take()
+        let request = SeasonNumber {
+            series_id,
+            season_id: self.id,
+            number,
         };
-        let ids = fetch_values::<i64>(&tx, &candidates(base.clone())).await?;
-        let providers = series_providers(&tx, Some(series_id)).await?;
-        if let Some(ids) = providers.as_ref() {
+        let plan = request.plan(&tx).await?;
+        if let Some(ids) = &plan.providers {
             lock_udk_scopes_advisory_orm(
                 &tx,
                 &user_data_key::cross_library_scopes_for_provider_ids("Series", ids),
             )
             .await?;
         }
-        pin_version_libraries(&tx, &ids, None).await?;
-        lock_item_rows(&tx, &ids, &[], &[], LockType::NoKeyUpdate).await?;
-        // Only the post-lock membership check may decide which empty fields
-        // the import can fill. A locked null is an intentional value.
-        base.column((MediaVersions, VerCol::EntityId))
-            .column((MediaEntities, EntCol::LockedFields));
-        let current = fetch_values::<(i64, i64, JsonValue)>(&tx, &candidates(base)).await?;
-        if providers != series_providers(&tx, Some(series_id)).await?
-            || ids.iter().collect::<HashSet<_>>()
+        pin_version_libraries(&tx, &plan.ids, None).await?;
+        lock_item_rows(&tx, &plan.ids, &[], &[], LockType::NoKeyUpdate).await?;
+        let (result, _) = request.apply(&tx, &plan, None).await?;
+        tx.commit().await.map_err(orm_err)?;
+        Ok(result)
+    }
+}
+
+#[derive(Default)]
+struct SeasonPlan {
+    ids: Vec<i64>,
+    providers: Option<JsonValue>,
+}
+
+impl SeasonPlan {
+    async fn prepare(tx: &DatabaseTransaction, request: Option<SeasonNumber>) -> DbResult<Self> {
+        match request {
+            Some(request) => request.plan(tx).await,
+            None => Ok(Self::default()),
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        tx: &DatabaseTransaction,
+        request: Option<SeasonNumber>,
+        editing: Option<i64>,
+    ) -> DbResult<Option<SeasonNumber>> {
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        let (season, changed) = request.apply(tx, self, editing).await?;
+        if season.index_number != Some(request.number) {
+            return Err(DbError::Conflict(
+                "Season number changed during import".into(),
+            ));
+        }
+        Ok(changed.then_some(request))
+    }
+}
+
+impl SeasonNumber {
+    fn candidates(self, include_fields: bool) -> SelectStatement {
+        let mut query = Query::select();
+        query
+            .column((MediaVersions, VerCol::Id))
+            .from(MediaVersions)
+            .inner_join(
+                MediaEntities,
+                Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
+            );
+        if include_fields {
+            query
+                .column((MediaVersions, VerCol::EntityId))
+                .column((MediaEntities, EntCol::LockedFields));
+        }
+        let mut children = query.clone();
+        children.and_where(unnumbered_episodes(self.season_id));
+        query
+            .and_where(VerCol::Id.is_in([self.season_id, self.series_id]))
+            .union(UnionType::All, children)
+            .take()
+    }
+
+    async fn plan(self, tx: &DatabaseTransaction) -> DbResult<SeasonPlan> {
+        Ok(SeasonPlan {
+            ids: fetch_values(tx, &self.candidates(false)).await?,
+            providers: series_providers(tx, Some(self.series_id)).await?,
+        })
+    }
+
+    // The caller includes these versions in the child's ordered catalog lock
+    // pass. Never acquire advisory locks after the child has been locked.
+    async fn apply(
+        self,
+        tx: &DatabaseTransaction,
+        plan: &SeasonPlan,
+        editing: Option<i64>,
+    ) -> DbResult<(super::lookup::MigrationSeasonTarget, bool)> {
+        use emby_core::metadata_fields::field_locked;
+        let Self {
+            series_id, number, ..
+        } = self;
+        let current = fetch_values::<(i64, i64, JsonValue)>(tx, &self.candidates(true)).await?;
+        if plan.providers != series_providers(tx, Some(series_id)).await?
+            || plan.ids.iter().collect::<HashSet<_>>()
                 != current.iter().map(|row| &row.0).collect::<HashSet<_>>()
         {
             return Err(DbError::Conflict(
                 "Season membership changed during number reconciliation".into(),
             ));
         }
-
         let mut season_locked = false;
         let mut children = Vec::new();
         for (id, entity, fields) in current {
             let fields = decode_locked_fields(&fields)?;
-            if id == self.id {
+            if id == self.season_id {
                 season_locked = field_locked(&fields, "IndexNumber");
-            } else if id != series_id && !field_locked(&fields, "ParentIndexNumber") {
+            } else if id != series_id
+                && Some(entity) != editing
+                && !field_locked(&fields, "ParentIndexNumber")
+            {
+                // The edited child gets its final coordinates and keys from
+                // the metadata writer. Never publish an alias for its old span.
                 children.push(entity);
             }
         }
 
-        let mut synthetic = version_entity(self.id);
+        let mut synthetic = version_entity(self.season_id);
         synthetic.and_where(Expr::col(VerCol::IsSynthetic));
         let season = EntCol::Id
             .in_subquery(synthetic)
@@ -245,7 +315,7 @@ impl super::lookup::MigrationSeasonTarget {
             .and_where(Expr::col(EntCol::IsLocked).not())
             .returning_col(EntCol::Id)
             .take();
-        let effective_number =
+        let (effective_number, numbered) =
             if !season_locked && let Some(row) = tx.query_one(&update).await.map_err(orm_err)? {
                 let season_id: i64 = row.try_get_by_index(0).map_err(orm_err)?;
                 let mut changed = vec![season_id];
@@ -254,7 +324,7 @@ impl super::lookup::MigrationSeasonTarget {
                         .table(MediaEntities)
                         .value(EntCol::ObservedSeasonNumber, number)
                         .and_where(col_eq_any(EntCol::Id, children))
-                        .and_where(unnumbered_episodes(self.id))
+                        .and_where(unnumbered_episodes(self.season_id))
                         .returning_col(EntCol::Id)
                         .take();
                     for row in tx.query_all(&update).await.map_err(orm_err)? {
@@ -262,32 +332,36 @@ impl super::lookup::MigrationSeasonTarget {
                     }
                 }
                 sync_locked_entities_user_data_keys_orm(
-                    &tx,
+                    tx,
                     &changed,
                     &KeySyncExtra::default(),
                     KeySyncMode::Enrich,
                 )
                 .await?;
-                number
+                (number, true)
             } else {
                 // A locked parent retains its catalog. A concurrently assigned
                 // number wins over the incoming hint.
-                MediaEntities::find()
+                let existing = MediaEntities::find()
                     .select_only()
                     .column(EntCol::IndexNumber)
                     .filter(season)
                     .into_tuple::<Option<i32>>()
-                    .one(&tx)
+                    .one(tx)
                     .await
                     .map_err(orm_err)?
                     .ok_or_else(|| orm_err(DbErr::RecordNotFound("synthetic season".into())))?
-                    .unwrap_or(number)
+                    .unwrap_or(number);
+                (existing, false)
             };
-        tx.commit().await.map_err(orm_err)?;
-        Ok(Self {
-            id: self.id,
-            index_number: Some(effective_number),
-        })
+
+        Ok((
+            super::lookup::MigrationSeasonTarget {
+                id: self.season_id,
+                index_number: Some(effective_number),
+            },
+            numbered,
+        ))
     }
 }
 
@@ -771,7 +845,8 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_index_reservation_wraps_without_reusing_embedded_indices() {
+    fn subtitle_index_reservation_wraps_without_reusing_embedded_indices()
+    -> Result<(), &'static str> {
         let embedded = json!([
             {"Type": "Video", "Index": 0},
             {"Type": "Audio", "Index": i64::MAX}
@@ -780,14 +855,19 @@ mod tests {
             json!({"Type": "Subtitle", "IsExternal": true, "Path": "/m/a.srt", "Index": 0});
         let merged = super::merge_external_subtitles(&embedded, vec![subtitle.clone()]);
         assert_eq!(merged[2]["Index"], 1);
-        let scanned =
-            reconcile_external_subtitle_streams(embedded.as_array().unwrap(), &[subtitle], None)
-                .unwrap();
+        let scanned = reconcile_external_subtitle_streams(
+            embedded.as_array().ok_or("invalid fixture")?,
+            &[subtitle],
+            None,
+        )
+        .ok_or("missing subtitle reconciliation")?;
         assert_eq!(scanned[2]["Index"], 1);
+        Ok(())
     }
 
     #[test]
-    fn scanner_owns_only_explicit_external_siblings_and_reserves_managed_indices() {
+    fn scanner_owns_only_explicit_external_siblings_and_reserves_managed_indices()
+    -> Result<(), &'static str> {
         let root = Some(std::path::Path::new("/data/subtitles"));
         let external = |path: &str, index: i64| json!({"Type": "Subtitle", "IsExternal": true, "Path": path, "Index": index});
         let mut tagged = external("/old-data/imported.srt", 4);
@@ -802,8 +882,8 @@ mod tests {
         let mut existing = kept.clone();
         existing.push(external("/m/movie.fr.srt", 4));
         let unchanged_paths = [external("/m/movie.fr.srt", 0)];
-        let repaired =
-            reconcile_external_subtitle_streams(&existing, &unchanged_paths, root).unwrap();
+        let repaired = reconcile_external_subtitle_streams(&existing, &unchanged_paths, root)
+            .ok_or("missing subtitle reconciliation")?;
         assert!(repaired.starts_with(&kept));
         assert_eq!(repaired[3]["Index"], 5);
 
@@ -813,16 +893,19 @@ mod tests {
             external("/m/movie.fr.srt", 1),
             external("/m/movie.en.srt", 2),
         ];
-        let result = reconcile_external_subtitle_streams(&existing, &desired, root).unwrap();
+        let result = reconcile_external_subtitle_streams(&existing, &desired, root)
+            .ok_or("missing subtitle reconciliation")?;
         assert!(result.starts_with(&kept));
         assert_eq!(result.len(), 5);
         assert_eq!(result[3], external("/m/movie.en.srt", 5));
         assert_eq!(result[4], external("/m/movie.fr.srt", 6));
         assert!(reconcile_external_subtitle_streams(&result, &desired, root).is_none());
+        Ok(())
     }
 
     #[test]
-    fn reconcile_external_subtitles_keeps_embedded_preserves_indices_and_drops_deleted() {
+    fn reconcile_external_subtitles_keeps_embedded_preserves_indices_and_drops_deleted()
+    -> Result<(), &'static str> {
         let existing = vec![
             json!({"Index": 0, "Type": "Video", "Codec": "hevc"}),
             json!({"Index": 1, "Type": "Audio", "Codec": "aac"}),
@@ -842,7 +925,8 @@ mod tests {
             json!({"Index": 0, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.zh.srt"}),
             json!({"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": "/m/a.en.ass"}),
         ];
-        let reconciled = reconcile_external_subtitle_streams(&existing, &next, None).unwrap();
+        let reconciled = reconcile_external_subtitle_streams(&existing, &next, None)
+            .ok_or("missing subtitle reconciliation")?;
         assert_eq!(reconciled.len(), 4);
         assert_eq!(reconciled[0]["Type"], "Video");
         assert_eq!(reconciled[1]["Type"], "Audio");
@@ -850,6 +934,7 @@ mod tests {
         assert_eq!(reconciled[2]["Index"], 2);
         assert_eq!(reconciled[3]["Path"], "/m/a.en.ass");
         assert_eq!(reconciled[3]["Index"], 3);
+        Ok(())
     }
 
     #[test]

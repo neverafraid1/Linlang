@@ -1,5 +1,5 @@
 use super::*;
-use crate::library_helpers::validate_library_paths;
+use crate::library_helpers::validate_physical_library_path;
 
 async fn fail_library_early(
     source_library: &SourceLibrary,
@@ -22,6 +22,7 @@ async fn fail_library_early(
 }
 
 struct MediaItemInfo {
+    entity_id: Option<i64>,
     name: String,
     item_type: String,
     path: Option<String>,
@@ -30,8 +31,9 @@ struct MediaItemInfo {
 impl MediaItemInfo {
     fn new(item: &Value, mappings: &[PathMapping]) -> Self {
         Self {
+            entity_id: None,
             name: string_field(item, "Name").unwrap_or_else(|| "未命名媒体".into()),
-            item_type: string_field(item, "Type").unwrap_or_else(|| "Video".into()),
+            item_type: string_field(item, "Type").unwrap_or_default(),
             path: string_field(item, "Path").map(|path| remap_path(&path, mappings)),
         }
     }
@@ -43,15 +45,28 @@ struct MediaTarget<'a> {
     source_server_id: &'a str,
     mappings: &'a [PathMapping],
     allowed_roots: Vec<std::path::PathBuf>,
-    presence_cache: DirectoryPresenceCache,
+    cancel_rx: ImportCancellation,
     context: LibraryImportContext,
     _guard: crate::runtime::LibraryImportGuard,
 }
 
 #[derive(Default)]
 struct PageTargets {
-    existing_by_path: HashMap<String, ExistingPhysicalTarget>,
+    existing_by_path: HashMap<String, (ExistingPhysicalTarget, ObservedScrapeIdentity)>,
     locked_hierarchy: HashMap<i64, i64>,
+    incompatible_paths: HashSet<String>,
+}
+
+impl PageTargets {
+    // Carry forward only the parent coordinate changed by our own commit.
+    // Provider bindings, lock state and every other observation remain pinned.
+    fn record_number(&mut self, change: items::SeasonNumber) {
+        for (row, observed) in self.existing_by_path.values_mut() {
+            if row.season_id == Some(change.season_id) && row.series_id == Some(change.series_id) {
+                observed.parent_index_number = Some(change.number);
+            }
+        }
+    }
 }
 
 impl MediaTarget<'_> {
@@ -80,21 +95,22 @@ impl MediaTarget<'_> {
             .filter_map(|item| string_field(item, "Path"))
             .map(|path| remap_path(&path, self.mappings))
             .collect();
-        let rows = items::get_scanner_items_by_paths(db, self.library_id, &paths).await?;
-        let existing_by_path = rows
-            .into_iter()
-            .map(|row| {
-                let existing = ExistingPhysicalTarget {
-                    id: row.id,
-                    item_type: row.r#type,
-                    series_id: row.series_id,
-                    season_id: row.season_id,
-                };
-                (row.path, existing)
-            })
-            .collect();
+        let rows = items::migration_targets_by_paths(db, self.library_id, &paths).await?;
+        let mut incompatible_paths = HashSet::new();
+        let mut existing_by_path = HashMap::with_capacity(rows.len());
+        for (target, observed) in rows {
+            if !target.physical {
+                incompatible_paths.insert(target.path);
+            } else if existing_by_path
+                .insert(target.path.clone(), (target, observed))
+                .is_some()
+            {
+                return Err(AppError::Conflict("Ambiguous physical import path".into()));
+            }
+        }
         Ok(PageTargets {
             existing_by_path,
+            incompatible_paths,
             ..Default::default()
         })
     }
@@ -107,50 +123,93 @@ impl MediaTarget<'_> {
         targets: &mut PageTargets,
         people: &PersonImportCache,
         pending: &mut PendingHierarchy,
-    ) -> AppResult<Option<items::MigrationWrite>> {
+    ) -> AppResult<Option<(items::MigrationOutcome, Option<i64>)>> {
+        let mut existing_episode = None;
+        let mut prior_series_entity_id = None;
         let target = if hierarchy {
             let Some(id) = hierarchy_target(item, &self.context) else {
                 return Ok(None);
             };
-            // Keep the mapping for later collection and user imports without
-            // updating a locked sibling as if it were a direct match.
-            if let Some(&entity_id) = targets.locked_hierarchy.get(&id) {
-                return Ok(Some(items::MigrationWrite::preserved(id, entity_id)));
+            let row = migration_owner(self.state, id).await?;
+            if row.library_id != self.library_id || row.r#type != info.item_type {
+                return Err(AppError::Conflict("Hierarchy owner changed".into()));
+            }
+            let observed = match self.context.committed_folders.get(&id) {
+                Some(snapshot) => snapshot.clone(),
+                None => ObservedScrapeIdentity::from_row(&row)?,
+            };
+            if info.item_type == "Series" {
+                prior_series_entity_id = Some(observed.entity_id);
+            }
+            if targets.locked_hierarchy.contains_key(&id) || observed.is_locked {
+                return Ok(Some((
+                    items::MigrationOutcome {
+                        write: items::MigrationWrite::preserved(id, row.entity_id),
+                        post_bind_snapshot: observed,
+                    },
+                    prior_series_entity_id,
+                )));
             }
             MetadataTarget {
-                id,
-                hierarchy,
-                season_number: None,
+                library_id: self.library_id,
+                physical: None,
+                observed,
+                number: None,
             }
         } else {
             let Some(path) = info.path.as_deref() else {
                 return Ok(None);
             };
-            let Some(existing) = targets.existing_by_path.get(path) else {
+            if !matches!(info.item_type.as_str(), "Movie" | "Episode" | "Video")
+                || targets.incompatible_paths.contains(path)
+                || !path_is_within_roots(Path::new(path), &self.allowed_roots)
+            {
+                return Err(AppError::ValidationError(
+                    "Invalid physical import target".into(),
+                ));
+            }
+            let probe = probe_media_file(Path::new(path), &self.allowed_roots);
+            let Some(present) = until_cancelled(&mut self.cancel_rx, probe)
+                .await
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            if !present {
+                return Ok(None);
+            }
+            let Some((existing, observed)) = targets.existing_by_path.get(path) else {
                 return self
                     .import_new(item, path, &mut targets.existing_by_path, people, pending)
-                    .await;
+                    .await
+                    .map(|opt| opt.map(|outcome| (outcome, None)));
             };
-            let season_number = if existing.item_type == "Episode" {
-                record_episode_hierarchy_context(
+            if info.item_type != existing.item_type {
+                return Err(AppError::Conflict(
+                    "Incompatible physical import target".into(),
+                ));
+            }
+            if existing.item_type == "Episode" {
+                existing_episode = plan_episode_hierarchy(
                     &self.state.db,
                     self.library_id,
                     self.source_server_id,
                     item,
                     existing,
-                    &mut self.context,
+                    &self.context,
                 )
-                .await?
-            } else {
-                None
-            };
+                .await?;
+            }
             MetadataTarget {
-                id: existing.id,
-                hierarchy,
-                season_number,
+                library_id: self.library_id,
+                physical: Some(existing),
+                observed: observed.clone(),
+                number: existing_episode
+                    .as_ref()
+                    .and_then(ExistingHierarchy::number),
             }
         };
-        import_source_item(
+        let outcome = import_source_item(
             self.state,
             item,
             target,
@@ -158,25 +217,37 @@ impl MediaTarget<'_> {
             self.source_server_id,
             people,
         )
-        .await
-        .map(Some)
+        .await?;
+        if let Some(old_series_entity_id) = prior_series_entity_id {
+            propagate_series_snapshot(
+                &mut self.context.committed_folders,
+                old_series_entity_id,
+                &outcome.post_bind_snapshot,
+            );
+        }
+        if let Some(plan) = existing_episode {
+            plan.publish(&mut self.context);
+        }
+        if let Some((existing, observed)) = info
+            .path
+            .as_ref()
+            .and_then(|path| targets.existing_by_path.get_mut(path))
+            && existing.id == outcome.write.version_id
+        {
+            existing.entity_id = outcome.write.entity_id;
+            *observed = outcome.post_bind_snapshot.clone();
+        }
+        Ok(Some((outcome, prior_series_entity_id)))
     }
 
     async fn import_new(
         &mut self,
         item: &Value,
         path: &str,
-        existing_by_path: &mut HashMap<String, ExistingPhysicalTarget>,
+        existing_by_path: &mut HashMap<String, (ExistingPhysicalTarget, ObservedScrapeIdentity)>,
         people: &PersonImportCache,
         pending: &mut PendingHierarchy,
-    ) -> AppResult<Option<items::MigrationWrite>> {
-        if !self
-            .presence_cache
-            .file_exists(Path::new(path), &self.allowed_roots)
-            .await
-        {
-            return Ok(None);
-        }
+    ) -> AppResult<Option<items::MigrationOutcome>> {
         let (target, write) = import_new_physical_item(
             self.state,
             self.library_id,
@@ -188,16 +259,58 @@ impl MediaTarget<'_> {
             people,
             &mut self.context,
             pending,
+            &mut self.cancel_rx,
         )
         .await?;
-        existing_by_path.insert(path.to_owned(), target);
+        existing_by_path.insert(path.to_owned(), (target, write.post_bind_snapshot.clone()));
         Ok(Some(write))
     }
+}
+
+fn propagate_series_snapshot(
+    folders: &mut HashMap<i64, ObservedScrapeIdentity>,
+    old_series_entity_id: i64,
+    series: &ObservedScrapeIdentity,
+) {
+    for folder in folders.values_mut() {
+        if folder.series_entity_id == Some(old_series_entity_id) {
+            folder.series_entity_id = Some(series.entity_id);
+            if folder.parent_provider_ids.is_some() {
+                folder.parent_provider_ids = Some(series.normalized_provider_ids.clone());
+            }
+        }
+    }
+}
+
+async fn validate_import_roots(paths: &[String]) -> AppResult<()> {
+    let mut seen = HashSet::new();
+    for path in paths {
+        validate_physical_library_path(path)?;
+        if !seen.insert(Path::new(path)) {
+            return Err(AppError::ValidationError("Duplicate library path".into()));
+        }
+        let root = std::path::PathBuf::from(path);
+        match mount_probe(Path::new(path), move || real_directory(&root)).await {
+            Ok(true) => {}
+            Ok(false) => return Err(AppError::LibraryPathMissing(path.clone())),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(AppError::LibraryPathMissing(path.clone()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_media_target_paths(
     source_library: &SourceLibrary,
     mappings: &[PathMapping],
+    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> Option<Vec<String>> {
     let target_paths: Vec<String> = source_library
@@ -221,7 +334,7 @@ async fn resolve_media_target_paths(
         .await;
         return None;
     }
-    if let Err(error) = validate_library_paths(&target_paths).await {
+    if let Err(error) = until_cancelled(cancel_rx, validate_import_roots(&target_paths)).await? {
         tracing::warn!(
             library = %sanitized_display(&source_library.name, MAX_LABEL_CHARS),
             error = %sanitized_display(&error.to_string(), MAX_DETAIL_CHARS),
@@ -246,6 +359,7 @@ async fn prepare_media_target<'a>(
     source_server_id: &'a str,
     mappings: &'a [PathMapping],
     source_library_targets: &mut HashMap<String, i64>,
+    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> Option<MediaTarget<'a>> {
     reporter.progress.enter_phase(
@@ -256,7 +370,8 @@ async fn prepare_media_target<'a>(
     );
     reporter.report_progress(true).await;
 
-    let target_paths = resolve_media_target_paths(source_library, mappings, reporter).await?;
+    let target_paths =
+        resolve_media_target_paths(source_library, mappings, cancel_rx, reporter).await?;
 
     let final_options = imported_library_options(source_library, &target_paths, source_server_id);
     let (library_id, guard) = match upsert_imported_library(
@@ -282,10 +397,10 @@ async fn prepare_media_target<'a>(
             return None;
         }
     };
-    register_source_library_target(source_library_targets, &source_library.id, library_id);
-    register_source_library_target(source_library_targets, &source_library.item_id, library_id);
-    if let Some(guid) = &source_library.guid {
-        register_source_library_target(source_library_targets, guid, library_id);
+    if let Err(error) = register_library_aliases(source_library_targets, source_library, library_id)
+    {
+        reporter.fail(error.to_string());
+        return None;
     }
 
     Some(MediaTarget {
@@ -297,14 +412,14 @@ async fn prepare_media_target<'a>(
             .into_iter()
             .map(std::path::PathBuf::from)
             .collect(),
-        presence_cache: DirectoryPresenceCache::default(),
+        cancel_rx: cancel_rx.clone(),
         context: LibraryImportContext::default(),
         _guard: guard,
     })
 }
 
 type ArtworkPipeline =
-    BoundedStreamPipeline<(Value, (i64, bool), MediaItemInfo), (MediaItemInfo, AppResult<()>)>;
+    BoundedStreamPipeline<(ArtworkPlan, MediaItemInfo), (MediaItemInfo, AppResult<()>)>;
 
 struct MediaLibraryProgress<'a> {
     library: &'a SourceLibrary,
@@ -312,6 +427,7 @@ struct MediaLibraryProgress<'a> {
     failed: bool,
     budget: LibraryProgressBudget,
     artwork: ArtworkPipeline,
+    locks: LockPlans,
 }
 
 impl MediaLibraryProgress<'_> {
@@ -323,6 +439,9 @@ impl MediaLibraryProgress<'_> {
         error: &AppError,
     ) {
         self.failed = true;
+        if let Some(id) = item.entity_id {
+            self.locks.fail(id);
+        }
         progress.failed += 1;
         tracing::warn!(
             stage,
@@ -350,6 +469,9 @@ impl MediaLibraryProgress<'_> {
         result: &AppResult<()>,
     ) {
         self.budget.record_item_processed(progress);
+        if let Some(id) = item.entity_id {
+            self.locks.complete_artwork(id);
+        }
         if let Err(error) = result {
             self.record_item_failure(progress, "artwork", item, error);
         }
@@ -519,7 +641,12 @@ async fn import_media_page_item(
     reporter: &mut ProgressReporter<'_>,
 ) -> bool {
     progress.collect_artwork(&mut reporter.progress);
-    let info = MediaItemInfo::new(&source_item, target.mappings);
+    let mut info = MediaItemInfo::new(&source_item, target.mappings);
+    info.entity_id = info
+        .path
+        .as_ref()
+        .and_then(|path| targets.existing_by_path.get(path))
+        .map(|(row, _)| row.entity_id);
     let name = &info.name;
     reporter.progress.enter_phase(
         "metadata",
@@ -542,7 +669,21 @@ async fn import_media_page_item(
         )
         .await
     {
-        Ok(Some(write)) => {
+        Ok(Some((outcome, prior_series_entity_id))) => {
+            if let Some(old_series_entity_id) = prior_series_entity_id {
+                progress
+                    .locks
+                    .record_series_update(old_series_entity_id, &outcome.post_bind_snapshot);
+            }
+            let write = outcome.write;
+            if let Some(number) = write.numbered_season {
+                targets.record_number(number);
+                progress.locks.record_number(number);
+                if let Some(folder) = target.context.committed_folders.get_mut(&number.season_id) {
+                    folder.index_number = Some(number.number);
+                }
+            }
+            info.entity_id = Some(write.entity_id);
             if let Some(source_id) = string_field(&source_item, "Id") {
                 import_cache
                     .source_item_targets
@@ -553,31 +694,39 @@ async fn import_media_page_item(
                 "已导入：{name}（{} / {pass_total}）",
                 global_index.min(pass_total)
             ));
-            let lock_after_import = write.artwork == items::MigrationArtwork::Import
-                && source_item
-                    .get("LockedFields")
-                    .and_then(Value::as_array)
-                    .is_some_and(|fields| {
-                        fields
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .any(|field| field.trim().eq_ignore_ascii_case("Images"))
-                    });
-            if write.artwork != items::MigrationArtwork::Preserve
-                && (lock_after_import || !image_descriptors(&source_item).is_empty())
-            {
-                let send = progress.artwork.send((
-                    source_item,
-                    (write.entity_id, lock_after_import),
-                    info,
-                ));
-                if until_cancelled(cancel_rx, send).await.is_none() {
-                    return false;
+            let plan = async {
+                let season_id = info
+                    .path
+                    .as_ref()
+                    .and_then(|path| targets.existing_by_path.get(path))
+                    .and_then(|(row, _)| row.season_id);
+                let Some(owner) = progress.locks.prepare(&source_item, outcome, season_id)? else {
+                    return Ok(None);
+                };
+                ArtworkPlan::capture(target.state, owner, &source_item)
+                    .await
+                    .map(Some)
+            }
+            .await;
+            match plan {
+                Ok(Some(plan)) => {
+                    progress.locks.begin_artwork(write.entity_id);
+                    if until_cancelled(cancel_rx, progress.artwork.send((plan, info)))
+                        .await
+                        .is_none()
+                    {
+                        return false;
+                    }
                 }
-            } else {
-                progress
+                Ok(None) => progress
                     .budget
-                    .record_item_processed(&mut reporter.progress);
+                    .record_item_processed(&mut reporter.progress),
+                Err(error) => {
+                    progress.record_item_failure(&mut reporter.progress, "artwork", &info, &error);
+                    progress
+                        .budget
+                        .record_item_processed(&mut reporter.progress);
+                }
             }
         }
         Ok(None) => {
@@ -749,6 +898,7 @@ pub(super) async fn import_media_library(
         source_server_id,
         mappings,
         source_library_targets,
+        cancel_rx,
         reporter,
     )
     .await
@@ -760,25 +910,20 @@ pub(super) async fn import_media_library(
     let artwork_source = source.clone();
     let artwork_images = Arc::clone(&import_cache.imported_images);
     let artwork_cancellation = cancel_rx.clone();
+    let artwork_server = Arc::<str>::from(source_server_id);
     let artwork = BoundedStreamPipeline::spawn(
         IMPORT_IMAGE_CONCURRENCY,
         ARTWORK_PIPELINE_BUFFER,
-        move |(source_item, owner, info): (Value, (i64, bool), MediaItemInfo)| {
+        move |(plan, info): (ArtworkPlan, MediaItemInfo)| {
+            let server = Arc::clone(&artwork_server);
             let state = artwork_state.clone();
             let source = artwork_source.clone();
             let imported_images = Arc::clone(&artwork_images);
             let cancel_rx = artwork_cancellation.clone();
             async move {
-                let result = import_artwork(
-                    &state,
-                    &source,
-                    &source_item,
-                    "Entity",
-                    owner,
-                    &imported_images,
-                    cancel_rx,
-                )
-                .await;
+                let result = plan
+                    .import(&state, &source, &server, &imported_images, cancel_rx)
+                    .await;
                 (info, result)
             }
         },
@@ -790,6 +935,7 @@ pub(super) async fn import_media_library(
         failed: false,
         budget: LibraryProgressBudget::new(),
         artwork,
+        locks: LockPlans::default(),
     };
     let tvshows = source_library.collection_type == "tvshows";
     if tvshows {
@@ -852,6 +998,17 @@ pub(super) async fn import_media_library(
         return;
     }
 
+    for (owner, error) in progress.locks.finish(state, cancel_rx).await {
+        progress.failed = true;
+        reporter.progress.record_library_failure(
+            "metadata",
+            source_library,
+            format!("Cannot protect owner {owner}: {error}"),
+        );
+    }
+    if is_cancelled(cancel_rx) {
+        return;
+    }
     progress.budget.finish(&mut reporter.progress);
     finish_media_library(
         source,
@@ -897,14 +1054,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn inaccessible_smb_library_redacts_credentials_in_failure_and_progress() {
+    async fn inaccessible_smb_library_redacts_credentials_in_failure_and_progress()
+    -> Result<(), Box<dyn std::error::Error>> {
         let library = source_library(&json!({
             "Id": "tv", "Name": "TV", "Locations": ["smb://user:pass@host/share"]
         }))
-        .unwrap();
-        let error = validate_library_paths(&library.locations)
+        .ok_or("missing fixture value")?;
+        let error = validate_import_roots(&library.locations)
             .await
-            .unwrap_err();
+            .err()
+            .ok_or("accepted invalid SMB root")?;
         let mut progress = MigrationProgress::default();
         progress.record_library_failure("library", &library, &error);
         progress.set_message(format!("跳过媒体库 {}：{error}", library.name));
@@ -912,17 +1071,21 @@ mod tests {
             assert!(text.contains("smb://***@host/share"), "{text}");
             assert!(!text.contains("user:pass"));
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn metadata_and_collected_artwork_errors_keep_the_remapped_item_identity() {
-        let library = source_library(&json!({"Id": "tv", "Name": "TV"})).unwrap();
+    async fn metadata_and_collected_artwork_errors_keep_the_remapped_item_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let library =
+            source_library(&json!({"Id": "tv", "Name": "TV"})).ok_or("missing fixture value")?;
         let mut media = MediaLibraryProgress {
             library: &library,
             server_id: "source",
             failed: false,
             budget: LibraryProgressBudget::new(),
-            artwork: ArtworkPipeline::spawn(1, 1, |(_, _, info)| async move {
+            locks: LockPlans::default(),
+            artwork: ArtworkPipeline::spawn(1, 1, |(_, info)| async move {
                 (info, Err(AppError::BadGateway("corrupt image".into())))
             }),
         };
@@ -942,8 +1105,9 @@ mod tests {
             &info,
             &AppError::ValidationError("invalid metadata".into()),
         );
-        media.artwork.send((item, (42, false), info)).await;
-        media.artwork.join().await.unwrap();
+        let plan = ArtworkPlan::test_plan();
+        media.artwork.send((plan, info)).await;
+        media.artwork.join().await?;
         media.collect_artwork(&mut progress);
 
         assert!(media.failed);
@@ -961,5 +1125,6 @@ mod tests {
             );
             assert!(!failure.error.is_empty());
         }
+        Ok(())
     }
 }

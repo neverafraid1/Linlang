@@ -535,6 +535,9 @@ pub enum CollectionUpsertOutcome {
     PreservedIncomplete {
         id: i64,
     },
+    PreservedLocked {
+        id: i64,
+    },
     PreservedManaged {
         id: i64,
     },
@@ -546,6 +549,7 @@ impl CollectionUpsertOutcome {
             Self::Created { id, .. }
             | Self::Replaced { id, .. }
             | Self::PreservedIncomplete { id }
+            | Self::PreservedLocked { id }
             | Self::PreservedManaged { id } => id,
         }
     }
@@ -569,9 +573,85 @@ pub async fn upsert_imported_with_refs(
     member_refs: &[ResolvedMediaRef],
     replace_existing_members: bool,
 ) -> DbResult<CollectionUpsertOutcome> {
+    Ok(upsert_imported_checked(
+        pool,
+        source_server_id,
+        source_item_id,
+        name,
+        overview,
+        provider_ids,
+        is_locked,
+        member_refs,
+        replace_existing_members,
+    )
+    .await?
+    .outcome)
+}
+
+pub struct CollectionImport {
+    pub outcome: CollectionUpsertOutcome,
+    pub unresolved_after_lock: usize,
+    pub snapshot: Option<CollectionSnapshot>,
+}
+
+#[derive(Clone)]
+pub struct CollectionSnapshot {
+    pub id: i64,
+    pub server_id: String,
+    pub item_id: String,
+    pub provider_ids: Value,
+    pub modified: chrono::DateTime<chrono::Utc>,
+}
+
+impl CollectionSnapshot {
+    pub async fn lock_for_import(&self, tx: &DbTransaction) -> DbResult<()> {
+        let current = Collections::find_by_id(self.id)
+            .select_only()
+            .column(Col::Id)
+            .filter(Col::SourceServerId.eq(&self.server_id))
+            .filter(Col::SourceItemId.eq(&self.item_id))
+            .filter(Col::Management.eq("manual"))
+            .filter(Col::UserId.is_null())
+            .filter(Col::ProviderIds.eq(self.provider_ids.clone()))
+            .filter(Col::DateModified.eq(self.modified))
+            .filter(Col::IsLocked.eq(false))
+            .lock_exclusive()
+            .into_tuple::<i64>()
+            .one(tx.conn())
+            .await
+            .map_err(orm_err)?;
+        if current.is_none() {
+            return Err(DbError::Conflict("Collection changed during import".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn adopt_lock(&self, pool: &PgPool) -> DbResult<()> {
+        let tx = crate::begin_tx(pool).await?;
+        self.lock_for_import(&tx).await?;
+        let update = metadata_update(self.id, None, None, false, None, Some(true));
+        if !save_metadata(tx.conn(), update, false).await? {
+            return Err(DbError::Conflict("Collection lock was not applied".into()));
+        }
+        tx.commit().await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_imported_checked(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_item_id: &str,
+    name: &str,
+    overview: Option<&str>,
+    provider_ids: &Value,
+    is_locked: bool,
+    member_refs: &[ResolvedMediaRef],
+    replace_existing_members: bool,
+) -> DbResult<CollectionImport> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
-    let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
+    let unresolved_after_lock = resolved_keys.iter().filter(|key| key.is_none()).count();
 
     let mut content_ids = Vec::with_capacity(resolved_keys.len());
     let mut seen = HashSet::with_capacity(resolved_keys.len());
@@ -603,22 +683,32 @@ pub async fn upsert_imported_with_refs(
     )
     .exec(&tx)
     .await;
-    let (id, existed) = match inserted {
-        Ok(row) => (row.last_insert_id, false),
+    let (id, existed, preserve) = match inserted {
+        Ok(row) => (row.last_insert_id, false, false),
         Err(DbErr::RecordNotInserted) => {
-            let (id, management) = source_collection_id(source_server_id, source_item_id)
-                .column(Col::Management)
-                .lock_exclusive()
-                .into_tuple::<(i64, String)>()
-                .one(&tx)
-                .await
-                .map_err(orm_err)?
-                .ok_or_else(|| DbError::Conflict("Import collection disappeared".into()))?;
-            if management != "manual" {
+            let (id, management, locked, user) =
+                source_collection_id(source_server_id, source_item_id)
+                    .columns([Col::Management, Col::IsLocked, Col::UserId])
+                    .lock_exclusive()
+                    .into_tuple::<(i64, String, bool, Option<Uuid>)>()
+                    .one(&tx)
+                    .await
+                    .map_err(orm_err)?
+                    .ok_or_else(|| DbError::Conflict("Import collection disappeared".into()))?;
+            if locked || management != "manual" || user.is_some() {
                 tx.commit().await.map_err(orm_err)?;
-                return Ok(CollectionUpsertOutcome::PreservedManaged { id });
+                let outcome = if locked {
+                    CollectionUpsertOutcome::PreservedLocked { id }
+                } else {
+                    CollectionUpsertOutcome::PreservedManaged { id }
+                };
+                return Ok(CollectionImport {
+                    outcome,
+                    snapshot: None,
+                    unresolved_after_lock,
+                });
             }
-            let preserve = !replace_existing_members || any_missing_post_lock;
+            let preserve = !replace_existing_members || unresolved_after_lock != 0;
             let members_changed = !preserve && sync_collection_items(&tx, id, &content_ids).await?;
             let update = metadata_update(
                 id,
@@ -629,11 +719,7 @@ pub async fn upsert_imported_with_refs(
                 Some(is_locked),
             );
             save_metadata(&tx, update, members_changed).await?;
-            if preserve {
-                tx.commit().await.map_err(orm_err)?;
-                return Ok(CollectionUpsertOutcome::PreservedIncomplete { id });
-            }
-            (id, true)
+            (id, true, preserve)
         }
         Err(err) => return Err(orm_err(err)),
     };
@@ -641,20 +727,43 @@ pub async fn upsert_imported_with_refs(
     if !existed {
         insert_initial_items(&tx, id, &content_ids).await?;
     }
-    tx.commit().await.map_err(orm_err)?;
-    if existed {
-        Ok(CollectionUpsertOutcome::Replaced {
+    let modified = Collections::find_by_id(id)
+        .select_only()
+        .column(Col::DateModified)
+        .into_tuple::<chrono::DateTime<chrono::Utc>>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| DbError::Conflict("Missing imported collection".into()))?;
+    let snapshot = CollectionSnapshot {
+        id,
+        server_id: source_server_id.to_owned(),
+        item_id: source_item_id.to_owned(),
+        provider_ids: provider_ids.clone(),
+        modified,
+    };
+    let member_count = content_ids.len();
+    let outcome = if preserve {
+        CollectionUpsertOutcome::PreservedIncomplete { id }
+    } else if existed {
+        CollectionUpsertOutcome::Replaced {
             id,
-            member_count: content_ids.len(),
+            member_count,
             deferred_count,
-        })
+        }
     } else {
-        Ok(CollectionUpsertOutcome::Created {
+        CollectionUpsertOutcome::Created {
             id,
-            member_count: content_ids.len(),
+            member_count,
             deferred_count,
-        })
-    }
+        }
+    };
+    tx.commit().await.map_err(orm_err)?;
+    Ok(CollectionImport {
+        outcome,
+        unresolved_after_lock,
+        snapshot: Some(snapshot),
+    })
 }
 
 /// A refresh may finish after a manual edit. Keep other provider IDs and
@@ -1934,9 +2043,9 @@ mod membership_tests {
     #[test]
     fn replacement_requires_all_versions_but_can_clear_explicitly() {
         let keys = HashMap::from([(1, 10), (2, 10), (3, 20)]);
-        assert!(replacement_keys(&[], &keys).unwrap().is_empty());
+        assert_eq!(replacement_keys(&[], &keys), Ok(vec![]));
         assert_eq!(replacement_keys(&[1, 4], &keys), Err(4));
-        assert_eq!(replacement_keys(&[3, 2, 1], &keys).unwrap(), [20, 10]);
+        assert_eq!(replacement_keys(&[3, 2, 1], &keys), Ok(vec![20, 10]));
         assert_eq!(ordered_unique_keys(&[2, 4, 1], &keys), [10]);
     }
 

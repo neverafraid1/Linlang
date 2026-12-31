@@ -241,8 +241,25 @@ async fn test_client_compat_filmly_artwork_people_and_detail_fields() {
     let pool = test_pool().await;
     let name = format!("filmly-{}", Uuid::new_v4().simple());
     let root = tempfile::tempdir().unwrap();
-    let movies = insert_test_library(&pool, &format!("{name}-movies"), "movies").await;
-    let tv = insert_test_library(&pool, &format!("{name}-tv"), "tvshows").await;
+    let root_paths = json!([root.path().to_string_lossy()]);
+    let movies = libraries::insert(
+        &pool,
+        &format!("{name}-movies"),
+        "movies",
+        &root_paths,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let tv = libraries::insert(
+        &pool,
+        &format!("{name}-tv"),
+        "tvshows",
+        &root_paths,
+        &json!({}),
+    )
+    .await
+    .unwrap();
     let (uid, token, _) = app.create_and_login_user(&pool, &name, false).await;
     let credits = cast(&name);
     let mut movie = video(movies, "Movie", "Flight");

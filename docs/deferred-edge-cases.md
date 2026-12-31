@@ -66,6 +66,11 @@
 15. **禁止以裸 `fresh_since: Instant` 或全局通用 version/revision/generation 计数器实现刮削任务刷新复用（原 M4 `M4-OPT-1` 初稿建议）**：任务级新鲜度应直接用随任务 `ProviderBundle` 生命周期自动释放的有界 `TaskResponseCache` 表达，不得引入通用版本/代际体系或把强刷瞬态结果写回污染全局缓存。
 16. **禁止在 `RemoteSearch/Apply` 返回 204 前放弃身份提交契约（原 M4 `M4-P2-13` 初稿建议）**：调用方依赖 `204` 时身份已完成绑定；应在身份变更之前执行有界 2s 信号量准入（超时 503），而非在身份落库前异步化返回。
 17. **禁止移除 `get_user_item` 详情缓存命中后的同步 PG `visible_identity()` 校验（原 M5 审查边缘项 #3 建议）**：`tests/access_policy_test.rs:780-793` 显式强制要求数据库带外修改标签/分级后立即返回 404，不得为省单次主键校验引入越权窗口。
+18. **保留 Emby 客户端核心协议契约（第二轮全量源码审计 double-check 核验）**：
+    - `SupportsRemoteControl` 保持能力声明语义，`/Sessions/{id}/Command` 在无活跃 WebSocket 时继续返回 HTTP `204`（以非破坏性 `HasActiveWebSocket` 与 `X-Linlang-Command-Delivered` 暴露实时投递状态）；
+    - `LibraryOptions` 与 `UserPolicy` 仅拒绝已知安全/删除保护键的大小写与空白冲突，继续兼容标准 Emby 客户端扩展字段；
+    - `emby-db::repo::items::query::effective_item_query_limit(None)` 保持内部调用无上限契约，仅在 HTTP 浏览入口施加 100k 上限；
+    - `LinlangEmbyImport` 在物理版本 `media_versions.extra_data` 精确持久化的同时，继续兼容写入 `media_entities.extra_data` 保障既有索引与合成层级断言。
 
 ---
 
@@ -90,7 +95,7 @@
 | **M3-DEFER-13**（原 `M3-OPT-9`） | Sidecar 读写与发布路径的次级性能优化（Codex 降级） | `crates/emby-scanner/src/sidecar.rs` | 仅在单目录海量 NFO/字幕同时发布时触发额外元数据 stat 系统调用（已刻意不采纳可变父目录缓存，见第三节第 11 条） | 安全性与一致性优先于微秒级 stat 省略 | 如确需优化，在单次批处理生命周期内使用只读不可跨批次复用的短命目录快照 |
 | **M3-DEFER-14**（原 `M3-OPT-10`） | 监控与增量入库批处理调度细节微调（Codex 降级） | `crates/emby-scanner/src/watcher.rs`、`crates/emby-library/src/realtime.rs` | 仅在短时突发数万个文件系统事件风暴下可能出现队列背压与合批延迟波动 | 现有有界队列与防抖已防止 OOM，无正确性回归 | 按库级背压信号在事件风暴溢流时自动折叠为受影响库的一次增量扫描 |
 | **M3-DEFER-15**（原 `M3-R-P2-4` 后半段） | 合法超大目录树首次递归 `notify::watch` 耗时超过 10s 触发超时与退避重试 | `crates/emby-scanner/src/watcher.rs`、`crates/emby-app/src/indexing/mod.rs` | 仅当单个本地/挂载目录树含数万级子目录导致 `inotify_add_watch` 递归遍历超过 10s 单根超时窗口时，注册调用超时并在下一轮重试（全局 4 并发许可不可移入 `spawn_blocking`，见第三节第 13 条） | 超大目录树递归加监控在极端场景罕见，拉长超时会拖慢卡死 FUSE 的故障隔离 | 将递归 `add_watch` 改为协作式可取消逐层遍历并在健康进度推进时刷新活跃心跳 |
-| **M3-DEFER-16**（原 `M3-R-P2-7`） | `LibraryEventBucket` 超过 512 个互异 `ManualDirectoryRefresh` 严格子目录时静默丢弃超额条目 | `crates/emby-app/src/indexing/mod.rs` | 仅当「活跃扫描长期持锁 + 同库前序含 `Rename/Delete` 阻塞 worker + API 跨防抖窗提交 >512 个互异严格子目录刷新」三重前提同时满足时触发 | 三重前提同时成立的概率极低，已有 512 有界保护防内存膨胀 | 超限时将同父目录下的严格子目录按公共祖先折叠或返回显式背压 `429` 提示 |
+| **M3-DEFER-16**（原 `M3-R-P2-7`，**已于 `0a887bf` 解决**） | `LibraryEventBucket` 超过 512 个互异 `ManualDirectoryRefresh` 严格子目录时静默丢弃超额条目 | `crates/emby-app/src/indexing/event_router.rs` | 饱和桶现已跨全事件类型升级为有界库级恢复扫描并保留重命名保护 | 已解决归档（`0a887bf`） | — |
 
 ---
 
@@ -118,7 +123,7 @@
 
 | ID | 问题简述 | 定位 | 触发前置 / 影响 | 暂缓原因 | 未来根因方向 |
 |---|---|---|---|---|---|
-| **M5-DEFER-1**（原 `M5-D1`） | `AdditionalParts` 单目录超过 1,000 文件递归路径查询截断 | `crates/emby-app/src/browse/discovery/mod.rs:169-200`、`crates/emby-db/src/repo/items/lookup.rs:1800-1824` | 仅当单个电影目录内扁平存放超过 1,000 个同目录/子目录媒体文件且分片序号排在后段时发生截断 | 极端超大规模单目录场景，常规多段影片（cd1–cd10）远低于上限 | 引入同级目录精确匹配 SQL 过滤并按分片序号做有界续扫 |
+| **M5-DEFER-1**（原 `M5-D1`，**已于 `97c4640` 解决**） | `AdditionalParts` 单目录超过 1,000 文件递归路径查询截断 | `crates/emby-app/src/browse/discovery/mod.rs` | 已切换为 `list_scoped_physical_paths_after` 键集分页并带游标推进校验 | 已解决归档（`97c4640`） | — |
 | **M5-DEFER-2**（原 `M5-D2`） | `POST /DisplayPreferences/{id}` JSON body 传入 `CustomPrefs: null` / `SortOrder: null` 返回 400 | `crates/emby-api/src/routes/display.rs:155-170` | 仅当非标准客户端在 JSON body 显式发送 `CustomPrefs: null` 或 `SortOrder: null` 时触发（已确认 `SortBy: null` 正常兼容） | 无实测客户端阻断证据，待按真实客户端样本决策 API 入口宽容度（持久化层仍严格 Fail-Closed） | 如确需兼容特定客户端，仅在 API 反序列化边界将显式 `null` 归一化为默认值，保持持久化层 Fail-Closed |
 | **M5-DEFER-3**（原 `M5-D3`） | `TasteRecommend` 历史已看种子未重检后期收紧的 `VisibilityPolicy` | `crates/emby-db/src/repo/items/taste.rs:245-269`、`crates/emby-catalog/src/virtual_libraries/rules.rs:137-148` | 仅当管理员事后收紧某用户的标签/分级限制后，其过去已看记录仍间接影响推荐流派权重（最终返回结果集仍严格受当前 `VisibilityPolicy` 过滤，无受限条目直接泄漏） | 无越权数据暴露，给种子聚合叠加全套继承标签/分级过滤需单独评估查询开销 | 如需严格隔离推荐权重，在 `taste.rs` 种子查询内复用当前策略过滤并基准验证性能 |
 | **M5-DEFER-4**（原 `M5-D5`） | 管理员通过他人路径代查详情/收藏时的 `is_admin` 透传口径 | `crates/emby-app/src/browse/items/query/detail.rs:50-75`、`crates/emby-app/src/browse/items/user_data.rs:65-75` | 仅当管理员显式调用 `/Users/{other_user_id}/...` 详情或收藏接口时，沿用已认证管理员身份（`tests/items_test.rs:1449-1458` 显式要求管理员可收藏空合集） | 属已认证高权限管理员视角语义而非越权；列表路径已与 `CanDelete` 解耦 | 保持现有管理员自访问与测试契约，待统一定义「管理员模拟普通用户」只读视角模式后再演进 |

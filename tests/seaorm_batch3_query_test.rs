@@ -86,8 +86,9 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
         collapse_media_versions: true,
         ..Default::default()
     };
-    // Only the secondary passes the width filter. An uncapped rule tests
-    // membership, whereas browse and bounded pools select a matching version.
+    // Only the secondary passes the width filter. Both uncapped and bounded
+    // virtual rules must select a rule-eligible representative version, while
+    // pure entity-level rules keep the lean primary-version SQL fast path.
     let mut wide = ItemQuery {
         virtual_rule: Some(VirtualLibraryQuery {
             min_video_width: Some(3840),
@@ -98,21 +99,33 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
     assert_eq!(items::query_ordered_version_ids(&pool, &wide).await?, [b]);
     assert_eq!(
         items::query_matching_targets(&pool, &wide).await?,
-        [(entities[&a], a)]
+        [(entities[&a], b)]
     );
-    let membership: String = sqlx::query_scalar(
-        "SELECT statement FROM pg_prepared_statements
-         WHERE statement LIKE 'SELECT DISTINCT %COALESCE(media_items.primary_version_id, version.id)%'",
-    )
-    .fetch_one(&pool)
-    .await?;
-    assert!(!membership.contains("DISTINCT ON"), "{membership}");
-    assert!(!membership.contains("ORDER BY"), "{membership}");
     wide.virtual_rule.as_mut().unwrap().max_pool_items = Some(1);
     assert_eq!(
         items::query_matching_targets(&pool, &wide).await?,
         [(entities[&a], b)]
     );
+    let drama = ItemQuery {
+        virtual_rule: Some(VirtualLibraryQuery {
+            required_genres_any: Some(vec!["Drama".into()]),
+            ..Default::default()
+        }),
+        ..base.clone()
+    };
+    let fresh_entity = items::entity_ids_for_versions(&pool, &[fresh]).await?[&fresh];
+    assert_eq!(
+        items::query_matching_targets(&pool, &drama).await?,
+        [(fresh_entity, fresh)]
+    );
+    let membership: String = sqlx::query_scalar(
+        r#"SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE 'SELECT "media_items"."id", "media_items"."primary_version_id" FROM "media_entities"%'"#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(!membership.contains("DISTINCT ON"), "{membership}");
+    assert!(!membership.contains("ORDER BY"), "{membership}");
 
     let rule = VirtualLibraryQuery {
         pinned_item_ids: vec![b],

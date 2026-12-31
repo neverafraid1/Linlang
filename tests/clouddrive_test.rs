@@ -428,6 +428,16 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     .fetch_one(&pool)
     .await
     .unwrap();
+    sqlx::query("UPDATE users SET policy = $1 WHERE id = $2")
+        .bind(json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": false,
+            "EnabledFolders": [library_id.to_string(), mv_lib_id.to_string()]
+        }))
+        .bind(user_b_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // 1. Test connection with draft credentials before saving
     let test_res: Value = app

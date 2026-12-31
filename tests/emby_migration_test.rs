@@ -1647,6 +1647,7 @@ async fn check_container_guards(
         .await,
         Err(emby_db::DbError::Conflict(_))
     ));
+    collections::delete(pool, snapshot.id).await?;
     Ok(())
 }
 

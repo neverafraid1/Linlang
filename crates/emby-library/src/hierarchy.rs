@@ -152,8 +152,7 @@ async fn resolve_hierarchy_version_path(
     if let Some(path) = discovered.as_deref()
         && should_update_hierarchy_path(stored.as_deref(), path).await?
     {
-        emby_db::repo::items::update_version_path(pool, id, path).await?;
-        return Ok((discovered, true));
+        return Ok(MediaItemInsert::update_synthetic_version_path(pool, id, path).await?);
     }
     Ok((stored, false))
 }
@@ -302,10 +301,10 @@ pub async fn ensure_series_item(
         extra_data: parsed_identity(),
         ..MediaItemInsert::default()
     };
-    let id = emby_db::repo::items::insert(pool, &row).await?;
+    let (id, version_path) = row.insert_synthetic_container(pool).await?;
     Ok(HierarchyItem {
         id,
-        version_path: row.path,
+        version_path,
         catalog_changed: true,
         needs_scrape: true,
         force_title_search: false,
@@ -382,10 +381,10 @@ pub async fn ensure_season_item(
         extra_data: tv_display_names(series_name, &name),
         ..MediaItemInsert::default()
     };
-    let id = emby_db::repo::items::insert(pool, &row).await?;
+    let (id, version_path) = row.insert_synthetic_container(pool).await?;
     Ok(HierarchyItem {
         id,
-        version_path: row.path,
+        version_path,
         catalog_changed: true,
         needs_scrape: true,
         force_title_search: false,

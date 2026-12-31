@@ -15,6 +15,27 @@ impl Drop for LibraryImportGuard {
     }
 }
 
+/// Marks a library as executing an active full or incremental scan (distinct
+/// from brief realtime rename/delete mutations holding `library_scan_lock`).
+pub struct ActiveLibraryScanGuard {
+    library_id: i64,
+    active: Arc<DashMap<i64, usize>>,
+}
+
+impl Drop for ActiveLibraryScanGuard {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+            self.active.entry(self.library_id)
+        {
+            let count = entry.get_mut();
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
 /// Keeps the boolean cancellation adapter alive for existing media workers.
 pub struct TaskCancellationGuard {
     _registration: Option<JobCancelGuard>,
@@ -90,6 +111,24 @@ impl IndexingState {
                 .entry(library_id)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Mark an active full/incremental scan on `library_id` and notify any
+    /// TV orphan pruner waiting on a transient mutation lock so it defers
+    /// promptly to the scan's completion pass.
+    pub fn begin_library_scan(&self, library_id: i64) -> ActiveLibraryScanGuard {
+        *self.active_library_scans.entry(library_id).or_insert(0) += 1;
+        self.library_scan_started_notify.notify_waiters();
+        ActiveLibraryScanGuard {
+            library_id,
+            active: Arc::clone(&self.active_library_scans),
+        }
+    }
+
+    pub fn is_library_scan_active(&self, library_id: i64) -> bool {
+        self.active_library_scans
+            .get(&library_id)
+            .is_some_and(|count| *count > 0)
     }
 
     pub fn mark_tv_orphan_prune_needed(&self, library_id: i64) {

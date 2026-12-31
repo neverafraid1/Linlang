@@ -1,4 +1,9 @@
 //! Shared media identifiers and filesystem events.
+
+pub use crate::path_protection::{
+    PathProtectionGuard, PathProtectionHandle, PathProtectionRegistry,
+};
+
 /// Identifies which backing table owns an externally addressable Emby resource
 /// ID allocated from the shared `emby_public_media_id_seq` sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,4 +32,22 @@ pub enum FsEventKind {
     Deleted,
     Renamed { from: std::path::PathBuf },
     ManualRefresh,
+}
+
+/// Debounced filesystem event carrying any active RAII path-protection handle
+/// registered during rename pairing so concurrent scans defer protected paths
+/// across channel handoff and per-library queues until migration completes.
+#[derive(Debug, Clone)]
+pub struct DebouncedFsEvent {
+    pub event: FsEvent,
+    pub protection: Option<PathProtectionHandle>,
+}
+
+impl From<FsEvent> for DebouncedFsEvent {
+    fn from(event: FsEvent) -> Self {
+        Self {
+            event,
+            protection: None,
+        }
+    }
 }

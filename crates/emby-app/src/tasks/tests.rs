@@ -314,65 +314,76 @@ async fn stopped_scheduler_spawn_exits_without_querying_closed_pool() -> anyhow:
     Ok(())
 }
 
-#[tokio::test]
-async fn scheduled_cleanup_has_a_deadline_only_after_shutdown() -> anyhow::Result<()> {
+#[tokio::test(start_paused = true)]
+async fn scheduled_worker_waits_for_cooperative_cleanup_without_force_abort() -> anyhow::Result<()>
+{
     let key = REFRESH_LIBRARY_TASK_KEY;
-    for (reason, shutdown_at) in [
-        (CancelReason::UserRequested, None),
-        (CancelReason::ServerShutdown, Some(Duration::ZERO)),
-        (CancelReason::UserRequested, Some(Duration::from_secs(2))),
+    for (reason, follow_with_shutdown) in [
+        (CancelReason::UserRequested, false),
+        (CancelReason::ServerShutdown, false),
+        (CancelReason::UserRequested, true),
     ] {
         let jobs = JobCancellationRegistry::new();
-        let (mut cancel_rx, _guard) = jobs.register(key);
+        let (cancel_rx, _guard) = jobs.register(key);
         let first_reason = cancel_rx.clone();
-        let mut shutdown_rx = jobs.subscribe_shutdown();
-        // The worker and the injected grace timer share a virtual clock.
-        let (clock, mut now) = watch::channel(Duration::ZERO);
-        let mut worker_clock = now.clone();
         let mut worker_cancel = cancel_rx.clone();
         let (cleaning, started) = oneshot::channel();
+        let (finish_cleanup, allow_cleanup) = oneshot::channel();
         let (cleaned, completed) = oneshot::channel();
-        let cleanup_time = Duration::from_secs(4);
         let worker = async move {
             let _ = worker_cancel.wait_for(Option::is_some).await;
             let _ = cleaning.send(());
-            let _ = worker_clock.wait_for(|&time| time >= cleanup_time).await;
+            let _ = allow_cleanup.await;
             let _ = cleaned.send(());
             Ok(())
         };
-        let sleep = |delay: Duration| {
-            assert_eq!(shutdown_at, Some(*now.borrow()));
-            assert_eq!(delay, Duration::from_secs(1));
-            let deadline = *now.borrow() + delay;
-            async move {
-                let _ = now.wait_for(|&time| time >= deadline).await;
-            }
-        };
-        let supervisor = run_scheduled_worker(key, worker, &mut cancel_rx, &mut shutdown_rx, sleep);
+        let supervisor = run_scheduled_worker(key, worker, &cancel_rx);
         tokio::pin!(supervisor);
         assert!(futures_util::poll!(&mut supervisor).is_pending());
-        assert!(jobs.cancel(key, reason));
+
+        if reason == CancelReason::ServerShutdown {
+            jobs.cancel_all(CancelReason::ServerShutdown);
+        } else {
+            assert!(jobs.cancel(key, reason));
+        }
         assert!(futures_util::poll!(&mut supervisor).is_pending());
         timeout(Duration::from_secs(1), started).await??;
 
-        if let Some(at) = shutdown_at {
-            clock.send_replace(at);
+        if follow_with_shutdown {
             jobs.cancel_all(CancelReason::ServerShutdown);
-            assert!(futures_util::poll!(&mut supervisor).is_pending());
-            clock.send_replace(at + Duration::from_millis(999));
-            assert!(futures_util::poll!(&mut supervisor).is_pending());
-            clock.send_replace(at + Duration::from_secs(1));
-        } else {
-            clock.send_replace(Duration::from_secs(2));
-            assert!(futures_util::poll!(&mut supervisor).is_pending());
-            clock.send_replace(cleanup_time);
         }
+        // Advance virtual time well past the former 1s shutdown grace period:
+        // pure cooperative cancellation must NEVER force-abort mid-cleanup.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(futures_util::poll!(&mut supervisor).is_pending());
+
+        assert!(finish_cleanup.send(()).is_ok());
         let outcome = timeout(Duration::from_secs(1), supervisor).await?;
         assert_eq!(outcome, Ok(()));
-        let cleaned = timeout(Duration::from_secs(1), completed).await?;
-        assert_eq!(cleaned.is_ok(), shutdown_at.is_none());
+        assert!(timeout(Duration::from_secs(1), completed).await?.is_ok());
         assert_eq!(*first_reason.borrow(), Some(reason));
     }
+
+    // Pre-cancelled worker returns Ok(()) immediately without spawning or polling task_fut.
+    let jobs = JobCancellationRegistry::new();
+    let (cancel_rx, _guard) = jobs.register(key);
+    assert!(jobs.cancel(key, CancelReason::UserRequested));
+    let outcome = run_scheduled_worker(
+        key,
+        async { panic!("pre-cancelled worker must never run") },
+        &cancel_rx,
+    )
+    .await;
+    assert_eq!(outcome, Ok(()));
+
+    // Panicking worker is mapped to a clean error string.
+    let jobs = JobCancellationRegistry::new();
+    let (cancel_rx, _guard) = jobs.register(key);
+    let outcome = run_scheduled_worker(key, async { panic!("boom") }, &cancel_rx).await;
+    assert_eq!(
+        outcome,
+        Err("Scheduled background task panicked".to_string())
+    );
     Ok(())
 }
 

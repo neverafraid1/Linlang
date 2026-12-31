@@ -231,6 +231,14 @@ pub struct IndexingState {
     /// before their episodes are inserted.
     library_scan_locks: Arc<DashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 
+    /// Libraries currently executing an active full or incremental scan
+    /// (distinct from transient short mutation locks for realtime rename/delete).
+    active_library_scans: Arc<DashMap<i64, usize>>,
+
+    /// Wakes waiters (such as realtime TV orphan pruning) if an active library
+    /// scan begins while they are waiting for a transient short mutation lock.
+    pub library_scan_started_notify: Arc<Notify>,
+
     /// Flags libraries that deferred realtime TV orphan pruning because a scan
     /// was already running; the active scan drains this flag before finishing.
     pending_tv_orphan_prunes: Arc<DashMap<i64, ()>>,
@@ -374,6 +382,8 @@ impl ServiceFactory {
                 active_library_imports: Arc::new(DashMap::new()),
                 recently_deleted_paths: Arc::new(DashMap::new()),
                 library_scan_locks: Arc::new(DashMap::new()),
+                active_library_scans: Arc::new(DashMap::new()),
+                library_scan_started_notify: Arc::new(Notify::new()),
                 pending_tv_orphan_prunes: Arc::new(DashMap::new()),
                 fs_event_tx,
                 library_watchers_notify: Arc::new(Notify::new()),

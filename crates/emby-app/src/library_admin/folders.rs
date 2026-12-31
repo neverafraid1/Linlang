@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use crate::library_helpers::{
-    create_library_options, libraries_for_media_path, library_paths, options_with_path_infos,
-    physical_library_paths, stored_path_info, stored_path_infos, update_path_info,
-    updated_library_options, valid_mount_fields, validate_added_library_path,
-    validate_library_paths, virtual_folder_library_options,
+    create_library_options, libraries_for_media_path, library_paths,
+    normalize_and_validate_delete_policy_options, options_with_path_infos, physical_library_paths,
+    stored_path_info, stored_path_infos, update_path_info, updated_library_options,
+    valid_mount_fields, validate_added_library_path, validate_library_paths,
+    validate_physical_library_path, virtual_folder_library_options,
 };
 #[cfg(test)]
 use emby_catalog::presentation::emby_date;
@@ -275,12 +276,14 @@ fn folder_name(value: Option<&str>) -> AppResult<&str> {
         .ok_or_else(|| AppError::ValidationError("Name is required".into()))
 }
 
-fn library_options(body: &Value) -> AppResult<Option<&Value>> {
-    let options = body.get("LibraryOptions");
-    if let Some(value) = options {
-        crate::enhancements::validate_library_enhancements(value)?;
-    }
-    Ok(options)
+fn library_options(body: &Value) -> AppResult<Option<Value>> {
+    let Some(value) = body.get("LibraryOptions") else {
+        return Ok(None);
+    };
+    crate::enhancements::validate_library_enhancements(value)?;
+    let mut normalized = value.clone();
+    normalize_and_validate_delete_policy_options(&mut normalized)?;
+    Ok(Some(normalized))
 }
 
 pub async fn create_virtual_folder(
@@ -308,7 +311,7 @@ pub async fn create_virtual_folder(
         ));
     }
     let supplied = library_options(&body)?;
-    let options = create_library_options(supplied, &collection_type);
+    let options = create_library_options(supplied.as_ref(), &collection_type);
     let infos = stored_path_infos(&paths, &options)
         .ok_or_else(|| AppError::ValidationError("PathInfos must match Paths".into()))?;
     validate_library_paths(&paths).await?;
@@ -423,6 +426,7 @@ impl PathAction {
         }
         match self {
             Self::Add(info) => {
+                validate_physical_library_path(path)?;
                 if paths.iter().any(|p| Path::new(p) == Path::new(path)) {
                     return Err(AppError::ValidationError("Duplicate library path".into()));
                 }
@@ -623,7 +627,7 @@ pub async fn update_virtual_folder_path(state: &LibraryAdmin, body: Value) -> Ap
 pub async fn update_library_options(state: &LibraryAdmin, body: Value) -> AppResult<()> {
     let id_str = body_id_string(&body).ok_or(AppError::InvalidMediaId)?;
     let library_id = virtual_folder_id(&id_str)?;
-    let Some(options) = library_options(&body)?.cloned() else {
+    let Some(options) = library_options(&body)? else {
         return if emby_db::repo::libraries::exists(&state.db, library_id).await? {
             Ok(())
         } else {
@@ -909,5 +913,77 @@ mod tests {
             .with_nanosecond(57_224_100)
             .unwrap();
         assert_eq!(emby_date(with_fraction), "2026-07-11T00:54:05.0572241Z");
+    }
+
+    #[test]
+    fn library_options_normalizes_and_validates_delete_policy_fields() -> crate::AppResult<()> {
+        let cleared = super::library_options(&json!({
+            "LibraryOptions": {
+                "LinlangAllowMassDelete": null,
+                "LinlangMountSentinelFile": "",
+                "EnableRealtimeMonitor": false
+            }
+        }))?
+        .expect("normalized options");
+        assert!(cleared.get("LinlangAllowMassDelete").is_none());
+        assert!(cleared.get("LinlangMountSentinelFile").is_none());
+        assert_eq!(cleared["EnableRealtimeMonitor"], json!(false));
+
+        let persisted = updated_library_options(&cleared, "movies");
+        assert!(persisted.get("LinlangAllowMassDelete").is_none());
+        assert!(persisted.get("LinlangMountSentinelFile").is_none());
+
+        let with_policy = super::library_options(&json!({
+            "LibraryOptions": {
+                "LinlangAllowMassDelete": true,
+                "LinlangMountSentinelFile": ".ready"
+            }
+        }))?
+        .expect("validated options");
+        let created = create_library_options(Some(&with_policy), "movies");
+        assert_eq!(created["LinlangAllowMassDelete"], json!(true));
+        assert_eq!(created["LinlangMountSentinelFile"], json!(".ready"));
+
+        for bad in [
+            json!({"LibraryOptions": {"LinlangAllowMassDelete": "yes"}}),
+            json!({"LibraryOptions": {"LinlangMountSentinelFile": "../escape"}}),
+            json!({"LibraryOptions": {"LinlangMountSentinelFile": "dir/.ready"}}),
+        ] {
+            assert!(matches!(
+                super::library_options(&bad),
+                Err(crate::AppError::ValidationError(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn add_path_rejects_invalid_physical_paths_without_tightening_network_path()
+    -> crate::AppResult<()> {
+        let row = library(1, json!(["/media/a"]));
+        for bad in [
+            "",
+            "relative/path",
+            " /media/b",
+            "/media/b ",
+            "/media/../etc",
+        ] {
+            assert!(matches!(
+                PathAction::Add(None).apply(&row, bad),
+                Err(crate::AppError::ValidationError(_))
+            ));
+        }
+        let added = PathAction::Add(Some(json!({
+            "Path": "/media/b",
+            "NetworkPath": "smb://nas/share/movies"
+        })))
+        .apply(&row, "/media/b")?
+        .expect("valid physical path with arbitrary NetworkPath");
+        assert_eq!(added.0, Some(vec!["/media/a".into(), "/media/b".into()]));
+        assert_eq!(
+            added.1["PathInfos"][1]["NetworkPath"],
+            json!("smb://nas/share/movies")
+        );
+        Ok(())
     }
 }

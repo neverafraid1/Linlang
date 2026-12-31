@@ -62,6 +62,99 @@ fn sidecar_is_hidden_under_roots(library_paths: &[PathBuf], sidecar: &Path) -> b
     has_hidden_relative_component(root, sidecar)
 }
 
+async fn is_symlink_dir_cycle_or_root_escape(
+    roots: &[IncrementalRoot<'_>],
+    matched: &IncrementalRoot<'_>,
+    logical_dir: &Path,
+    target_meta: &std::fs::Metadata,
+    protection: &SharedMountProtection,
+) -> Option<bool> {
+    let target_canonical = probe_with_backoff(
+        protection,
+        matched.path,
+        logical_dir,
+        probe_canonical_path(logical_dir),
+    )
+    .await
+    .ok()?;
+    // Reject symlinks targeting or enclosing any configured library root so
+    // incremental discovery cannot bypass cycle guards or root boundaries.
+    if roots.iter().any(|r| {
+        r.canonical
+            .as_ref()
+            .is_some_and(|rc| rc.starts_with(&target_canonical))
+            || r.path.starts_with(&target_canonical)
+    }) {
+        return Some(true);
+    }
+
+    #[cfg(unix)]
+    let target_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (target_meta.ino() != 0).then_some((target_meta.dev(), target_meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let _ = target_meta;
+
+    let mut cursor = logical_dir.parent();
+    while let Some(ancestor) = cursor {
+        if !ancestor.starts_with(matched.path) {
+            break;
+        }
+        let ancestor_canonical = probe_with_backoff(
+            protection,
+            matched.path,
+            ancestor,
+            probe_canonical_path(ancestor),
+        )
+        .await
+        .ok()?;
+        if ancestor_canonical == target_canonical
+            || ancestor_canonical.starts_with(&target_canonical)
+        {
+            return Some(true);
+        }
+        #[cfg(unix)]
+        if let Some(target_id) = target_dev_ino {
+            use std::os::unix::fs::MetadataExt;
+            let ancestor_meta =
+                probe_with_backoff(protection, matched.path, ancestor, probe_metadata(ancestor))
+                    .await
+                    .ok()?;
+            if ancestor_meta.ino() != 0 && (ancestor_meta.dev(), ancestor_meta.ino()) == target_id {
+                return Some(true);
+            }
+        }
+        if ancestor == matched.path {
+            break;
+        }
+        cursor = ancestor.parent();
+    }
+    Some(false)
+}
+
+async fn classify_incremental_path<'a>(
+    path: &'a Path,
+    parent: &'a Path,
+    root: &Path,
+    protection: &SharedMountProtection,
+) -> Option<(&'a Path, bool, Option<std::fs::Metadata>)> {
+    match probe_with_backoff(protection, root, path, probe_symlink_metadata(path)).await {
+        Ok(meta) if meta.is_dir() => Some((path, false, None)),
+        Ok(meta) if meta.is_symlink() => {
+            match probe_with_backoff(protection, root, path, probe_metadata(path)).await {
+                Ok(target_meta) if target_meta.is_dir() => Some((path, false, Some(target_meta))),
+                Ok(_) => Some((parent, false, None)),
+                Err(error) if error.kind() == ErrorKind::NotFound => Some((parent, false, None)),
+                Err(_) => None,
+            }
+        }
+        Ok(_) => Some((parent, false, None)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Some((parent, true, None)),
+        Err(_) => None,
+    }
+}
+
 async fn incremental_candidate(
     roots: &[IncrementalRoot<'_>],
     path: &Path,
@@ -77,16 +170,21 @@ async fn incremental_candidate(
         .max_by_key(|r| r.path.components().count())
         .map_or(path, |r| r.path);
     let parent = path.parent().unwrap_or(path);
-    let (dir, vanished) =
-        match probe_with_backoff(protection, root, path, probe_symlink_metadata(path)).await {
-            Ok(meta) if meta.is_dir() => (path, false),
-            Ok(_) => (parent, false),
-            Err(error) if error.kind() == ErrorKind::NotFound => (parent, true),
-            Err(_) => return None,
-        };
-    let canonical = canonicalize_existing_ancestor(dir, root, protection)
-        .await
-        .ok()?;
+    let (dir, vanished, symlink_dir_meta) =
+        classify_incremental_path(path, parent, root, protection).await?;
+    let canonical = if symlink_dir_meta.is_some() {
+        // Keep the logical child name beneath its canonical parent so a
+        // symlinked library root still rebases to its configured spelling.
+        canonicalize_existing_ancestor(parent, root, protection)
+            .await
+            .ok()?
+            .zip(path.file_name())
+            .map(|(canon_parent, name)| canon_parent.join(name))
+    } else {
+        canonicalize_existing_ancestor(dir, root, protection)
+            .await
+            .ok()?
+    };
     let (matched, candidate) = roots
         .iter()
         .filter_map(|r| {
@@ -125,10 +223,15 @@ async fn incremental_candidate(
         }
     }
     if candidate == matched.path {
-        Some(ScanTarget::ShallowDir(candidate))
-    } else {
-        Some(ScanTarget::RecursiveDir(candidate))
+        return Some(ScanTarget::ShallowDir(candidate));
     }
+    if let Some(target_meta) = symlink_dir_meta
+        && is_symlink_dir_cycle_or_root_escape(roots, matched, &candidate, &target_meta, protection)
+            .await?
+    {
+        return None;
+    }
+    Some(ScanTarget::RecursiveDir(candidate))
 }
 
 /// Reduce filesystem changes to the smallest set of containing directories.
@@ -437,4 +540,84 @@ pub fn is_sidecar_file(path: &Path) -> bool {
     emby_scanner::formats::is_nfo_file(path)
         || emby_scanner::formats::is_subtitle_file(path)
         || emby_scanner::formats::is_image_file(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incremental_targets_follow_safe_symlinked_subdirs_and_reject_cycles_or_root_escapes()
+    -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let library = tmp.path().join("library");
+        let nested_root = tmp.path().join("other_root");
+        let external = tmp.path().join("nas_volume").join("SciFi");
+        let external_file = tmp.path().join("nas_volume").join("movie.mkv");
+        tokio::fs::create_dir_all(library.join("Show")).await?;
+        tokio::fs::create_dir_all(&nested_root).await?;
+        tokio::fs::create_dir_all(&external).await?;
+        tokio::fs::write(&external_file, b"video").await?;
+
+        let safe_dir_link = library.join("MountedSciFi");
+        let cycle_to_root = library.join("Show").join("cycle_root");
+        let cycle_to_parent = library.join("Show").join("cycle_parent");
+        let link_to_other_root = library.join("link_other_root");
+        let file_link = library.join("MovieLink.mkv");
+        let dangling_link = library.join("dangling_mount");
+
+        std::os::unix::fs::symlink(&external, &safe_dir_link)?;
+        std::os::unix::fs::symlink(&library, &cycle_to_root)?;
+        std::os::unix::fs::symlink(library.join("Show"), &cycle_to_parent)?;
+        std::os::unix::fs::symlink(&nested_root, &link_to_other_root)?;
+        std::os::unix::fs::symlink(&external_file, &file_link)?;
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &dangling_link)?;
+
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let roots = vec![library.clone(), nested_root.clone()];
+
+        // 1. Safe symlinked subdirectory emits RecursiveDir instead of ShallowDir(root).
+        let targets = incremental_scan_targets_async(
+            &roots,
+            &HashSet::from([safe_dir_link.clone()]),
+            &protection,
+        )
+        .await;
+        assert_eq!(targets, vec![ScanTarget::RecursiveDir(safe_dir_link)]);
+
+        // 2. Active-ancestor cycles and links to configured roots are rejected (None).
+        for unsafe_link in [cycle_to_root, cycle_to_parent, link_to_other_root] {
+            let targets = incremental_scan_targets_async(
+                &roots,
+                &HashSet::from([unsafe_link.clone()]),
+                &protection,
+            )
+            .await;
+            assert!(
+                targets.is_empty(),
+                "unsafe symlink {} must not produce a scan target, got {:?}",
+                unsafe_link.display(),
+                targets
+            );
+        }
+
+        // 3. Symlink to regular file in root and dangling symlink still map to ShallowDir(root).
+        for non_dir_link in [file_link, dangling_link] {
+            let targets = incremental_scan_targets_async(
+                &roots,
+                &HashSet::from([non_dir_link.clone()]),
+                &protection,
+            )
+            .await;
+            assert_eq!(
+                targets,
+                vec![ScanTarget::ShallowDir(library.clone())],
+                "non-dir symlink {}",
+                non_dir_link.display()
+            );
+        }
+
+        Ok(())
+    }
 }

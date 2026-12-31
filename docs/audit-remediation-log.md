@@ -13,9 +13,9 @@
 | 模块 / 专题 | 状态 | 关联提交（本地 `perf/pg19-browse-cpu`） | 核心成果 |
 |---|---|---|---|
 | **S0：PG19 存储 Schema、目录查询与进程内缓存** | 已完成 | `e63ae92`、`46297c6` | 7 P0 + 10 P1 + 21 项 Codex 复审全量根因修复，全量 PG19 回归通过 |
-| **M2：播放、转码、直链、CloudDrive2、字幕** | 已完成 | `32e3fb1`、`5815adc`、本收尾提交 | 播放/转码/文件授权/CD2/字幕全链路加固 + 按 B 方案对齐原版 Emby 语义 |
+| **M2：播放、转码、直链、CloudDrive2、字幕** | 已完成 | `32e3fb1`、`5815adc`、`05b0928` | 播放/转码/文件授权/CD2/字幕全链路加固 + 按 B 方案对齐原版 Emby 语义 |
 | **M1：认证、鉴权、会话与 WebSocket** | 已完成 | `e6d0b1c` | 11 P1 + 3 P2 全部根因重构，定向单测 177/177 + 4 套 PG19 集成 68/68 |
-| **M3：扫描、Watcher、挂载健康、CD2 监听与入库编排** | 审查完成，待实施 | *(待 Wave 1 / Wave 2 提交)* | 3 路审查 + 2 路 Skeptic + Codex 复审收敛：1 P0 + 11 P1 + 9 P2 + 8 项高 ROI 优化 |
+| **M3：扫描、Watcher、挂载健康、CD2 监听与入库编排** | Wave 1 已完成，Wave 2 实施中 | 本 Wave 1 提交、*(Wave 2 待合入)* | 3 路审查 + 2 路 Skeptic + Codex 复审收敛：1 P0 + 11 P1 + 9 P2 + 8 项高 ROI 优化 |
 | **M4–M8：刮削/封面、浏览/发现/虚拟库、任务/备份/Webhook、Emby 迁移、Admin UI** | 待审查 | — | 依次逐模块推进 |
 
 ---
@@ -97,16 +97,30 @@
 
 ---
 
-## 五、M3：扫描、Watcher、挂载健康、CD2 监听与入库编排（已收敛，待分波实施）
+## 五、M3：扫描、Watcher、挂载健康、CD2 监听与入库编排
 
-经 3 路专职审查 + 2 路独立 Skeptic + Codex 6.3 Astra Ultra 交叉复审（撤销证伪项 `M3-P2-2`，新增实锤 `M3-NEW-1` / `M3-NEW-2`，降级延后项记入 [deferred-edge-cases.md](deferred-edge-cases.md)），最终确认执行清单如下：
+经 3 路专职审查 + 2 路独立 Skeptic + Codex 6.3 Astra Ultra 交叉复审（撤销证伪项 `M3-P2-2`，新增实锤 `M3-NEW-1` / `M3-NEW-2`，降级延后项记入 [deferred-edge-cases.md](deferred-edge-cases.md)），分两波实施：
 
-### Wave 1：事件所有权解耦、优雅取消（彻底去 1s 强杀）、TV 层级与挂载/删除保护
-- **事件与队列解耦**：`M3-P0-1`（批量改名自发竞态）、`M3-P1-1`（单车道 `fs_events` 跨库阻塞）、`M3-P2-6`（`DebounceState` 丢 `Deleted(A)`）、`M3-NEW-2`（`PendingScanQueue` 与删除通知无界积压）、`M3-OPT-8`（改名配对后过滤 `.part`/`.tmp` + 批量合并改名通知）。
-- **优雅协作式取消（宪法 #4：零 `sleep` 强杀）**：`M3-P1-3`（`RefreshLibrary` 排队/合并态取消卡死）+ `M3-NEW-1`（**彻底移除 `TaskSupervisor` 的 `SCHEDULED_TASK_SHUTDOWN_GRACE` 1s `handle.abort()` 强杀**，改为纯协作式 `cancel_rx` 退出与安全检查点收尾，保护已启动扫描事务与中断恢复持久化）。
-- **TV 层级与多集**：`M3-P1-5`（合成 Season/Series 23505 撞路径）、`M3-P1-6`（锁定剧集坐标被覆写与有效季号比较）、`M3-P2-1`（并发合并 `tv_cache` 失效重试）、`M3-P2-10`（`S01E01-S01E02`、`EPISODE_STEM_RE`、单集剧名清洗、顶层季包文件夹）。
-- **挂载/删除保护与批量删除优化**：`M3-P1-8`（`BDMV/STREAM`/祖先环前缀隔离不毒化全库）、`M3-P1-11`（库 CRUD 校验删除策略与路径 + 全局扫描按库隔离 + 有界 `LibraryRoots::load`）、`M3-P2-7`（TV 空壳清理锁冲突）、`M3-P2-9`（增量跟随软链子目录）、`M3-OPT-1`（批量实时删目录与见证文件，消除 ~100× 递归根遍历）。
+### Wave 1：事件所有权解耦、优雅取消（彻底去 1s 强杀）、TV 层级与挂载/删除保护（已完成）
+- **事件与队列解耦**：
+  - `M3-P0-1` + `M3-P1-1`：在 `emby-core/src/path_protection.rs` 建立零依赖 RAII `PathProtectionRegistry` 贯通 `watcher.rs` → `MountProtectionState::all_pending_renames` → `reconcile.rs` / `ingestion.rs`（批插前二次复核）；`run_fs_event_router` 转为非阻塞路由器，按库派发至有界顺序工作流（`LibraryEventQueues` + 独立未解析路径工作流），同库批次持一次 `library_scan_lock` 复用 `_locked` 内部函数（避免 `DeleteAndRescan` 自锁），改名全批提交后再交接目录扫描；冲突改名（`RenameAction::Conflict`）保留源记录不破坏性回退；
+  - `M3-P2-6`：`DebounceState` 重构 `displaced` 归位机制，避免 `Rename(A→B)` + `Delete(B)` 后被 B 新事件覆盖 `Deleted(A)`，并保留 `A→B→C` tracker 链；
+  - `M3-NEW-2`：`PendingScanQueue` 施加每库 32 批 / 全局 128 批硬上限并跨批精确去重（保留 `>64` 目录拆分与删除权威分离，绝不降级全盘云扫）；`workers.rs` 删片通知增加 5s 最大等待与 512 批量/容器上限；
+  - `M3-OPT-8`：`watcher.rs` 在改名配对后过滤 `.part`/`.!qB`/`.tmp`/`.crdownload`/`.aria2`（`temp→media`、`media→temp`、保留 `.tmp` 目录），`indexing/mod.rs` 按批次合并 `notify_renamed_items`。
+- **优雅协作式取消（宪法 #4：零 `sleep` 强杀）**：
+  - `M3-P1-3` + `M3-NEW-1`：**彻底移除 `tasks/supervisor.rs` 的 `SCHEDULED_TASK_SHUTDOWN_GRACE`（1s）/`grace_timer`/`handle.abort()` 强杀**，改为纯协作式 `cancel_rx` 等待；`ServerScanHandle::refresh_library` 在 `PendingScanQueue` 互斥区内原子协调预取消、排队独占取消、合并态分离等待者（保留共享扫描）与已启动独占扫描协作取消；`dispatch_scan` 区分启动前关闭与启动后执行所有权，绝不在 DB 事务或 PostScan 中途丢弃已启动扫描；`acquire_scan_lock_cancelable` 支持等锁期间响应取消。
+- **TV 层级与多集**：
+  - `M3-P1-5`：`naming.rs` 主/回退解析均仅在最终季号与目录季号一致时继承 `season_dir` 并处理嵌套 `Season 1/Season 2/`；`folders.rs` 支持无目录创建季后续认领目录；`emby-db` `insert_synthetic_container`/`update_synthetic_version_path` 在子事务内精准捕获 `media_versions_library_path_unique`（`23505`）并核验占用者，不吞其他唯一约束；
+  - `M3-P1-6`：`write/hierarchy.rs` 锁定父季后计算有效季号 `COALESCE(season.index_number, observed_season_number)`，Fail-Closed 解码 `is_locked`/`locked_fields`（保护 `IndexNumber` 含多集跨度、`ParentIndexNumber`、`ProviderIds` 与显式锁定 `NULL`），仅补标签不触发 `IdentityReset`；
+  - `M3-P2-1`：`resolve_parents` 区分类型化 `MissingParent(id)`，`ingestion.rs`/`folders.rs` 仅针对已确认消失父实体驱逐 `tv_cache` 并重试一次；
+  - `M3-P2-10`：`episode_range.rs` 支持同季 `S01E01-S01E02` 范围与延续；`scanner.rs` 放宽 `EPISODE_STEM_RE` 匹配 `S01E01E02`/`v2`；`naming.rs` 剥离 `(YYYY)`/`[tmdbid]` 并支持顶层季包文件夹（如 `/tv/进击的巨人 第一季/01.mkv`）。
+- **挂载/删除保护与批量删除优化**：
+  - `M3-P1-8`：多流/空 `BDMV/STREAM`、活跃祖先环与悬空软链输出按组件匹配的逻辑 `excluded_prefixes`（不毒化全库 `incomplete`，不伪造已发现媒体），在 `reconcile.rs` 候选收集与最终删除双重拦截；
+  - `M3-P1-11`：`library_admin/folders.rs` + `library_helpers.rs` 校验物理库路径（绝对/无 `..`/去首尾空格，不收紧 `NetworkPath`）与 `LibraryDeletePolicy`（API `null`/`""` 规范化清键，持久化严格 Fail-Closed）；全局多库扫描循环按库隔离错误不中断健康库；`LibraryRoots::load` 并行有界超时探测并在未确认根上 Fail-Closed 跳过空目录清理；
+  - `M3-P2-7` + `M3-OPT-1`：实时与目录删除一次预约总预算、200 条分块共享挂载/哨兵/见证媒体检查与单事务批量删除；释放 `library_scan_lock` 后再发 `DeletedMediaEvent`；`workers.rs` + `runtime/jobs.rs` 区分活跃扫描与短时变更锁；
+  - `M3-P2-9`：`targets.rs` 对软链子目录跟进有界 `probe_metadata`、校验祖先环与库根边界后走 `RecursiveDir`。
+- **验证（Wave 1）**：`cargo fmt --all -- --check` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、定向单测 167/167（`emby-core` 5、`emby-scanner` 61、`emby-db` 9、`emby-library` 19、`emby-app` 73）、临时 PG19 `tasks::pg19` 50/50 + `linlang-server` 86/86 + 5 套集成（`library_test` / `search_and_index_regression_test` / `user_data_decoupling_test` / `resilience_test` / `clouddrive_test`，同步修正 `library_test` `probe_only` 夹具路径以匹配 M2 `LocalProbeAuth::Library` 授权约束）80/80 全过。
 
-### Wave 2：CD2/Watcher/NFO/字幕修复 + 确定高 ROI 性能优化与 PG19 索引
+### Wave 2：CD2/Watcher/NFO/字幕修复 + 确定高 ROI 性能优化与 PG19 索引（实施中）
 - **CD2 / Watcher / NFO / 命名修复**：`M3-P1-2`（CD2 `Response::chunk()` `is_decode()` 瞬态分类、JWT 预算与掉事件日志，不自动扫云盘）、`M3-P1-4`（Watcher 失败根退避重试与并发可取消注册）、`M3-P1-9`（`nfo_writer`/`sidecar` 路径串行所有权 + `TempFileGuard` + 45B 定长临时名）、`M3-P2-3`（`notify` 线程去同步 `canonicalize` + `rename` 前登记双键）、`M3-P2-8`（`AutomaticRefreshIntervalDays` 对齐 `last_scan_at`）、`M3-P2-11`（NFO 别名与多根 `<episodedetails>`）、`M3-P2-13`（URL 编码 `.strm` 外挂字幕匹配）、`M3-P1-7`（降级 P2：STRM↔本地改名与替换语义）、`M3-P1-10`（降级 P2：电影释放清洗 `DDP5.1`/`AAC2.0`/`TrueHD.7.1`/`DTS-HD.MA.7.1`，保留小数标题）。
 - **确定高 ROI 优化**：`M3-OPT-7`（Phase 1 轻量化 `PostScan::preload`）、`M3-OPT-6`（TV 目录资产复用到 `TvScanHierarchyCache` + 预计算 `ScrapeOptions`）、`M3-OPT-4`（`ingest_batch` 有界保序 I/O 预取）、`M3-OPT-5`（批插仅拆出冲突与已占 `source_group`）、`M3-OPT-2`（PG19 `text_pattern_ops` 索引迁移 + 实测 `EXPLAIN` 验证）、`M3-OPT-11`（`cloud.rs` `CloudRoots` `watch` 缓存 + 显式手工子目录刷新模式保留远端刮削回填）。

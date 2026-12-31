@@ -47,6 +47,39 @@ pub struct ScanChanges {
     pub new_entity_ids: HashSet<i64>,
     pub skip_enrichment_new_ids: Vec<i64>,
     pub touched_series_ids: HashSet<i64>,
+    /// Logical path prefixes deterministically skipped during discovery
+    /// (multi-stream/empty `BDMV/STREAM`, confirmed symlink cycles, dangling
+    /// symlinks) that reconciliation must preserve untouched.
+    pub excluded_prefixes: Vec<PathBuf>,
+}
+
+/// Match excluded prefixes strictly on whole path components (`Path::starts_with`),
+/// so `/show/1` protects `/show/1` and `/show/1/ep.mkv` without matching `/show/10`.
+pub(crate) fn path_excluded_by_prefix(path: &Path, excluded_prefixes: &[PathBuf]) -> bool {
+    excluded_prefixes
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+fn filter_eligible_deletions<'a>(
+    batch: &'a [(i64, String)],
+    moves: &[Arc<RenamePaths>],
+    excluded_prefixes: &[PathBuf],
+) -> Cow<'a, [(i64, String)]> {
+    if moves.is_empty() && excluded_prefixes.is_empty() {
+        return Cow::Borrowed(batch);
+    }
+    Cow::Owned(
+        batch
+            .iter()
+            .filter(|(_, path)| {
+                let item_path = Path::new(path);
+                !path_excluded_by_prefix(item_path, excluded_prefixes)
+                    && !moves.iter().any(|paths| paths.covers(item_path))
+            })
+            .cloned()
+            .collect(),
+    )
 }
 
 impl ScanChanges {
@@ -83,11 +116,7 @@ pub struct LibraryIndexer<'a> {
 impl LibraryIndexer<'_> {
     pub fn pending_renames(&self) -> Vec<Arc<RenamePaths>> {
         with_mount_protection(self.protection, |guard| {
-            guard
-                .pending_renames
-                .get(&self.lib.id)
-                .cloned()
-                .unwrap_or_default()
+            guard.all_pending_renames(self.lib.id)
         })
     }
 
@@ -112,7 +141,10 @@ impl LibraryIndexer<'_> {
         changes: &mut ScanChanges,
         limits: DeleteLimits,
     ) -> anyhow::Result<bool> {
-        let Some(pending) = self.pending_deletions(scanned_paths, limits).await? else {
+        let Some(pending) = self
+            .pending_deletions(scanned_paths, &changes.excluded_prefixes, limits)
+            .await?
+        else {
             return Ok(false);
         };
         if self.is_incremental_scan && pending.candidates.is_empty() {
@@ -158,6 +190,7 @@ impl LibraryIndexer<'_> {
     async fn pending_deletions(
         &self,
         scanned_paths: &[String],
+        excluded_prefixes: &[PathBuf],
         limits: DeleteLimits,
     ) -> anyhow::Result<Option<ReconciliationPlan>> {
         const PAGE_SIZE: i64 = 5_000;
@@ -212,6 +245,7 @@ impl LibraryIndexer<'_> {
             && !self.is_incremental_scan
             && scanned_paths.is_empty()
             && self.pending_renames().is_empty()
+            && excluded_prefixes.is_empty()
         {
             let existing = count_library_physical_versions(pool, lib.id).await?;
             if blocked(existing, existing) {
@@ -231,14 +265,16 @@ impl LibraryIndexer<'_> {
             let page_len = page.len();
             let moves = self.pending_renames();
             for (id, path) in page {
+                let item_path = Path::new(&path);
                 let missing = scanned_paths.binary_search(&path).is_err()
-                    && !moves.iter().any(|paths| paths.covers(Path::new(&path)))
+                    && !path_excluded_by_prefix(item_path, excluded_prefixes)
+                    && !moves.iter().any(|paths| paths.covers(item_path))
                     && (!self.is_incremental_scan
                         || options.covers_media_path(
-                            scan_root_for_path(self.library_paths, Path::new(&path)),
-                            Path::new(&path),
+                            scan_root_for_path(self.library_paths, item_path),
+                            item_path,
                         ));
-                RootInventory::observe_indexed(&mut roots, Path::new(&path), missing);
+                RootInventory::observe_indexed(&mut roots, item_path, missing);
                 if !missing {
                     continue;
                 }
@@ -296,19 +332,15 @@ impl LibraryIndexer<'_> {
     }
 
     // A move can register during the keyset walk or the health and webhook
-    // reads. Recheck at the write boundary without copying unaffected batches.
-    fn eligible_deletions<'a>(&self, batch: &'a [(i64, String)]) -> Cow<'a, [(i64, String)]> {
+    // reads. Recheck both pending renames and excluded prefixes at the write
+    // boundary without copying unaffected batches.
+    fn eligible_deletions<'a>(
+        &self,
+        batch: &'a [(i64, String)],
+        excluded_prefixes: &[PathBuf],
+    ) -> Cow<'a, [(i64, String)]> {
         let moves = self.pending_renames();
-        if moves.is_empty() {
-            return Cow::Borrowed(batch);
-        }
-        Cow::Owned(
-            batch
-                .iter()
-                .filter(|(_, path)| !moves.iter().any(|paths| paths.covers(Path::new(path))))
-                .cloned()
-                .collect(),
-        )
+        filter_eligible_deletions(batch, &moves, excluded_prefixes)
     }
 
     async fn remove_missing_items(
@@ -353,7 +385,7 @@ impl LibraryIndexer<'_> {
                 );
                 return Ok(false);
             }
-            let eligible = self.eligible_deletions(batch);
+            let eligible = self.eligible_deletions(batch, &changes.excluded_prefixes);
             let cleanup = items::delete_many_matching_paths(self.db, self.lib, &eligible).await?;
             budget.commit(batch.len(), &cleanup, self.library_paths);
             changes.removed_count += cleanup.version_ids.len();
@@ -400,4 +432,55 @@ pub async fn remove_orphaned_tv_hierarchy(
     }
 
     Ok(removed_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_prefixes_match_whole_path_components_and_filter_final_deletions() {
+        let excluded = vec![
+            PathBuf::from("/show/1"),
+            PathBuf::from("/lib/Movie/BDMV/STREAM"),
+            PathBuf::from("/lib/dangling.mkv"),
+        ];
+        assert!(path_excluded_by_prefix(Path::new("/show/1"), &excluded));
+        assert!(path_excluded_by_prefix(
+            Path::new("/show/1/ep01.mkv"),
+            &excluded
+        ));
+        assert!(
+            !path_excluded_by_prefix(Path::new("/show/10/ep01.mkv"), &excluded),
+            "/show/1 must never match sibling component /show/10"
+        );
+        assert!(path_excluded_by_prefix(
+            Path::new("/lib/Movie/BDMV/STREAM/00001.m2ts"),
+            &excluded
+        ));
+        assert!(!path_excluded_by_prefix(
+            Path::new("/lib/Movie/BDMV/STREAM2/00001.m2ts"),
+            &excluded
+        ));
+        assert!(path_excluded_by_prefix(
+            Path::new("/lib/dangling.mkv"),
+            &excluded
+        ));
+
+        let batch = vec![
+            (1, "/show/1/ep01.mkv".into()),
+            (2, "/show/10/ep01.mkv".into()),
+            (3, "/lib/Movie/BDMV/STREAM/00001.m2ts".into()),
+            (4, "/lib/dangling.mkv".into()),
+            (5, "/lib/real_deleted.mkv".into()),
+        ];
+        let eligible = filter_eligible_deletions(&batch, &[], &excluded);
+        assert_eq!(
+            eligible.as_ref(),
+            &[
+                (2, "/show/10/ep01.mkv".into()),
+                (5, "/lib/real_deleted.mkv".into()),
+            ]
+        );
+    }
 }

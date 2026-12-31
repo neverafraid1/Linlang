@@ -12,6 +12,7 @@ pub mod media_info;
 pub mod media_name;
 pub mod metadata_fields;
 pub mod outbound;
+pub mod path_protection;
 pub mod playback_reporting;
 pub mod posterizarr;
 pub mod redaction;

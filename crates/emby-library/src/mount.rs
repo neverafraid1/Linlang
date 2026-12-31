@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+use emby_core::path_protection::PathProtectionRegistry;
 use emby_scanner::scanner::{ScanOptions, ScanTarget, scan_targets_stream_with_options_cancelable};
 
 pub const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -676,6 +677,7 @@ pub struct MountProtectionState {
     pub delete_breaker: RealtimeDeleteCircuitBreaker,
     pub probe_recoveries: HashMap<(i64, PathBuf), Instant>,
     pub pending_renames: HashMap<i64, Vec<Arc<RenamePaths>>>,
+    pub path_protection: PathProtectionRegistry,
 }
 
 impl MountProtectionState {
@@ -685,7 +687,55 @@ impl MountProtectionState {
             delete_breaker: RealtimeDeleteCircuitBreaker::new(),
             probe_recoveries: HashMap::new(),
             pending_renames: HashMap::new(),
+            path_protection: PathProtectionRegistry::new(),
         }
+    }
+
+    pub fn path_protection(&self) -> PathProtectionRegistry {
+        self.path_protection.clone()
+    }
+
+    /// Return all rename path protections active for `library_id`, combining
+    /// direct `pending_renames` registrations with early RAII guards held in
+    /// the shared [`PathProtectionRegistry`] (including unresolved `None` entries).
+    pub fn all_pending_renames(&self, library_id: i64) -> Vec<Arc<RenamePaths>> {
+        let mut combined = self
+            .pending_renames
+            .get(&library_id)
+            .cloned()
+            .unwrap_or_default();
+        for paths in self.path_protection.protected_paths_for_library(library_id) {
+            for pair in paths.chunks(2) {
+                match pair {
+                    [from, to] => combined.push(Arc::new(RenamePaths {
+                        from: from.clone(),
+                        to: to.clone(),
+                    })),
+                    [only] => combined.push(Arc::new(RenamePaths {
+                        from: only.clone(),
+                        to: only.clone(),
+                    })),
+                    _ => {}
+                }
+            }
+        }
+        combined
+    }
+
+    /// Returns `true` if `path` is covered by either a direct `pending_renames`
+    /// registration or an early RAII guard in [`PathProtectionRegistry`].
+    pub fn is_path_rename_protected(&self, library_id: i64, path: &Path) -> bool {
+        self.pending_renames
+            .get(&library_id)
+            .is_some_and(|moves| moves.iter().any(|paths| paths.covers(path)))
+            || self.path_protection.is_protected(library_id, path)
+    }
+
+    pub fn has_pending_renames(&self, library_id: i64) -> bool {
+        self.pending_renames
+            .get(&library_id)
+            .is_some_and(|moves| !moves.is_empty())
+            || self.path_protection.has_any_for_library(library_id)
     }
 }
 
@@ -828,6 +878,10 @@ pub struct DeleteBudgetGuard {
 impl DeleteBudgetGuard {
     pub fn exhausted(&self) -> bool {
         self.remaining == 0
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
     }
     /// Transfer a reservation to a child. Whichever guard is dropped releases only its own slots.
     pub fn take_one(&mut self, library_id: i64) -> Option<Self> {
@@ -1223,5 +1277,54 @@ mod tests {
                 .is_err()
         );
         assert!(breaker.is_tripped(library_id, next));
+    }
+
+    #[test]
+    fn mount_protection_unifies_direct_pending_renames_and_early_path_registry() {
+        let mut state = MountProtectionState::new();
+        let registry = state.path_protection();
+
+        let direct_from = PathBuf::from("/media/direct_old");
+        let direct_to = PathBuf::from("/media/direct_new");
+        state.pending_renames.insert(
+            1,
+            vec![Arc::new(RenamePaths {
+                from: direct_from.clone(),
+                to: direct_to.clone(),
+            })],
+        );
+
+        let early_from = PathBuf::from("/media/early_old");
+        let early_to = PathBuf::from("/media/early_new");
+        let early_guard = registry.protect_pair(Some(1), early_from.clone(), early_to.clone());
+        let half_guard = registry.protect_path(None, PathBuf::from("/media/half_dir"));
+
+        assert!(state.has_pending_renames(1));
+        assert!(state.has_pending_renames(2));
+        assert!(state.is_path_rename_protected(1, &direct_from.join("a.mkv")));
+        assert!(state.is_path_rename_protected(1, &direct_to.join("a.mkv")));
+        assert!(state.is_path_rename_protected(1, &early_from.join("b.mkv")));
+        assert!(state.is_path_rename_protected(1, &early_to.join("b.mkv")));
+        assert!(state.is_path_rename_protected(1, Path::new("/media/half_dir/c.mkv")));
+        assert!(state.is_path_rename_protected(2, Path::new("/media/half_dir/c.mkv")));
+        assert!(!state.is_path_rename_protected(1, Path::new("/media/early_older/b.mkv")));
+        assert!(!state.is_path_rename_protected(2, &early_from.join("b.mkv")));
+
+        let all = state.all_pending_renames(1);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|p| p.covers(&direct_from.join("a.mkv"))));
+        assert!(all.iter().any(|p| p.covers(&early_to.join("b.mkv"))));
+        assert!(
+            all.iter()
+                .any(|p| p.covers(Path::new("/media/half_dir/c.mkv")))
+        );
+
+        drop(early_guard);
+        assert!(!state.is_path_rename_protected(1, &early_from.join("b.mkv")));
+        assert!(state.is_path_rename_protected(1, &direct_from.join("a.mkv")));
+
+        drop(half_guard);
+        assert!(!state.has_pending_renames(2));
+        assert_eq!(state.all_pending_renames(1).len(), 1);
     }
 }

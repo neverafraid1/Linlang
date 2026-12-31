@@ -182,9 +182,12 @@ pub fn parse_episode_name_for_path(
             // by the filename would split one show into multiple Series rows.
             parsed.series_name = context.series_name;
             parsed.year = context.year.or(parsed.year);
-            parsed.season_number = parsed.season_number.or(context.season_number);
+            let season_number = parsed.season_number.or(context.season_number);
+            parsed.season_number = season_number;
             parsed.series_dir = context.series_dir;
-            parsed.season_dir = context.season_dir;
+            parsed.season_dir = context
+                .season_dir
+                .filter(|_| season_number.is_some() && season_number == context.season_number);
         }
         parsed
     } else {
@@ -201,17 +204,21 @@ impl ParsedEpisodeName {
             let (explicit_season, explicit_episode) = coordinates
                 .map(|(season, episode)| (Some(season), Some(episode)))
                 .unwrap_or((None, None));
+            let season_number = explicit_season.or(context.season_number);
+            let season_dir = context
+                .season_dir
+                .filter(|_| season_number.is_some() && season_number == context.season_number);
             return Self {
                 series_name: context.series_name.clone(),
                 series_search_name: context.series_name,
                 year: context.year,
-                season_number: explicit_season.or(context.season_number),
+                season_number,
                 episode_number: explicit_episode
                     .or_else(|| contextual_episode_number(stem, context.season_number.is_some())),
                 episode_number_end: None,
                 episode_title: None,
                 series_dir: context.series_dir,
-                season_dir: context.season_dir,
+                season_dir,
             };
         }
         let mut parsed = Self::fallback(stem);
@@ -266,7 +273,17 @@ fn episode_path_context(
         let Some(season_number) = parse_season_directory(&directory_name) else {
             continue;
         };
-        let series_directory = directory.parent()?;
+        // Skip enclosing season directories (e.g. `Show/Season 1/Season 2/`)
+        // so an outer season folder is never misclassified as the Series dir.
+        let mut series_directory = directory.parent()?;
+        while !is_library_root(series_directory, library_paths)
+            && series_directory
+                .file_name()
+                .and_then(|name| parse_season_directory(&name.to_string_lossy()))
+                .is_some()
+        {
+            series_directory = series_directory.parent()?;
+        }
         if is_library_root(series_directory, library_paths) {
             return None;
         }
@@ -280,13 +297,43 @@ fn episode_path_context(
     parent_series_context(media_path, library_paths)
 }
 
+fn season_bundle_number(captures: &regex::Captures<'_>) -> Option<i32> {
+    captures
+        .name("s_number")
+        .or_else(|| captures.name("season_number"))
+        .and_then(|value| value.as_str().parse::<i32>().ok())
+        .or_else(|| {
+            captures
+                .name("zh_season")
+                .and_then(|value| parse_chinese_or_arabic_number(value.as_str()))
+        })
+}
+
+fn top_level_season_pack_context(
+    direct_parent: &Path,
+    direct_name: &str,
+    captures: &regex::Captures<'_>,
+) -> Option<EpisodePathContext> {
+    let token_start = captures.get(0)?.start();
+    let prefix = &direct_name[..token_start];
+    let (cleaned_name, year) = parse_media_name(prefix);
+    let series_name = normalize_media_title(&cleaned_name);
+    (!series_name.is_empty()).then(|| EpisodePathContext {
+        series_name,
+        year,
+        season_number: season_bundle_number(captures),
+        series_dir: None,
+        season_dir: Some(direct_parent.to_path_buf()),
+    })
+}
+
 fn parent_series_context(
     media_path: &Path,
     library_paths: &[PathBuf],
 ) -> Option<EpisodePathContext> {
     static SEASON_BUNDLE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?ix)(?:^|[\s._-])S(?P<s_number>\d{1,4})(?:$|[\s._-])|Season[\s._-]*(?P<season_number>\d{1,4})|第[\s._-]*(?P<zh_season>[0-9一二三四五六七八九十百零〇两兩]+)[\s._-]*季",
+            r"(?ix)(?:^|[\s._-])S(?P<s_number>\d{1,4})(?:$|[\s._-])|Season[\s._-]*(?P<season_number>\d{1,4})(?:$|[^a-z0-9])|第[\s._-]*(?P<zh_season>[0-9一二三四五六七八九十百零〇两兩]+)[\s._-]*季",
         )
         .ok()
     });
@@ -309,19 +356,12 @@ fn parent_series_context(
         (direct_parent, None)
     };
     if is_library_root(series_directory, library_paths) {
+        if !bdmv_stream && let Some(captures) = bundle_captures.as_ref() {
+            return top_level_season_pack_context(direct_parent, &direct_name, captures);
+        }
         return None;
     }
-    let season_number = bundle_captures.and_then(|captures| {
-        captures
-            .name("s_number")
-            .or_else(|| captures.name("season_number"))
-            .and_then(|value| value.as_str().parse::<i32>().ok())
-            .or_else(|| {
-                captures
-                    .name("zh_season")
-                    .and_then(|value| parse_chinese_or_arabic_number(value.as_str()))
-            })
-    });
+    let season_number = bundle_captures.as_ref().and_then(season_bundle_number);
     series_context_from_directory(series_directory, season_number, season_dir)
 }
 
@@ -470,14 +510,19 @@ pub fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
     };
     let caps = EPISODE_NAME.as_ref()?.captures(stem)?;
     let raw_title = caps.name("title")?.as_str();
-    let series_name = normalize_media_title(raw_title);
+    let (cleaned_title, title_year) = parse_media_name(raw_title);
+    let series_name = normalize_media_title(&cleaned_title);
     if series_name.is_empty() {
         return None;
     }
     let year = caps
         .name("year")
-        .or_else(|| caps.name("tail_year"))
-        .and_then(|m| m.as_str().parse::<i32>().ok());
+        .and_then(|m| m.as_str().parse::<i32>().ok())
+        .or(title_year)
+        .or_else(|| {
+            caps.name("tail_year")
+                .and_then(|m| m.as_str().parse::<i32>().ok())
+        });
     let season_number = caps
         .name("season")
         .and_then(|m| m.as_str().parse::<i32>().ok());
@@ -644,5 +689,138 @@ mod tests {
         assert_eq!(x_bare.episode_number, Some(1));
         assert_eq!(x_bare.episode_number_end, Some(2));
         assert_eq!(x_bare.episode_title, None);
+
+        let repeated_s_e = parse_episode_name("Show.S01E01-S01E02.Pilot.Special").unwrap();
+        assert_eq!(repeated_s_e.season_number, Some(1));
+        assert_eq!(repeated_s_e.episode_number, Some(1));
+        assert_eq!(repeated_s_e.episode_number_end, Some(2));
+        assert_eq!(repeated_s_e.episode_title.as_deref(), Some("Pilot Special"));
+
+        let repeated_s_e_bare = parse_episode_name("Show.S01E01-S01E02").unwrap();
+        assert_eq!(repeated_s_e_bare.episode_number, Some(1));
+        assert_eq!(repeated_s_e_bare.episode_number_end, Some(2));
+        assert_eq!(repeated_s_e_bare.episode_title, None);
+    }
+
+    #[test]
+    fn mismatched_season_dir_is_dropped_and_nested_season_dirs_preserve_series() {
+        let roots = [PathBuf::from("/tv")];
+        // Fallback path: Season 1/S00E01.mkv preserves Specials Some(0) with season_dir = None.
+        let special_in_s1 = parse_episode_name_for_path(
+            "S00E01",
+            Path::new("/tv/Show/Season 1/S00E01.mkv"),
+            &roots,
+        );
+        assert_eq!(special_in_s1.series_name, "Show");
+        assert_eq!(special_in_s1.season_number, Some(0));
+        assert_eq!(special_in_s1.episode_number, Some(1));
+        assert_eq!(special_in_s1.series_dir, Some(PathBuf::from("/tv/Show")));
+        assert_eq!(special_in_s1.season_dir, None);
+
+        // Primary path: Season 1/Show.S02E01.mkv drops Season 1's directory.
+        let s2_in_s1 = parse_episode_name_for_path(
+            "Show.S02E01",
+            Path::new("/tv/Show/Season 1/Show.S02E01.mkv"),
+            &roots,
+        );
+        assert_eq!(s2_in_s1.series_name, "Show");
+        assert_eq!(s2_in_s1.season_number, Some(2));
+        assert_eq!(s2_in_s1.episode_number, Some(1));
+        assert_eq!(s2_in_s1.season_dir, None);
+
+        // Matching Specials folder keeps season_dir.
+        let special_in_specials = parse_episode_name_for_path(
+            "S00E01",
+            Path::new("/tv/Show/Specials/S00E01.mkv"),
+            &roots,
+        );
+        assert_eq!(special_in_specials.season_number, Some(0));
+        assert_eq!(
+            special_in_specials.season_dir,
+            Some(PathBuf::from("/tv/Show/Specials"))
+        );
+
+        // Nested Season 1/Season 2/ climbs past outer Season 1 to find the real Series dir.
+        let nested = parse_episode_name_for_path(
+            "01",
+            Path::new("/tv/Show/Season 1/Season 2/01.mkv"),
+            &roots,
+        );
+        assert_eq!(nested.series_name, "Show");
+        assert_eq!(nested.season_number, Some(2));
+        assert_eq!(nested.episode_number, Some(1));
+        assert_eq!(nested.series_dir, Some(PathBuf::from("/tv/Show")));
+        assert_eq!(
+            nested.season_dir,
+            Some(PathBuf::from("/tv/Show/Season 1/Season 2"))
+        );
+
+        // Top-level nested /tv/Season 1/Season 2/ must not misclassify Season 1 as a Series.
+        let orphan_nested = parse_episode_name_for_path(
+            "Show.S02E01",
+            Path::new("/tv/Season 1/Season 2/Show.S02E01.mkv"),
+            &roots,
+        );
+        assert_eq!(orphan_nested.series_name, "Show");
+        assert_eq!(orphan_nested.series_dir, None);
+        assert_eq!(orphan_nested.season_dir, None);
+    }
+
+    #[test]
+    fn parse_episode_name_strips_parenthesized_year_and_provider_tags() {
+        let tagged = parse_episode_name("Breaking Bad (2008) [tmdbid=1396] S01E01.Pilot").unwrap();
+        assert_eq!(tagged.series_name, "Breaking Bad");
+        assert_eq!(tagged.year, Some(2008));
+        assert_eq!(tagged.season_number, Some(1));
+        assert_eq!(tagged.episode_number, Some(1));
+        assert_eq!(tagged.episode_title.as_deref(), Some("Pilot"));
+
+        let braced = parse_episode_name("Show.Name.(2024).{tmdb-999}.S02E03").unwrap();
+        assert_eq!(braced.series_name, "Show Name");
+        assert_eq!(braced.year, Some(2024));
+        assert_eq!(braced.season_number, Some(2));
+        assert_eq!(braced.episode_number, Some(3));
+    }
+
+    #[test]
+    fn top_level_season_pack_folders_extract_series_name_and_season_dir() {
+        let roots = [PathBuf::from("/tv")];
+        let zh_s1 =
+            parse_episode_name_for_path("01", Path::new("/tv/进击的巨人 第一季/01.mkv"), &roots);
+        assert_eq!(zh_s1.series_name, "进击的巨人");
+        assert_eq!(zh_s1.season_number, Some(1));
+        assert_eq!(zh_s1.episode_number, Some(1));
+        assert_eq!(zh_s1.series_dir, None);
+        assert_eq!(
+            zh_s1.season_dir,
+            Some(PathBuf::from("/tv/进击的巨人 第一季"))
+        );
+
+        let zh_s2 =
+            parse_episode_name_for_path("02", Path::new("/tv/进击的巨人 第二季/02.mkv"), &roots);
+        assert_eq!(zh_s2.series_name, "进击的巨人");
+        assert_eq!(zh_s2.season_number, Some(2));
+        assert_eq!(zh_s2.episode_number, Some(2));
+        assert_eq!(zh_s2.series_dir, None);
+        assert_eq!(
+            zh_s2.season_dir,
+            Some(PathBuf::from("/tv/进击的巨人 第二季"))
+        );
+        assert_eq!(series_scan_key(&zh_s1), series_scan_key(&zh_s2));
+
+        let en_s1 = parse_episode_name_for_path(
+            "01",
+            Path::new("/tv/Show (2020) [tmdbid-123] Season 1/01.mkv"),
+            &roots,
+        );
+        assert_eq!(en_s1.series_name, "Show");
+        assert_eq!(en_s1.year, Some(2020));
+        assert_eq!(en_s1.season_number, Some(1));
+        assert_eq!(en_s1.episode_number, Some(1));
+        assert_eq!(en_s1.series_dir, None);
+        assert_eq!(
+            en_s1.season_dir,
+            Some(PathBuf::from("/tv/Show (2020) [tmdbid-123] Season 1"))
+        );
     }
 }

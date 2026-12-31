@@ -17,6 +17,12 @@ async fn probe_only_waits_for_technical_data_and_rejects_an_unreadable_locked_mo
     let (uid, token, _) = app.create_and_login_user(&pool, &name, true).await;
     let lib = insert_test_library(&pool, &name, "movies").await;
     let dir = tempfile::tempdir()?;
+    let root_paths = serde_json::json!([dir.path().to_string_lossy()]);
+    sqlx::query("UPDATE libraries SET paths = $1 WHERE id = $2")
+        .bind(root_paths)
+        .bind(lib)
+        .execute(&pool)
+        .await?;
     let path = dir.path().join("clip.wav");
     // 80 silent 16-bit mono samples at 8 kHz, with no external tool dependency.
     let mut wav = b"RIFF\xc4\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\xa0\0\0\0".to_vec();

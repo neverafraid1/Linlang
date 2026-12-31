@@ -2,9 +2,13 @@
 
 use crate::error::{AppError, AppResult};
 use emby_core::library_options::effective_library_options;
+use emby_library::mount::{
+    MOUNT_PROBE_TIMEOUT, run_mount_probe_with_timeout, validate_sentinel_file_name,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// The options persisted by a newly-created virtual folder have a subtly
 /// different public shape from `Libraries/AvailableOptions` defaults.  In
@@ -102,40 +106,96 @@ pub(crate) fn libraries_for_media_path(
     matches
 }
 
+async fn canonicalize_root(path: PathBuf) -> std::io::Result<PathBuf> {
+    tokio::fs::canonicalize(path).await
+}
+
 /// One snapshot of the roots that authorize and limit directory pruning.
 #[derive(Default)]
 pub struct LibraryRoots {
     owner: Vec<PathBuf>,
     configured: HashSet<PathBuf>,
+    unverified: Vec<PathBuf>,
 }
 
 impl LibraryRoots {
     pub async fn load(pool: &emby_db::PgPool, library_id: i64) -> AppResult<Self> {
-        let mut roots = Self::default();
-        for (id, paths) in physical_library_paths(pool, None).await? {
-            for path in paths {
-                let root = match tokio::fs::canonicalize(path).await {
-                    Ok(root) => root,
-                    // An absent root cannot be the existing directory being pruned.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(AppError::IoError(error)),
-                };
-                if id == library_id {
-                    roots.owner.push(root.clone());
+        let libraries = physical_library_paths(pool, None).await?;
+        Ok(Self::from_library_paths(
+            library_id,
+            libraries,
+            MOUNT_PROBE_TIMEOUT,
+            canonicalize_root,
+        )
+        .await)
+    }
+
+    async fn from_library_paths<F, Fut>(
+        library_id: i64,
+        libraries: Vec<(i64, Vec<String>)>,
+        timeout: Duration,
+        probe: F,
+    ) -> Self
+    where
+        F: Fn(PathBuf) -> Fut,
+        Fut: Future<Output = std::io::Result<PathBuf>>,
+    {
+        let probes = libraries
+            .into_iter()
+            .flat_map(|(id, paths)| paths.into_iter().map(move |path| (id, PathBuf::from(path))))
+            .map(|(id, path)| {
+                let fut = probe(path.clone());
+                async move {
+                    let result =
+                        run_mount_probe_with_timeout(timeout, "library root canonicalize", fut)
+                            .await;
+                    (id, path, result)
                 }
-                roots.configured.insert(root);
+            });
+        let mut roots = Self::default();
+        for (id, path, result) in futures_util::future::join_all(probes).await {
+            match result {
+                Ok(root) => {
+                    if id == library_id {
+                        roots.owner.push(root.clone());
+                    }
+                    roots.configured.insert(root);
+                }
+                // An absent root cannot be the existing directory being pruned.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        library_id,
+                        root_library_id = id,
+                        path = %path.display(),
+                        kind = ?error.kind(),
+                        %error,
+                        "Cannot verify library root during directory cleanup; skipping empty directory pruning"
+                    );
+                    roots.unverified.push(path);
+                }
             }
         }
-        Ok(roots)
+        roots
+    }
+
+    pub fn unverified_roots(&self) -> &[PathBuf] {
+        &self.unverified
     }
 
     pub fn is_prunable_subdir(&self, canon_dir: &Path) -> bool {
-        // A nested root takes precedence over any enclosing owner root.
-        !self.configured.contains(canon_dir)
+        // Never prune when another library root could not be canonicalized: it may
+        // resolve via symlink or nesting to `canon_dir`.
+        self.unverified.is_empty()
+            // A nested root takes precedence over any enclosing owner root.
+            && !self.configured.contains(canon_dir)
             && self.owner.iter().any(|root| canon_dir.starts_with(root))
     }
 
     pub async fn prune_empty_parent_dirs(&self, deleted_files: &[PathBuf]) {
+        if !self.unverified.is_empty() || self.owner.is_empty() {
+            return;
+        }
         let mut parents: Vec<PathBuf> = deleted_files
             .iter()
             .filter_map(|path| path.parent().map(Path::to_path_buf))
@@ -144,7 +204,13 @@ impl LibraryRoots {
         parents.dedup();
 
         for parent in parents {
-            let Ok(canon_parent) = tokio::fs::canonicalize(&parent).await else {
+            let Ok(canon_parent) = run_mount_probe_with_timeout(
+                MOUNT_PROBE_TIMEOUT,
+                "parent directory canonicalize",
+                tokio::fs::canonicalize(&parent),
+            )
+            .await
+            else {
                 continue;
             };
             if !self.is_prunable_subdir(&canon_parent) {
@@ -238,7 +304,88 @@ pub fn options_with_path_infos(options: &Value, path_infos: Vec<Value>) -> Value
     updated
 }
 
+pub fn validate_physical_library_path(path: &str) -> AppResult<()> {
+    if path.is_empty() {
+        return Err(AppError::ValidationError(
+            "Library path must not be empty".into(),
+        ));
+    }
+    if path.trim() != path {
+        return Err(AppError::ValidationError(format!(
+            "Library path must not contain leading or trailing whitespace: {path}"
+        )));
+    }
+    if path.contains('\0') {
+        return Err(AppError::ValidationError(
+            "Library path must not contain NUL bytes".into(),
+        ));
+    }
+    let candidate = Path::new(path);
+    if !candidate.is_absolute() {
+        return Err(AppError::ValidationError(format!(
+            "Library path must be an absolute path: {path}"
+        )));
+    }
+    if candidate
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(AppError::ValidationError(format!(
+            "Library path must not contain '..': {path}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate and normalize API write payloads for `LibraryDeletePolicy` fields.
+///
+/// Explicit `null` clears `LinlangAllowMassDelete`; explicit `null` or `""` clears
+/// `LinlangMountSentinelFile`. Persisted DB reads via `LibraryDeletePolicy::parse`
+/// remain strictly fail-closed.
+pub fn normalize_and_validate_delete_policy_options(options: &mut Value) -> AppResult<()> {
+    let opts = options
+        .as_object_mut()
+        .ok_or_else(|| AppError::ValidationError("LibraryOptions must be an object".into()))?;
+    match opts.get("LinlangAllowMassDelete") {
+        None | Some(Value::Bool(_)) => {}
+        Some(Value::Null) => {
+            opts.remove("LinlangAllowMassDelete");
+        }
+        Some(_) => {
+            return Err(AppError::ValidationError(
+                "LinlangAllowMassDelete must be a boolean or null".into(),
+            ));
+        }
+    }
+    match opts.get("LinlangMountSentinelFile") {
+        None => {}
+        Some(Value::Null) => {
+            opts.remove("LinlangMountSentinelFile");
+        }
+        Some(Value::String(value)) if value.is_empty() => {
+            opts.remove("LinlangMountSentinelFile");
+        }
+        Some(Value::String(value)) => {
+            if value.trim() != value || value.contains(['/', '\\', '\0']) {
+                return Err(AppError::ValidationError(format!(
+                    "Invalid LinlangMountSentinelFile '{value}': must be a single file name without leading/trailing whitespace or path separators"
+                )));
+            }
+            validate_sentinel_file_name(value).map_err(AppError::ValidationError)?;
+        }
+        Some(_) => {
+            return Err(AppError::ValidationError(
+                "LinlangMountSentinelFile must be a string or null".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
+    for path in paths {
+        validate_physical_library_path(path)?;
+    }
     // Match the scanner's Path equality without resolving symlinks or touching NetworkPath.
     let mut seen = HashSet::new();
     if paths.iter().any(|path| !seen.insert(Path::new(path))) {
@@ -251,11 +398,18 @@ pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
 }
 
 pub async fn validate_added_library_path(path: &str) -> AppResult<()> {
+    validate_physical_library_path(path)?;
     validate_library_directory(path, added_path_not_found_error).await
 }
 
 async fn validate_library_directory(path: &str, not_found: fn(&str) -> AppError) -> AppResult<()> {
-    match tokio::fs::metadata(path).await {
+    match run_mount_probe_with_timeout(
+        MOUNT_PROBE_TIMEOUT,
+        "library path metadata",
+        tokio::fs::metadata(path),
+    )
+    .await
+    {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(not_found(path)),
         Err(error)
@@ -390,6 +544,7 @@ mod tests {
         let roots = LibraryRoots {
             owner: vec![canon_root.clone()],
             configured: HashSet::from([canon_root, canon_nested]),
+            ..Default::default()
         };
         roots.prune_empty_parent_dirs(&deleted).await;
 
@@ -405,6 +560,7 @@ mod tests {
         let roots = LibraryRoots {
             configured: owner.iter().cloned().collect(),
             owner,
+            ..Default::default()
         };
         assert!(!roots.is_prunable_subdir(Path::new("/media")));
         assert!(!roots.is_prunable_subdir(Path::new("/media/movies")));
@@ -416,6 +572,7 @@ mod tests {
         let roots = LibraryRoots {
             owner: vec!["/media".into()],
             configured: HashSet::from(["/media".into(), "/media/movies".into(), "/media2".into()]),
+            ..Default::default()
         };
         assert!(!roots.is_prunable_subdir(Path::new("/media/movies")));
         assert!(!roots.is_prunable_subdir(Path::new("/media2/Film")));
@@ -465,5 +622,146 @@ mod tests {
         });
         let merged_physical = merge_library_options(&previous_physical, options);
         assert!(merged_physical.get(virtual_key).is_none());
+    }
+
+    #[test]
+    fn physical_library_path_validation_enforces_trimmed_absolute_without_parent_dir() {
+        for valid in ["/media/movies", "/media/movies/.", "/media/Show..2020"] {
+            assert!(
+                validate_physical_library_path(valid).is_ok(),
+                "expected valid path: {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "   ",
+            " /media/movies",
+            "/media/movies ",
+            "media/movies",
+            "smb://user:pass@host/share",
+            "/media/../etc",
+            "/media/movies/..",
+            "/media/movies\0bad",
+        ] {
+            let err = validate_physical_library_path(invalid).unwrap_err();
+            assert!(
+                matches!(err, AppError::ValidationError(_)),
+                "expected ValidationError for {invalid:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_policy_options_normalize_clears_and_reject_invalid_values() {
+        let mut cleared = json!({
+            "LinlangAllowMassDelete": null,
+            "LinlangMountSentinelFile": null,
+            "EnableRealtimeMonitor": true
+        });
+        normalize_and_validate_delete_policy_options(&mut cleared).unwrap();
+        assert!(cleared.get("LinlangAllowMassDelete").is_none());
+        assert!(cleared.get("LinlangMountSentinelFile").is_none());
+        assert_eq!(cleared["EnableRealtimeMonitor"], json!(true));
+
+        let mut empty_sentinel = json!({
+            "LinlangAllowMassDelete": true,
+            "LinlangMountSentinelFile": ""
+        });
+        normalize_and_validate_delete_policy_options(&mut empty_sentinel).unwrap();
+        assert_eq!(empty_sentinel["LinlangAllowMassDelete"], json!(true));
+        assert!(empty_sentinel.get("LinlangMountSentinelFile").is_none());
+
+        let mut valid = json!({
+            "LinlangAllowMassDelete": false,
+            "LinlangMountSentinelFile": ".mounted"
+        });
+        normalize_and_validate_delete_policy_options(&mut valid).unwrap();
+        assert_eq!(valid["LinlangAllowMassDelete"], json!(false));
+        assert_eq!(valid["LinlangMountSentinelFile"], json!(".mounted"));
+        let parsed =
+            emby_library::mount::LibraryDeletePolicy::parse(&valid, &json!(["/media"])).unwrap();
+        assert!(!parsed.allow_mass_delete);
+        assert_eq!(parsed.sentinel.as_deref(), Some(".mounted"));
+
+        for bad in [
+            json!({"LinlangAllowMassDelete": "true"}),
+            json!({"LinlangAllowMassDelete": 1}),
+            json!({"LinlangMountSentinelFile": 123}),
+            json!({"LinlangMountSentinelFile": "   "}),
+            json!({"LinlangMountSentinelFile": " .mounted"}),
+            json!({"LinlangMountSentinelFile": ".mounted "}),
+            json!({"LinlangMountSentinelFile": "sub/.mounted"}),
+            json!({"LinlangMountSentinelFile": "sub\\.mounted"}),
+            json!({"LinlangMountSentinelFile": "/.mounted"}),
+            json!({"LinlangMountSentinelFile": "."}),
+            json!({"LinlangMountSentinelFile": ".."}),
+            json!({"LinlangMountSentinelFile": "a\0b"}),
+        ] {
+            let mut value = bad.clone();
+            let err = normalize_and_validate_delete_policy_options(&mut value).unwrap_err();
+            assert!(
+                matches!(err, AppError::ValidationError(_)),
+                "expected ValidationError for {bad}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn library_roots_bounds_hung_unrelated_mounts_and_skips_unsafe_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let healthy_root = tmp.path().join("healthy");
+        let empty_movie_dir = healthy_root.join("Movie A (2024)");
+        tokio::fs::create_dir_all(&empty_movie_dir).await.unwrap();
+        let canon_healthy = tokio::fs::canonicalize(&healthy_root).await.unwrap();
+        let canon_empty_dir = tokio::fs::canonicalize(&empty_movie_dir).await.unwrap();
+        let missing_root = tmp.path().join("missing");
+        let hung_root = PathBuf::from("/mnt/hung-fuse-library");
+
+        let libraries = vec![
+            (1_i64, vec![healthy_root.to_string_lossy().into_owned()]),
+            (2_i64, vec![missing_root.to_string_lossy().into_owned()]),
+            (3_i64, vec![hung_root.to_string_lossy().into_owned()]),
+        ];
+        let healthy_key = healthy_root.clone();
+        let missing_key = missing_root.clone();
+        let hung_key = hung_root.clone();
+        let resolved_healthy = canon_healthy.clone();
+
+        let started = tokio::time::Instant::now();
+        let roots = LibraryRoots::from_library_paths(
+            1,
+            libraries,
+            Duration::from_secs(5),
+            move |path: PathBuf| {
+                let healthy_key = healthy_key.clone();
+                let missing_key = missing_key.clone();
+                let hung_key = hung_key.clone();
+                let resolved_healthy = resolved_healthy.clone();
+                async move {
+                    if path == healthy_key {
+                        Ok(resolved_healthy)
+                    } else if path == missing_key {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "not found",
+                        ))
+                    } else if path == hung_key {
+                        std::future::pending::<std::io::Result<PathBuf>>().await
+                    } else {
+                        Err(std::io::Error::other("unexpected path"))
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert_eq!(roots.unverified_roots(), std::slice::from_ref(&hung_root));
+        assert!(!roots.is_prunable_subdir(&canon_empty_dir));
+
+        roots
+            .prune_empty_parent_dirs(&[empty_movie_dir.join("movie.mkv")])
+            .await;
+        assert!(tokio::fs::try_exists(&empty_movie_dir).await.unwrap());
     }
 }

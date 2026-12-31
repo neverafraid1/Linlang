@@ -43,6 +43,10 @@ pub struct ScanResult {
     pub errors: Vec<String>,
     /// Directory timeouts that stopped traversal of the current target.
     pub timed_out_directories: Vec<PathBuf>,
+    /// Logical path prefixes deterministically skipped during traversal
+    /// (empty/multi-stream `BDMV/STREAM` directories, confirmed active-ancestor
+    /// symlink cycles, and dangling symlinks) that reconciliation must preserve.
+    pub excluded_prefixes: Vec<PathBuf>,
 }
 
 /// Scan options derived from LibraryOptions.
@@ -300,11 +304,14 @@ async fn process_directory_entry(
             match traversal_io(timeout, tokio::fs::metadata(&path)).await {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    result.incomplete = true;
+                    // Preserve deletion protection for dangling symlinks (e.g.
+                    // unmounted NAS volumes) at their logical path without
+                    // marking unrelated directories in the library incomplete.
                     debug!(
                         "Skipping broken/dangling symlink {}: {error}",
                         path.display()
                     );
+                    result.excluded_prefixes.push(path);
                     return Some(());
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
@@ -580,11 +587,14 @@ async fn scan_tree(
         match resolve_visited_dir_key(&dir, depth == 0, result).await {
             Ok(Some(key)) => {
                 if !visited_dirs.insert(key.clone()) {
-                    result.incomplete = true;
+                    // Record the symlink's logical path (never the canonical
+                    // ancestor target) so reconciliation preserves only this
+                    // cyclic subtree without wedging unrelated deletions.
                     debug!(
                         "Skipping active ancestor directory (symlink cycle): {}",
                         dir.display()
                     );
+                    result.excluded_prefixes.push(dir);
                     continue;
                 }
                 stack.push(TraversalStep::Exit(key));
@@ -614,12 +624,15 @@ async fn scan_tree(
         subdirs.sort_unstable();
 
         if is_bdmv_stream && media_files.len() != 1 {
-            result.incomplete = true;
+            // Both multi-stream and empty `BDMV/STREAM` directories are
+            // deterministically skipped; protect the `STREAM` prefix so
+            // previously indexed single-stream items are not silently dropped.
             debug!(
                 streams = media_files.len(),
                 "Skipping ambiguous Blu-ray transport stream directory: {}",
                 dir.display()
             );
+            result.excluded_prefixes.push(dir);
             continue;
         }
 
@@ -784,7 +797,7 @@ fn looks_like_episode_stem(stem: &str) -> bool {
     static EPISODE_STEM_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)
-                (?:^|[\s._(\[{-])s[0-9]{1,4}[\s._-]*e(?:p)?[0-9]{1,4}(?:$|[^a-z0-9])
+                (?:^|[\s._(\[{-])s[0-9]{1,4}[\s._-]*e(?:p)?[0-9]{1,4}(?:e(?:p)?[0-9]{1,4})*(?:v[0-9]{1,2})?(?:$|[^a-z0-9])
                 |第[\s._-]*[0-9一二三四五六七八九十百零〇两兩]+[\s._-]*[集话話回期]
             ",
         )
@@ -1888,6 +1901,90 @@ mod tests {
                 .iter()
                 .any(|item| item.media_path == readable_movie),
             "readable sibling movie in the same directory must still be discovered"
+        );
+    }
+
+    #[test]
+    fn episode_stem_detection_accepts_chained_multi_episode_and_version_suffixes() {
+        for stem in [
+            "Show.S01E01E02",
+            "Show.S01E01E02E03.1080p",
+            "Show.S01E01v2",
+            "Show.S01E01V12.WEB-DL",
+            "Show.S01E01E02v2",
+            "Show.S01E01-S01E02",
+        ] {
+            assert!(looks_like_episode_stem(stem), "{stem}");
+            let media = PathBuf::from(format!("{stem}.mkv"));
+            let index = CompanionIndex::for_directory(
+                std::slice::from_ref(&media),
+                vec![PathBuf::from("poster.jpg")],
+            );
+            let item = build_discovered_item(Path::new("/tv/Show"), media, &index);
+            assert!(
+                item.image_paths.is_empty(),
+                "{stem} must be classified as an episode and not inherit folder poster"
+            );
+        }
+        for non_episode in ["Show.S01E01abc", "Show.S01E01v2abc", "Movie.2024.1080p"] {
+            assert!(!looks_like_episode_stem(non_episode), "{non_episode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bdmv_multi_and_empty_stream_dirs_record_excluded_prefixes_without_incomplete() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let multi = root.join("Multi").join("BDMV").join("STREAM");
+        let empty = root.join("Empty").join("BDMV").join("STREAM");
+        std::fs::create_dir_all(&multi).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(multi.join("00001.m2ts"), b"a").unwrap();
+        std::fs::write(multi.join("00002.m2ts"), b"b").unwrap();
+        std::fs::write(root.join("Movie.mkv"), b"video").unwrap();
+
+        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+            .await
+            .unwrap();
+        assert!(!result.incomplete);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.items.len(), 1);
+        assert!(result.excluded_prefixes.contains(&multi));
+        assert!(result.excluded_prefixes.contains(&empty));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn active_ancestor_cycles_and_dangling_symlinks_record_logical_excluded_prefixes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("library");
+        let external = temp_dir.path().join("external");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("Clip.mkv"), b"video").unwrap();
+
+        let linked = root.join("Mounted");
+        let cycle = external.join("loop_to_root");
+        let dangling = root.join("unmounted_nas");
+        std::os::unix::fs::symlink(&external, &linked).unwrap();
+        std::os::unix::fs::symlink(&root, &cycle).unwrap();
+        std::os::unix::fs::symlink(temp_dir.path().join("missing"), &dangling).unwrap();
+
+        let result = scan_directory(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+            .await
+            .unwrap();
+        assert!(!result.incomplete);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.items.len(), 1);
+        assert!(
+            result
+                .excluded_prefixes
+                .contains(&linked.join("loop_to_root"))
+        );
+        assert!(result.excluded_prefixes.contains(&dangling));
+        assert!(
+            !result.excluded_prefixes.contains(&root),
+            "must record logical cycle path, never the ancestor target root"
         );
     }
 }

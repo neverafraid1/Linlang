@@ -41,6 +41,9 @@ pub(crate) const DAILY_MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs
 /// scan into a multi-megabyte WebSocket payload per connection.
 pub use crate::runtime::MAX_LIBRARY_CHANGED_ITEM_IDS;
 pub(crate) const DELETED_MEDIA_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+pub(crate) const DELETED_MEDIA_MAX_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const DELETED_MEDIA_MAX_BATCH_EVENTS: usize = 512;
+pub(crate) const DELETED_MEDIA_MAX_CANDIDATE_CONTAINERS: usize = 512;
 // A full reconciliation can remove hundreds of thousands of missing paths.
 
 /// Resolve persisted log retention days fail-closed: only a legitimately
@@ -1224,33 +1227,139 @@ pub(crate) fn record_deleted_media_event(
     }
 }
 
+fn deleted_media_batch_at_capacity(
+    pending: &std::collections::HashMap<i64, PendingLibraryRemovals>,
+    pending_events: usize,
+    max_batch_events: usize,
+    max_candidate_containers: usize,
+) -> bool {
+    if pending_events >= max_batch_events {
+        return true;
+    }
+    let total_candidates: usize = pending
+        .values()
+        .map(|batch| batch.candidate_seasons.len() + batch.candidate_series.len())
+        .sum();
+    total_candidates >= max_candidate_containers
+}
+
+async fn run_deleted_media_refresher<F, Fut>(
+    mut rx: mpsc::Receiver<DeletedMediaEvent>,
+    quiet_window: Duration,
+    max_wait: Duration,
+    max_batch_events: usize,
+    max_candidate_containers: usize,
+    mut flush: F,
+) where
+    F: FnMut(std::collections::HashMap<i64, PendingLibraryRemovals>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut pending = std::collections::HashMap::new();
+    let mut pending_events = 0usize;
+    let mut first_pending_at: Option<tokio::time::Instant> = None;
+
+    loop {
+        let event = if pending.is_empty() {
+            rx.recv().await
+        } else {
+            let now = tokio::time::Instant::now();
+            let max_deadline = first_pending_at.unwrap_or(now) + max_wait;
+            let deadline = (now + quiet_window).min(max_deadline);
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(event) => event,
+                Err(_) => {
+                    flush(std::mem::take(&mut pending)).await;
+                    pending_events = 0;
+                    first_pending_at = None;
+                    continue;
+                }
+            }
+        };
+        let Some(event) = event else { break };
+        let now = tokio::time::Instant::now();
+        if first_pending_at.is_none() {
+            first_pending_at = Some(now);
+        }
+        record_deleted_media_event(&mut pending, event);
+        pending_events += 1;
+
+        let max_deadline = first_pending_at.unwrap_or(now) + max_wait;
+        if now >= max_deadline
+            || deleted_media_batch_at_capacity(
+                &pending,
+                pending_events,
+                max_batch_events,
+                max_candidate_containers,
+            )
+        {
+            flush(std::mem::take(&mut pending)).await;
+            pending_events = 0;
+            first_pending_at = None;
+        }
+    }
+    if !pending.is_empty() {
+        flush(pending).await;
+    }
+}
+
 /// Coalesce watcher removals so a directory deletion invalidates shared
-/// read caches and notifies clients once per batch.
+/// read caches and notifies clients once per batch, while enforcing bounded
+/// batch sizes, bounded Season/Series candidate sets, and a maximum wait cap.
 // The event processor is the only sender. Drain through channel closure so
 // an in-flight rename or deletion can still publish its final result.
 pub(crate) fn start_deleted_media_refresher(
-    mut rx: mpsc::Receiver<DeletedMediaEvent>,
+    rx: mpsc::Receiver<DeletedMediaEvent>,
     state: IndexingService,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut pending = std::collections::HashMap::new();
-        loop {
-            let event = if pending.is_empty() {
-                rx.recv().await
-            } else {
-                match tokio::time::timeout(DELETED_MEDIA_REFRESH_INTERVAL, rx.recv()).await {
-                    Ok(event) => event,
-                    Err(_) => {
-                        flush_deleted_media_events(&state, &mut pending).await;
-                        continue;
-                    }
-                }
-            };
-            let Some(event) = event else { break };
-            record_deleted_media_event(&mut pending, event);
-        }
-        flush_deleted_media_events(&state, &mut pending).await;
+        let state_ref = &state;
+        run_deleted_media_refresher(
+            rx,
+            DELETED_MEDIA_REFRESH_INTERVAL,
+            DELETED_MEDIA_MAX_WAIT,
+            DELETED_MEDIA_MAX_BATCH_EVENTS,
+            DELETED_MEDIA_MAX_CANDIDATE_CONTAINERS,
+            |mut batches| async move {
+                flush_deleted_media_events(state_ref, &mut batches).await;
+            },
+        )
+        .await;
     })
+}
+
+/// Acquire `library_scan_lock` for realtime TV orphan pruning when the library
+/// is idle or only briefly held by a transient realtime mutation. If an active
+/// full or incremental scan is running (or starts while waiting), defer pruning
+/// to the scan's completion pass via `mark_tv_orphan_prune_needed`.
+async fn acquire_tv_orphan_prune_lock(
+    indexing: &crate::runtime::IndexingState,
+    library_id: i64,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let scan_lock = indexing.library_scan_lock(library_id);
+    loop {
+        if indexing.is_library_scan_active(library_id) {
+            indexing.mark_tv_orphan_prune_needed(library_id);
+            if indexing.is_library_scan_active(library_id) {
+                return None;
+            }
+            continue;
+        }
+        let scan_started = indexing.library_scan_started_notify.notified();
+        tokio::pin!(scan_started);
+        scan_started.as_mut().enable();
+        if indexing.is_library_scan_active(library_id) {
+            continue;
+        }
+        let guard = tokio::select! {
+            biased;
+            guard = scan_lock.clone().lock_owned() => Some(guard),
+            _ = &mut scan_started => None,
+        };
+        if let Some(guard) = guard {
+            let _ = indexing.take_tv_orphan_prune_needed(library_id);
+            return Some(guard);
+        }
+    }
 }
 
 pub(crate) async fn flush_deleted_media_events(
@@ -1270,41 +1379,33 @@ pub(crate) async fn flush_deleted_media_events(
                 None
             }
         };
-        if library.as_ref().is_some_and(|lib| lib.r#type == "tvshows") {
-            let scan_lock = state.indexing.library_scan_lock(library_id);
-            match scan_lock.try_lock() {
-                Ok(_scan_guard) => {
-                    let seasons: Vec<i64> = batch.candidate_seasons.iter().copied().collect();
-                    let series: Vec<i64> = batch.candidate_series.iter().copied().collect();
-                    let seasons_opt = (!seasons.is_empty()).then_some(seasons.as_slice());
-                    let series_opt = (!series.is_empty()).then_some(series.as_slice());
-                    match crate::indexing::remove_orphaned_tv_hierarchy(
-                        state,
-                        library_id,
-                        seasons_opt,
-                        series_opt,
-                    )
-                    .await
-                    {
-                        Ok(orphaned_ids) if !orphaned_ids.is_empty() => {
-                            let remaining =
-                                MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(batch.item_ids.len());
-                            batch
-                                .item_ids
-                                .extend(orphaned_ids.iter().take(remaining).copied());
-                            batch.change_count += orphaned_ids.len();
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            warn!(%library_id, %error, "Cannot prune orphaned TV hierarchy after realtime media deletion");
-                        }
-                    }
+        if library.as_ref().is_some_and(|lib| lib.r#type == "tvshows")
+            && let Some(_scan_guard) =
+                acquire_tv_orphan_prune_lock(&state.indexing, library_id).await
+        {
+            let seasons: Vec<i64> = batch.candidate_seasons.iter().copied().collect();
+            let series: Vec<i64> = batch.candidate_series.iter().copied().collect();
+            let seasons_opt = (!seasons.is_empty()).then_some(seasons.as_slice());
+            let series_opt = (!series.is_empty()).then_some(series.as_slice());
+            match crate::indexing::remove_orphaned_tv_hierarchy(
+                state,
+                library_id,
+                seasons_opt,
+                series_opt,
+            )
+            .await
+            {
+                Ok(orphaned_ids) if !orphaned_ids.is_empty() => {
+                    let remaining =
+                        MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(batch.item_ids.len());
+                    batch
+                        .item_ids
+                        .extend(orphaned_ids.iter().take(remaining).copied());
+                    batch.change_count += orphaned_ids.len();
                 }
-                Err(_) => {
-                    // A scan is currently mutating this library's TV hierarchy;
-                    // defer orphan pruning to the scan's own completion pass so
-                    // newly created Series/Season shells are never raced.
-                    state.indexing.mark_tv_orphan_prune_needed(library_id);
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(%library_id, %error, "Cannot prune orphaned TV hierarchy after realtime media deletion");
                 }
             }
         }
@@ -1919,5 +2020,155 @@ mod tests {
         assert_eq!(ws_active.try_recv(), Err(TryRecvError::Empty));
         assert!(stream_active.deliver());
         assert!(updates.cached_session_capabilities("sid-active").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleted_media_refresher_enforces_max_wait_max_batch_and_max_containers() {
+        // 1. Continuous stream (every 350ms < 500ms quiet window) still flushes at max_wait (1s).
+        let (tx, rx) = mpsc::channel(16);
+        let (flushed_tx, mut flushed_rx) = mpsc::unbounded_channel();
+        let mut worker = std::pin::pin!(run_deleted_media_refresher(
+            rx,
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            10,
+            10,
+            |batches| {
+                flushed_tx.send(batches).unwrap();
+                std::future::ready(())
+            },
+        ));
+
+        for id in 1..=4 {
+            tx.try_send(DeletedMediaEvent {
+                library_id: 1,
+                item_id: id,
+                season_id: Some(100),
+                series_id: Some(200),
+            })
+            .unwrap();
+            assert!(futures_util::poll!(&mut worker).is_pending());
+            if id < 4 {
+                tokio::time::advance(Duration::from_millis(350)).await;
+                assert!(futures_util::poll!(&mut worker).is_pending());
+            }
+        }
+        let first_flush = flushed_rx
+            .try_recv()
+            .expect("continuous deletion stream must flush at max_wait without starvation");
+        assert_eq!(first_flush[&1].change_count, 3);
+
+        // 2. Reaching max_batch_events flushes immediately without waiting for quiet window.
+        let (tx, rx) = mpsc::channel(16);
+        let (flushed_tx, mut flushed_rx) = mpsc::unbounded_channel();
+        let mut worker = std::pin::pin!(run_deleted_media_refresher(
+            rx,
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            3,
+            100,
+            |batches| {
+                flushed_tx.send(batches).unwrap();
+                std::future::ready(())
+            },
+        ));
+        for id in 1..=3 {
+            tx.try_send(DeletedMediaEvent {
+                library_id: 7,
+                item_id: id,
+                season_id: Some(10),
+                series_id: Some(20),
+            })
+            .unwrap();
+        }
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let batch = flushed_rx
+            .try_recv()
+            .expect("batch reaching max_batch_events must flush immediately");
+        assert_eq!(batch[&7].change_count, 3);
+
+        // 3. Reaching max_candidate_containers flushes immediately to bound Season/Series sets.
+        for (item_id, season_id, series_id) in [(10, 1, 100), (11, 2, 200)] {
+            tx.try_send(DeletedMediaEvent {
+                library_id: 7,
+                item_id,
+                season_id: Some(season_id),
+                series_id: Some(series_id),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        worker.await;
+        let final_batch = flushed_rx.try_recv().unwrap();
+        assert_eq!(final_batch[&7].change_count, 2);
+
+        let (tx, rx) = mpsc::channel(16);
+        let (flushed_tx, mut flushed_rx) = mpsc::unbounded_channel();
+        let mut worker = std::pin::pin!(run_deleted_media_refresher(
+            rx,
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+            100,
+            4,
+            |batches| {
+                flushed_tx.send(batches).unwrap();
+                std::future::ready(())
+            },
+        ));
+        for (item_id, season_id, series_id) in [(1, 10, 100), (2, 11, 101)] {
+            tx.try_send(DeletedMediaEvent {
+                library_id: 9,
+                item_id,
+                season_id: Some(season_id),
+                series_id: Some(series_id),
+            })
+            .unwrap();
+        }
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let container_batch = flushed_rx
+            .try_recv()
+            .expect("batch reaching max_candidate_containers must flush immediately");
+        assert_eq!(container_batch[&9].candidate_seasons.len(), 2);
+        assert_eq!(container_batch[&9].candidate_series.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tv_orphan_prune_waits_for_short_mutation_lock_but_defers_for_active_scan() {
+        let state = crate::runtime::tests::test_state();
+        let indexing = &state.indexing;
+        let library_id = 55_i64;
+        let lock = indexing.library_scan_lock(library_id);
+
+        // 1. Transient short mutation lock (NOT an active scan): pruner waits and acquires
+        //    the lock as soon as the mutation finishes without stranding a deferred flag.
+        let mutation_guard = lock.lock().await;
+        let mut prune = std::pin::pin!(acquire_tv_orphan_prune_lock(indexing, library_id));
+        assert!(futures_util::poll!(&mut prune).is_pending());
+        assert!(!indexing.take_tv_orphan_prune_needed(library_id));
+        drop(mutation_guard);
+        let acquired = prune.await;
+        assert!(acquired.is_some());
+        drop(acquired);
+
+        // 2. Active full/incremental scan holding scan_lock: pruner immediately defers
+        //    and sets the pending TV orphan prune flag for the scan to drain.
+        let scan_guard = lock.lock().await;
+        let active_scan = indexing.begin_library_scan(library_id);
+        let acquired = acquire_tv_orphan_prune_lock(indexing, library_id).await;
+        assert!(acquired.is_none());
+        assert!(indexing.take_tv_orphan_prune_needed(library_id));
+        drop(active_scan);
+        drop(scan_guard);
+
+        // 3. If an active scan starts while pruner is waiting on a transient mutation lock,
+        //    the pruner wakes immediately, records the deferred flag, and returns None.
+        let mutation_guard = lock.lock().await;
+        let mut prune = std::pin::pin!(acquire_tv_orphan_prune_lock(indexing, library_id));
+        assert!(futures_util::poll!(&mut prune).is_pending());
+        let active_scan = indexing.begin_library_scan(library_id);
+        assert!(prune.await.is_none());
+        assert!(indexing.take_tv_orphan_prune_needed(library_id));
+        drop(active_scan);
+        drop(mutation_guard);
     }
 }

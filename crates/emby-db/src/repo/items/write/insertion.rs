@@ -20,6 +20,57 @@ use crate::repo::items::version_locks::{self as locks, lock_source_group, pin_li
 pub use batch::insert_independent_scan_files;
 use emby_core::media_name::{is_movie_segment, movie_release_signature};
 
+const MISSING_PARENT_PREFIX: &str = "Missing parent ";
+const MEDIA_VERSIONS_LIBRARY_PATH_UNIQUE: &str = "media_versions_library_path_unique";
+
+impl DbError {
+    pub(super) fn missing_parent(id: i64) -> Self {
+        Self::NotFound(format!("{MISSING_PARENT_PREFIX}{id}"))
+    }
+
+    /// Returns the vanished parent version ID when an insert/hierarchy write
+    /// failed because a cached parent no longer exists in `media_versions`.
+    /// Cross-library and generic validation errors always return `None`.
+    pub fn missing_parent_id(&self) -> Option<i64> {
+        match self {
+            Self::NotFound(message) => message
+                .strip_prefix(MISSING_PARENT_PREFIX)
+                .and_then(|raw| raw.parse::<i64>().ok()),
+            _ => None,
+        }
+    }
+}
+
+fn is_library_path_unique_violation_parts(
+    sqlstate: Option<&str>,
+    constraint: Option<&str>,
+) -> bool {
+    sqlstate == Some("23505") && constraint == Some(MEDIA_VERSIONS_LIBRARY_PATH_UNIQUE)
+}
+
+pub(super) fn is_library_path_unique_violation(error: &DbError) -> bool {
+    is_library_path_unique_violation_parts(
+        error.sqlstate_code().as_deref(),
+        error.constraint_name(),
+    )
+}
+
+pub(super) async fn path_occupant_entity(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    path: &str,
+) -> DbResult<Option<i64>> {
+    MediaVersions::find()
+        .select_only()
+        .column(VerCol::EntityId)
+        .filter(VerCol::LibraryId.eq(library_id))
+        .filter(VerCol::Path.eq(path))
+        .into_tuple::<i64>()
+        .one(tx)
+        .await
+        .map_err(orm_err)
+}
+
 pub(super) fn parent_versions(row: &MediaItemInsert) -> Vec<i64> {
     [row.parent_id, row.series_id, row.season_id]
         .into_iter()
@@ -74,26 +125,28 @@ pub(super) async fn resolve_parents(
     }
     let query = Query::select()
         .column((MediaVersions, VerCol::Id))
+        .column((MediaVersions, VerCol::LibraryId))
         .columns([EntCol::Id, EntCol::Type, EntCol::TvParentId].map(|col| (MediaEntities, col)))
         .from(MediaVersions)
         .inner_join(
             MediaEntities,
             Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
         )
-        .and_where(VerCol::LibraryId.eq(library))
         .and_where(col_eq_any(VerCol::Id, ids))
         .take();
-    let rows: Vec<(i64, i64, String, Option<i64>)> = fetch_values(tx, &query).await?;
-    let owner = |id: i64| {
-        rows.iter().find(|r| r.0 == id).ok_or_else(|| {
-            DbError::ValidationError(format!("Parent {id} is outside library {library}"))
-        })
+    let rows: Vec<(i64, i64, i64, String, Option<i64>)> = fetch_values(tx, &query).await?;
+    let owner = |id: i64| match rows.iter().find(|r| r.0 == id) {
+        Some(row) if row.1 == library => Ok(row),
+        Some(_) => Err(DbError::ValidationError(format!(
+            "Parent {id} is outside library {library}"
+        ))),
+        None => Err(DbError::missing_parent(id)),
     };
     let show = series.map(owner).transpose()?;
     let season = season.map(owner).transpose()?;
-    if show.is_some_and(|r| r.2 != "Series" || !matches!(item_type, "Season" | "Episode"))
+    if show.is_some_and(|r| r.3 != "Series" || !matches!(item_type, "Season" | "Episode"))
         || season.is_some_and(|r| {
-            r.2 != "Season" || item_type != "Episode" || show.is_some_and(|s| r.3 != Some(s.1))
+            r.3 != "Season" || item_type != "Episode" || show.is_some_and(|s| r.4 != Some(s.2))
         })
     {
         return Err(DbError::ValidationError("Inconsistent TV parents".into()));
@@ -102,11 +155,11 @@ pub(super) async fn resolve_parents(
     let browse = parent
         .map(owner)
         .transpose()?
-        .map(|r| r.1)
-        .filter(|&id| tv.is_none_or(|t| t.1 != id));
+        .map(|r| r.2)
+        .filter(|&id| tv.is_none_or(|t| t.2 != id));
     Ok(Parents {
         browse,
-        tv: tv.map(|r| r.1),
+        tv: tv.map(|r| r.2),
         kind: tv.map(|_| if season.is_some() { "Season" } else { "Series" }),
     })
 }
@@ -694,5 +747,218 @@ fn rewrite_migrated_sources(sources: &mut [JsonValue], id: i64) {
             source.insert("Id".into(), source_id.into());
             source.insert("ItemId".into(), id.to_string().into());
         }
+    }
+}
+
+impl MediaItemInsert {
+    /// Insert a synthetic Series/Season container while protecting against
+    /// `media_versions_library_path_unique` (`23505`). If another entity
+    /// already owns `(library_id, path)`, insert with `path = None` and return
+    /// `(version_id, None)`; unrelated unique violations always propagate.
+    pub async fn insert_synthetic_container(
+        &self,
+        pool: &PgPool,
+    ) -> DbResult<(i64, Option<String>)> {
+        if !self.is_synthetic {
+            return Err(DbError::ValidationError(
+                "insert_synthetic_container requires is_synthetic = true".into(),
+            ));
+        }
+        let db = orm_db(pool);
+        let parents = parent_versions(self);
+        let extracted = extract_insert_fields(self);
+        let bindings = provider_bindings::provider_pairs(&self.provider_ids)?;
+        for _ in 0..4 {
+            let tx = db.begin().await.map_err(orm_err)?;
+            locks::lock_provider_identities(&tx, self.library_id, &self.item_type, &bindings)
+                .await?;
+            let observed = series_providers(&tx, series_version(self)).await?;
+            let aliases = insert_keys(self, &self.provider_ids, observed.as_ref());
+            let scopes: Vec<_> = aliases
+                .confirmed()
+                .filter_map(user_data_key::cross_library_key_lock_scope)
+                .collect();
+            lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
+            pin_library_key_share(&tx, self.library_id).await?;
+            locks::lock_catalog(&tx, &[], &parents, &[], &[]).await?;
+            if observed != series_providers(&tx, series_version(self)).await? {
+                tx.rollback().await.map_err(orm_err)?;
+                continue;
+            }
+            let resolved_parents = resolve_parents(
+                &tx,
+                self.library_id,
+                &self.item_type,
+                self.parent_id,
+                self.series_id,
+                self.season_id,
+            )
+            .await?;
+            let content_id = user_data_key::for_insert(&tx, &self.item_type, &aliases).await?;
+            let entity_id = MediaEntities::insert(entity_model(
+                self,
+                &extracted,
+                &resolved_parents,
+                content_id,
+            ))
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?
+            .last_insert_id;
+            if !bindings.is_empty() {
+                provider_bindings::insert_bindings(
+                    &tx,
+                    entity_id,
+                    self.library_id,
+                    &self.item_type,
+                    bindings.clone(),
+                )
+                .await?;
+            }
+            let presentation_id =
+                Presentations::insert(presentation_model(self, InsertMode::Scan(None), entity_id))
+                    .exec(&tx)
+                    .await
+                    .map_err(orm_err)?
+                    .last_insert_id;
+            let (version_id, stored_path) = insert_synthetic_version_with_path_guard(
+                &tx,
+                self,
+                &extracted,
+                presentation_id,
+                entity_id,
+            )
+            .await?;
+            tx.commit().await.map_err(orm_err)?;
+            return Ok((version_id, stored_path));
+        }
+        Err(DbError::Conflict(
+            "Parent series providers changed while inserting synthetic container".into(),
+        ))
+    }
+}
+
+async fn insert_synthetic_version_with_path_guard(
+    tx: &DatabaseTransaction,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    presentation_id: i64,
+    entity_id: i64,
+) -> DbResult<(i64, Option<String>)> {
+    let Some(requested_path) = row.path.as_deref() else {
+        let id = insert_version(
+            tx,
+            row,
+            extracted,
+            InsertMode::Scan(None),
+            presentation_id,
+            entity_id,
+        )
+        .await?;
+        return Ok((id, None));
+    };
+
+    for attempt in 0..2 {
+        let sp = tx.begin().await.map_err(orm_err)?;
+        let version = version_model(
+            row,
+            extracted,
+            presentation_id,
+            entity_id,
+            row.media_sources.clone(),
+        );
+        match MediaVersions::insert(version)
+            .exec(&sp)
+            .await
+            .map_err(orm_err)
+        {
+            Ok(inserted) => {
+                sp.commit().await.map_err(orm_err)?;
+                return Ok((inserted.last_insert_id, Some(requested_path.to_owned())));
+            }
+            Err(err) if is_library_path_unique_violation(&err) => {
+                sp.rollback().await.map_err(orm_err)?;
+                match path_occupant_entity(tx, row.library_id, requested_path).await? {
+                    Some(occupant) if occupant != entity_id => {
+                        tracing::debug!(
+                            library_id = row.library_id,
+                            entity_id,
+                            occupant_entity_id = occupant,
+                            path = requested_path,
+                            "Synthetic container path occupied by another entity; inserting without path"
+                        );
+                        let mut fallback = version_model(
+                            row,
+                            extracted,
+                            presentation_id,
+                            entity_id,
+                            row.media_sources.clone(),
+                        );
+                        fallback.path = Set(None);
+                        let inserted = MediaVersions::insert(fallback)
+                            .exec(tx)
+                            .await
+                            .map_err(orm_err)?;
+                        return Ok((inserted.last_insert_id, None));
+                    }
+                    None if attempt == 0 => continue,
+                    _ => return Err(err),
+                }
+            }
+            Err(err) => {
+                sp.rollback().await.map_err(orm_err)?;
+                return Err(err);
+            }
+        }
+    }
+    Err(DbError::Conflict(
+        "Synthetic container path occupation changed repeatedly while inserting".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_parent_error_distinguishes_vanished_parents_from_validation_and_generic_errors() {
+        let missing = DbError::missing_parent(42);
+        assert_eq!(missing.missing_parent_id(), Some(42));
+        assert!(!missing.is_retryable_db_error());
+
+        for non_missing in [
+            DbError::ValidationError("Parent 42 is outside library 1".into()),
+            DbError::ValidationError("Inconsistent TV parents".into()),
+            DbError::NotFound("Item 42 not found".into()),
+            DbError::NotFound("Missing parent abc".into()),
+            DbError::Conflict("Missing parent 42".into()),
+        ] {
+            assert_eq!(non_missing.missing_parent_id(), None, "{non_missing:?}");
+        }
+    }
+
+    #[test]
+    fn library_path_unique_violation_matches_only_exact_constraint() {
+        assert!(is_library_path_unique_violation_parts(
+            Some("23505"),
+            Some("media_versions_library_path_unique")
+        ));
+        for (code, constraint) in [
+            (
+                Some("23505"),
+                Some("media_versions_synthetic_entity_unique"),
+            ),
+            (Some("23505"), Some("media_entities_guid_key")),
+            (Some("23505"), None),
+            (Some("23503"), Some("media_versions_library_path_unique")),
+            (None, Some("media_versions_library_path_unique")),
+        ] {
+            assert!(
+                !is_library_path_unique_violation_parts(code, constraint),
+                "code={code:?} constraint={constraint:?}"
+            );
+        }
+        let unlabeled = DbError::from(crate::test_driver::sqlstate("23505"));
+        assert!(!is_library_path_unique_violation(&unlabeled));
     }
 }

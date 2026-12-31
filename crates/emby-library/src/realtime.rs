@@ -18,6 +18,7 @@ pub struct RealtimeDeleteProtection<'a> {
     library_id: i64,
     root: PathBuf,
     pub roots: Vec<PathBuf>,
+    sentinel: Option<String>,
     scan_options: ScanOptions,
     allow_mass_delete: bool,
 }
@@ -29,7 +30,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         path: &Path,
     ) -> Option<Self> {
         let roots = configured_library_root_paths(&library.paths);
-        let Some(root) = containing_library_root(&roots, path) else {
+        let Some(root) = containing_library_root(&roots, path).map(Path::to_path_buf) else {
             warn!(
                 library = %library.name,
                 path = %path.display(),
@@ -37,6 +38,37 @@ impl<'a> RealtimeDeleteProtection<'a> {
             );
             return None;
         };
+        Self::for_resolved_root(mount_protection, library, roots, root, path).await
+    }
+
+    /// Initialize realtime delete protection once for a batch of paths within
+    /// `library`, running a single mount health and sentinel check for all
+    /// configured library roots.
+    pub async fn for_library_paths(
+        mount_protection: &'a SharedMountProtection,
+        library: &LibraryRow,
+        paths: &[&Path],
+    ) -> Option<Self> {
+        let roots = configured_library_root_paths(&library.paths);
+        let Some((sample_path, primary_root)) = paths.iter().find_map(|path| {
+            containing_library_root(&roots, path).map(|root| (*path, root.to_path_buf()))
+        }) else {
+            warn!(
+                library = %library.name,
+                "Blocking realtime deletion batch outside configured library roots"
+            );
+            return None;
+        };
+        Self::for_resolved_root(mount_protection, library, roots, primary_root, sample_path).await
+    }
+
+    async fn for_resolved_root(
+        mount_protection: &'a SharedMountProtection,
+        library: &LibraryRow,
+        roots: Vec<PathBuf>,
+        root: PathBuf,
+        sample_path: &Path,
+    ) -> Option<Self> {
         let LibraryDeletePolicy {
             allow_mass_delete,
             sentinel,
@@ -45,7 +77,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
             .ok()?;
         let blocked = with_mount_protection(mount_protection, |guard| {
             let now = Instant::now();
-            if guard.probe_backoff.is_backed_off(root, now) {
+            if guard.probe_backoff.is_backed_off(&root, now) {
                 Some("mount probe backoff")
             } else if !allow_mass_delete && guard.delete_breaker.is_tripped(library.id, now) {
                 Some("delete circuit breaker cooldown")
@@ -56,7 +88,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         if let Some(reason) = blocked {
             warn!(
                 library = %library.name,
-                path = %path.display(),
+                path = %sample_path.display(),
                 reason,
                 "Blocking realtime deletion"
             );
@@ -67,7 +99,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
         {
             warn!(
                 library = %library.name,
-                path = %path.display(),
+                path = %sample_path.display(),
                 reason,
                 "Blocking realtime deletion because library mount health check failed"
             );
@@ -77,11 +109,83 @@ impl<'a> RealtimeDeleteProtection<'a> {
         Some(Self {
             mount_protection,
             library_id: library.id,
-            root: root.to_path_buf(),
+            root,
             roots,
+            sentinel,
             scan_options: discovery_options(&options),
             allow_mass_delete,
         })
+    }
+
+    pub fn contains_path(&self, path: &Path) -> bool {
+        containing_library_root(&self.roots, path).is_some()
+    }
+
+    /// Re-verify mount health, sentinel presence, delete circuit breaker state,
+    /// and a witness root media probe once per deletion chunk instead of once
+    /// per individual file.
+    pub async fn check_chunk_health(&self) -> bool {
+        self.check_chunk_health_for_paths(&[]).await
+    }
+
+    /// Re-verify mount health, sentinel presence, delete circuit breaker state,
+    /// and witness root media probes once for all roots touched by `paths`.
+    pub async fn check_chunk_health_for_paths(&self, paths: &[&Path]) -> bool {
+        let mut affected_roots: Vec<&Path> = Vec::new();
+        for path in paths {
+            if let Some(root) = containing_library_root(&self.roots, path)
+                && !affected_roots.contains(&root)
+            {
+                affected_roots.push(root);
+            }
+        }
+        if affected_roots.is_empty() {
+            affected_roots.push(self.root.as_path());
+        }
+        let blocked = with_mount_protection(self.mount_protection, |guard| {
+            let now = Instant::now();
+            if affected_roots
+                .iter()
+                .any(|root| guard.probe_backoff.is_backed_off(root, now))
+            {
+                Some("mount probe backoff")
+            } else if !self.allow_mass_delete
+                && guard.delete_breaker.is_tripped(self.library_id, now)
+            {
+                Some("delete circuit breaker cooldown")
+            } else {
+                None
+            }
+        });
+        if let Some(reason) = blocked {
+            warn!(
+                library_id = self.library_id,
+                reason, "Stopping batched realtime deletion chunk"
+            );
+            return false;
+        }
+        if let Err(reason) =
+            check_scan_mounts(&self.roots, self.sentinel.as_deref(), self.mount_protection).await
+        {
+            warn!(
+                library_id = self.library_id,
+                reason, "Stopping batched realtime deletion because mount health check failed"
+            );
+            return false;
+        }
+        if !self.allow_mass_delete {
+            for root in affected_roots {
+                if self.has_media(root).await != Some(true) {
+                    warn!(
+                        library_id = self.library_id,
+                        root = %root.display(),
+                        "Stopping batched realtime deletion under unconfirmed mount"
+                    );
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     // Only NotFound confirms a deletion. A stale handle or a replacement file
@@ -113,11 +217,10 @@ impl<'a> RealtimeDeleteProtection<'a> {
             .ok()
     }
 
-    async fn root_inventory(
+    async fn root_inventory_for_counts(
         &self,
         db: &PgPool,
-        path: &Path,
-        requested: usize,
+        counts_by_root: impl Fn(&Path) -> usize,
         library_count: usize,
     ) -> emby_db::DbResult<Option<Vec<RootInventory>>> {
         if self.allow_mass_delete {
@@ -125,7 +228,8 @@ impl<'a> RealtimeDeleteProtection<'a> {
         }
         let mut inventory = Vec::new();
         for root in &self.roots {
-            let affected = path.starts_with(root);
+            let requested = counts_by_root(root);
+            let affected = requested > 0;
             let Some(populated) = self.has_media(root).await else {
                 return Ok(None);
             };
@@ -166,9 +270,53 @@ impl<'a> RealtimeDeleteProtection<'a> {
         limits: impl Future<Output = Option<DeleteLimits>>,
     ) -> emby_db::DbResult<Option<DeleteBudgetGuard>> {
         let existing = count_library_physical_versions(db, self.library_id).await?;
-        let Some(roots) = self.root_inventory(db, path, requested, existing).await? else {
+        let Some(roots) = self
+            .root_inventory_for_counts(
+                db,
+                |root| if path.starts_with(root) { requested } else { 0 },
+                existing,
+            )
+            .await?
+        else {
             return Ok(None);
         };
+        self.reserve_with_roots(existing, requested, &roots, limits)
+            .await
+    }
+
+    /// Reserve a single delete budget covering a batch of file paths belonging
+    /// to this library, computing per-root loss inventory across all roots.
+    pub async fn reserve_batch(
+        &self,
+        db: &PgPool,
+        paths: &[&Path],
+        limits: impl Future<Output = Option<DeleteLimits>>,
+    ) -> emby_db::DbResult<Option<DeleteBudgetGuard>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let existing = count_library_physical_versions(db, self.library_id).await?;
+        let Some(roots) = self
+            .root_inventory_for_counts(
+                db,
+                |root| paths.iter().filter(|path| path.starts_with(root)).count(),
+                existing,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.reserve_with_roots(existing, paths.len(), &roots, limits)
+            .await
+    }
+
+    async fn reserve_with_roots(
+        &self,
+        existing: usize,
+        requested: usize,
+        roots: &[RootInventory],
+        limits: impl Future<Output = Option<DeleteLimits>>,
+    ) -> emby_db::DbResult<Option<DeleteBudgetGuard>> {
         let limits = limits.await;
         match DeleteBudgetGuard::reserve(
             self.mount_protection,
@@ -177,7 +325,7 @@ impl<'a> RealtimeDeleteProtection<'a> {
             requested,
             limits,
             self.allow_mass_delete,
-            &roots,
+            roots,
         ) {
             Ok(budget) => Ok(Some(budget)),
             Err(reason) => {
@@ -258,10 +406,12 @@ impl Drop for PendingRename<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum RenameAction {
     RescanBoth,
     Migrated(Vec<i64>),
     Skip,
+    Conflict,
     DeleteSource,
     DeleteAndRescan,
     RescanDestination,
@@ -295,9 +445,9 @@ pub async fn migrate(
         Ok(outcome) if outcome.conflicted => {
             warn!(
                 library_id, from = %from_str, to = %to_str,
-                "Rename conflicted with existing path, falling back to protected delete and scan"
+                "Rename conflicted with existing catalog path; preserving source row without destructive fallback"
             );
-            RenameAction::DeleteAndRescan
+            RenameAction::Conflict
         }
         Ok(outcome) => {
             if outcome.migrated_count > 0 {
@@ -316,5 +466,65 @@ pub async fn migrate(
             );
             RenameAction::Skip
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_library(id: i64, roots: &[PathBuf], options: serde_json::Value) -> LibraryRow {
+        LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
+            id,
+            name: "Movies".into(),
+            r#type: "movies".into(),
+            paths: json!(roots),
+            options,
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_health_verifies_sentinel_witness_media_and_backoff_once_per_chunk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Movies");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let sentinel = root.join(".mounted");
+        let witness = root.join("witness.mkv");
+        let deleted = root.join("deleted.mkv");
+        tokio::fs::write(&sentinel, b"ok").await.unwrap();
+        tokio::fs::write(&witness, b"video").await.unwrap();
+
+        let library = test_library(
+            1,
+            std::slice::from_ref(&root),
+            json!({ "LinlangMountSentinelFile": ".mounted" }),
+        );
+        let protection_state = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let guard = RealtimeDeleteProtection::for_library_paths(
+            &protection_state,
+            &library,
+            &[deleted.as_path()],
+        )
+        .await
+        .expect("healthy root with sentinel must initialize protection");
+
+        assert!(guard.contains_path(&deleted));
+        assert!(!guard.contains_path(Path::new("/other/deleted.mkv")));
+        assert!(guard.check_chunk_health().await);
+
+        // Removing the witness media blocks chunk health when allow_mass_delete is false.
+        tokio::fs::remove_file(&witness).await.unwrap();
+        assert!(!guard.check_chunk_health().await);
+
+        // Restoring witness media re-enables chunk health; removing sentinel blocks it.
+        tokio::fs::write(&witness, b"video").await.unwrap();
+        assert!(guard.check_chunk_health().await);
+        tokio::fs::remove_file(&sentinel).await.unwrap();
+        assert!(!guard.check_chunk_health().await);
     }
 }

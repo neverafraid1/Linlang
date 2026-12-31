@@ -15,14 +15,45 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use emby_core::state::{FsEvent, FsEventKind};
+use emby_core::state::{
+    DebouncedFsEvent, FsEvent, FsEventKind, PathProtectionHandle, PathProtectionRegistry,
+};
 use notify::{
     Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{ModifyKind, RenameMode},
+    event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
+
+const TEMP_DOWNLOAD_EXTENSIONS: &[&str] = &[
+    "part",
+    "!qb",
+    "tmp",
+    "crdownload",
+    "aria2",
+    "partial",
+    "filepart",
+    "download",
+    "downloading",
+    "opdownload",
+    "!ut",
+    "bc!",
+    "ytdl",
+];
+
+/// Returns `true` if `path` has an explicit temporary download/transfer file
+/// extension (case-insensitive). Extensionless directories and normal media or
+/// sidecar paths always return `false`.
+pub fn has_temp_download_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            TEMP_DOWNLOAD_EXTENSIONS
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
 
 /// Keep native rename cookies private to the watcher and its debounce queue.
 /// Other producers (CloudDrive2, API, automatic library refreshes) already send FsEvents.
@@ -30,6 +61,9 @@ use tracing::{debug, error, info, warn};
 pub struct WatcherEvent {
     event: FsEvent,
     tracker: Option<usize>,
+    is_directory: bool,
+    is_rename_half: bool,
+    protection: Option<PathProtectionHandle>,
 }
 
 impl From<FsEvent> for WatcherEvent {
@@ -37,6 +71,9 @@ impl From<FsEvent> for WatcherEvent {
         Self {
             event,
             tracker: None,
+            is_directory: false,
+            is_rename_half: false,
+            protection: None,
         }
     }
 }
@@ -51,6 +88,9 @@ pub struct FsWatcherManager {
     /// event channel overflows. This preserves correctness without retaining
     /// a task or an event for every changed path.
     overflowed_libraries: Arc<Mutex<HashSet<i64>>>,
+    /// Optional shared registry for registering RAII rename protection as soon
+    /// as native rename events are observed.
+    path_protection: Option<PathProtectionRegistry>,
 }
 
 impl FsWatcherManager {
@@ -59,6 +99,19 @@ impl FsWatcherManager {
             event_tx,
             watchers: HashMap::new(),
             overflowed_libraries: Arc::new(Mutex::new(HashSet::new())),
+            path_protection: None,
+        }
+    }
+
+    pub fn with_path_protection(
+        event_tx: mpsc::Sender<WatcherEvent>,
+        path_protection: PathProtectionRegistry,
+    ) -> Self {
+        Self {
+            event_tx,
+            watchers: HashMap::new(),
+            overflowed_libraries: Arc::new(Mutex::new(HashSet::new())),
+            path_protection: Some(path_protection),
         }
     }
 
@@ -73,6 +126,7 @@ impl FsWatcherManager {
         }
         let tx = self.event_tx.clone();
         let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
+        let path_protection = self.path_protection.clone();
         let runtime = tokio::runtime::Handle::current();
 
         let registration = tokio::task::spawn_blocking(move || {
@@ -80,7 +134,12 @@ impl FsWatcherManager {
             let mut watcher = match notify::recommended_watcher(
                 move |res: notify::Result<NotifyEvent>| match res {
                     Ok(event) => {
-                        for event in map_notify_event(library_id, &roots, event) {
+                        for event in map_notify_event_with_protection(
+                            library_id,
+                            &roots,
+                            event,
+                            path_protection.as_ref(),
+                        ) {
                             enqueue_event_with_overflow_refresh(
                                 &tx,
                                 &overflowed_libraries,
@@ -226,64 +285,110 @@ fn should_suppress_self_written_sidecar(path: &Path, kind: &FsEventKind) -> bool
         && crate::is_recent_linlang_self_write_sync(path)
 }
 
+#[cfg(test)]
+fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> Vec<WatcherEvent> {
+    map_notify_event_with_protection(library_id, roots, event, None)
+}
+
+fn map_native_both_rename(
+    library_id: i64,
+    roots: &[PathBuf],
+    from: &Path,
+    to: &Path,
+    path_protection: Option<&PathProtectionRegistry>,
+) -> Option<WatcherEvent> {
+    let local = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+    let from_is_temp = crate::is_linlang_atomic_temp_path(from);
+    let to_is_temp = crate::is_linlang_atomic_temp_path(to);
+    if from_is_temp && to_is_temp {
+        return None;
+    }
+    let (path, kind, protection) = if from_is_temp {
+        if !local(to) {
+            return None;
+        }
+        (to, FsEventKind::Modified, None)
+    } else if to_is_temp {
+        if !local(from) {
+            return None;
+        }
+        (from, FsEventKind::Deleted, None)
+    } else {
+        match (local(from), local(to)) {
+            (true, true) => {
+                let protection = path_protection.map(|reg| {
+                    PathProtectionHandle::from(reg.protect_pair(
+                        Some(library_id),
+                        from.to_path_buf(),
+                        to.to_path_buf(),
+                    ))
+                });
+                (
+                    to,
+                    FsEventKind::Renamed {
+                        from: from.to_path_buf(),
+                    },
+                    protection,
+                )
+            }
+            (true, false) => (from, FsEventKind::Deleted, None),
+            (false, true) => (to, FsEventKind::Created, None),
+            (false, false) => return None,
+        }
+    };
+    if should_suppress_self_written_sidecar(path, &kind) {
+        return None;
+    }
+    Some(WatcherEvent {
+        event: FsEvent {
+            library_id: Some(library_id),
+            path: path.to_path_buf(),
+            kind,
+        },
+        tracker: None,
+        is_directory: false,
+        is_rename_half: false,
+        protection,
+    })
+}
+
 /// One native watcher covers all roots of a single library. A backend reporting
 /// both endpoints across a boundary contributes only the locally owned half.
-fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> Vec<WatcherEvent> {
+fn map_notify_event_with_protection(
+    library_id: i64,
+    roots: &[PathBuf],
+    event: NotifyEvent,
+    path_protection: Option<&PathProtectionRegistry>,
+) -> Vec<WatcherEvent> {
     // Kernel queue overflow may have neither a path nor a useful event kind.
     // Use the same per-library debounce key as a raw channel overflow.
     if event.need_rescan() {
         return vec![full_refresh_event(Some(library_id)).into()];
     }
-    let local = |path: &Path| roots.iter().any(|root| path.starts_with(root));
-    let wrap = |path: PathBuf, kind, tracker| WatcherEvent {
-        event: FsEvent {
-            library_id: Some(library_id),
-            path,
-            kind,
-        },
-        tracker,
-    };
-    let (kind, tracker) = match event.kind {
+    let is_directory = matches!(
+        event.kind,
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+    );
+    let (kind, tracker, is_rename_half) = match event.kind {
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
-            let from = &event.paths[0];
-            let to = &event.paths[1];
-            let from_is_temp = crate::is_linlang_atomic_temp_path(from);
-            let to_is_temp = crate::is_linlang_atomic_temp_path(to);
-            if from_is_temp && to_is_temp {
-                return Vec::new();
-            }
-            if from_is_temp {
-                if !local(to) || should_suppress_self_written_sidecar(to, &FsEventKind::Modified) {
-                    return Vec::new();
-                }
-                return vec![wrap(to.clone(), FsEventKind::Modified, None)];
-            }
-            if to_is_temp {
-                return if local(from) {
-                    vec![wrap(from.clone(), FsEventKind::Deleted, None)]
-                } else {
-                    Vec::new()
-                };
-            }
-            let (path, kind) = match (local(from), local(to)) {
-                (true, true) => (to, FsEventKind::Renamed { from: from.clone() }),
-                (true, false) => (from, FsEventKind::Deleted),
-                (false, true) => (to, FsEventKind::Created),
-                (false, false) => return Vec::new(),
-            };
-            if should_suppress_self_written_sidecar(path, &kind) {
-                return Vec::new();
-            }
-            return vec![wrap(path.clone(), kind, None)];
+            return map_native_both_rename(
+                library_id,
+                roots,
+                &event.paths[0],
+                &event.paths[1],
+                path_protection,
+            )
+            .into_iter()
+            .collect();
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-            (FsEventKind::Deleted, event.tracker())
+            (FsEventKind::Deleted, event.tracker(), true)
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
-            (FsEventKind::Created, event.tracker())
+            (FsEventKind::Created, event.tracker(), true)
         }
         other => match map_event_kind(&other) {
-            Some(kind) => (kind, None),
+            Some(kind) => (kind, None, false),
             None => return Vec::new(),
         },
     };
@@ -292,7 +397,26 @@ fn map_notify_event(library_id: i64, roots: &[PathBuf], event: NotifyEvent) -> V
         .into_iter()
         .filter(|path| !crate::is_linlang_atomic_temp_path(path))
         .filter(|path| !should_suppress_self_written_sidecar(path, &kind))
-        .map(|path| wrap(path, kind.clone(), tracker))
+        .map(|path| {
+            let protection = if is_rename_half {
+                path_protection.map(|reg| {
+                    PathProtectionHandle::from(reg.protect_path(Some(library_id), path.clone()))
+                })
+            } else {
+                None
+            };
+            WatcherEvent {
+                event: FsEvent {
+                    library_id: Some(library_id),
+                    path,
+                    kind: kind.clone(),
+                },
+                tracker,
+                is_directory,
+                is_rename_half,
+                protection,
+            }
+        })
         .collect()
 }
 
@@ -314,8 +438,23 @@ struct PendingFsEvent {
     // for the last leg still names B.
     via: Option<PathBuf>,
     tracker: Option<usize>,
+    is_directory: bool,
+    is_rename_half: bool,
+    protection: Option<PathProtectionHandle>,
     first_seen: Instant,
     due_at: Instant,
+}
+
+struct DisplacedDelete {
+    path: PathBuf,
+    tracker: Option<usize>,
+    is_rename_half: bool,
+    protection: Option<PathProtectionHandle>,
+}
+
+struct ConsumedSource {
+    is_directory: bool,
+    protection: Option<PathProtectionHandle>,
 }
 
 /// A half-rename is a normal pending create/delete with a cookie. Its lifetime
@@ -323,20 +462,54 @@ struct PendingFsEvent {
 struct DebounceState {
     pending: HashMap<(Option<i64>, PathBuf), PendingFsEvent>,
     overflowed: HashMap<Option<i64>, (Instant, Instant)>,
+    path_protection: Option<PathProtectionRegistry>,
     quiet: Duration,
     max_wait: Duration,
     limit: usize,
 }
 
 impl DebounceState {
-    fn new(quiet: Duration, max_wait: Duration, limit: usize) -> Self {
+    fn new(
+        quiet: Duration,
+        max_wait: Duration,
+        limit: usize,
+        path_protection: Option<PathProtectionRegistry>,
+    ) -> Self {
         let quiet = quiet.max(Duration::from_millis(1));
         Self {
             pending: HashMap::new(),
             overflowed: HashMap::new(),
+            path_protection,
             quiet,
             max_wait: max_wait.max(quiet),
             limit: limit.max(1),
+        }
+    }
+
+    fn protect_pending_paths(
+        &self,
+        library_id: Option<i64>,
+        event: &FsEvent,
+        via: Option<&Path>,
+        is_rename_half: bool,
+    ) -> Option<PathProtectionHandle> {
+        let registry = self.path_protection.as_ref()?;
+        match &event.kind {
+            FsEventKind::Renamed { from } => {
+                let mut paths = Vec::with_capacity(3);
+                paths.push(from.clone());
+                paths.push(event.path.clone());
+                if let Some(via_path) = via {
+                    paths.push(via_path.to_path_buf());
+                }
+                Some(PathProtectionHandle::from(
+                    registry.protect(library_id, paths),
+                ))
+            }
+            FsEventKind::Deleted | FsEventKind::Created if is_rename_half => Some(
+                PathProtectionHandle::from(registry.protect_path(library_id, event.path.clone())),
+            ),
+            _ => None,
         }
     }
 
@@ -389,52 +562,133 @@ impl DebounceState {
         if self.is_rename_echo(&incoming.event) {
             return;
         }
-        let mut change = self
-            .paired_rename(&incoming, now)
-            .map_or(incoming, WatcherEvent::from);
+        let paired = self.paired_rename(&incoming, now);
+        let was_paired = paired.is_some();
+        let incoming_guard = incoming.protection.clone();
+        let incoming_is_directory = incoming.is_directory;
+        let mut change = match paired {
+            Some(paired_event) => WatcherEvent {
+                event: paired_event,
+                tracker: None,
+                is_directory: incoming_is_directory,
+                is_rename_half: false,
+                protection: None,
+            },
+            None => incoming,
+        };
+        let mut source_guard = None;
+        let mut source_is_directory = false;
         let via = if let FsEventKind::Renamed { from } = &mut change.event.kind {
             let reported = from.clone();
-            self.consume_source(library_id, from);
+            if let Some(consumed) = self.consume_source(library_id, from) {
+                source_guard = consumed.protection;
+                source_is_directory = consumed.is_directory;
+            }
             (*from != reported).then_some(reported)
         } else {
             None
         };
+        let protection = if was_paired || via.is_some() || change.protection.is_none() {
+            self.protect_pending_paths(
+                library_id,
+                &change.event,
+                via.as_deref(),
+                change.is_rename_half,
+            )
+            .or(change.protection)
+        } else {
+            change.protection
+        };
+        // Release prior half-event / chain guards only after the combined guard
+        // is active in the registry so concurrent scans never observe a gap.
+        drop(source_guard);
+        drop(incoming_guard);
 
         let key = (library_id, change.event.path.clone());
         let incoming = PendingFsEvent {
             event: change.event,
             via,
             tracker: change.tracker,
+            is_directory: change.is_directory || source_is_directory,
+            is_rename_half: change.is_rename_half,
+            protection,
             first_seen: now,
             due_at: now + self.quiet,
         };
         if let Some(previous) = self.pending.get_mut(&key) {
-            if let Some(path) = previous.merge(incoming, self.max_wait) {
-                // Use the normal bounded queue for the displaced source.
-                let deleted = FsEvent {
-                    library_id,
-                    path,
-                    kind: FsEventKind::Deleted,
-                };
-                self.push(deleted.into(), now);
+            if let Some(displaced) = previous.merge(
+                &key.1,
+                incoming,
+                self.max_wait,
+                self.path_protection.as_ref(),
+            ) {
+                self.relocate_displaced_delete(library_id, displaced, now);
             }
             return;
         }
+        self.insert_bounded(key, incoming, now);
+    }
+
+    fn relocate_displaced_delete(
+        &mut self,
+        library_id: Option<i64>,
+        displaced: DisplacedDelete,
+        now: Instant,
+    ) {
+        let deleted = FsEvent {
+            library_id,
+            path: displaced.path,
+            kind: FsEventKind::Deleted,
+        };
+        if self.is_rename_echo(&deleted) {
+            return;
+        }
+        let key = (library_id, deleted.path.clone());
+        if let Some(existing) = self.pending.get_mut(&key) {
+            // Never overwrite a newer live event (Created/Modified/Renamed/ManualRefresh)
+            // already recorded at the original path `A` with an older displaced Deleted(A).
+            if matches!(existing.event.kind, FsEventKind::Deleted) {
+                existing.tracker = existing.tracker.or(displaced.tracker);
+                existing.is_rename_half |= displaced.is_rename_half;
+                if existing.protection.is_none() {
+                    existing.protection = displaced.protection;
+                }
+            }
+            return;
+        }
+        let protection = displaced.protection.or_else(|| {
+            self.protect_pending_paths(library_id, &deleted, None, displaced.is_rename_half)
+        });
+        let entry = PendingFsEvent {
+            event: deleted,
+            via: None,
+            tracker: displaced.tracker,
+            is_directory: false,
+            is_rename_half: displaced.is_rename_half,
+            protection,
+            first_seen: now,
+            due_at: now + self.quiet,
+        };
+        self.insert_bounded(key, entry, now);
+    }
+
+    fn insert_bounded(&mut self, key: (Option<i64>, PathBuf), entry: PendingFsEvent, now: Instant) {
+        let library_id = key.0;
         // A burst may exceed the raw queue size even when it drains promptly.
         // Collapse the noisiest library currently occupying `pending` to one
         // bounded full refresh so an innocent sibling library is never penalized.
         if self.pending.len() >= self.limit {
             let mut counts_by_lib = HashMap::<Option<i64>, (usize, Instant)>::new();
-            for ((id, _), entry) in &self.pending {
+            for ((id, _), item) in &self.pending {
                 counts_by_lib
                     .entry(*id)
                     .and_modify(|(count, earliest)| {
                         *count += 1;
-                        if entry.first_seen < *earliest {
-                            *earliest = entry.first_seen;
+                        if item.first_seen < *earliest {
+                            *earliest = item.first_seen;
                         }
                     })
-                    .or_insert((1, entry.first_seen));
+                    .or_insert((1, item.first_seen));
             }
             let (victim_lib_id, victim_first_seen) = counts_by_lib
                 .into_iter()
@@ -448,22 +702,40 @@ impl DebounceState {
                 return;
             }
         }
-        self.pending.insert(key, incoming);
+        self.pending.insert(key, entry);
     }
 
-    fn consume_source(&mut self, library_id: Option<i64>, from: &mut PathBuf) {
+    fn consume_source(
+        &mut self,
+        library_id: Option<i64>,
+        from: &mut PathBuf,
+    ) -> Option<ConsumedSource> {
         let key = (library_id, from.clone());
-        let Some(source) = self.pending.remove(&key) else {
-            return;
-        };
+        let source = self.pending.remove(&key)?;
         match source.event.kind {
             FsEventKind::ManualRefresh => {
                 self.pending.insert(key, source);
+                None
             }
             // Multiple moves in one quiet period still refer to the first row.
-            FsEventKind::Renamed { from: original } => *from = original,
-            FsEventKind::Deleted => *from = source.event.path,
-            _ => {}
+            FsEventKind::Renamed { from: original } => {
+                *from = original;
+                Some(ConsumedSource {
+                    is_directory: source.is_directory,
+                    protection: source.protection,
+                })
+            }
+            FsEventKind::Deleted => {
+                *from = source.event.path;
+                Some(ConsumedSource {
+                    is_directory: source.is_directory,
+                    protection: source.protection,
+                })
+            }
+            _ => Some(ConsumedSource {
+                is_directory: source.is_directory,
+                protection: source.protection,
+            }),
         }
     }
 
@@ -475,24 +747,57 @@ impl DebounceState {
             .min()
     }
 
-    fn drain_due(&mut self, now: Option<Instant>) -> Vec<FsEvent> {
-        let mut events: Vec<_> = self
+    fn drain_due_pending(&mut self, now: Option<Instant>) -> Vec<PendingFsEvent> {
+        let mut drained: Vec<PendingFsEvent> = self
             .pending
             .extract_if(|_, p| now.is_none_or(|t| p.due_at <= t))
-            .map(|(_, p)| p.event)
+            .map(|(_, p)| p)
             .collect();
-        events.extend(
+        drained.extend(
             self.overflowed
                 .extract_if(|_, (_, due)| now.is_none_or(|t| *due <= t))
-                .map(|(id, _)| full_refresh_event(id)),
+                .map(|(id, (first_seen, due_at))| PendingFsEvent {
+                    event: full_refresh_event(id),
+                    via: None,
+                    tracker: None,
+                    is_directory: false,
+                    is_rename_half: false,
+                    protection: None,
+                    first_seen,
+                    due_at,
+                }),
         );
-        events.sort_by_key(|event| flush_priority(&event.kind));
+        drained
+    }
+
+    #[cfg(test)]
+    fn drain_due(&mut self, now: Option<Instant>) -> Vec<FsEvent> {
+        self.drain_due_protected(now)
+            .into_iter()
+            .map(|debounced| debounced.event)
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn drain_due_protected(&mut self, now: Option<Instant>) -> Vec<DebouncedFsEvent> {
+        let mut events: Vec<DebouncedFsEvent> = self
+            .drain_due_pending(now)
+            .into_iter()
+            .filter_map(|pending| filter_pending_event(pending, false, false))
+            .collect();
+        events.sort_by_key(|debounced| flush_priority(&debounced.event.kind));
         events
     }
 }
 
 impl PendingFsEvent {
-    fn merge(&mut self, mut incoming: Self, max_wait: Duration) -> Option<PathBuf> {
+    fn merge(
+        &mut self,
+        key_path: &Path,
+        mut incoming: Self,
+        max_wait: Duration,
+        registry: Option<&PathProtectionRegistry>,
+    ) -> Option<DisplacedDelete> {
         self.due_at = incoming.due_at.min(self.first_seen + max_wait);
         let mut displaced = None;
         // Keep the strongest event and its cookie through writes to the same
@@ -506,6 +811,8 @@ impl PendingFsEvent {
             (FsEventKind::Renamed { .. }, FsEventKind::Created) => {
                 // A second move may report To before From.
                 self.tracker = incoming.tracker.or(self.tracker);
+                self.is_rename_half |= incoming.is_rename_half;
+                self.is_directory |= incoming.is_directory;
                 return None;
             }
             (FsEventKind::Renamed { from }, FsEventKind::Renamed { from: next }) => {
@@ -513,27 +820,187 @@ impl PendingFsEvent {
                     return None;
                 }
                 // A -> B, C -> B leaves C at B and removes A.
-                displaced = Some(from.clone());
+                displaced = Some(DisplacedDelete {
+                    path: from.clone(),
+                    tracker: None,
+                    is_rename_half: false,
+                    protection: None,
+                });
             }
             (FsEventKind::Renamed { from }, FsEventKind::Deleted) => {
-                // A -> B followed by From(B) still refers to the catalog at A.
-                // Keep B as the pending key for matching the next move.
-                incoming.event.path = from.clone();
+                // A -> B followed by From(B) or Delete(B) still refers to the
+                // catalog at A. Keep B as the pending key for matching the next move.
+                let origin = from.clone();
+                incoming.event.path = origin.clone();
+                if let Some(reg) =
+                    registry.filter(|_| incoming.is_rename_half || incoming.tracker.is_some())
+                {
+                    incoming.protection = Some(PathProtectionHandle::from(reg.protect_pair(
+                        incoming.event.library_id,
+                        origin,
+                        key_path.to_path_buf(),
+                    )));
+                } else if !incoming.is_rename_half && incoming.tracker.is_none() {
+                    incoming.protection = self.protection.clone();
+                }
+            }
+            (FsEventKind::Deleted, FsEventKind::Deleted) => {
+                // Preserve displaced catalog source (A -> B + Delete(B) + Delete(B)/From(B))
+                // and retain or upgrade any rename tracker cookie.
+                self.tracker = incoming.tracker.or(self.tracker);
+                self.is_rename_half |= incoming.is_rename_half;
+                self.is_directory |= incoming.is_directory;
+                if incoming.protection.is_some() && self.protection.is_none() {
+                    self.protection = incoming.protection;
+                }
+                return None;
             }
             (_, FsEventKind::Modified) if self.tracker.is_some() => return None,
-            (FsEventKind::Deleted, FsEventKind::Deleted)
-            | (FsEventKind::Created, FsEventKind::Created)
+            (FsEventKind::Created, FsEventKind::Created)
                 if self.tracker.is_some() && incoming.tracker.is_none() =>
             {
+                self.is_directory |= incoming.is_directory;
                 return None;
+            }
+            (FsEventKind::Deleted, _) if self.event.path != key_path => {
+                // Key B currently holds Deleted(A) from Rename(A -> B) + Delete(B).
+                // Relocate Deleted(A) back to key A so a subsequent event for B
+                // never clobbers the pending deletion of A (preserving any tracker
+                // cookie so an in-flight A -> B -> C chain still pairs).
+                displaced = Some(DisplacedDelete {
+                    path: self.event.path.clone(),
+                    tracker: self.tracker,
+                    is_rename_half: self.is_rename_half,
+                    protection: self.protection.clone(),
+                });
             }
             _ => {}
         }
+        let preserve_dir = self.is_directory
+            && self.event.path == incoming.event.path
+            && matches!(incoming.event.kind, FsEventKind::Modified);
         self.event = incoming.event;
         self.via = incoming.via;
         self.tracker = incoming.tracker;
+        self.is_directory = incoming.is_directory || preserve_dir;
+        self.is_rename_half = incoming.is_rename_half;
+        self.protection = incoming.protection;
         displaced
     }
+}
+
+fn filter_pending_event(
+    pending: PendingFsEvent,
+    target_exists_as_dir: bool,
+    from_exists_as_dir: bool,
+) -> Option<DebouncedFsEvent> {
+    let PendingFsEvent {
+        event,
+        is_directory,
+        protection,
+        ..
+    } = pending;
+    let target_is_dir = is_directory || target_exists_as_dir;
+    match event.kind {
+        FsEventKind::ManualRefresh => Some(DebouncedFsEvent {
+            event,
+            protection: None,
+        }),
+        FsEventKind::Renamed { from } => {
+            let from_is_temp =
+                !from_exists_as_dir && !target_is_dir && has_temp_download_extension(&from);
+            let to_is_temp = !target_is_dir && has_temp_download_extension(&event.path);
+            if from == event.path {
+                return (!to_is_temp).then_some(DebouncedFsEvent {
+                    event: FsEvent {
+                        library_id: event.library_id,
+                        path: event.path,
+                        kind: FsEventKind::Modified,
+                    },
+                    protection: None,
+                });
+            }
+            match (from_is_temp, to_is_temp) {
+                (true, true) => None,
+                (true, false) => Some(DebouncedFsEvent {
+                    event: FsEvent {
+                        library_id: event.library_id,
+                        path: event.path,
+                        kind: FsEventKind::Created,
+                    },
+                    protection: None,
+                }),
+                (false, true) => Some(DebouncedFsEvent {
+                    event: FsEvent {
+                        library_id: event.library_id,
+                        path: from,
+                        kind: FsEventKind::Deleted,
+                    },
+                    protection: None,
+                }),
+                (false, false) => Some(DebouncedFsEvent {
+                    event: FsEvent {
+                        library_id: event.library_id,
+                        path: event.path,
+                        kind: FsEventKind::Renamed { from },
+                    },
+                    protection,
+                }),
+            }
+        }
+        FsEventKind::Created | FsEventKind::Modified | FsEventKind::Deleted => {
+            if !target_is_dir && has_temp_download_extension(&event.path) {
+                None
+            } else {
+                Some(DebouncedFsEvent {
+                    event,
+                    protection: None,
+                })
+            }
+        }
+    }
+}
+
+async fn probe_is_existing_dir(path: &Path) -> bool {
+    match tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::fs::symlink_metadata(path),
+    )
+    .await
+    {
+        Ok(Ok(meta)) => meta.is_dir(),
+        _ => false,
+    }
+}
+
+async fn filter_drained_events(drained: Vec<PendingFsEvent>) -> Vec<DebouncedFsEvent> {
+    let mut events = Vec::with_capacity(drained.len());
+    for pending in drained {
+        let check_target_dir = !pending.is_directory
+            && !matches!(pending.event.kind, FsEventKind::ManualRefresh)
+            && (has_temp_download_extension(&pending.event.path)
+                || matches!(
+                    &pending.event.kind,
+                    FsEventKind::Renamed { from } if has_temp_download_extension(from)
+                ));
+        let target_exists_as_dir =
+            check_target_dir && probe_is_existing_dir(&pending.event.path).await;
+        let from_exists_as_dir = match &pending.event.kind {
+            FsEventKind::Renamed { from }
+                if !pending.is_directory && has_temp_download_extension(from) =>
+            {
+                probe_is_existing_dir(from).await
+            }
+            _ => false,
+        };
+        if let Some(filtered) =
+            filter_pending_event(pending, target_exists_as_dir, from_exists_as_dir)
+        {
+            events.push(filtered);
+        }
+    }
+    events.sort_by_key(|debounced| flush_priority(&debounced.event.kind));
+    events
 }
 
 /// Merge native and translated events in one bounded debounce window so
@@ -558,17 +1025,76 @@ pub async fn run_debounce_loop(
 }
 
 pub async fn run_debounce_loop_until(
-    mut raw_rx: mpsc::Receiver<FsEvent>,
-    mut watcher_rx: mpsc::Receiver<WatcherEvent>,
+    raw_rx: mpsc::Receiver<FsEvent>,
+    watcher_rx: mpsc::Receiver<WatcherEvent>,
     debounced_tx: mpsc::Sender<FsEvent>,
     debounce_duration: Duration,
     max_wait: Duration,
     max_pending_events: usize,
     shutdown: impl Future<Output = ()>,
 ) {
+    run_debounce_loop_core(
+        raw_rx,
+        watcher_rx,
+        debounce_duration,
+        max_wait,
+        max_pending_events,
+        None,
+        shutdown,
+        |events| flush_fs_events(&debounced_tx, events),
+    )
+    .await;
+}
+
+/// Debounce loop wired to a shared [`PathProtectionRegistry`] that registers
+/// early RAII rename protection during pairing and transfers guard ownership
+/// onto emitted [`DebouncedFsEvent`]s.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_debounce_loop_with_protection(
+    raw_rx: mpsc::Receiver<FsEvent>,
+    watcher_rx: mpsc::Receiver<WatcherEvent>,
+    debounced_tx: mpsc::Sender<DebouncedFsEvent>,
+    debounce_duration: Duration,
+    max_wait: Duration,
+    max_pending_events: usize,
+    path_protection: PathProtectionRegistry,
+    shutdown: impl Future<Output = ()>,
+) {
+    run_debounce_loop_core(
+        raw_rx,
+        watcher_rx,
+        debounce_duration,
+        max_wait,
+        max_pending_events,
+        Some(path_protection),
+        shutdown,
+        |events| flush_debounced_events(&debounced_tx, events),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_debounce_loop_core<Flush, FlushFut>(
+    mut raw_rx: mpsc::Receiver<FsEvent>,
+    mut watcher_rx: mpsc::Receiver<WatcherEvent>,
+    debounce_duration: Duration,
+    max_wait: Duration,
+    max_pending_events: usize,
+    path_protection: Option<PathProtectionRegistry>,
+    shutdown: impl Future<Output = ()>,
+    mut flush: Flush,
+) where
+    Flush: FnMut(Vec<DebouncedFsEvent>) -> FlushFut,
+    FlushFut: Future<Output = bool>,
+{
     tokio::pin!(shutdown);
     let mut closing = false;
-    let mut state = DebounceState::new(debounce_duration, max_wait, max_pending_events);
+    let mut state = DebounceState::new(
+        debounce_duration,
+        max_wait,
+        max_pending_events,
+        path_protection,
+    );
     let mut raw_open = true;
     let mut watcher_open = true;
     while raw_open || watcher_open {
@@ -592,18 +1118,32 @@ pub async fn run_debounce_loop_until(
                     tokio::time::sleep_until(deadline).await;
                 }
             }, if due.is_some() => {
-                if !flush_events(&debounced_tx, state.drain_due(Some(Instant::now()))).await {
+                let events = filter_drained_events(state.drain_due_pending(Some(Instant::now()))).await;
+                if !flush(events).await {
                     return;
                 }
             }
         }
     }
-    flush_events(&debounced_tx, state.drain_due(None)).await;
+    let events = filter_drained_events(state.drain_due_pending(None)).await;
+    flush(events).await;
 }
 
-async fn flush_events(tx: &mpsc::Sender<FsEvent>, events: Vec<FsEvent>) -> bool {
-    for event in events {
-        if tx.send(event).await.is_err() {
+async fn flush_fs_events(tx: &mpsc::Sender<FsEvent>, events: Vec<DebouncedFsEvent>) -> bool {
+    for debounced in events {
+        if tx.send(debounced.event).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn flush_debounced_events(
+    tx: &mpsc::Sender<DebouncedFsEvent>,
+    events: Vec<DebouncedFsEvent>,
+) -> bool {
+    for debounced in events {
+        if tx.send(debounced).await.is_err() {
             return false;
         }
     }
@@ -651,7 +1191,7 @@ mod tests {
 
     fn native_burst(events: impl IntoIterator<Item = NotifyEvent>) -> Vec<FsEvent> {
         let now = Instant::now();
-        let mut state = DebounceState::new(QUIET, QUIET * 4, 16);
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
         let roots = [PathBuf::from("/media/one"), PathBuf::from("/media/two")];
         for event in events {
             for change in map_notify_event(10, &roots, event) {
@@ -762,7 +1302,7 @@ mod tests {
                 native_move(RenameMode::To, &[NEW], 42),
             ),
         ] {
-            let mut state = DebounceState::new(QUIET, QUIET * 4, 16);
+            let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
             for change in map_notify_event(10, &[PathBuf::from("/media/one")], source)
                 .into_iter()
                 .chain(map_notify_event(20, &[PathBuf::from("/media/two")], target))
@@ -1194,7 +1734,7 @@ mod tests {
     #[test]
     fn noisy_library_overflow_never_forces_innocent_library_into_full_rescan() {
         let now = Instant::now();
-        let mut state = DebounceState::new(QUIET, QUIET * 4, 4);
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 4, None);
 
         // Library 1 fills the entire debounce capacity (4 distinct paths).
         for idx in 0..4 {
@@ -1292,5 +1832,297 @@ mod tests {
         );
         assert_eq!(mapped[0].event.path, nfo_path);
         assert!(matches!(mapped[0].event.kind, FsEventKind::Modified));
+    }
+
+    #[test]
+    fn early_rename_protection_spans_debounce_pairing_and_transfers_on_drain() {
+        let now = Instant::now();
+        let registry = PathProtectionRegistry::new();
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 16, Some(registry.clone()));
+        let roots = [PathBuf::from("/media/one"), PathBuf::from("/media/two")];
+
+        // 1. Unpaired RenameMode::From registers early protection immediately.
+        let from_dir = "/media/one/OldShow";
+        let to_dir = "/media/two/NewShow";
+        for ev in map_notify_event_with_protection(
+            10,
+            &roots,
+            native_move(RenameMode::From, &[from_dir], 55),
+            Some(&registry),
+        ) {
+            state.push(ev, now);
+        }
+        assert!(registry.is_protected(10, Path::new("/media/one/OldShow/Season 01/S01E01.mkv")));
+        assert!(!registry.is_protected(10, Path::new("/media/one/OldShow2/S01E01.mkv")));
+
+        // 2. Pairing with RenameMode::To keeps BOTH subtrees protected with zero gap.
+        for ev in map_notify_event_with_protection(
+            10,
+            &roots,
+            native_move(RenameMode::To, &[to_dir], 55),
+            Some(&registry),
+        ) {
+            state.push(ev, now);
+        }
+        assert!(registry.is_protected(10, Path::new("/media/one/OldShow/S01E01.mkv")));
+        assert!(registry.is_protected(10, Path::new("/media/two/NewShow/S01E01.mkv")));
+
+        // 3. Drain transfers RAII guard onto DebouncedFsEvent so protection stays active
+        //    across channel handoff until the guard is dropped.
+        let drained = state.drain_due_protected(Some(now + QUIET));
+        assert_eq!(drained.len(), 1);
+        assert!(drained[0].protection.is_some());
+        assert!(registry.is_protected(10, Path::new("/media/one/OldShow/S01E01.mkv")));
+        assert!(registry.is_protected(10, Path::new("/media/two/NewShow/S01E01.mkv")));
+
+        drop(drained);
+        assert!(registry.is_empty());
+
+        // 4. Unpaired half-rename protects while pending in debounce, then releases
+        //    on flush as Deleted/Created so normal scanning/deletion is never blocked.
+        for ev in map_notify_event_with_protection(
+            10,
+            &roots,
+            native_move(RenameMode::To, &[NEW], 77),
+            Some(&registry),
+        ) {
+            state.push(ev, now);
+        }
+        assert!(registry.is_protected(10, Path::new(NEW)));
+        let drained = state.drain_due_protected(Some(now + QUIET));
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(drained[0].event.kind, FsEventKind::Created));
+        assert!(drained[0].protection.is_none());
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn rename_then_delete_then_subsequent_event_relocates_deleted_source_without_clobbering() {
+        let now = Instant::now();
+        let a = "/media/one/a.mkv";
+        let b = "/media/one/b.mkv";
+        let c = "/media/one/c.mkv";
+
+        // 1. Rename(A -> B) + Delete(B) + Create(B) must emit BOTH Deleted(A) AND Created(B).
+        let events = native_burst([
+            native_move(RenameMode::Both, &[a, b], 1),
+            NotifyEvent::new(EventKind::Remove(RemoveKind::Any)).add_path(PathBuf::from(b)),
+            NotifyEvent::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from(b)),
+        ]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].path, Path::new(a));
+        assert!(matches!(events[0].kind, FsEventKind::Deleted));
+        assert_eq!(events[1].path, Path::new(b));
+        assert!(matches!(events[1].kind, FsEventKind::Created));
+
+        // 2. Rename(A -> B) + Delete(B) + duplicate Delete(B) preserves Deleted(A).
+        let events = native_burst([
+            native_move(RenameMode::Both, &[a, b], 2),
+            NotifyEvent::new(EventKind::Remove(RemoveKind::Any)).add_path(PathBuf::from(b)),
+            NotifyEvent::new(EventKind::Remove(RemoveKind::Any)).add_path(PathBuf::from(b)),
+        ]);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].path, Path::new(a));
+        assert!(matches!(events[0].kind, FsEventKind::Deleted));
+
+        // 3. Rename(A -> B) + Delete(B) + Rename(C -> B) emits Deleted(A) and Renamed(C -> B).
+        let events = native_burst([
+            native_move(RenameMode::Both, &[a, b], 3),
+            NotifyEvent::new(EventKind::Remove(RemoveKind::Any)).add_path(PathBuf::from(b)),
+            native_move(RenameMode::Both, &[c, b], 4),
+        ]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].path, Path::new(a));
+        assert!(matches!(events[0].kind, FsEventKind::Deleted));
+        assert_eq!(events[1].path, Path::new(b));
+        assert!(matches!(
+            &events[1].kind,
+            FsEventKind::Renamed { from } if from == Path::new(c)
+        ));
+
+        // 4. Rename(A -> B) + From(B, t) + intervening Create(B) + To(C, t)
+        //    preserves A -> C chain AND keeps Created(B).
+        let events = native_burst([
+            native_move(RenameMode::Both, &[a, b], 5),
+            native_move(RenameMode::From, &[b], 6),
+            NotifyEvent::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from(b)),
+            native_move(RenameMode::To, &[c], 6),
+        ]);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].path, Path::new(c));
+        assert!(matches!(
+            &events[0].kind,
+            FsEventKind::Renamed { from } if from == Path::new(a)
+        ));
+        assert_eq!(events[1].path, Path::new(b));
+        assert!(matches!(events[1].kind, FsEventKind::Created));
+
+        // 5. Rename(A -> B) + Delete(B) + newer Created(A) + Created(B) must not
+        //    let the older displaced Deleted(A) overwrite the newer Created(A).
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
+        let roots = [PathBuf::from("/media/one")];
+        for ev in [
+            native_move(RenameMode::Both, &[a, b], 7),
+            NotifyEvent::new(EventKind::Remove(RemoveKind::Any)).add_path(PathBuf::from(b)),
+            NotifyEvent::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from(a)),
+            NotifyEvent::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from(b)),
+        ] {
+            for change in map_notify_event(10, &roots, ev) {
+                state.push(change, now);
+            }
+        }
+        let events = state.drain_due(Some(now + QUIET));
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .all(|ev| matches!(ev.kind, FsEventKind::Created))
+        );
+        let paths: HashSet<&Path> = events.iter().map(|ev| ev.path.as_path()).collect();
+        assert!(paths.contains(Path::new(a)) && paths.contains(Path::new(b)));
+    }
+
+    #[test]
+    fn temp_download_filter_runs_after_rename_pairing_and_preserves_directories() {
+        let temp_part = "/media/one/movie.mkv.part";
+        let temp_qb = "/media/one/movie.mkv.!qB";
+        let temp_cr = "/media/one/movie.mkv.crdownload";
+        let temp_aria = "/media/one/movie.mkv.aria2";
+        let media = "/media/one/movie.mkv";
+        let other_media = "/media/two/movie_final.mkv";
+
+        // 1. Standalone temp file events are suppressed.
+        for temp_path in [temp_part, temp_qb, temp_cr, temp_aria] {
+            let events = native_burst([
+                NotifyEvent::new(EventKind::Create(CreateKind::File))
+                    .add_path(PathBuf::from(temp_path)),
+                NotifyEvent::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(PathBuf::from(temp_path)),
+            ]);
+            assert!(
+                events.is_empty(),
+                "temp file {temp_path} should be filtered"
+            );
+        }
+
+        // 2. temp -> media (Both, From+To, out-of-order To+From) becomes Created(media).
+        for burst in [
+            vec![native_move(RenameMode::Both, &[temp_part, media], 1)],
+            vec![
+                native_move(RenameMode::From, &[temp_qb], 2),
+                native_move(RenameMode::To, &[media], 2),
+            ],
+            vec![
+                native_move(RenameMode::To, &[media], 3),
+                native_move(RenameMode::From, &[temp_cr], 3),
+            ],
+        ] {
+            let events = native_burst(burst);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].path, Path::new(media));
+            assert!(matches!(events[0].kind, FsEventKind::Created));
+        }
+
+        // 3. media -> temp (Both, From+To, To+From) becomes Deleted(media).
+        for burst in [
+            vec![native_move(RenameMode::Both, &[media, temp_part], 4)],
+            vec![
+                native_move(RenameMode::From, &[media], 5),
+                native_move(RenameMode::To, &[temp_qb], 5),
+            ],
+            vec![
+                native_move(RenameMode::To, &[temp_aria], 6),
+                native_move(RenameMode::From, &[media], 6),
+            ],
+        ] {
+            let events = native_burst(burst);
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].path, Path::new(media));
+            assert!(matches!(events[0].kind, FsEventKind::Deleted));
+        }
+
+        // 4. media -> temp -> media (same path) normalizes cleanly to Modified(media).
+        let events = native_burst([
+            native_move(RenameMode::Both, &[media, temp_part], 7),
+            native_move(RenameMode::Both, &[temp_part, media], 8),
+        ]);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].path, Path::new(media));
+        assert!(matches!(events[0].kind, FsEventKind::Modified));
+
+        // 5. media -> temp -> other_media collapses into atomic Renamed(media -> other_media).
+        let events = native_burst([
+            native_move(RenameMode::Both, &[media, temp_part], 9),
+            native_move(RenameMode::Both, &[temp_part, other_media], 10),
+        ]);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].path, Path::new(other_media));
+        assert!(matches!(
+            &events[0].kind,
+            FsEventKind::Renamed { from } if from == Path::new(media)
+        ));
+
+        // 6. Extensionless directories and explicit Folder events ending in `.tmp` are NEVER stripped.
+        let folder_events = native_burst([
+            NotifyEvent::new(EventKind::Create(CreateKind::Folder))
+                .add_path(PathBuf::from("/media/one/ShowDir")),
+            NotifyEvent::new(EventKind::Create(CreateKind::Folder))
+                .add_path(PathBuf::from("/media/one/RealFolder.tmp")),
+        ]);
+        assert_eq!(folder_events.len(), 2, "{folder_events:?}");
+    }
+
+    #[tokio::test]
+    async fn debounce_loop_preserves_real_directory_ending_in_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_tmp_dir = dir.path().join("Show.tmp");
+        tokio::fs::create_dir_all(&real_tmp_dir).await.unwrap();
+        let fake_tmp_file = dir.path().join("download.mkv.tmp");
+        tokio::fs::write(&fake_tmp_file, b"partial").await.unwrap();
+
+        let (raw_tx, raw_rx) = mpsc::channel(4);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
+        let registry = PathProtectionRegistry::new();
+
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(10),
+                path: real_tmp_dir.clone(),
+                kind: FsEventKind::Created,
+            })
+            .await
+            .unwrap();
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(10),
+                path: fake_tmp_file,
+                kind: FsEventKind::Created,
+            })
+            .await
+            .unwrap();
+        drop(raw_tx);
+
+        run_debounce_loop_with_protection(
+            raw_rx,
+            closed_watcher_rx(),
+            debounced_tx,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            16,
+            registry,
+            std::future::pending(),
+        )
+        .await;
+
+        let delivered = debounced_rx
+            .recv()
+            .await
+            .expect("real .tmp directory must not be stripped");
+        assert_eq!(delivered.event.path, real_tmp_dir);
+        assert!(matches!(delivered.event.kind, FsEventKind::Created));
+        assert!(
+            debounced_rx.recv().await.is_none(),
+            "regular .tmp file must be filtered"
+        );
     }
 }

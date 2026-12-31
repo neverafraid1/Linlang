@@ -49,7 +49,7 @@ impl TaskSupervisor {
                 let Some(cmd) = cmd else {
                     break;
                 };
-                let Some(mut claim) = service.take_claimed(&cmd.task_key) else {
+                let Some(claim) = service.take_claimed(&cmd.task_key) else {
                     // Shutdown already took ownership while the command was queued.
                     continue;
                 };
@@ -59,15 +59,7 @@ impl TaskSupervisor {
                     .clone()
                     .run(service.context().clone(), key.clone());
                 tokio::spawn(async move {
-                    let mut shutdown_rx = service.subscribe_job_shutdown();
-                    let outcome = run_scheduled_worker(
-                        &key,
-                        worker,
-                        &mut claim.cancel_rx,
-                        &mut shutdown_rx,
-                        deadline_after,
-                    )
-                    .await;
+                    let outcome = run_scheduled_worker(&key, worker, &claim.cancel_rx).await;
                     finish_scheduled_task(&service, claim, outcome, None, RowLockMode::Wait).await;
                 });
             }
@@ -109,42 +101,19 @@ pub(super) fn emit_task_completion_webhook(state: &TaskContext, completion: Task
     });
 }
 
-const SCHEDULED_TASK_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
-
-pub(super) async fn run_scheduled_worker<F, S>(
+pub(super) async fn run_scheduled_worker<F>(
     key: &str,
     task_fut: F,
-    cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    grace_timer: impl FnOnce(Duration) -> S,
+    cancel_rx: &watch::Receiver<Option<CancelReason>>,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,
-    S: std::future::Future<Output = ()>,
 {
     if cancel_rx.borrow().is_some() {
         return Ok(());
     }
-    let mut handle = tokio::spawn(task_fut);
-    let force_abort = async {
-        let _ = cancel_rx.changed().await;
-        // A manual cancellation still needs to invalidate shared read
-        // caches. Only shutdown puts a deadline on that cooperative cleanup.
-        if *cancel_rx.borrow() == Some(CancelReason::UserRequested) {
-            let _ = shutdown_rx.wait_for(|&stopping| stopping).await;
-        }
-        grace_timer(SCHEDULED_TASK_SHUTDOWN_GRACE).await;
-    };
-    let result = tokio::select! {
-        biased;
-        result = &mut handle => result,
-        _ = force_abort => {
-            handle.abort();
-            let _ = handle.await;
-            return Ok(());
-        }
-    };
-    result.map_err(|join_err| {
+    let handle = tokio::spawn(task_fut);
+    handle.await.map_err(|join_err| {
         let msg = if join_err.is_panic() {
             "Scheduled background task panicked"
         } else {

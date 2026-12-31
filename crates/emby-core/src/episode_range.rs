@@ -122,9 +122,9 @@ pub fn is_valid_episode_span(start: i32, end: i32) -> bool {
 }
 
 /// Consumes an immediately following multi-episode range continuation (such as
-/// `-E02`, `-02`, `E02E03`, or `-1x02` when `season` matches) from `rest`,
-/// returning `(end_episode, remaining_tail)` so callers do not mistake the
-/// range token for an episode title.
+/// `-E02`, `-02`, `E02E03`, `-S01E02`, or `-1x02` when `season` matches) from
+/// `rest`, returning `(end_episode, remaining_tail)` so callers do not mistake
+/// the range token for an episode title.
 pub fn parse_episode_range_continuation(
     season: Option<i32>,
     start: i32,
@@ -135,15 +135,16 @@ pub fn parse_episode_range_continuation(
     }
     if let Some(season) = season
         && season >= 0
-        && let Some(after_dash) = rest.strip_prefix(['-', '~'])
-        && let Some((s2, after_s2)) = parse_leading_episode_int(after_dash, 4)
-        && s2 == season
-        && let Some(after_x2) = strip_ascii_ci_char(after_s2, 'x')
-        && let Some((end_num, tail)) = parse_leading_episode_int(after_x2, 4)
-        && is_valid_episode_span(start, end_num)
-        && has_valid_range_tail(tail)
     {
-        return Some((end_num, tail));
+        if let Some(matched) = parse_s_e_range_continuation_with_tail(season, start, rest) {
+            return Some(matched);
+        }
+        if let Some((end_num, tail)) = parse_x_range_step(season, rest)
+            && is_valid_episode_span(start, end_num)
+            && has_valid_range_tail(tail)
+        {
+            return Some((end_num, tail));
+        }
     }
     parse_ep_range_continuation_with_tail(start, rest)
 }
@@ -334,7 +335,9 @@ fn try_match_s_e_range_at(s: &str, season: i32, start: i32) -> Option<i32> {
     if e_start != start {
         return None;
     }
-    parse_ep_range_continuation(start, rest)
+    parse_s_e_range_continuation_with_tail(season, start, rest)
+        .map(|(end, _)| end)
+        .or_else(|| parse_ep_range_continuation(start, rest))
 }
 
 fn try_match_x_range_at(s: &str, season: i32, start: i32) -> Option<i32> {
@@ -382,6 +385,53 @@ fn try_match_cjk_range_at(s: &str, start: i32) -> Option<i32> {
     let tail = trim_episode_seps(after_end);
     let has_unit = tail.starts_with(['集', '话', '話', '期']);
     (has_unit && is_valid_episode_span(start, end_num)).then_some(end_num)
+}
+
+fn parse_s_e_range_step(season: i32, rest: &str) -> Option<(i32, &str)> {
+    let after_dash = rest
+        .trim_start_matches(' ')
+        .strip_prefix(['-', '~'])?
+        .trim_start_matches(' ');
+    let (s2, after_e2) = starts_with_season_ep_prefix(after_dash)?;
+    if s2 != season {
+        return None;
+    }
+    parse_leading_episode_int(after_e2, 4)
+}
+
+fn parse_s_e_range_continuation_with_tail(
+    season: i32,
+    start: i32,
+    rest: &str,
+) -> Option<(i32, &str)> {
+    let (first_end, mut tail) = parse_s_e_range_step(season, rest)?;
+    if !is_valid_episode_span(start, first_end) || !has_valid_range_tail(tail) {
+        return None;
+    }
+    let mut current_end = first_end;
+    while let Some((next_end, next_tail)) =
+        parse_s_e_range_step(season, tail).or_else(|| parse_chained_explicit_ep(tail))
+    {
+        if next_end <= current_end
+            || !is_valid_episode_span(start, next_end)
+            || !has_valid_range_tail(next_tail)
+        {
+            break;
+        }
+        current_end = next_end;
+        tail = next_tail;
+    }
+    Some((current_end, tail))
+}
+
+fn parse_x_range_step(season: i32, rest: &str) -> Option<(i32, &str)> {
+    let after_dash = rest.strip_prefix(['-', '~'])?;
+    let (s2, after_s2) = parse_leading_episode_int(after_dash, 4)?;
+    if s2 != season {
+        return None;
+    }
+    let after_x2 = strip_ascii_ci_char(after_s2, 'x')?;
+    parse_leading_episode_int(after_x2, 4)
 }
 
 fn parse_ep_range_continuation(start: i32, rest: &str) -> Option<i32> {
@@ -546,6 +596,54 @@ mod tests {
             parse_episode_range_continuation(Some(1), 1, "-1x02.Double"),
             Some((2, ".Double"))
         );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-S01E02"),
+            Some((2, ""))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-S01E02.Pilot"),
+            Some((2, ".Pilot"))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, " - S01E02 - Pilot"),
+            Some((2, " - Pilot"))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-S01E02-S01E03v2"),
+            Some((3, "v2"))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-S02E02"),
+            None
+        );
         assert_eq!(parse_episode_range_continuation(Some(1), 1, ".Pilot"), None);
+    }
+
+    #[test]
+    fn parses_repeated_season_episode_range_patterns() {
+        assert_eq!(
+            parse_episode_range_end_for_stem("Show.S01E01-S01E02.1080p", Some(1), 1),
+            Some(2)
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("Show.S01E01~S01E03v2", Some(1), 1),
+            Some(3)
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("Show S01E01 - S01E02 - Pilot", Some(1), 1),
+            Some(2)
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("Show.S01E01-S01E02-S01E03", Some(1), 1),
+            Some(3)
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("Show.S01E01-S02E02.1080p", Some(1), 1),
+            None
+        );
+        assert_eq!(
+            resolve_episode_range_end(1, 1, None, Some("/tv/Show/Show.S01E01-S01E02.mkv")),
+            2
+        );
     }
 }

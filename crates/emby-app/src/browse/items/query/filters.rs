@@ -332,6 +332,7 @@ pub(super) async fn apply_shared_items_query_filters(
     q: &ItemsQuery,
     query: &mut ItemQuery,
     access: &UserAccessContext,
+    exclude_tokens: &[String],
 ) -> AppResult<()> {
     let (include_types, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
@@ -348,7 +349,6 @@ pub(super) async fn apply_shared_items_query_filters(
         query.exclude_item_types = Some(exclude_types);
     }
 
-    let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
     if !exclude_tokens.is_empty() {
         let resolved: Vec<i64> = exclude_tokens
             .iter()
@@ -508,72 +508,46 @@ pub(in crate::browse::items) fn parse_requested_item_ids(
     Ok(requested)
 }
 
-pub(in crate::browse::items) fn external_list_filters_from_items_query<'a>(
-    q: &'a ItemsQuery,
-    resolved_query: &ItemQuery,
-) -> AppResult<(emby_catalog::charts::ExternalListEvalFilters<'a>, bool)> {
-    let (include_item_types, exclude_item_types, force_empty) = item_type_filters(
-        q.include_item_types.as_deref(),
-        q.exclude_item_types.as_deref(),
-        q.media_types.as_deref(),
-    );
-    let years = parse_item_years(q.years.as_deref())?;
-    let exclude_ids: Vec<i64> = csv_values(q.exclude_item_ids.as_deref())
-        .iter()
-        .filter_map(|token| parse_media_id(token))
-        .collect();
-    let requested_ids = parse_requested_item_ids(q.ids.as_deref())?;
-    let ids = (!requested_ids.entries.is_empty()).then_some(requested_ids.resources);
-    Ok((
-        emby_catalog::charts::ExternalListEvalFilters {
-            include_item_types,
-            exclude_item_types,
-            search_term: q.normalized_search_term(),
-            years,
-            genres: resolved_query.genres.clone().unwrap_or_default(),
-            studios: resolved_query.studios.clone().unwrap_or_default(),
-            tags: resolved_query.tags.clone().unwrap_or_default(),
-            exclude_tags: resolved_query.exclude_tags.clone().unwrap_or_default(),
-            min_community_rating: q.min_community_rating,
-            any_provider_id_equals: resolved_query.any_provider_id_equals.clone(),
-            provider_id_presence: resolved_query.provider_id_presence.clone(),
-            has_overview: resolved_query.has_overview,
-            has_official_rating: resolved_query.has_official_rating,
-            has_parental_rating: resolved_query.has_parental_rating,
-            official_ratings: resolved_query.official_ratings.clone(),
-            min_premiere_date: resolved_query.min_premiere_date,
-            max_premiere_date: resolved_query.max_premiere_date,
-            is_hd: resolved_query.is_hd,
-            is_4k: resolved_query.is_4k,
-            is_locked: resolved_query.is_locked,
-            has_subtitles: resolved_query.has_subtitles,
-            video_codecs: resolved_query.video_codecs.clone(),
-            audio_codecs: resolved_query.audio_codecs.clone(),
-            subtitle_codecs: resolved_query.subtitle_codecs.clone(),
-            containers: resolved_query.containers.clone(),
-            is_special_season: resolved_query.is_special_season,
-            is_unaired: resolved_query.is_unaired,
-            parent_index_number: resolved_query.parent_index_number,
-            person_ids: resolved_query.person_ids.clone(),
-            person_names: resolved_query.person_names.clone(),
-            person_types: resolved_query.person_types.clone(),
-            ids,
-            name_starts_with: q.name_starts_with.as_deref(),
-            name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
-            name_less_than: q.name_less_than.as_deref(),
-            sort_by: q.sort_by.as_deref(),
-            sort_order: q.sort_order.as_deref(),
-            is_played: played_filter(q.is_played, q.filters.as_deref()),
-            is_favorite: requested_is_favorite(q),
-            is_resumable: resumable_filter(q.is_resumable, q.filters.as_deref()),
-            is_folder: requested_is_folder(q),
-            exclude_ids,
-            local_only: false,
-            start_index: q.start_index.unwrap_or(0),
-            limit: q.limit,
-        },
-        force_empty || resolved_query.force_empty,
-    ))
+pub(in crate::browse::items) fn external_list_filters_from_items_query(
+    q: &ItemsQuery,
+    mut query: ItemQuery,
+) -> emby_catalog::charts::ExternalListEvalFilters<'_> {
+    // Rank, state, and presentation filters run on the whole chart, including
+    // missing entries. Only the remaining metadata predicates run in local SQL.
+    let include_item_types = query
+        .item_types
+        .take()
+        .unwrap_or_else(|| query.item_type.take().into_iter().collect());
+    query.name_contains = None;
+    query.name_starts_with = None;
+    query.name_starts_with_or_greater = None;
+    query.name_less_than = None;
+    query.sort_by = None;
+    query.sort_order = None;
+    emby_catalog::charts::ExternalListEvalFilters {
+        search_term: q.normalized_search_term(),
+        name_starts_with: q.name_starts_with.as_deref(),
+        name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
+        name_less_than: q.name_less_than.as_deref(),
+        sort_by: q.sort_by.as_deref(),
+        sort_order: q.sort_order.as_deref(),
+        include_item_types,
+        exclude_item_types: query.exclude_item_types.take().unwrap_or_default(),
+        years: query.production_years.take(),
+        genres: query.genres.take().unwrap_or_default(),
+        studios: query.studios.take().unwrap_or_default(),
+        min_community_rating: query.min_community_rating.take(),
+        ids: query.ids.take(),
+        is_played: query.is_played.take(),
+        is_favorite: query.is_favorite.take(),
+        is_resumable: query.is_resumable.take(),
+        is_folder: query.is_folder.take(),
+        exclude_ids: query.exclude_ids.take().unwrap_or_default(),
+        start_index: std::mem::take(&mut query.start_index),
+        limit: query.limit.take(),
+        local_only: false,
+        metadata: query,
+    }
 }
 
 #[cfg(test)]

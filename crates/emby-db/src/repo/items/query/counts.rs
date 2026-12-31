@@ -12,7 +12,11 @@ use sea_orm::{
 use sqlx::PgPool;
 use std::collections::HashMap;
 
-pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
+pub(super) fn should_use_window_total_count(
+    q: &ItemQuery,
+    effective_limit: Option<i64>,
+    filtered_pool: bool,
+) -> bool {
     !q.skip_total_count
         && effective_limit != Some(0)
         && (q.normalized_name_contains().is_some()
@@ -22,10 +26,10 @@ pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Opti
                 && filters::item_query_can_include_tv_folder(q))
             // A bounded virtual pool with client filters must count client
             // matches inside the fixed pool rather than clamping a raw count.
-            || filters::is_filtered_bounded_virtual_pool(q))
+            || filtered_pool)
 }
 
-fn count_select(plan: &QueryPlan<'_>) -> SelectStatement {
+pub(super) fn count_select(plan: &QueryPlan<'_>) -> SelectStatement {
     let mut select = plan.filtered_select(false);
     if plan.collapse && !plan.entity {
         select.expr(Func::count_distinct(Expr::cust(plan.version_group())));
@@ -61,7 +65,7 @@ pub async fn count_rule_libraries(
             }
             query.normalize_types();
             let plan = QueryPlan::new(query, Projection::Rows);
-            if super::is_filtered_bounded_virtual_pool(query) {
+            if plan.filtered_pool.is_some() {
                 filtered_bounded.push((*id, query.clone()));
                 continue;
             }
@@ -93,13 +97,7 @@ pub async fn count_rule_libraries(
 }
 
 async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
-    if let Some(vr) = plan
-        .q
-        .virtual_rule
-        .as_ref()
-        .filter(|vr| vr.max_pool_items.is_some())
-        && super::is_filtered_bounded_virtual_pool(plan.q)
-    {
+    if let Some(vr) = plan.filtered_pool {
         return fetch_optional_value(db, &super::bounded_pool_count_select(plan, vr))
             .await?
             .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())));
@@ -139,18 +137,18 @@ mod unit_tests {
     #[test]
     fn window_total_count_shares_search_and_folder_playback_filters() {
         let mut query = ItemQuery::default();
-        assert!(!should_use_window_total_count(&query, Some(30)));
+        assert!(!should_use_window_total_count(&query, Some(30), false));
 
         query.name_contains = Some("   ".into());
-        assert!(!should_use_window_total_count(&query, Some(30)));
+        assert!(!should_use_window_total_count(&query, Some(30), false));
 
         query.name_contains = Some("猫".into());
-        assert!(should_use_window_total_count(&query, Some(30)));
-        assert!(should_use_window_total_count(&query, None));
-        assert!(!should_use_window_total_count(&query, Some(0)));
+        assert!(should_use_window_total_count(&query, Some(30), false));
+        assert!(should_use_window_total_count(&query, None, false));
+        assert!(!should_use_window_total_count(&query, Some(0), false));
 
         query.skip_total_count = true;
-        assert!(!should_use_window_total_count(&query, Some(30)));
+        assert!(!should_use_window_total_count(&query, Some(30), false));
 
         let mut played = ItemQuery {
             user_id: Some(uuid::Uuid::nil()),
@@ -158,10 +156,10 @@ mod unit_tests {
             item_types: Some(vec!["Movie".into(), "Series".into()]),
             ..Default::default()
         };
-        assert!(should_use_window_total_count(&played, Some(20)));
+        assert!(should_use_window_total_count(&played, Some(20), false));
         played.is_played = Some(true);
-        assert!(should_use_window_total_count(&played, Some(20)));
+        assert!(should_use_window_total_count(&played, Some(20), false));
         played.exclude_item_types = Some(vec!["Series".into()]);
-        assert!(!should_use_window_total_count(&played, Some(20)));
+        assert!(!should_use_window_total_count(&played, Some(20), false));
     }
 }

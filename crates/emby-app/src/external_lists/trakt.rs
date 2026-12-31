@@ -499,7 +499,7 @@ pub(super) fn parse_trakt_list_json(
     max_items: Option<i32>,
 ) -> Result<Vec<UpsertExternalListItem>, String> {
     let (parsed, _) = parse_trakt_list_page(body, kind, collection_type)?;
-    let mut collector = DedupItemCollector::new(max_items);
+    let mut collector = DedupItemCollector::new(max_items).map_err(|err| err.to_string())?;
     collector.push_all(parsed);
     Ok(collector.finish())
 }
@@ -521,7 +521,7 @@ pub(super) async fn fetch_trakt_list_items(
     let _ = validate_trakt_api_base(&creds.api_base)
         .map_err(|err| SyncStepError::Failed(SyncFailure::permanent(err)))?;
 
-    let mut collector = DedupItemCollector::new(list.max_items);
+    let mut collector = DedupItemCollector::new(list.max_items)?;
     let mut total_pages = None;
     for page in 1..=MAX_TRAKT_PAGES {
         if is_cancelled(cancel_rx) {
@@ -585,7 +585,7 @@ pub(super) async fn fetch_trakt_list_items(
             SyncStepError::Failed(SyncFailure::permanent(AppError::BadGateway(msg)))
         })?;
         collector.push_all(page_items);
-        if collector.is_full() || !has_next {
+        if collector.complete("Trakt", has_next, page == MAX_TRAKT_PAGES)? {
             break;
         }
     }

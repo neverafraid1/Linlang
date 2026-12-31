@@ -11,7 +11,10 @@ use emby_core::{
 use emby_db::{models::SmartCollectionRow, repo::items::ItemQuery};
 use serde_json::Value;
 
-use emby_catalog::virtual_libraries::{apply_rules, physical_library_ids};
+use emby_catalog::virtual_libraries::{
+    RuleOptions, physical_library_ids, physical_library_matches_collection_type,
+    prepare_rule_query, select_physical_source_ids, virtual_library_allowed_types,
+};
 
 static SMART_COLLECTION_SYNC_LOCKS: OnceLock<KeyedAsyncLocks<i64>> = OnceLock::new();
 
@@ -44,47 +47,22 @@ pub struct AffectedPhysicalLibrary<'a> {
     pub library_type: &'a str,
 }
 
-fn physical_library_matches_collection_type(lib_type: &str, collection_type: &str) -> bool {
-    let normalized_lib = lib_type.trim().to_ascii_lowercase();
-    if matches!(normalized_lib.as_str(), "music" | "playlists" | "boxsets") {
-        return false;
-    }
-    match collection_type.trim().to_ascii_lowercase().as_str() {
-        "movies" => normalized_lib != "tvshows",
-        "tvshows" => normalized_lib != "movies",
-        _ => true,
-    }
-}
-
 fn effective_sources_from_preload(
     preloaded: &[(i64, String)],
     source_ids: &[i64],
     collection_type: &str,
 ) -> Option<Vec<i64>> {
-    if source_ids.is_empty() {
-        return Some(
-            preloaded
-                .iter()
-                .filter(|(_, kind)| physical_library_matches_collection_type(kind, collection_type))
-                .map(|(id, _)| *id)
-                .collect(),
-        );
-    }
-    // Fall back to a live query if a rule was edited mid-pass to reference a
-    // brand-new physical library absent from the batch-start snapshot.
     if source_ids
         .iter()
         .any(|sid| !preloaded.iter().any(|(id, _)| id == sid))
     {
         return None;
     }
-    Some(
-        preloaded
-            .iter()
-            .filter(|(id, _)| source_ids.contains(id))
-            .map(|(id, _)| *id)
-            .collect(),
-    )
+    Some(select_physical_source_ids(
+        preloaded,
+        source_ids,
+        collection_type,
+    ))
 }
 
 fn rule_affected_by_physical_libraries(
@@ -161,31 +139,27 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
         .max_items
         .unwrap_or(DEFAULT_SMART_COLLECTION_MAX_ITEMS)
         .clamp(1, MAX_SMART_COLLECTION_MAX_ITEMS);
-    let mut eval_config = config.clone();
-    eval_config.mode = VirtualLibraryMode::Rules;
-    eval_config.watched_filter = VirtualWatchedFilter::Any;
-    eval_config.max_items = Some(effective_max_items);
     let mut query = ItemQuery {
-        enable_pinyin_sort,
-        user_id: None,
-        start_index: 0,
+        library_ids: Some(effective_source_ids),
         limit: Some(effective_max_items),
-        collapse_media_versions: true,
         group_virtual_pool_by_content: true,
         skip_total_count: true,
         ..Default::default()
     };
-    apply_rules(
-        pool,
-        collection_id,
-        collection_type,
-        &eval_config,
-        effective_source_ids,
-        None,
+    prepare_rule_query(
         &mut query,
-        false,
-    )
-    .await?;
+        config,
+        virtual_library_allowed_types(collection_type),
+        RuleOptions {
+            library_id: collection_id,
+            viewer: None,
+            enable_pinyin_sort,
+            cap: Some(effective_max_items),
+            now: chrono::Utc::now(),
+            has_explicit_client_sort: false,
+        },
+        None,
+    );
     emby_db::repo::items::query_ordered_version_ids(pool, &query)
         .await
         .map_err(Into::into)
@@ -379,7 +353,7 @@ async fn refresh_smart_collections_scoped(
             id,
             Some(&preloaded_physical),
             enable_pinyin_sort,
-            Some(&shared_invalidation),
+            &shared_invalidation,
             cancel,
         )
         .await

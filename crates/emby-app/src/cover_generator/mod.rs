@@ -58,13 +58,13 @@ use emby_dto::admin::cover_generator::{
     CoverPreviewRequest, CoverSelectionModeDto, CoverTargetConfigDto, CoverTargetConfigPatchDto,
     CoverTargetKindDto, CoverTargetSummaryDto, CoverTemplateDto, UpdateCoverGeneratorConfigRequest,
 };
-use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 const MAX_POSTER_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_COVER_RENDERS: usize = 2;
+static FONT_SLOTS: Semaphore = Semaphore::const_new(2);
 static CONFIG_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static BATCH_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
 static TARGET_COVER_LOCKS: OnceLock<KeyedAsyncLocks<String>> = OnceLock::new();

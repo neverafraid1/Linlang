@@ -104,11 +104,14 @@ async fn current_provider_cred_hash(state: &LibraryAdmin, provider: &str) -> App
 
 async fn permanent_failure_ids_with_changed_credentials(
     state: &LibraryAdmin,
-) -> AppResult<HashSet<i64>> {
-    let tracked = recovery::failed_credentials(&state.db).await?;
+) -> AppResult<(HashSet<i64>, usize)> {
+    let tracked = recovery::load_failed_credentials_isolated(&state.db).await?;
+    for (id, error) in &tracked.corrupt {
+        warn!(list_id = *id,%error,"Corrupt external list failure setting");
+    }
     let mut current_by_provider: HashMap<String, [u8; 32]> = HashMap::new();
     let mut woken = HashSet::new();
-    for (id, provider, recorded_hash) in tracked {
+    for (id, provider, recorded_hash) in tracked.valid {
         let current = if let Some(&cached) = current_by_provider.get(&provider) {
             cached
         } else {
@@ -120,7 +123,7 @@ async fn permanent_failure_ids_with_changed_credentials(
             woken.insert(id);
         }
     }
-    Ok(woken)
+    Ok((woken, tracked.corrupt.len()))
 }
 
 fn truncate_error_message(message: &str, max_chars: usize) -> String {
@@ -172,18 +175,18 @@ pub(super) fn ordered_collection_version_ids(
     pins: &[external_lists::PinnedMatchTarget],
     entries: &[impl external_lists::MatchEntry],
     matches: &HashMap<i64, external_lists::LocalMatchTarget>,
-) -> Vec<i64> {
+) -> emby_db::DbResult<Vec<i64>> {
     let pinned = pins.iter().map(|pin| (pin.content_id, pin.version_id));
     let ranked = entries.iter().filter_map(|entry| {
         let target = matches.get(&entry.match_key().0)?;
         Some((target.content_id, target.version_id))
     });
     let mut seen = HashSet::new();
-    pinned
+    Ok(pinned
         .chain(ranked)
         .filter_map(|(content, version)| seen.insert(content).then_some(version))
-        .take(resolve_max_items(list.max_items))
-        .collect()
+        .take(external_lists::fetch_cap(list.max_items)?)
+        .collect())
 }
 
 async fn finish_match_window(
@@ -205,7 +208,7 @@ async fn finish_match_window(
         .await?;
         Some(ordered_collection_version_ids(
             list, &pins, entries, &matches,
-        ))
+        )?)
     } else {
         None
     };
@@ -460,7 +463,7 @@ async fn prepare_external_list_sync(
     }
     let mut fetched_items = fetched?;
     fetched_items.sort_by_key(|item| item.position);
-    let mut entries = select_chart_window(list, fetched_items);
+    let mut entries = select_chart_window(list, fetched_items)?;
 
     let effective_library_ids =
         physical_library_ids(pool, list.source_library_ids.as_deref(), None, None).await?;
@@ -521,7 +524,7 @@ pub(super) async fn local_matches(
     let pool = &state.db;
     let effective_library_ids =
         physical_library_ids(pool, list.source_library_ids.as_deref(), None, None).await?;
-    let entries = select_chart_window(list, external_lists::list_item_stubs(pool, list.id).await?);
+    let entries = select_chart_window(list, external_lists::list_item_stubs(pool, list.id).await?)?;
     Ok(match_window(pool, list, &effective_library_ids, &entries).await?)
 }
 
@@ -624,13 +627,12 @@ pub(super) async fn run_locked(
     }
 }
 
-pub async fn sync_due_external_lists_cancelable(
+async fn scheduled_sync_ids(
     state: &LibraryAdmin,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-) -> AppResult<(usize, usize)> {
-    let at = Utc::now();
+    at: chrono::DateTime<Utc>,
+) -> AppResult<(Vec<i64>, HashSet<i64>, usize)> {
     let mut due_ids = external_lists::due_ids(&state.db, at).await?;
-    let cred_changed_ids = permanent_failure_ids_with_changed_credentials(state).await?;
+    let (cred_changed_ids, failed) = permanent_failure_ids_with_changed_credentials(state).await?;
     if !cred_changed_ids.is_empty() {
         let existing: HashSet<i64> = due_ids.iter().copied().collect();
         let mut extra: Vec<i64> = cred_changed_ids
@@ -641,14 +643,53 @@ pub async fn sync_due_external_lists_cancelable(
         extra.sort_unstable();
         due_ids.extend(extra);
     }
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
+    Ok((due_ids, cred_changed_ids, failed))
+}
+
+struct SyncTotals {
+    succeeded: usize,
+    failed: usize,
+}
+
+impl SyncTotals {
+    fn record(&mut self, id: i64, result: AppResult<Option<ListOutcome>>) {
+        match result {
+            Ok(Some(outcome)) => {
+                self.succeeded += 1;
+                info!(
+                    list_id = id,
+                    name = %outcome.list.name,
+                    total = outcome.total_entries,
+                    matched = outcome.matched_entries,
+                    "Synced due external list"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.failed += 1;
+                warn!(list_id = id, %error, "Failed to sync due external list");
+            }
+        }
+    }
+}
+
+pub async fn sync_due_external_lists_cancelable(
+    state: &LibraryAdmin,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> AppResult<(usize, usize)> {
+    let at = Utc::now();
+    let (due_ids, cred_changed_ids, failed) = scheduled_sync_ids(state, at).await?;
+    let mut totals = SyncTotals {
+        succeeded: 0,
+        failed,
+    };
 
     for id in due_ids {
         if is_cancelled(cancel_rx) {
             info!(
-                succeeded,
-                failed, "Cancelled scheduled external list sync between lists"
+                succeeded = totals.succeeded,
+                failed = totals.failed,
+                "Cancelled scheduled external list sync between lists"
             );
             break;
         }
@@ -665,34 +706,14 @@ pub async fn sync_due_external_lists_cancelable(
             )
             .await
         };
-        match result {
-            Ok(Some(outcome)) => {
-                succeeded += 1;
-                info!(
-                    list_id = id,
-                    name = %outcome.list.name,
-                    total = outcome.total_entries,
-                    matched = outcome.matched_entries,
-                    "Synced due external list"
-                );
-            }
-            Ok(None) if is_cancelled(cancel_rx) => {
-                info!(list_id = id, "Cancelled scheduled external list sync");
-                break;
-            }
-            Ok(None) => continue,
-            Err(error) => {
-                failed += 1;
-                warn!(
-                    list_id = id,
-                    %error,
-                    "Failed to sync due external list"
-                );
-            }
+        if matches!(result, Ok(None)) && is_cancelled(cancel_rx) {
+            info!(list_id = id, "Cancelled scheduled external list sync");
+            break;
         }
+        totals.record(id, result);
     }
 
-    Ok((succeeded, failed))
+    Ok((totals.succeeded, totals.failed))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ mod audience;
 mod boxsets;
 mod verification;
 use crate::virtual_libraries::{
-    build_virtual_library_rules, physical_library_matches_collection_type,
+    RuleOptions, physical_library_matches_collection_type, prepare_rule_query,
     virtual_library_allowed_types,
 };
 pub use audience::CoverAudience;
@@ -33,7 +33,7 @@ pub enum CoverSelectionMode {
 }
 
 const MIN_CANDIDATE_POOL: usize = 24;
-const MAX_CANDIDATE_POOL: usize = 128;
+const MAX_CANDIDATE_POOL: usize = collections::COVER_PAGE_SIZE;
 const MAX_BOXSET_SAMPLE_COLLECTIONS: usize = 30;
 
 #[derive(Clone, Copy)]
@@ -61,6 +61,15 @@ enum Members {
     Rules(Vec<ItemQuery>),
     // External chart slots. A missing chart rank is still a `None` slot.
     Ranked(Vec<Option<(i64, i64)>>),
+}
+
+async fn cover_pinyin_sort(tx: &DbTransaction) -> DbResult<bool> {
+    let raw = emby_db::repo::settings::get_tx(tx, "linlang_enhancements_v1").await?;
+    let config =
+        emby_core::settings::EnhancementConfig::parse_persisted(raw.as_deref()).map_err(|err| {
+            emby_db::DbError::ValidationError(format!("Invalid linlang_enhancements_v1: {err}"))
+        })?;
+    Ok(config.enable_pinyin_sort)
 }
 
 impl CoverSource<'_> {
@@ -97,16 +106,24 @@ impl CoverSource<'_> {
             .collect()
     }
 
-    fn members(self, audience: &Recipients) -> Members {
-        match self {
+    async fn members(
+        self,
+        tx: &DbTransaction,
+        audience: &Recipients,
+        pinyin: &tokio::sync::OnceCell<bool>,
+    ) -> DbResult<Members> {
+        Ok(match self {
             Self::Physical(lib) if libraries::is_boxsets_library(lib) => Members::Boxsets,
             Self::Physical(_) => Members::Physical,
             Self::Collection(collection) => Members::Collection(collection.id),
             Self::Virtual(_, config) if config.mode == VirtualLibraryMode::ExternalList => {
                 Members::Ranked(Vec::new())
             }
-            Self::Virtual(lib, config) => rule_members(lib, config, audience),
-        }
+            Self::Virtual(lib, config) => {
+                let enabled = pinyin.get_or_try_init(|| cover_pinyin_sort(tx)).await?;
+                rule_members(lib, config, audience, *enabled)
+            }
+        })
     }
 
     /// Generation uses the chart projector directly. No transaction is held
@@ -136,7 +153,9 @@ impl CoverSource<'_> {
         };
         let ids = self.sources(&physical, list.as_ref());
         let resolved = recipients(&tx, self, ids, &policies).await?;
-        let mut members = self.members(&resolved);
+        let mut members = self
+            .members(&tx, &resolved, &tokio::sync::OnceCell::new())
+            .await?;
         if let Self::Virtual(_, config) = self {
             verification::load_tastes(&tx, [(&mut members, config)]).await?;
         }
@@ -206,36 +225,28 @@ fn rule_query(
     config: &VirtualLibraryConfig,
     scope: &CoverScope,
     user_id: Option<uuid::Uuid>,
+    enable_pinyin_sort: bool,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> ItemQuery {
-    use emby_core::virtual_library::VirtualWatchedFilter;
-    let (rule_is_played, rule_is_favorite) = match config.watched_filter {
-        VirtualWatchedFilter::Any => (None, None),
-        VirtualWatchedFilter::Unplayed => (Some(false), None),
-        VirtualWatchedFilter::Played => (Some(true), None),
-        VirtualWatchedFilter::Favorite => (None, Some(true)),
-    };
-    let now = chrono::Utc::now();
-    let types = virtual_library_allowed_types(&library.r#type);
-    let single = (types.len() == 1).then(|| types[0].clone());
-    let rule = items::VirtualLibraryQuery {
-        rule_is_played,
-        rule_is_favorite,
-        deterministic_random_seed: config.random_seed_bucket(library.id, now),
-        pool_item_types: Some(types.clone()),
-        has_explicit_client_sort: false,
-        ..build_virtual_library_rules(config, now)
-    };
     let mut query = ItemQuery {
         skip_total_count: true,
-        collapse_media_versions: true,
         user_id,
-        item_types: single.is_none().then_some(types),
-        item_type: single,
-        virtual_rule: Some(rule),
-        sort_by: Some(config.default_sort_by.clone()),
-        sort_order: Some(config.default_sort_order.clone()),
         ..Default::default()
     };
+    prepare_rule_query(
+        &mut query,
+        config,
+        virtual_library_allowed_types(&library.r#type),
+        RuleOptions {
+            library_id: library.id,
+            viewer: user_id,
+            enable_pinyin_sort,
+            cap: config.max_items,
+            now,
+            has_explicit_client_sort: false,
+        },
+        None,
+    );
     scope.apply(&mut query);
     query
 }
@@ -254,8 +265,17 @@ fn rule_members(
     library: &LibraryRow,
     config: &VirtualLibraryConfig,
     audience: &Recipients,
+    enable_pinyin_sort: bool,
 ) -> Members {
-    let query = rule_query(library, config, &audience.common, None);
+    let now = chrono::Utc::now();
+    let query = rule_query(
+        library,
+        config,
+        &audience.common,
+        None,
+        enable_pinyin_sort,
+        now,
+    );
     // Entity-local predicates distribute over the combined policy. Episode
     // existence, averages, watch state and ranked caps must intersect parents.
     let per_viewer = config.max_items.is_some()
@@ -268,7 +288,9 @@ fn rule_members(
         audience
             .viewers
             .iter()
-            .map(|(uid, scope)| rule_query(library, config, scope, Some(*uid)))
+            .map(|(uid, scope)| {
+                rule_query(library, config, scope, Some(*uid), enable_pinyin_sort, now)
+            })
             .collect(),
     )
 }
@@ -327,11 +349,16 @@ impl CoverPlan {
         &self,
         pool: &PgPool,
         mode: CoverSelectionMode,
+        seed: u64,
         excluded: &[i64],
         offset: usize,
         limit: usize,
     ) -> DbResult<(Vec<Option<i64>>, bool)> {
         if self.scope.sources.is_empty() || limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let limit = limit.min(collections::MAX_COVER_SCAN.saturating_sub(offset));
+        if limit == 0 {
             return Ok((Vec::new(), false));
         }
         let excluded_set = || excluded.iter().copied().collect();
@@ -340,7 +367,7 @@ impl CoverPlan {
                 let order = match mode {
                     CoverSelectionMode::TopRated => CoverOrder::Rating,
                     CoverSelectionMode::RecentlyAdded => CoverOrder::DateCreated,
-                    CoverSelectionMode::Random => CoverOrder::Membership,
+                    CoverSelectionMode::Random => CoverOrder::Seeded(seed),
                 };
                 let mut ids = collections::scoped_cover_entity_ids(
                     pool,
@@ -352,7 +379,7 @@ impl CoverPlan {
                     &self.scope.as_db_scope(),
                 )
                 .await?;
-                let more = order != CoverOrder::Membership && ids.len() > limit;
+                let more = ids.len() > limit;
                 if more {
                     ids.pop();
                 }
@@ -392,12 +419,15 @@ impl CoverPlan {
                 return Ok((page.into_iter().map(Some).collect(), more));
             }
             Members::Ranked(slots) => {
-                let ids = self
-                    .ranked_candidates(pool, slots, mode, &excluded_set(), limit)
-                    .await?;
-                return Ok((ids, false));
+                return self
+                    .ranked_candidates(pool, slots, mode, &excluded_set(), offset, limit)
+                    .await;
             }
-            Members::Physical => self.library_candidates(pool, mode, excluded, limit).await?,
+            Members::Physical => {
+                return self
+                    .library_candidates(pool, mode, excluded, offset, limit)
+                    .await;
+            }
         };
         Ok((candidates.into_iter().map(Some).collect(), false))
     }
@@ -408,35 +438,35 @@ impl CoverPlan {
         slots: &[Option<(i64, i64)>],
         mode: CoverSelectionMode,
         excluded: &HashSet<i64>,
+        offset: usize,
         limit: usize,
-    ) -> DbResult<Vec<Option<i64>>> {
-        let ids: Vec<_> = slots.iter().flatten().map(|&(id, _)| id).collect();
+    ) -> DbResult<(Vec<Option<i64>>, bool)> {
+        // Page by rank, including missing slots, so an entirely unreadable
+        // page advances by exactly the number of ranks it consumed.
+        let mut ranks = slots
+            .iter()
+            .copied()
+            .filter(|slot| slot.is_none_or(|(_, version)| !excluded.contains(&version)))
+            .skip(offset);
+        let mut page: Vec<_> = ranks.by_ref().take(limit).collect();
+        let more = ranks.next().is_some();
+        let ids: Vec<_> = page.iter().flatten().map(|&(id, _)| id).collect();
         let allowed = self.eligible(pool, &ids).await?;
-        let mut versions = Vec::new();
-        let mut positions = Vec::new();
-        for slot in slots {
-            match slot {
-                Some((entity, version))
-                    if allowed.contains(entity) && !excluded.contains(version) =>
-                {
-                    versions.push(*version);
-                    positions.push(true);
-                    if versions.len() == limit {
-                        break;
-                    }
-                }
-                None => positions.push(false),
-                _ => {}
+        for slot in &mut page {
+            if slot.is_some_and(|(id, _)| !allowed.contains(&id)) {
+                *slot = None;
             }
         }
+        let versions: Vec<_> = page.iter().flatten().map(|&(_, version)| version).collect();
         let mut ordered = order_hydrated_versions(pool, &versions, mode)
             .await?
             .into_iter()
             .filter(|id| allowed.contains(id));
-        Ok(positions
+        let ids = page
             .into_iter()
-            .map(|local| if local { ordered.next() } else { None })
-            .collect())
+            .map(|slot| slot.and_then(|_| ordered.next()))
+            .collect();
+        Ok((ids, more))
     }
 
     async fn library_candidates(
@@ -444,8 +474,9 @@ impl CoverPlan {
         pool: &PgPool,
         mode: CoverSelectionMode,
         excluded: &[i64],
+        offset: usize,
         limit: usize,
-    ) -> DbResult<Vec<i64>> {
+    ) -> DbResult<(Vec<Option<i64>>, bool)> {
         let mut query = ItemQuery {
             item_types: Some(vec!["Movie".into(), "Series".into()]),
             collapse_media_versions: true,
@@ -457,15 +488,36 @@ impl CoverPlan {
         query.sort_by = Some(sort_by.into());
         query.sort_order = Some(sort_order.into());
         query.exclude_ids = (!excluded.is_empty()).then(|| excluded.to_vec());
-        query.limit = Some(limit as i64);
+        query.start_index = offset as i64;
+        query.limit = Some((limit + 1) as i64);
         let mut rows = query_cover_artwork(pool, &query).await?;
         if rows.is_empty() {
             query.item_types = Some(vec!["Video".into(), "MusicVideo".into()]);
-            query.start_index = 0;
             rows = query_cover_artwork(pool, &query).await?;
         }
-        Ok(prioritize_artwork(rows))
+        Ok(physical_page(rows, limit))
     }
+}
+
+fn physical_page(mut rows: Vec<(i64, bool)>, limit: usize) -> (Vec<Option<i64>>, bool) {
+    let more = rows.len() > limit;
+    // Remove the lookahead before reordering or it will repeat on the next page.
+    rows.truncate(limit);
+    (
+        prioritize_artwork(rows).into_iter().map(Some).collect(),
+        more,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn physical_page_prioritizes_artwork_without_consuming_the_next_page() {
+    assert_eq!(
+        physical_page(vec![(1, false), (2, true), (3, true)], 2),
+        (vec![Some(2), Some(1)], true)
+    );
+    assert_eq!(physical_page(vec![(3, true)], 2), (vec![Some(3)], false));
+    assert_eq!(physical_page(Vec::new(), 2), (Vec::new(), false));
 }
 
 pub(super) async fn order_hydrated_versions(

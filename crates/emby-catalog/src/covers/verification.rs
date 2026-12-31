@@ -1,6 +1,7 @@
 //! Authorization uses only the supplied snapshot, including chart matches,
 //! taste seeds, viewer policies and all independent virtual-rule predicates.
 use super::*;
+use emby_db::repo::external_lists;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -34,6 +35,7 @@ struct Chart {
 
 #[derive(Default)]
 struct Batch {
+    pinyin: tokio::sync::OnceCell<bool>,
     plans: HashMap<i64, CoverPlan>,
     charts: Vec<Chart>,
     configs: HashMap<i64, VirtualLibraryConfig>,
@@ -63,7 +65,7 @@ pub async fn allowed_contributors_tx(
         .map(|lib| lib.id)
         .collect();
     let mut bindings = HashMap::new();
-    for list in collections::cover_lists_tx(tx, &external, collection_ids).await? {
+    for list in external_lists::cover_lists_tx(tx, &external, collection_ids).await? {
         if let Some(target) = list.target_library_id.or(list.target_collection_id) {
             bindings.insert(target, list);
         }
@@ -142,7 +144,7 @@ impl Batch {
             self.plans.insert(
                 target,
                 CoverPlan {
-                    members: source.members(&audience),
+                    members: source.members(tx, &audience, &self.pinyin).await?,
                     scope: audience.common,
                 },
             );
@@ -256,18 +258,24 @@ async fn intersect_chart_group(
         .iter()
         .flat_map(|(list, _)| list.pinned_item_ids.iter().copied())
         .collect();
-    let pins: Pins = collections::visible_chart_pins_tx(tx, &versions, &sources, policy)
+    let pins: Pins = external_lists::visible_chart_pins_tx(tx, &versions, &sources, policy)
         .await?
         .into_iter()
         .map(|pin| (pin.version_id, pin))
         .collect();
     let mut rows = HashMap::<i64, Vec<_>>::new();
-    for row in collections::cover_chart_rows_tx(tx, &lists, &sources, policy).await? {
+    for row in external_lists::cover_chart_rows_tx(tx, &lists, &sources, policy).await? {
         rows.entry(row.list_id).or_default().push(row);
     }
     for &(list, scope) in group {
         let entries = rows.remove(&list.id).unwrap_or_default();
-        let slots = chart_slots(list, scope, &pins, entries);
+        let slots = crate::charts::verified_cover_slots(
+            list,
+            &scope.sources,
+            scope.as_single_policy(),
+            &pins,
+            entries,
+        )?;
         if let Some(current) = allowed.get_mut(&list.id) {
             let ids: HashSet<_> = slots.into_iter().flatten().map(|(id, _)| id).collect();
             current.retain(|slot| slot.is_some_and(|(id, _)| ids.contains(&id)));
@@ -276,47 +284,4 @@ async fn intersect_chart_group(
         }
     }
     Ok(())
-}
-
-fn chart_slots(
-    list: &ExternalListRow,
-    scope: &CoverScope,
-    pins: &Pins,
-    entries: Vec<collections::CoverChartRow>,
-) -> Slots {
-    let types = virtual_library_allowed_types(&list.collection_type);
-    let mut contents = HashSet::new();
-    let mut slots = Vec::new();
-    for version in &list.pinned_item_ids {
-        if let Some(pin) = pins.get(version)
-            && scope.sources.contains(&pin.library_id)
-            && types.contains(&pin.media_type)
-            && contents.insert(pin.content_id)
-        {
-            slots.push(Some((pin.entity_id, pin.version_id)));
-        }
-    }
-    for entry in crate::charts::select_chart_window(list, entries) {
-        match (entry.visible, entry.entity, entry.version, entry.content) {
-            (Some(true), Some(entity), Some(version), Some(content))
-                if contents.insert(content) =>
-            {
-                slots.push(Some((entity, version)));
-            }
-            (None, _, _, _)
-                if list.show_missing_items
-                    && crate::charts::virtual_entry_allowed_by_policy(
-                        &entry.media_type,
-                        scope.as_single_policy(),
-                    ) =>
-            {
-                slots.push(None);
-            }
-            _ => {}
-        }
-    }
-    if let Some(cap) = list.max_items.filter(|cap| *cap > 0) {
-        slots.truncate(cap as usize);
-    }
-    slots
 }

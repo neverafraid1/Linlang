@@ -657,13 +657,13 @@ pub async fn save_custom_font(
 ) -> AppResult<CoverFontInfo> {
     let clean_name =
         sanitize_custom_font_filename(raw_filename).map_err(AppError::ValidationError)?;
-    let permit = Arc::clone(cover_render_semaphore())
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::InternalError("Cover render semaphore closed".into()))?;
     let fonts_dir = data_dir.join("fonts");
     let final_path = fonts_dir.join(&clean_name);
     let guard = FONT_UPDATES.lock_for(final_path.clone()).lock_owned().await;
+    let permit = FONT_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| AppError::InternalError("Font semaphore closed".into()))?;
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         use std::io::Write;
         let _guard = guard;

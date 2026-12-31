@@ -30,7 +30,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
         user_collection_data::{self, Column as UserCol, Entity as UserCollectionData},
     },
-    models::{CollectionRow, ExternalListRow},
+    models::CollectionRow,
     orm::{col_eq_any, col_in_scope, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
         can_use_bigram_index, chinese_search_terms, escape_like_substring,
@@ -1167,229 +1167,6 @@ fn cover_entity_query(
     query
 }
 
-#[derive(FromQueryResult)]
-struct CoverListSnapshot {
-    #[sea_orm(nested)]
-    model: crate::entities::external_lists::Model,
-    source_library_ids: Option<Vec<i64>>,
-    pinned_item_ids: Vec<i64>,
-}
-
-// NULL is exclusively the explicit all-visible scope. ARRAY(SELECT ...) keeps
-// an empty selection empty, even when the last source no longer exists.
-fn cover_source_ids() -> Expr {
-    Expr::cust(
-        "CASE WHEN external_lists.source_scope = 'all_visible' THEN NULL::bigint[]
-        ELSE ARRAY(SELECT s.library_id FROM external_list_sources s
-                   WHERE s.list_id=external_lists.id ORDER BY s.library_id) END",
-    )
-}
-
-fn cover_list_query() -> Select<ExternalLists> {
-    let pins = Expr::cust(
-        "ARRAY(SELECT e.primary_version_id FROM external_list_pins p
-         JOIN media_entities e ON e.id=p.entity_id
-         WHERE p.list_id=external_lists.id AND e.primary_version_id IS NOT NULL ORDER BY p.position)",
-    );
-    ExternalLists::find()
-        .column_as(cover_source_ids(), "source_library_ids")
-        .column_as(pins, "pinned_item_ids")
-}
-
-fn cover_list_row(
-    CoverListSnapshot {
-        model,
-        source_library_ids,
-        pinned_item_ids,
-    }: CoverListSnapshot,
-) -> ExternalListRow {
-    ExternalListRow {
-        id: model.id,
-        name: model.name,
-        provider: model.provider,
-        source_url: model.source_url,
-        source_list_id: model.source_list_id,
-        output_mode: model.output_mode,
-        target_library_id: model.target_library_id,
-        target_collection_id: model.target_collection_id,
-        show_missing_items: model.show_missing_items,
-        collection_type: model.collection_type,
-        source_library_ids,
-        pinned_item_ids,
-        max_items: model.max_items,
-        auto_refresh_hours: model.auto_refresh_hours,
-        enabled: model.enabled,
-        last_synced_at: model.last_synced_at.map(Into::into),
-        last_sync_status: model.last_sync_status,
-        last_error: model.last_error,
-        total_entries: model.total_entries,
-        matched_entries: model.matched_entries,
-        created_at: model.created_at.into(),
-        updated_at: model.updated_at.into(),
-    }
-}
-
-/// Read the bindings, explicit empty source sets and ordered pin versions for
-/// every requested target through the same connection as contributor checks.
-pub async fn cover_lists_tx(
-    tx: &DbTransaction,
-    library_ids: &[i64],
-    collection_ids: &[i64],
-) -> DbResult<Vec<ExternalListRow>> {
-    if library_ids.is_empty() && collection_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = cover_list_query()
-        .filter(
-            Condition::any()
-                .add(col_in_scope(
-                    ExtListCol::TargetLibraryId,
-                    library_ids.iter().copied(),
-                ))
-                .add(col_in_scope(
-                    ExtListCol::TargetCollectionId,
-                    collection_ids.iter().copied(),
-                )),
-        )
-        .into_model::<CoverListSnapshot>()
-        .all(tx.conn())
-        .await
-        .map_err(orm_err)?;
-    Ok(rows.into_iter().map(cover_list_row).collect())
-}
-
-query_result! {
-    /// A hidden match still suppresses the corresponding missing chart slot.
-    #[derive(Debug)]
-    pub struct CoverChartRow {
-        pub id: i64,
-        pub list_id: i64,
-        pub media_type: String,
-        pub entity: Option<i64>,
-        pub version: Option<i64>,
-        pub content: Option<i64>,
-        pub visible: Option<bool>,
-    }
-
-    #[derive(FromQueryResult)]
-    struct ChartQueryRow;
-}
-
-impl crate::repo::external_lists::MatchEntry for CoverChartRow {
-    fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>) {
-        (self.id, &self.media_type, None, None)
-    }
-}
-
-fn chart_copy(policy: VisibilityPolicy<'_>, libraries: &[i64]) -> SelectStatement {
-    use crate::entities::media_entity_provider_ids as provider;
-    let allowed = if policy.is_restricted() {
-        Expr::case(seaorm_visibility_condition("media_entities", policy), true)
-            .finally(false)
-            .into()
-    } else {
-        Expr::val(true)
-    };
-    Query::select()
-        .expr_as(Expr::col((MediaEntities, EntCol::Id)), "entity")
-        .expr_as(Expr::col((MediaEntities, EntCol::PrimaryVersionId)), "version")
-        .expr_as(Expr::col((MediaEntities, EntCol::ContentId)), "content")
-        .expr_as(allowed, "visible")
-        .from(provider::Entity)
-        .inner_join(MediaEntities, Expr::cust(
-            "media_entities.id = media_entity_provider_ids.entity_id
-             AND media_entities.type = media_entity_provider_ids.media_type"))
-        .and_where(col_in_scope(provider::Column::LibraryId, libraries.iter().copied()))
-        .and_where(EntCol::PrimaryVersionId.is_not_null())
-        .and_where(Expr::cust(
-            "media_entity_provider_ids.media_type = external_list_items.media_type
-             AND ((media_entity_provider_ids.provider = 'tmdb' AND external_id = NULLIF(lower(btrim(external_list_items.tmdb_id)), ''))
-               OR (media_entity_provider_ids.provider = 'imdb' AND external_id = NULLIF(lower(btrim(external_list_items.imdb_id)), '')))
-             AND (external_lists.source_scope = 'all_visible' OR EXISTS (
-                 SELECT 1 FROM external_list_sources s WHERE s.list_id=external_lists.id
-                    AND s.library_id=media_entities.library_id))"))
-        .order_by("visible", Order::Desc)
-        .order_by(provider::Column::Provider, Order::Desc)
-        .order_by(EntCol::PrimaryVersionId, Order::Asc)
-        .limit(1)
-        .to_owned()
-}
-
-pub async fn cover_chart_rows_tx(
-    tx: &DbTransaction,
-    lists: &[i64],
-    libraries: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<Vec<CoverChartRow>> {
-    use crate::entities::external_list_items::{Column as Entry, Entity as Entries};
-    let mut query = Query::select();
-    query
-        .columns([Entry::Id, Entry::ListId, Entry::MediaType].map(|col| (Entries, col)))
-        .columns(["entity", "version", "content", "visible"].map(|name| ("copy", name)))
-        .from(Entries)
-        .inner_join(
-            ExternalLists,
-            Expr::col((ExternalLists, ExtListCol::Id)).equals((Entries, Entry::ListId)),
-        )
-        .join_lateral(
-            JoinType::LeftJoin,
-            chart_copy(policy, libraries),
-            "copy",
-            Expr::cust("TRUE"),
-        )
-        .and_where(col_in_scope(Entry::ListId, lists.iter().copied()))
-        .order_by((Entries, Entry::ListId), Order::Asc)
-        .order_by((Entries, Entry::Position), Order::Asc)
-        .order_by((Entries, Entry::Id), Order::Asc);
-    Ok(fetch_rows::<ChartQueryRow>(tx.conn(), &query)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect())
-}
-
-pub async fn visible_chart_pins_tx(
-    tx: &DbTransaction,
-    versions: &[i64],
-    libraries: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<Vec<super::external_lists::PinnedMatchTarget>> {
-    if versions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let query = Query::select()
-        .columns([
-            EntCol::PrimaryVersionId,
-            EntCol::Id,
-            EntCol::ContentId,
-            EntCol::LibraryId,
-            EntCol::Type,
-        ])
-        .from(MediaEntities)
-        .and_where(col_in_scope(
-            EntCol::PrimaryVersionId,
-            versions.iter().copied(),
-        ))
-        .and_where(col_in_scope(EntCol::LibraryId, libraries.iter().copied()))
-        .cond_where(seaorm_visibility_condition("media_entities", policy))
-        .to_owned();
-    let rows = fetch_values(tx.conn(), &query).await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(version_id, entity_id, content_id, library_id, media_type)| {
-                super::external_lists::PinnedMatchTarget {
-                    version_id,
-                    entity_id,
-                    content_id,
-                    library_id,
-                    media_type,
-                }
-            },
-        )
-        .collect())
-}
-
 /// Group independent indexed membership probes into bounded UNION ALL batches.
 pub struct CoverCheck<'a> {
     pub target: i64,
@@ -1508,10 +1285,14 @@ pub enum CoverOrder {
     Rating,
     DateCreated,
     Membership,
+    Seeded(u64),
 }
 
-/// Ranked covers need only members with a usable slot. Membership order
-/// returns the whole pool with empty positions for the seeded shuffle.
+pub const MAX_COVER_SCAN: usize = 512;
+pub const COVER_PAGE_SIZE: usize = 128;
+
+/// The legacy membership API keeps empty slots for small in-memory shuffles.
+/// Generation uses Seeded with a paged SQL order instead.
 pub async fn cover_entity_ids(
     pool: &PgPool,
     collection_id: i64,
@@ -1526,7 +1307,11 @@ pub async fn cover_entity_ids(
         excluded_versions,
         order,
         offset,
-        limit,
+        if order == CoverOrder::Membership {
+            MAX_COVER_SCAN
+        } else {
+            limit
+        },
         &PublicCollectionSampleScope::default(),
     )
     .await
@@ -1541,6 +1326,25 @@ pub async fn scoped_cover_entity_ids(
     limit: usize,
     scope: &PublicCollectionSampleScope<'_>,
 ) -> DbResult<Vec<Option<i64>>> {
+    let query = cover_page_query(
+        collection_id,
+        excluded_versions,
+        order,
+        offset,
+        limit,
+        scope,
+    );
+    fetch_values(&orm_db(pool), &query).await
+}
+
+fn cover_page_query(
+    collection_id: i64,
+    excluded_versions: &[i64],
+    order: CoverOrder,
+    offset: usize,
+    limit: usize,
+    scope: &PublicCollectionSampleScope<'_>,
+) -> SelectStatement {
     // Filter copies inside LATERAL, before ORDER BY date_created, id LIMIT 1.
     let mut entity = sample_entity(scope);
     entity.column(EntCol::Id);
@@ -1548,18 +1352,34 @@ pub async fn scoped_cover_entity_ids(
     query
         .from(CollectionItems)
         .and_where(ItemCol::CollectionId.eq(collection_id))
-        .order_by(("art", "preferred"), Order::Desc);
+        .offset(offset as u64)
+        .limit(limit.min(MAX_COVER_SCAN + 1) as u64);
+    if let CoverOrder::Seeded(seed) = order {
+        // Preserve Fisher-Yates input (including missing slots) when the entire
+        // collection fits in the first page. For larger pools, sample across
+        // the whole collection, with readable slots ahead of missing ones.
+        query.order_by_expr(
+            Expr::cust_with_values(
+                "CASE WHEN count(*) OVER () > $1 THEN art.has_slot IS TRUE END",
+                [COVER_PAGE_SIZE as i64],
+            ),
+            Order::Desc,
+        );
+        query.order_by_expr(Expr::cust_with_values(
+            "CASE WHEN count(*) OVER () > $1 THEN hashtextextended(resolved.id::text || ':' || $2, 0::bigint) END",
+            [sea_orm::Value::from(COVER_PAGE_SIZE as i64), seed.to_string().into()]), Order::Asc);
+    }
+    query.order_by(("art", "preferred"), Order::Desc);
     let key = match order {
         CoverOrder::Rating => Some(EntCol::CommunityRating),
         CoverOrder::DateCreated => Some(EntCol::DateCreated),
-        CoverOrder::Membership => None,
+        CoverOrder::Membership | CoverOrder::Seeded(_) => None,
     };
     if let Some(key) = key {
         entity.column(key);
         query.column(("resolved", EntCol::Id));
         query.order_by_with_nulls(("resolved", key), Order::Desc, NullOrdering::Last);
         query.and_where(Expr::col(("art", "has_slot")));
-        query.offset(offset as u64).limit(limit as u64);
     } else {
         query.expr(Expr::cust("CASE WHEN art.has_slot THEN resolved.id END"));
     }
@@ -1588,7 +1408,7 @@ pub async fn scoped_cover_entity_ids(
         .to_owned();
     query.join_lateral(JoinType::InnerJoin, artwork, "art", Expr::cust("TRUE"));
     order_by_membership(&mut query);
-    fetch_values(&orm_db(pool), &query).await
+    query
 }
 
 /// Fetch ordered member `primary_version_id` lists for up to `max_collections`
@@ -1599,7 +1419,28 @@ pub async fn list_non_empty_public_collection_item_ids(
     scope: &PublicCollectionSampleScope<'_>,
     max_collections: usize,
 ) -> DbResult<Vec<(i64, Vec<i64>)>> {
+    sample_public_members(pool, scope, max_collections, MAX_COVER_SCAN, None).await
+}
+
+pub async fn sample_boxset_versions(
+    pool: &PgPool,
+    scope: &PublicCollectionSampleScope<'_>,
+    max_collections: usize,
+    quota: usize,
+    excluded: &[i64],
+) -> DbResult<Vec<(i64, Vec<i64>)>> {
+    sample_public_members(pool, scope, max_collections, quota, Some(excluded)).await
+}
+
+async fn sample_public_members(
+    pool: &PgPool,
+    scope: &PublicCollectionSampleScope<'_>,
+    max_collections: usize,
+    quota: usize,
+    cover_exclusions: Option<&[i64]>,
+) -> DbResult<Vec<(i64, Vec<i64>)>> {
     if max_collections == 0
+        || quota == 0
         || scope.allowed_library_ids.is_some_and(|ids| ids.is_empty())
         || scope.max_parental_rating.is_some_and(|limit| limit < 0)
         || scope
@@ -1610,32 +1451,8 @@ pub async fn list_non_empty_public_collection_item_ids(
         return Ok(Vec::new());
     }
 
-    let entity = sample_entity(scope);
-    let eligible = Query::select()
-        .column(ItemCol::CollectionId)
-        .from(CollectionItems)
-        .and_where(Expr::col(ItemCol::CollectionId).equals((Collections, Col::Id)))
-        .and_where(Expr::exists(entity.clone()))
-        .to_owned();
-    let sampled = Query::select()
-        .columns([Col::Id, Col::Name])
-        .from(Collections)
-        .and_where(Col::UserId.is_null())
-        .and_where(Expr::exists(eligible))
-        .order_by(Col::Name, Order::Asc)
-        .order_by(Col::Id, Order::Asc)
-        .limit(max_collections.min(i64::MAX as usize) as u64)
-        .to_owned();
-    let query = Query::select()
-        .from_subquery(sampled, "sampled")
-        .inner_join(
-            CollectionItems,
-            Expr::col(ItemCol::CollectionId).equals(("sampled", Col::Id)),
-        )
-        .order_by(("sampled", Col::Name), Order::Asc)
-        .order_by(("sampled", Col::Id), Order::Asc)
-        .to_owned();
-    let rows = member_versions(pool, query, entity).await?;
+    let query = public_member_sample(scope, max_collections, quota, cover_exclusions);
+    let rows = fetch_rows::<MemberVersion>(&orm_db(pool), &query).await?;
     let mut grouped: Vec<(i64, Vec<i64>)> = Vec::new();
     for MemberVersion {
         collection_id,
@@ -1651,6 +1468,67 @@ pub async fn list_non_empty_public_collection_item_ids(
         }
     }
     Ok(grouped)
+}
+
+fn public_member_sample(
+    scope: &PublicCollectionSampleScope<'_>,
+    max_collections: usize,
+    quota: usize,
+    cover_exclusions: Option<&[i64]>,
+) -> SelectStatement {
+    let mut members = Query::select();
+    members
+        .column(ItemCol::CollectionId)
+        .column(ItemCol::SortOrder)
+        .column(ItemCol::AddedAt)
+        .column(ItemCol::ContentId)
+        .column(("resolved", EntCol::PrimaryVersionId))
+        .from(CollectionItems)
+        .and_where(Expr::col(ItemCol::CollectionId).equals((Collections, Col::Id)));
+    let mut entity = sample_entity(scope);
+    entity.column(EntCol::Id);
+    join_first_member_entity(&mut members, entity);
+    if let Some(excluded) = cover_exclusions {
+        if !excluded.is_empty() {
+            members.and_where(
+                Expr::col(("resolved", EntCol::PrimaryVersionId))
+                    .ne(PgFunc::all(excluded.to_vec())),
+            );
+        }
+        let slot = Query::select()
+            .expr(Expr::cust("1"))
+            .from(Images)
+            .and_where(Expr::col(ImageCol::EntityId).equals(("resolved", EntCol::Id)))
+            .and_where(ImageCol::ImageIndex.eq(0))
+            .and_where(ImageCol::ImageType.is_in(["Primary", "Backdrop"]))
+            .take();
+        members.and_where(Expr::exists(slot));
+    }
+
+    // Choose non-empty collections before limiting each lateral member scan.
+    let sampled = Query::select()
+        .columns([Col::Id, Col::Name])
+        .from(Collections)
+        .and_where(Col::UserId.is_null())
+        .and_where(Expr::exists(members.clone()))
+        .order_by(Col::Name, Order::Asc)
+        .order_by(Col::Id, Order::Asc)
+        .limit(max_collections.min(i64::MAX as usize) as u64)
+        .take();
+    order_by_membership(&mut members);
+    members.limit(quota.min(MAX_COVER_SCAN) as u64);
+    let mut query = Query::select();
+    query
+        .from_subquery(sampled, "collections")
+        .join_lateral(JoinType::InnerJoin, members, "sample", Expr::cust("TRUE"))
+        .column(("sample", ItemCol::CollectionId))
+        .column(("sample", EntCol::PrimaryVersionId))
+        .order_by((Collections, Col::Name), Order::Asc)
+        .order_by((Collections, Col::Id), Order::Asc)
+        .order_by(("sample", ItemCol::SortOrder), Order::Asc)
+        .order_by(("sample", ItemCol::AddedAt), Order::Asc)
+        .order_by(("sample", ItemCol::ContentId), Order::Asc);
+    query
 }
 
 pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> DbResult<Vec<i64>> {
@@ -2360,6 +2238,39 @@ pub async fn upsert_tmdb_collection(
 mod membership_tests {
     use super::*;
     use sea_orm::sea_query::PostgresQueryBuilder;
+
+    #[test]
+    fn seeded_cover_pages_have_a_stable_sql_order_and_lookahead() {
+        let scope = PublicCollectionSampleScope::default();
+        let sql = cover_page_query(7, &[12], CoverOrder::Seeded(4321), 24, 25, &scope)
+            .to_string(PostgresQueryBuilder)
+            .replace('"', "");
+        assert!(
+            sql.contains("hashtextextended(resolved.id::text || ':' || '4321'"),
+            "{sql}"
+        );
+        assert!(sql.contains("art.has_slot IS TRUE"), "{sql}");
+        assert!(sql.contains("LIMIT 25 OFFSET 24"), "{sql}");
+        assert!(sql.contains("resolved.primary_version_id <> ALL"), "{sql}");
+    }
+
+    #[test]
+    fn boxset_candidates_limit_eligible_collections_and_each_member_page() {
+        let sql =
+            public_member_sample(&PublicCollectionSampleScope::default(), 30, 72, Some(&[12]))
+                .to_string(PostgresQueryBuilder)
+                .replace('"', "");
+        let Some((eligible, sample)) = sql.split_once("LIMIT 30") else {
+            panic!("missing collection bound: {sql}");
+        };
+        for part in [eligible, sample] {
+            assert!(part.contains("resolved.primary_version_id <> ALL"), "{sql}");
+            assert!(part.contains("image_index = 0"), "{sql}");
+        }
+        assert!(eligible.contains("user_id IS NULL"), "{sql}");
+        assert!(sample.contains("JOIN LATERAL"), "{sql}");
+        assert!(sample.contains("LIMIT 72"), "{sql}");
+    }
 
     #[test]
     fn replacement_requires_all_versions_but_can_clear_explicitly() {

@@ -550,7 +550,8 @@ async fn send_ssrf_safe_get_allows_validated_tmdb_base_override_and_blocks_cross
 }
 
 #[test]
-fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
+fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window()
+-> emby_db::DbResult<()> {
     let now = Utc::now();
     let make_item = |id: i64, pos: i32| ExternalListItemRow {
         id,
@@ -615,8 +616,8 @@ fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
         updated_at: now,
     };
 
-    let eligible = emby_catalog::charts::select_chart_window(&list, persisted);
-    let ordered = ordered_collection_version_ids(&list, &[], &eligible, &matched);
+    let eligible = emby_catalog::charts::select_chart_window(&list, persisted)?;
+    let ordered = ordered_collection_version_ids(&list, &[], &eligible, &matched)?;
     // Lowering max_items to 2 must only include local matches from the top-2 window ([1001]),
     // never backfilling from rank 3 or 4 ([1003, 1004]).
     assert_eq!(ordered, vec![1001]);
@@ -629,13 +630,14 @@ fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
         media_type: "Movie".into(),
     }];
     assert_eq!(
-        ordered_collection_version_ids(&list, &pins, &eligible, &matched),
+        ordered_collection_version_ids(&list, &pins, &eligible, &matched)?,
         vec![2001]
     );
+    Ok(())
 }
 
 #[test]
-fn trakt_chart_validation_and_multi_page_dedup_collector_work() {
+fn trakt_chart_validation_and_multi_page_dedup_collector_work() -> emby_db::DbResult<()> {
     assert!(validate_trakt_chart_collection_type("shows/trending", "movies").is_err());
     assert!(validate_trakt_chart_collection_type("shows/anticipated", "MOVIES").is_err());
     assert!(validate_trakt_chart_collection_type("movies/popular", "tvshows").is_err());
@@ -663,7 +665,7 @@ fn trakt_chart_validation_and_multi_page_dedup_collector_work() {
     }
 
     // Simulate 3 pages of 100 items each with MaxItems=250 (e.g. IMDb Top 250 on Trakt)
-    let mut collector = DedupItemCollector::new(Some(250));
+    let mut collector = DedupItemCollector::new(Some(250))?;
     for page in 1..=3 {
         let body = Value::Array(
             (1..=100)
@@ -688,12 +690,14 @@ fn trakt_chart_validation_and_multi_page_dedup_collector_work() {
         collector.push_all(page_items);
     }
     assert!(collector.is_full());
+    assert!(matches!(collector.complete("Trakt", true, true), Ok(true)));
     let final_items = collector.finish();
     assert_eq!(final_items.len(), 250);
     assert_eq!(final_items[0].position, 1);
     assert_eq!(final_items[0].tmdb_id.as_deref(), Some("1"));
     assert_eq!(final_items[249].position, 250);
     assert_eq!(final_items[249].tmdb_id.as_deref(), Some("250"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1341,4 +1345,35 @@ async fn sync_gate_wait_and_mdblist_fetch_cancel_cooperatively() {
     canceller.await.unwrap();
     server.abort();
     assert!(matches!(res, Err(SyncStepError::Cancelled)));
+}
+
+#[test]
+fn page_budget_cannot_publish_a_partial_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    for provider in ["TMDB", "Trakt"] {
+        let mut collector = DedupItemCollector::new(Some(1))?;
+        assert!(matches!(
+            collector.complete(provider, true, false),
+            Ok(false)
+        ));
+        assert!(matches!(
+            collector.complete(provider, false, true),
+            Ok(true)
+        ));
+        assert!(matches!(
+            collector.complete(provider, true, true),
+            Err(SyncStepError::Failed(SyncFailure {
+                kind: SyncFailureKind::Permanent,
+                ..
+            }))
+        ));
+        collector.push_all(parse_mdblist_json(
+            r#"[{"title":"Movie","mediatype":"movie","id":"tt1234567"}]"#,
+            "movies",
+            Some(1),
+        )?);
+        assert!(matches!(collector.complete(provider, true, true), Ok(true)));
+    }
+    assert!(DedupItemCollector::new(Some(0)).is_err());
+    assert!(parse_mdblist_json(r#"{"items":[],"total_pages":2}"#, "movies", None).is_err());
+    Ok(())
 }

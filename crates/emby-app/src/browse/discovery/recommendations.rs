@@ -19,40 +19,16 @@ pub async fn get_movie_recommendations(
         .unwrap_or(20) as i64;
     let mut access = UserAccessContext::load(state.catalog_access(), user_id).await?;
 
-    let mut allowed_versions = None;
-    if let Some(parent_id) = q.parent_id.as_deref() {
-        validate_recommendation_parent_id(parent_id)?;
-        if let Some(id) = parse_optional_parent_id(Some(parent_id))? {
-            use emby_catalog::virtual_libraries::{
-                ResolvedScope, resolve_virtual_library_matched_scope,
-            };
-            if !access.visible_library_ids.contains(&id) {
-                return Ok(json!([]));
-            }
-            match resolve_virtual_library_matched_scope(
-                &state.db,
-                Some(id),
-                &access,
-                user_id,
-                Some(vec!["movie".into()]),
-                state.search_sort_flags().await.enable_pinyin_sort,
-            )
-            .await?
-            {
-                ResolvedScope::Physical => access.visible_library_ids = vec![id],
-                ResolvedScope::Empty => return Ok(json!([])),
-                ResolvedScope::Matched(scope) => {
-                    access.visible_library_ids = scope.effective_library_ids;
-                    allowed_versions = Some(scope.matched_version_ids);
-                }
-            }
-        }
-    }
-    let mut source_rows =
-        recommendation_source_rows(&state, user_id, &access, allowed_versions.as_deref()).await?;
+    let Some(base) =
+        recommendation_scope(&state, &mut access, user_id, q.parent_id.as_deref()).await?
+    else {
+        return Ok(json!([]));
+    };
+    let mut source_rows = base
+        .recently_played_movies(&state.db, user_id, RECOMMENDATION_RECENT_SOURCE_LIMIT)
+        .await?;
     if source_rows.is_empty() {
-        source_rows =
-            recommendation_fallback_rows(&state, &access, allowed_versions.clone()).await?;
+        source_rows = recommendation_fallback_rows(&state, &base).await?;
     }
 
     const MAX_CANDIDATE_PEOPLE: usize = 60;
@@ -82,13 +58,13 @@ pub async fn get_movie_recommendations(
         .saturating_mul(4)
         .clamp(100, 600);
     let batch_query = ItemQuery {
-        ids: allowed_versions,
+        fields: recommendation_query(&access, Some(options)).fields,
         person_ids: Some(batch_ids),
         person_types: Some(vec!["Actor".into(), "Director".into()]),
         sort_by: Some("CommunityRating".into()),
         sort_order: Some("Descending".into()),
         limit: Some(batch_limit),
-        ..recommendation_query(&access, Some(options))
+        ..base
     };
     let mut candidate_movies = emby_db::repo::items::query_items(&state.db, &batch_query)
         .await?
@@ -213,57 +189,71 @@ fn recommendation_query(
     query
 }
 
-async fn recommendation_source_rows(
+async fn recommendation_scope(
     state: &Browse,
+    access: &mut UserAccessContext,
     user_id: Uuid,
-    access: &UserAccessContext,
-    allowed_versions: Option<&[i64]>,
-) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
-    let ids = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
-        &state.db,
-        user_id,
-        Some("Movie"),
-        &access.visible_library_ids,
-        access.visibility_policy(),
-        allowed_versions,
-        RECOMMENDATION_RECENT_SOURCE_LIMIT,
-    )
-    .await?;
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    // The recently-played source itself must obey the same library, rating,
-    // and tag visibility rules as the recommendation items.  Reading rows by
-    // ID directly can otherwise expose a blocked title through its actor name.
-    let query = ItemQuery {
-        ids: Some(ids),
-        order_by_ids: true,
-        ..recommendation_query(access, None)
+    parent: Option<&str>,
+) -> AppResult<Option<ItemQuery>> {
+    use emby_catalog::virtual_libraries::{
+        ResolvedVirtualScope as Scope, resolve_virtual_library_scope,
     };
-    Ok(emby_db::repo::items::query_items(&state.db, &query)
-        .await?
-        .items)
+    let Some(parent) = parent else {
+        return Ok(Some(recommendation_query(access, None)));
+    };
+    validate_recommendation_parent_id(parent)?;
+    let Some(id) = parse_optional_parent_id(Some(parent))? else {
+        return Ok(Some(recommendation_query(access, None)));
+    };
+    if !access.visible_library_ids.contains(&id) {
+        return Ok(None);
+    }
+    let mut query = recommendation_query(access, None);
+    match resolve_virtual_library_scope(
+        &state.db,
+        Some(id),
+        access,
+        user_id,
+        Some(vec!["movie".into()]),
+        state.search_sort_flags().await.enable_pinyin_sort,
+    )
+    .await?
+    {
+        Scope::Empty => return Ok(None),
+        Scope::Physical => access.visible_library_ids = vec![id],
+        Scope::Materialized(scope) => {
+            access.visible_library_ids = scope.effective_library_ids;
+            query.ids = Some(scope.matched_version_ids);
+        }
+        Scope::UnboundedRule {
+            effective_library_ids,
+            query: rule,
+            ..
+        } => {
+            access.visible_library_ids = effective_library_ids;
+            query.user_id = Some(user_id);
+            query.virtual_rule = rule.virtual_rule;
+        }
+    }
+    query.library_ids = Some(access.visible_library_ids.clone());
+    Ok(Some(query))
 }
 
 async fn recommendation_fallback_rows(
     state: &Browse,
-    access: &UserAccessContext,
-    ids: Option<Vec<i64>>,
+    base: &ItemQuery,
 ) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
     let query = ItemQuery {
-        ids,
         sort_by: Some("CommunityRating".into()),
         sort_order: Some("Descending".into()),
-        limit: Some(50),
-        ..recommendation_query(access, None)
+        limit: Some(RECOMMENDATION_RECENT_SOURCE_LIMIT),
+        ..base.clone()
     };
     Ok(emby_db::repo::items::query_items(&state.db, &query)
         .await?
         .items)
 }
 
-// catalog_entries exposes people.id as PublicId. Id is an opaque identity key
-// and may itself look numeric. The credited name is only a display label.
 fn recommendation_people(people: &Value) -> AppResult<Vec<RecommendationPerson<'_>>> {
     let credits = people
         .as_array()

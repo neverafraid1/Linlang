@@ -148,10 +148,7 @@ pub(in crate::browse::items) async fn collection_child_items(
             if query.force_empty {
                 return Ok((Vec::new(), 0));
             }
-            let (filters, force_empty) = external_list_filters_from_items_query(q, &query)?;
-            if force_empty {
-                return Ok((Vec::new(), 0));
-            }
+            let filters = external_list_filters_from_items_query(q, query);
             return crate::browse::charts::evaluate_external_list_page(
                 state,
                 &list,

@@ -117,22 +117,6 @@ pub async fn apply_rules(
     }
 
     let effective_user_id = viewer_user_id.or(query.user_id);
-    let (rule_is_played, rule_is_favorite) = match config.watched_filter {
-        VirtualWatchedFilter::Any => (None, None),
-        VirtualWatchedFilter::Unplayed => {
-            query.user_id = effective_user_id;
-            (Some(false), None)
-        }
-        VirtualWatchedFilter::Played => {
-            query.user_id = effective_user_id;
-            (Some(true), None)
-        }
-        VirtualWatchedFilter::Favorite => {
-            query.user_id = effective_user_id;
-            (None, Some(true))
-        }
-    };
-
     // Count-only queries (`limit == Some(0)`) can skip taste-profile scoring
     // only when pool membership does not depend on ranking — either the pool
     // is unbounded or there are no client-stage filters narrowing the cap.
@@ -156,23 +140,73 @@ pub async fn apply_rules(
         None
     };
 
-    let now = chrono::Utc::now();
-    let virtual_rule = VirtualLibraryQuery {
-        rule_is_played,
-        rule_is_favorite,
-        deterministic_random_seed: config.random_seed_bucket(library_id, now),
-        taste_profile,
+    let options = RuleOptions {
+        library_id,
+        viewer: effective_user_id,
+        enable_pinyin_sort: query.enable_pinyin_sort,
+        cap: config.max_items,
+        now: chrono::Utc::now(),
         has_explicit_client_sort,
-        pool_item_types: Some(allowed_types),
-        ..build_virtual_library_rules(config, now)
     };
+    prepare_rule_query(query, config, allowed_types, options, taste_profile);
+    Ok(())
+}
 
-    if !has_explicit_client_sort {
+/// Inputs shared by browse, materialization, and transactional cover checks.
+pub struct RuleOptions {
+    pub library_id: i64,
+    pub viewer: Option<Uuid>,
+    pub enable_pinyin_sort: bool,
+    pub cap: Option<i64>,
+    pub now: chrono::DateTime<chrono::Utc>,
+    pub has_explicit_client_sort: bool,
+}
+
+pub fn prepare_rule_query(
+    query: &mut ItemQuery,
+    config: &VirtualLibraryConfig,
+    allowed_types: Vec<String>,
+    options: RuleOptions,
+    taste_profile: Option<emby_db::repo::items::UserTasteProfile>,
+) {
+    let (rule_is_played, rule_is_favorite) = match config.watched_filter {
+        VirtualWatchedFilter::Any => (None, None),
+        VirtualWatchedFilter::Unplayed => (Some(false), None),
+        VirtualWatchedFilter::Played => (Some(true), None),
+        VirtualWatchedFilter::Favorite => (None, Some(true)),
+    };
+    if config.watched_filter != VirtualWatchedFilter::Any || taste_profile.is_some() {
+        query.user_id = options.viewer;
+    }
+    query.collapse_media_versions = true;
+    query.enable_pinyin_sort = options.enable_pinyin_sort;
+    if query.item_types.is_none() && query.item_type.is_none() {
+        if allowed_types.len() == 1 {
+            query.item_type = allowed_types.first().cloned();
+        } else {
+            query.item_types = Some(allowed_types.clone());
+        }
+    }
+    if !options.has_explicit_client_sort {
         query.sort_by = Some(config.default_sort_by.clone());
         query.sort_order = Some(config.default_sort_order.clone());
     }
-    query.virtual_rule = Some(virtual_rule);
-    Ok(())
+    let seed = config
+        .random_seed_bucket(options.library_id, options.now)
+        .or_else(|| {
+            (options.cap.is_some() && config.default_sort_by.eq_ignore_ascii_case("Random"))
+                .then(|| format!("vlib:{}:stable", options.library_id))
+        });
+    query.virtual_rule = Some(VirtualLibraryQuery {
+        rule_is_played,
+        rule_is_favorite,
+        deterministic_random_seed: seed,
+        max_pool_items: options.cap,
+        taste_profile,
+        has_explicit_client_sort: options.has_explicit_client_sort,
+        pool_item_types: Some(allowed_types),
+        ..build_virtual_library_rules(config, options.now)
+    });
 }
 
 pub fn build_virtual_library_rules(
@@ -307,6 +341,40 @@ mod tests {
             ..Default::default()
         };
         assert!(!should_skip_taste_profile_load(&paged, &bounded, &allowed));
+    }
+
+    #[test]
+    fn capped_random_pool_is_stable_and_specific_to_the_library() {
+        let seed = |library_id, cap, now| {
+            let config = VirtualLibraryConfig {
+                default_sort_by: "Random".into(),
+                ..Default::default()
+            };
+            let mut query = ItemQuery::default();
+            prepare_rule_query(
+                &mut query,
+                &config,
+                virtual_library_allowed_types("movies"),
+                RuleOptions {
+                    library_id,
+                    viewer: None,
+                    enable_pinyin_sort: true,
+                    cap,
+                    now,
+                    has_explicit_client_sort: false,
+                },
+                None,
+            );
+            assert!(query.enable_pinyin_sort);
+            query.virtual_rule.and_then(|r| r.deterministic_random_seed)
+        };
+        let now = chrono::Utc::now();
+        assert_eq!(seed(10, None, now), None);
+        assert_ne!(seed(10, Some(5), now), seed(11, Some(5), now));
+        assert_eq!(
+            seed(10, Some(5), now),
+            seed(10, Some(5), now + chrono::Duration::days(8))
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ use crate::access::UserAccessContext;
 use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use emby_db::{models::LibraryRow, repo::items::ItemQuery};
 pub use rules::{
-    TICKS_PER_MINUTE, apply_rules, apply_virtual_library_config_to_item_query,
-    build_virtual_library_rules, virtual_library_allowed_types,
+    RuleOptions, TICKS_PER_MINUTE, apply_rules, apply_virtual_library_config_to_item_query,
+    build_virtual_library_rules, prepare_rule_query, virtual_library_allowed_types,
 };
 pub use scope::{
     physical_library_ids, physical_library_matches_collection_type, select_physical_source_ids,
@@ -214,7 +214,7 @@ pub async fn virtual_scope_for_library(
     )
 }
 
-/// Resolve exact version IDs for consumers such as Next Up and recommendations.
+/// Resolve exact version IDs for consumers requiring materialized membership.
 pub async fn resolve_virtual_library_matched_scope(
     pool: &emby_db::PgPool,
     parent_id: Option<i64>,

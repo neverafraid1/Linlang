@@ -7,10 +7,16 @@ pub(super) async fn collect_boxsets_library_candidates(
     excluded_set: &HashSet<i64>,
     candidate_limit: usize,
 ) -> DbResult<Vec<i64>> {
-    let grouped = emby_db::repo::collections::list_non_empty_public_collection_item_ids(
+    let pool_limit = candidate_limit
+        .saturating_mul(3)
+        .clamp(MIN_CANDIDATE_POOL, collections::MAX_COVER_SCAN);
+    let excluded: Vec<_> = excluded_set.iter().copied().collect();
+    let grouped = collections::sample_boxset_versions(
         pool,
         &scope.as_db_scope(),
         MAX_BOXSET_SAMPLE_COLLECTIONS,
+        pool_limit,
+        &excluded,
     )
     .await?;
 
@@ -18,7 +24,6 @@ pub(super) async fn collect_boxsets_library_candidates(
         return Ok(Vec::new());
     }
     let per_collection_items: Vec<Vec<i64>> = grouped.into_iter().map(|(_, ids)| ids).collect();
-    let pool_limit = candidate_limit.saturating_mul(3).max(MIN_CANDIDATE_POOL);
     let sample_ids = sample_boxset_item_ids(&per_collection_items, excluded_set, pool_limit);
     let mut ordered = order_hydrated_versions(pool, &sample_ids, mode).await?;
     ordered.truncate(candidate_limit);

@@ -90,13 +90,7 @@ pub(in crate::repo::items) fn can_use_entity_primary_version_fast_path(
     if q.collection_id.is_some()
         || q.ids.is_some()
         || q.exclude_ids.is_some()
-        || q.is_hd.is_some()
-        || q.is_4k.is_some()
-        || q.video_codecs.is_some()
-        || q.audio_codecs.is_some()
-        || q.subtitle_codecs.is_some()
-        || q.containers.is_some()
-        || q.has_subtitles.is_some()
+        || filters::has_version_filters(q)
     {
         return false;
     }
@@ -187,6 +181,20 @@ pub(in crate::repo::items) fn virtual_pool_order_sql(
     parts.join(", ")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateSource {
+    Catalog,
+    BoundedPool,
+}
+
+struct RequiredJoins {
+    catalog: bool,
+    version: bool,
+    member: bool,
+    episode_dates: bool,
+    sort_user: Option<Uuid>,
+}
+
 impl QueryPlan<'_> {
     fn virtual_pool(&self) -> Option<&VirtualLibraryQuery> {
         self.q.virtual_rule.as_ref().filter(|vr| {
@@ -204,51 +212,79 @@ impl QueryPlan<'_> {
             .filter(|vr| vr.max_pool_items.is_some())
     }
 
-    fn source(&self) -> SelectStatement {
-        let mut select = Query::select();
-        // Expand the view before paging only for predicates or sorting on
-        // derived columns. Planning the parent joins twice is costly even
-        // when PostgreSQL ultimately eliminates them from the count.
-        let needs_catalog = self.q.parent_id.is_some()
-            || self.q.parent_index_number.is_some()
-            || self.q.any_provider_id_equals.is_some()
-            || self.q.issue_filter.is_some()
-            || (self.q.virtual_rule.is_some() && !self.entity)
-            || self.sort.clauses.iter().any(|clause| {
-                matches!(
-                    clause.key,
-                    SortKey::ParentIndexNumber
-                        | SortKey::SeriesPresentation
-                        | SortKey::SeriesSortName
-                )
-            });
-        if needs_catalog {
-            select.from_as(Catalog::Table, "media_items");
-        } else {
-            select.from_as(MediaEntities, "media_items");
+    fn required_joins(&self, source: CandidateSource, sorting: bool) -> RequiredJoins {
+        let q = self.q;
+        let sorting = sorting && (q.ordered_ids().is_none() || q.virtual_rule.is_some());
+        let catalog = q.parent_id.is_some()
+            || q.parent_index_number.is_some()
+            || q.any_provider_id_equals.is_some()
+            || q.issue_filter.is_some()
+            || (source == CandidateSource::Catalog && q.virtual_rule.is_some() && !self.entity)
+            || (sorting
+                && self.sort.clauses.iter().any(|clause| {
+                    matches!(
+                        clause.key,
+                        SortKey::ParentIndexNumber
+                            | SortKey::SeriesPresentation
+                            | SortKey::SeriesSortName
+                    )
+                }));
+        RequiredJoins {
+            catalog,
+            version: source == CandidateSource::BoundedPool || !self.entity,
+            member: source == CandidateSource::Catalog && q.collection_id.is_some(),
+            episode_dates: sorting
+                && self
+                    .sort
+                    .clauses
+                    .iter()
+                    .any(|c| c.key == SortKey::DateLastContentAdded),
+            sort_user: self.sort_user.filter(|_| sorting),
         }
-        // The version trigger keeps this key present for every entity that
-        // can join to a version. State it on both paths so PostgreSQL can
-        // use the partial catalog indexes even when listing all versions.
-        select.and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
-        if !self.entity {
-            select.join_as(
+    }
+
+    fn source(&self, source: CandidateSource, joins: &RequiredJoins) -> SelectStatement {
+        let catalog = joins.catalog;
+        let mut select = Query::select();
+        if source == CandidateSource::BoundedPool {
+            select.from_as("bounded_pool", "bp").join_as(
                 JoinType::InnerJoin,
                 MediaVersions,
                 "version",
-                Expr::col(("version", "entity_id")).equals(("media_items", "id")),
+                Expr::col(("version", "id")).equals(("bp", VERSION)),
             );
+            let entity = Expr::col(("media_items", "id")).equals(("bp", ENTITY));
+            if catalog {
+                select.join_as(JoinType::InnerJoin, Catalog::Table, "media_items", entity);
+            } else {
+                select.join_as(JoinType::InnerJoin, MediaEntities, "media_items", entity);
+            }
+        } else {
+            if catalog {
+                select.from_as(Catalog::Table, "media_items");
+            } else {
+                select.from_as(MediaEntities, "media_items");
+            }
+            select.and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
+            if joins.version {
+                select.join_as(
+                    JoinType::InnerJoin,
+                    MediaVersions,
+                    "version",
+                    Expr::col(("version", "entity_id")).equals(("media_items", "id")),
+                );
+            }
+            if joins.member {
+                select.join_as(
+                    JoinType::InnerJoin,
+                    CollectionItems,
+                    "member",
+                    Expr::col(("member", "content_id")).equals(("media_items", "content_id")),
+                );
+            }
         }
         if let Some(ids) = self.q.ordered_ids() {
             join_ordered_ids(&mut select, ids);
-        }
-        if self.q.collection_id.is_some() {
-            select.join_as(
-                JoinType::InnerJoin,
-                CollectionItems,
-                "member",
-                Expr::col(("member", "content_id")).equals(("media_items", "content_id")),
-            );
         }
         select
     }
@@ -284,18 +320,16 @@ impl QueryPlan<'_> {
     }
 
     pub(super) fn filtered_select(&self, sorting: bool) -> SelectStatement {
-        let mut select = self.source();
-        if sorting
-            && (self.q.ordered_ids().is_none() || self.q.virtual_rule.is_some())
-            && self
-                .sort
-                .clauses
-                .iter()
-                .any(|c| c.key == SortKey::DateLastContentAdded)
-        {
+        self.select_matches(CandidateSource::Catalog, sorting)
+    }
+
+    fn select_matches(&self, source: CandidateSource, sorting: bool) -> SelectStatement {
+        let joins = self.required_joins(source, sorting);
+        let mut select = self.source(source, &joins);
+        if joins.episode_dates {
             self.join_episode_dates(&mut select);
         }
-        if sorting && let Some(uid) = self.sort_user {
+        if let Some(uid) = joins.sort_user {
             select.join_as(
                 JoinType::LeftJoin,
                 UserItemData,
@@ -309,15 +343,30 @@ impl QueryPlan<'_> {
             );
         }
         let q = self.q;
+        if self.projection == Projection::CoverArtwork && q.virtual_rule.is_none() {
+            // An untagged primary can be readable. Skip absent slots before
+            // paging so recent additions without artwork don't exhaust the scan.
+            select.and_where(Expr::cust(
+                "(SELECT 1 FROM images art WHERE art.entity_id=media_items.id
+                 AND art.image_index=0 AND art.image_type IN ('Primary','Backdrop')
+                 AND btrim(art.path) <> '' AND art.path !~* '^ *https?://' LIMIT 1) IS NOT NULL",
+            ));
+        }
+        let condition = match source {
+            CandidateSource::Catalog => filters::build_item_where_condition(self),
+            CandidateSource::BoundedPool => filters::build_client_item_where_condition(self),
+        };
         select
-            .cond_where(filters::build_item_where_condition(self))
+            .cond_where(condition)
             .cond_where(filters::build_item_user_condition(
                 self,
                 q.is_played,
                 q.is_favorite,
                 q.is_resumable,
             ));
-        if let Some(rule) = &q.virtual_rule {
+        if source == CandidateSource::Catalog
+            && let Some(rule) = &q.virtual_rule
+        {
             select.cond_where(filters::build_virtual_rule_condition(self, rule));
         }
         select
@@ -442,6 +491,23 @@ impl QueryPlan<'_> {
     }
 }
 
+fn matching_targets(plan: &QueryPlan<'_>) -> SelectStatement {
+    let mut targets = plan.filtered_select(false);
+    if plan.entity {
+        targets.columns([("media_items", "id"), ("media_items", "primary_version_id")]);
+        return targets;
+    }
+    // Choose from rows that survived the rule, including version-level predicates.
+    candidate_base_columns(&mut targets, plan);
+    Query::select()
+        .columns([ENTITY, VERSION])
+        .from_subquery(
+            version_representatives(targets, plan.q.collection_id.is_some()),
+            "matched",
+        )
+        .take()
+}
+
 pub(super) async fn fetch_identifiers(
     db: &DatabaseConnection,
     plan: &QueryPlan<'_>,
@@ -449,15 +515,7 @@ pub(super) async fn fetch_identifiers(
     // Membership has no presentation order. Only virtual pool ranking can
     // select a different representative from the entity's primary version.
     if plan.projection == Projection::Targets && plan.virtual_pool().is_none() {
-        let mut targets = plan.filtered_select(false);
-        targets.column(("media_items", "id"));
-        if plan.entity {
-            targets.column(("media_items", "primary_version_id"));
-        } else {
-            targets.distinct().expr(Expr::cust(
-                "COALESCE(media_items.primary_version_id, version.id)",
-            ));
-        }
+        let targets = matching_targets(plan);
         return Ok(ItemQueryExecution::Targets(
             fetch_values(db, &targets).await?,
         ));
@@ -693,6 +751,22 @@ fn build_bounded_pool_stage1_query(q: &ItemQuery, vr: &VirtualLibraryQuery) -> I
 /// client presentation sorting is applied.
 fn bounded_pool_subquery(q: &ItemQuery, vr: &VirtualLibraryQuery) -> SelectStatement {
     let pool_query = build_bounded_pool_stage1_query(q, vr);
+    let fallback;
+    let vr = if vr.deterministic_random_seed.is_none()
+        && SortSpec::parse(
+            pool_query.sort_by.as_deref(),
+            pool_query.sort_order.as_deref(),
+        )
+        .has_random()
+    {
+        fallback = VirtualLibraryQuery {
+            deterministic_random_seed: Some("bounded-pool".to_owned()),
+            ..vr.clone()
+        };
+        &fallback
+    } else {
+        vr
+    };
     let pool_plan = QueryPlan::new(&pool_query, Projection::Rows);
     let needs_pool_sort_terms =
         vr.taste_profile.is_none() && vr.deterministic_random_seed.is_none();
@@ -722,6 +796,7 @@ fn bounded_pool_subquery(q: &ItemQuery, vr: &VirtualLibraryQuery) -> SelectState
         pool_all
             .order_by("_v_pin_rank", sea_orm::Order::Asc)
             .order_by("_v_pin_pos", sea_orm::Order::Asc)
+            .order_by("_primary_rank", sea_orm::Order::Asc)
             .order_by_expr(Expr::cust(VERSION_PRIORITY), sea_orm::Order::Asc)
             .order_by(VERSION, sea_orm::Order::Asc);
     }
@@ -756,81 +831,9 @@ fn bounded_pool_subquery(q: &ItemQuery, vr: &VirtualLibraryQuery) -> SelectState
 /// only the minimal columns needed to evaluate client predicates and optional
 /// client presentation sorting.
 fn stage2_bounded_pool_matches(plan: &QueryPlan<'_>, use_client_sort: bool) -> SelectStatement {
-    let q = plan.q;
-    let needs_catalog = q.parent_id.is_some()
-        || q.parent_index_number.is_some()
-        || q.any_provider_id_equals.is_some()
-        || q.issue_filter.is_some()
-        || (use_client_sort
-            && plan.sort.clauses.iter().any(|clause| {
-                matches!(
-                    clause.key,
-                    SortKey::ParentIndexNumber
-                        | SortKey::SeriesPresentation
-                        | SortKey::SeriesSortName
-                )
-            }));
-    let mut select = Query::select();
-    select.from_as("bounded_pool", "bp").join_as(
-        JoinType::InnerJoin,
-        MediaVersions,
-        "version",
-        Expr::col(("version", "id")).equals(("bp", VERSION)),
-    );
-    if needs_catalog {
-        select.join_as(
-            JoinType::InnerJoin,
-            Catalog::Table,
-            "media_items",
-            Expr::col(("media_items", "id")).equals(("bp", ENTITY)),
-        );
-    } else {
-        select.join_as(
-            JoinType::InnerJoin,
-            MediaEntities,
-            "media_items",
-            Expr::col(("media_items", "id")).equals(("bp", ENTITY)),
-        );
-    }
-    if let Some(ids) = q.ordered_ids() {
-        join_ordered_ids(&mut select, ids);
-    }
-    if use_client_sort {
-        if plan
-            .sort
-            .clauses
-            .iter()
-            .any(|c| c.key == SortKey::DateLastContentAdded)
-        {
-            plan.join_episode_dates(&mut select);
-        }
-        if let Some(uid) = plan.sort_user {
-            select.join_as(
-                JoinType::LeftJoin,
-                UserItemData,
-                "sort_user_data",
-                Condition::all()
-                    .add(Expr::col(("sort_user_data", "user_id")).eq(uid))
-                    .add(
-                        Expr::col(("sort_user_data", "content_id"))
-                            .equals(("media_items", "content_id")),
-                    ),
-            );
-        }
-    }
-    select
-        .cond_where(filters::build_client_item_where_condition(plan))
-        .cond_where(filters::build_item_user_condition(
-            plan,
-            q.is_played,
-            q.is_favorite,
-            q.is_resumable,
-        ));
-    select
+    plan.select_matches(CandidateSource::BoundedPool, use_client_sort)
 }
 
-/// Exact standalone count of client-filtered rows inside a fixed bounded
-/// virtual pool (`Limit=0` and past-the-end pages).
 pub(super) fn bounded_pool_count_select(
     plan: &QueryPlan<'_>,
     vr: &VirtualLibraryQuery,
@@ -1090,7 +1093,9 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
         } else {
             representatives(
                 &sql,
-                &format!("_v_pin_rank ASC, _v_pin_pos ASC, {VERSION_PRIORITY}, {VERSION} ASC"),
+                &format!(
+                    "_v_pin_rank ASC, _v_pin_pos ASC, _primary_rank ASC, {VERSION_PRIORITY}, {VERSION} ASC"
+                ),
             )
         };
         let cap = vr
@@ -1169,7 +1174,12 @@ pub(super) fn can_use_date_played_desc_top_n(q: &ItemQuery, sort_spec: &SortSpec
 fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i64) -> Statement {
     let q = plan.q;
     let folders = filters::item_query_can_include_tv_folder(q);
-    let mut candidates = plan.source();
+    // DatePlayed drives this lateral query from the outer user data row.
+    let joins = plan.required_joins(CandidateSource::Catalog, true);
+    let mut candidates = plan.source(CandidateSource::Catalog, &joins);
+    if joins.episode_dates {
+        plan.join_episode_dates(&mut candidates);
+    }
     candidate_columns(&mut candidates, plan, true);
     candidates
         .and_where(
@@ -1613,6 +1623,117 @@ mod tests {
         );
         assert!(
             !sql.contains("order by") && !sql.contains("cover_pool"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn client_predicates_and_sort_only_joins_are_shared_across_page_and_count() {
+        let q = ItemQuery {
+            item_type: Some("Movie".into()),
+            name_contains: Some("dune".into()),
+            is_hd: Some(true),
+            tags: Some(vec!["drama".into()]),
+            is_favorite: Some(true),
+            user_id: Some(Uuid::nil()),
+            sort_by: Some("DatePlayed".into()),
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        for sorting in [false, true] {
+            let sql = |stmt: SelectStatement| DbBackend::Postgres.build(&stmt).sql.replace('"', "");
+            let ordinary = sql(plan.filtered_select(sorting));
+            let bounded = sql(stage2_bounded_pool_matches(&plan, sorting));
+            for stmt in [ordinary, bounded] {
+                for token in [
+                    "version.width",
+                    "media_items.tags",
+                    "search_text",
+                    "is_favorite",
+                ] {
+                    assert!(stmt.contains(token), "{stmt}");
+                }
+                assert_eq!(stmt.contains("sort_user_data"), sorting);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_and_bounded_counts_keep_predicate_joins_and_drop_sort_joins() {
+        let mut q = ItemQuery {
+            parent_id: Some(5),
+            user_id: Some(Uuid::nil()),
+            sort_by: Some("DateLastContentAdded,DatePlayed".into()),
+            is_hd: Some(true),
+            is_favorite: Some(true),
+            item_type: Some("Series".into()),
+            ..Default::default()
+        };
+        let sql = |stmt: SelectStatement| DbBackend::Postgres.build(&stmt).sql.replace('"', "");
+        let ordinary = QueryPlan::new(&q, Projection::Rows);
+        let rows = sql(ordinary.filtered_select(true));
+        let count = sql(super::super::counts::count_select(&ordinary));
+        let rule = VirtualLibraryQuery {
+            max_pool_items: Some(50),
+            pool_sort_by: Some("SortName".into()),
+            has_explicit_client_sort: true,
+            pool_item_types: Some(vec!["Series".into()]),
+            ..Default::default()
+        };
+        q.virtual_rule = Some(rule.clone());
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        assert!(plan.filtered_pool.is_some());
+        let bounded_rows = sql(bounded_pool_page_select(&plan, &rule));
+        let bounded_count = sql(bounded_pool_count_select(&plan, &rule));
+        for (stmt, sorted) in [
+            (rows, true),
+            (count, false),
+            (bounded_rows, true),
+            (bounded_count, false),
+        ] {
+            for key in [
+                "catalog_entries",
+                "parent_id",
+                "version.width",
+                "is_favorite",
+                "media_versions",
+            ] {
+                assert!(stmt.contains(key), "{stmt}");
+            }
+            assert_eq!(stmt.contains("sort_user_data"), sorted, "{stmt}");
+            assert_eq!(stmt.contains("episode_dates"), sorted, "{stmt}");
+        }
+    }
+
+    #[test]
+    fn only_matching_versions_can_represent_a_rule_and_random_caps_are_stable() {
+        let mut rule = VirtualLibraryQuery {
+            min_video_width: Some(3800),
+            ..Default::default()
+        };
+        let q = ItemQuery {
+            item_type: Some("Movie".into()),
+            collapse_media_versions: true,
+            virtual_rule: Some(rule.clone()),
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&q, Projection::Targets);
+        let sql = DbBackend::Postgres
+            .build(&matching_targets(&plan))
+            .sql
+            .replace('"', "");
+        assert!(
+            sql.contains("version.width") && sql.contains("_primary_rank ASC"),
+            "{sql}"
+        );
+        assert!(!sql.contains("COALESCE(media_items.primary_version_id, version.id)"));
+        rule.max_pool_items = Some(5);
+        rule.pool_sort_by = Some("Random".into());
+        let sql = DbBackend::Postgres
+            .build(&bounded_pool_subquery(&q, &rule))
+            .sql;
+        assert!(
+            sql.contains("hashtextextended") && !sql.contains("RANDOM()"),
             "{sql}"
         );
     }

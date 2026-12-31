@@ -122,25 +122,6 @@ pub(super) async fn render_resolved_target(
     if is_cancelled(cancel_rx) {
         return Ok(None);
     }
-    let Some(permit) = acquire_cover_render_permit(cover_render_semaphore(), cancel_rx).await?
-    else {
-        return Ok(None);
-    };
-    render_with_permit(state, descriptor, resolved, seed, cancel_rx, permit).await
-}
-
-async fn render_with_permit(
-    state: &ImageStore,
-    descriptor: &TargetDescriptor,
-    resolved: ResolvedCoverTargetConfig,
-    seed: u64,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) -> AppResult<Option<RenderedTarget>> {
-    if is_cancelled(cancel_rx) {
-        return Ok(None);
-    }
-
     let (poster_limit, prefer_backdrop) =
         artwork_requirements(resolved.template, resolved.aspect_ratio);
     let Some(posters) = collect_target_posters_cancellable(
@@ -176,9 +157,11 @@ async fn render_with_permit(
         output_format: resolved.output_format,
     };
 
-    // Once submitted, the blocking closure holds `permit` until rendering finishes.
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let Some(slot) = until_cancelled(cancel_rx, FONT_SLOTS.acquire()).await else {
+        return Ok(None);
+    };
+    let slot = slot.map_err(|_| AppError::InternalError("Font semaphore closed".into()))?;
+    let loading = crate::image_store::spawn_image_task(slot, move || {
         let fonts = load_cover_fonts_for_text(
             &font,
             &english_font,
@@ -186,6 +169,18 @@ async fn render_with_permit(
             spec.title.trim(),
             spec.subtitle.trim(),
         );
+        (spec, fonts)
+    });
+    let Some(loaded) = until_cancelled(cancel_rx, loading).await else {
+        return Ok(None);
+    };
+    let (spec, fonts) =
+        loaded.map_err(|err| AppError::InternalError(format!("Cover font task failed: {err}")))?;
+    let Some(permit) = acquire_cover_render_permit(cover_render_semaphore(), cancel_rx).await?
+    else {
+        return Ok(None);
+    };
+    crate::image_store::spawn_image_task(permit, move || {
         let (entity_ids, inputs): (Vec<_>, Vec<_>) = posters
             .into_iter()
             .map(|poster| (poster.entity_id, poster.input))
@@ -443,13 +438,10 @@ pub(crate) fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: 
     let Ok(guard) = target_cover_lock(&key).try_lock_owned() else {
         return;
     };
-    let Ok(permit) = Arc::clone(cover_render_semaphore()).try_acquire_owned() else {
-        return;
-    };
     let store = state.clone();
     let Some(task) = admitted_repair(Arc::clone(admission), async move {
         let _guard = guard;
-        if let Err(error) = repair_cover(&store, &key, stale_tag, permit).await {
+        if let Err(error) = repair_cover(&store, &key, stale_tag).await {
             warn!(%key, %error, "Cannot refresh stale generated cover");
         }
     }) else {
@@ -460,12 +452,7 @@ pub(crate) fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: 
     }
 }
 
-async fn repair_cover(
-    state: &ImageStore,
-    key: &str,
-    stale_tag: String,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) -> AppResult<()> {
+async fn repair_cover(state: &ImageStore, key: &str, stale_tag: String) -> AppResult<()> {
     let target = resolve_target_descriptor(state, key).await?;
     let tx = emby_db::DbTransaction::begin_repeatable_read_read_only(&state.db).await?;
     let cfg = load_config_tx(&tx).await?;
@@ -499,7 +486,7 @@ async fn repair_cover(
         return Ok(());
     }
     let resolved = cfg.resolve_target(target.kind, target.target_id, &target.name);
-    if let Some(rendered) = render_with_permit(state, &target, resolved, 0, None, permit).await? {
+    if let Some(rendered) = render_resolved_target(state, &target, resolved, 0, None).await? {
         apply_rendered_cover(state, &target, rendered, action).await?;
     }
     Ok(())

@@ -188,7 +188,8 @@ fn parse_mdblist_json_classified(
 
     // Publication replaces the complete snapshot. Validate each upstream row
     // before applying the user's type filter, even beyond the display limit.
-    let mut collector = DedupItemCollector::new(max_items);
+    let mut collector = DedupItemCollector::new(max_items)
+        .map_err(|err| MdblistParseError::Permanent(err.to_string()))?;
     for (index, entry) in raw_items.iter().enumerate() {
         let item = parse_mdblist_entry(entry, collection_type).ok_or_else(|| {
             MdblistParseError::Permanent(format!("MDBList 第 {} 条记录无效", index + 1))
@@ -196,6 +197,22 @@ fn parse_mdblist_json_classified(
         if matches_collection_type(&item.media_type, collection_type) {
             collector.push_all([item]);
         }
+    }
+    // This endpoint returns one complete document. Never publish a partial envelope.
+    if !collector.is_full()
+        && (root
+            .get("total_pages")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n > 1))
+            || root
+                .get("has_next")
+                .is_some_and(|v| v.as_bool() != Some(false))
+            || root
+                .get("total_results")
+                .is_some_and(|v| v.as_u64() != Some(raw_items.len() as u64)))
+    {
+        return Err(MdblistParseError::Permanent(
+            "MDBList 榜单分页数据不完整".into(),
+        ));
     }
     Ok(collector.finish())
 }

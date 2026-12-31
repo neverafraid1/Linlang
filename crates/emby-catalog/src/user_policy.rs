@@ -6,8 +6,56 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+const OPTIONAL_FIELDS: &[&str] = &[
+    "MaxParentalRating",
+    "AuthenticationProviderId",
+    "BlockedMediaFolders",
+];
+const UNSUPPORTED: &[(&str, &str)] = &[
+    ("AllowedTags", "BlockedTags with IsTagBlockingModeInclusive"),
+    ("EnabledVirtualLibraries", "EnabledFolders"),
+];
+
+fn policy_object(policy: &Value) -> DbResult<&serde_json::Map<String, Value>> {
+    static KEYS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let obj = policy.as_object().ok_or_else(|| {
+        DbError::ValidationError("Invalid user policy: expected JSON object".into())
+    })?;
+    let keys = KEYS.get_or_init(|| {
+        default_user_policy()
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.keys().map(String::as_str))
+            .chain(OPTIONAL_FIELDS.iter().copied())
+            .chain(UNSUPPORTED.iter().map(|&(key, _)| key))
+            .map(|key| (key.to_ascii_lowercase(), key.to_owned()))
+            .collect()
+    });
+    for key in obj.keys() {
+        if let Some(canonical) = keys.get(&key.trim().to_ascii_lowercase())
+            && canonical != key
+        {
+            return Err(DbError::ValidationError(format!(
+                "Invalid user policy field {key:?}. Use {canonical}"
+            )));
+        }
+    }
+    for &(unsupported, supported) in UNSUPPORTED {
+        if obj.contains_key(unsupported) {
+            return Err(DbError::ValidationError(format!(
+                "Unsupported user policy field {unsupported}. Use {supported}"
+            )));
+        }
+    }
+    Ok(obj)
+}
+
 /// Missing means unlimited. A malformed limit must never grant unlimited playback.
 pub fn stream_limit(policy: &Value) -> DbResult<u32> {
+    parse_stream_limit(policy_object(policy)?)
+}
+
+fn parse_stream_limit(policy: &serde_json::Map<String, Value>) -> DbResult<u32> {
     let Some(value) = policy.get("SimultaneousStreamLimit") else {
         return Ok(0);
     };
@@ -23,6 +71,10 @@ pub fn stream_limit(policy: &Value) -> DbResult<u32> {
 /// Missing means unlimited (`0`). A malformed limit (including explicit `null`,
 /// negative values, floats, strings, or > `i32::MAX`) fails closed.
 pub fn remote_client_bitrate_limit(policy: &Value) -> DbResult<u64> {
+    parse_remote_client_bitrate_limit(policy_object(policy)?)
+}
+
+fn parse_remote_client_bitrate_limit(policy: &serde_json::Map<String, Value>) -> DbResult<u64> {
     let Some(value) = policy.get("RemoteClientBitrateLimit") else {
         return Ok(0);
     };
@@ -37,11 +89,7 @@ pub fn remote_client_bitrate_limit(policy: &Value) -> DbResult<u64> {
 /// Missing means allowed (`true`). A malformed value (including explicit `null`
 /// or non-boolean types) fails closed.
 pub fn enable_remote_access(policy: &Value) -> DbResult<bool> {
-    let Some(obj) = policy.as_object() else {
-        return Err(DbError::ValidationError(
-            "Invalid user policy: expected JSON object".into(),
-        ));
-    };
+    let obj = policy_object(policy)?;
     parse_optional_bool(obj, "EnableRemoteAccess", true)
 }
 
@@ -230,21 +278,7 @@ fn parse_block_unrated_items(
 
 impl ParsedUserPolicy {
     pub fn parse(raw: &Value) -> DbResult<Self> {
-        let Some(obj) = raw.as_object() else {
-            return Err(DbError::ValidationError(
-                "Invalid user policy: expected JSON object".into(),
-            ));
-        };
-        for (unsupported, supported) in [
-            ("AllowedTags", "BlockedTags with IsTagBlockingModeInclusive"),
-            ("EnabledVirtualLibraries", "EnabledFolders"),
-        ] {
-            if obj.contains_key(unsupported) {
-                return Err(DbError::ValidationError(format!(
-                    "Unsupported user policy field {unsupported}. Use {supported}"
-                )));
-            }
-        }
+        let obj = policy_object(raw)?;
         let is_administrator = parse_optional_bool(obj, "IsAdministrator", false)?;
         let is_disabled = parse_optional_bool(obj, "IsDisabled", false)?;
         let is_hidden = parse_optional_bool(obj, "IsHidden", false)?;
@@ -259,8 +293,8 @@ impl ParsedUserPolicy {
         let tag_blocking_mode_inclusive =
             parse_optional_bool(obj, "IsTagBlockingModeInclusive", false)?;
         let block_unrated = parse_block_unrated_items(obj)?;
-        let simultaneous_stream_limit = stream_limit(raw)?;
-        let remote_client_bitrate_limit = remote_client_bitrate_limit(raw)?;
+        let simultaneous_stream_limit = parse_stream_limit(obj)?;
+        let remote_client_bitrate_limit = parse_remote_client_bitrate_limit(obj)?;
 
         let mut capabilities = HashMap::new();
         for (flag, &default) in default_boolean_capabilities() {
@@ -407,15 +441,7 @@ pub fn apply_user_defaults(defaults: Value, stored: &Value, optional_fields: &[&
 }
 
 pub fn effective_user_policy(policy: &Value) -> Value {
-    let mut effective = apply_user_defaults(
-        default_user_policy(),
-        policy,
-        &[
-            "MaxParentalRating",
-            "AuthenticationProviderId",
-            "BlockedMediaFolders",
-        ],
-    );
+    let mut effective = apply_user_defaults(default_user_policy(), policy, OPTIONAL_FIELDS);
 
     // Linlang deliberately excludes Live TV/IPTV/DVR. Existing databases may
     // contain Emby-style defaults with these permissions enabled, so constrain
@@ -430,6 +456,47 @@ pub fn effective_user_policy(policy: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_keys_require_exact_spelling_even_when_a_canonical_value_exists() -> DbResult<()> {
+        let mut raw = default_user_policy();
+        raw["SyncPlayAccess"] = json!("JoinGroups");
+        raw["BlockedChannels"] = json!([]);
+        raw["BlockedFolders"] = json!(["legacy"]);
+        raw["PasswordResetProviderId"] = json!("default");
+        raw["MaxActiveSessions"] = json!(3);
+        raw["AuthenticationProviderId"] = json!("provider");
+        ParsedUserPolicy::parse(&raw)?;
+        for key in default_user_policy()
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys().map(String::as_str))
+            .chain(OPTIONAL_FIELDS.iter().copied())
+            .chain(["AllowedTags", "EnabledVirtualLibraries"])
+        {
+            let mut camel = key.to_owned();
+            camel[..1].make_ascii_lowercase();
+            for alias in [
+                camel,
+                format!("{key} "),
+                format!("\t{}", key.to_ascii_uppercase()),
+            ] {
+                let mut bad = raw.clone();
+                bad[&alias] = json!(false);
+                assert!(
+                    matches!(
+                        ParsedUserPolicy::parse(&bad),
+                        Err(DbError::ValidationError(_))
+                    ),
+                    "{alias}"
+                );
+            }
+        }
+        assert!(stream_limit(&json!({"simultaneousStreamLimit":1})).is_err());
+        assert!(enable_remote_access(&json!({"enableRemoteAccess":false})).is_err());
+        assert!(remote_client_bitrate_limit(&json!({"RemoteClientBitrateLimit ":10})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn unsupported_visibility_grants_fail_closed() -> DbResult<()> {

@@ -575,13 +575,10 @@ async fn project_playlist_folders(
 }
 
 async fn execute_playlist_items_query(
-    state: &Browse,
-    ctx: ItemsQueryContext,
+    request: &ItemsRequest<'_>,
     parent: &ResolvedParent<'_>,
-    q: &ItemsQuery,
-    requested_item_ids: &RequestedItemIds,
-    exclude_tokens: &[String],
 ) -> AppResult<Value> {
+    let (state, ctx, q) = (request.state, request.ctx, request.q);
     let (_, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
         q.exclude_item_types.as_deref(),
@@ -598,7 +595,7 @@ async fn execute_playlist_items_query(
         return Ok(empty_items_value());
     }
 
-    let flags = state.search_sort_flags().await;
+    let flags = request.flags;
     let (versions, access_cache) =
         playlist_membership_filter(state, ctx.visibility_user_id, &list_item_ids).await?;
     if versions.as_ref().is_some_and(Vec::is_empty) {
@@ -618,9 +615,9 @@ async fn execute_playlist_items_query(
             },
             start_index: q.start_index.unwrap_or(0),
             limit: q.limit,
-            requested_ids: &requested_item_ids.resources,
-            restrict_to_requested_ids: !requested_item_ids.entries.is_empty(),
-            excluded_tokens: exclude_tokens,
+            requested_ids: &request.ids.resources,
+            restrict_to_requested_ids: !request.ids.entries.is_empty(),
+            excluded_tokens: &request.exclude_tokens,
             search_term: q.normalized_search_term(),
             sort_by: q.sort_by.as_deref(),
             sort_order: q.sort_order.as_deref(),
@@ -633,90 +630,122 @@ async fn execute_playlist_items_query(
     Ok(q.paged_items(items, total))
 }
 
-async fn try_execute_box_set_items_query(
-    state: &Browse,
+const MAX_HTTP_ITEMS_LIMIT: i64 = 100_000;
+
+impl ItemsQuery {
+    fn normalize_http_page(&mut self) {
+        self.limit = Some(
+            self.limit
+                .unwrap_or(MAX_HTTP_ITEMS_LIMIT)
+                .clamp(0, MAX_HTTP_ITEMS_LIMIT),
+        );
+    }
+}
+
+enum ItemsRoute {
+    Empty,
+    Playlists,
+    BoxSets(BoxSetParentScope),
+    Media,
+}
+
+struct ItemsRequest<'a> {
+    state: &'a Browse,
     ctx: ItemsQueryContext,
-    parent: &ResolvedParent<'_>,
-    q: &ItemsQuery,
-    requested_item_ids: &RequestedItemIds,
-    exclude_tokens: &[String],
-) -> AppResult<Option<Value>> {
-    let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
-    let requested_ids = requested_item_ids.resources.as_slice();
-    let parent_is_boxsets =
-        resolve_boxsets_library_parent(state, parent, ctx.visibility_user_id).await?;
-    let is_boxset_only = is_box_set_only_request(q);
-    if parent_is_boxsets.is_none() && !is_boxset_only {
-        return Ok(None);
+    q: &'a ItemsQuery,
+    ids: RequestedItemIds,
+    exclude_tokens: Vec<String>,
+    flags: SearchSortFlags,
+}
+
+impl ItemsRequest<'_> {
+    fn has_user_context(&self) -> bool {
+        self.ctx.is_user_scoped || self.ctx.requested_user_id.is_some()
     }
-    if parent_is_boxsets == Some(false) {
-        return Ok(Some(empty_items_value()));
+
+    fn has_media_types(&self) -> bool {
+        self.q
+            .media_types
+            .as_deref()
+            .is_some_and(|mt| !mt.trim().is_empty())
     }
-    let has_explicit_media_types = q
-        .media_types
-        .as_deref()
-        .is_some_and(|mt| !mt.trim().is_empty());
-    let (include_types, exclude_types, force_empty) = item_type_filters(
-        q.include_item_types.as_deref(),
-        q.exclude_item_types.as_deref(),
-        q.media_types.as_deref(),
-    );
-    // Real Emby ignores generic `IncludeItemTypes=Movie` / `Movie,Series`
-    // filters when browsing the dedicated `CollectionType == "boxsets"` user
-    // view library (verified against Emby 4.10.3.0), while still honoring
-    // `ExcludeItemTypes=BoxSet`, `MediaTypes=Video`, and `IsFolder=false`.
-    let include_allows_boxset = parent_is_boxsets == Some(true)
-        || include_types.is_empty()
-        || include_types.iter().any(|t| t == "BoxSet");
-    let boxset_allowed = !force_empty
-        && !has_explicit_media_types
-        && include_allows_boxset
-        && !exclude_types.iter().any(|t| t == "BoxSet");
-    if !boxset_allowed || (!requested_item_ids.entries.is_empty() && requested_ids.is_empty()) {
-        return Ok(Some(empty_items_value()));
+
+    async fn classify(&self, parent: &ResolvedParent<'_>) -> AppResult<ItemsRoute> {
+        let q = self.q;
+        if is_playlist_only_request(q) {
+            return Ok(ItemsRoute::Playlists);
+        }
+        let user = self.ctx.visibility_user_id;
+        let dedicated = match resolve_boxsets_library_parent(self.state, parent, user).await? {
+            Some(false) => return Ok(ItemsRoute::Empty),
+            Some(true) => true,
+            None if !is_box_set_only_request(q) => return Ok(ItemsRoute::Media),
+            None => false,
+        };
+        // The dedicated BoxSets view ignores generic Movie/Series includes.
+        let (include, exclude, empty) = item_type_filters(
+            q.include_item_types.as_deref(),
+            q.exclude_item_types.as_deref(),
+            q.media_types.as_deref(),
+        );
+        if empty
+            || self.has_media_types()
+            || exclude.iter().any(|t| t == "BoxSet")
+            || (!dedicated && !include.is_empty() && !include.iter().any(|t| t == "BoxSet"))
+            || (!self.ids.entries.is_empty() && self.ids.resources.is_empty())
+        {
+            return Ok(ItemsRoute::Empty);
+        }
+        let scope = if dedicated {
+            BoxSetParentScope::AllVisible
+        } else {
+            resolve_box_set_parent_scope(self.state, parent, user).await?
+        };
+        Ok(ItemsRoute::BoxSets(scope))
     }
-    let (scoped_library_ids, scoped_entity_ids) = if parent_is_boxsets == Some(true) {
-        (None, None)
-    } else {
-        match resolve_box_set_parent_scope(state, parent, ctx.visibility_user_id).await? {
+
+    fn box_filters<'a>(&'a self, scope: &'a BoxSetParentScope) -> Option<BoxSetBrowseFilters<'a>> {
+        let (libraries, entities) = match scope {
             BoxSetParentScope::AllVisible => (None, None),
-            BoxSetParentScope::Libraries(ids) => (Some(ids), None),
+            BoxSetParentScope::Libraries(ids) => (Some(ids.as_slice()), None),
             BoxSetParentScope::VirtualLibrary {
                 library_ids,
                 entity_ids,
-            } => {
-                if entity_ids.is_empty() {
-                    return Ok(Some(empty_items_value()));
-                }
-                (Some(library_ids), Some(entity_ids))
+            } if !entity_ids.is_empty() => {
+                (Some(library_ids.as_slice()), Some(entity_ids.as_slice()))
             }
-            BoxSetParentScope::Empty => return Ok(Some(empty_items_value())),
-        }
-    };
-    let filters = BoxSetBrowseFilters {
-        is_folder: requested_is_folder(q),
-        exclude_tokens,
-        name_starts_with: q.name_starts_with.as_deref(),
-        name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
-        name_less_than: q.name_less_than.as_deref(),
-        scope_library_ids: scoped_library_ids.as_deref(),
-        scope_entity_ids: scoped_entity_ids.as_deref(),
-    };
-    let (items, total) = crate::cover_generator::browse_collections(
-        state.catalog_access(),
-        &state.server_id,
-        state.search_sort_flags().await,
+            _ => return None,
+        };
+        let q = self.q;
+        Some(BoxSetBrowseFilters {
+            is_folder: requested_is_folder(q),
+            exclude_tokens: &self.exclude_tokens,
+            name_starts_with: q.name_starts_with.as_deref(),
+            name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
+            name_less_than: q.name_less_than.as_deref(),
+            scope_library_ids: libraries,
+            scope_entity_ids: entities,
+        })
+    }
+
+    fn box_query<'a>(
+        &'a self,
+        extra: &'a BoxSetBrowseFilters<'a>,
+        list_item_ids: &'a [i64],
+        collection_ids: &'a [i64],
+    ) -> emby_catalog::collections::CollectionQuery<'a> {
+        let (ctx, q) = (self.ctx, self.q);
         emby_catalog::collections::CollectionQuery {
             viewer_user_id: ctx.visibility_user_id,
             actor_is_admin: ctx.actor_is_admin,
             bypass_user_scope: ctx.admin_collection_bypass,
-            include_user_data: has_user_context && q.enable_user_data != Some(false),
+            include_user_data: self.has_user_context() && q.enable_user_data != Some(false),
             is_favorite: requested_is_favorite(q),
             start_index: q.start_index.unwrap_or(0),
             limit: q.limit,
-            list_item_ids: &csv_media_ids(q.list_item_ids.as_deref())?,
-            collection_ids: requested_ids,
-            extra: &filters,
+            list_item_ids,
+            collection_ids,
+            extra,
             search_term: q.normalized_search_term(),
             sort_by: q.sort_by.as_deref(),
             sort_order: q.sort_order.as_deref(),
@@ -725,409 +754,323 @@ async fn try_execute_box_set_items_query(
             enable_images: q.enable_images,
             enable_image_types: q.enable_image_types.as_deref(),
             image_type_limit: q.image_type_limit,
-        },
-    )
-    .await?;
-    Ok(Some(q.paged_items(items, total)))
-}
-
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
-async fn execute_items_query(
-    state: &Browse,
-    ctx: ItemsQueryContext,
-    parent: &ResolvedParent<'_>,
-    q: &ItemsQuery,
-) -> AppResult<Value> {
-    let pool = &state.db;
-    let recursive = q.recursive.unwrap_or(false);
-    let has_user_context = ctx.is_user_scoped || ctx.requested_user_id.is_some();
-    let root_mode = root_browse_mode(state, parent).await?;
-    if let Some(root_mode) = root_mode.filter(|_| {
-        if has_user_context {
-            is_user_root_items_request(q, recursive)
-        } else {
-            is_root_items_request(q, recursive)
         }
-    }) {
-        return root_items_response(
-            state,
-            ctx.visibility_user_id,
-            has_user_context,
-            root_mode,
-            q,
-        )
-        .await;
     }
-    let parent_collection = parent.collection(state).await?;
-    let requested_item_ids = parse_requested_item_ids(q.ids.as_deref())?;
-    let requested_ids = requested_item_ids.resources.clone();
-    let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
-    if parent_collection.is_none() && is_playlist_only_request(q) {
-        return execute_playlist_items_query(
-            state,
-            ctx,
-            parent,
-            q,
-            &requested_item_ids,
-            &exclude_tokens,
+
+    async fn box_sets(&self, scope: BoxSetParentScope) -> AppResult<Value> {
+        let Some(filters) = self.box_filters(&scope) else {
+            return Ok(empty_items_value());
+        };
+        let list_ids = csv_media_ids(self.q.list_item_ids.as_deref())?;
+        let (items, total) = crate::cover_generator::browse_collections(
+            self.state.catalog_access(),
+            &self.state.server_id,
+            self.flags,
+            self.box_query(&filters, &list_ids, &self.ids.resources),
         )
-        .await;
+        .await?;
+        Ok(self.q.paged_items(items, total))
     }
-    if parent_collection.is_none()
-        && let Some(box_sets) = try_execute_box_set_items_query(
-            state,
-            ctx,
-            parent,
-            q,
-            &requested_item_ids,
-            &exclude_tokens,
-        )
-        .await?
-    {
-        return Ok(box_sets);
-    }
-    let sort_by = q.sort_by.clone();
-    let sort_order = q.sort_order.clone();
-    let start_index = q.start_index.unwrap_or(0);
-    let limit = q.limit;
-    // Media versions, people and collections share the public ID sequence.
-    // No other resource can match a version lookup for the same ID.
-    let query_requested_ids = (!requested_item_ids.entries.is_empty()).then(|| {
-        if requested_ids.is_empty() {
-            vec![NONEXISTENT_MEDIA_ID]
-        } else {
-            requested_ids.clone()
+
+    fn media_filters(&self) -> AppResult<ItemQuery> {
+        let (q, ctx) = (self.q, self.ctx);
+        let ids = (!self.ids.entries.is_empty()).then(|| {
+            if self.ids.resources.is_empty() {
+                vec![NONEXISTENT_MEDIA_ID]
+            } else {
+                self.ids.resources.clone()
+            }
+        });
+        let mut query = ItemQuery {
+            sort_by: q.sort_by.clone(),
+            sort_order: q.sort_order.clone(),
+            start_index: q.start_index.unwrap_or(0),
+            limit: q.limit,
+            skip_total_count: q.enable_total_record_count == Some(false),
+            collapse_media_versions: self.has_user_context(),
+            is_folder: requested_is_folder(q),
+            name_contains: q.normalized_search_term().map(str::to_owned),
+            enable_chinese_search: self.flags.enable_chinese_search,
+            enable_pinyin_sort: self.flags.enable_pinyin_sort,
+            is_played: played_filter(q.is_played, q.filters.as_deref()),
+            is_favorite: requested_is_favorite(q),
+            is_resumable: resumable_filter(q.is_resumable, q.filters.as_deref()),
+            ids,
+            order_by_ids: true,
+            ..Default::default()
+        };
+        apply_metadata_item_filters(q, &mut query)?;
+        if self.has_user_context()
+            || query.is_played.is_some()
+            || query.is_favorite.is_some()
+            || query.is_resumable.is_some()
+        {
+            query.user_id = Some(ctx.visibility_user_id);
         }
-    });
-    let flags = state.search_sort_flags().await;
-    let SearchSortFlags {
-        enable_chinese_search,
-        enable_pinyin_sort,
-    } = flags;
-    let is_favorite = requested_is_favorite(q);
-    let is_played = played_filter(q.is_played, q.filters.as_deref());
-    let is_resumable = resumable_filter(q.is_resumable, q.filters.as_deref());
-    let mut query = ItemQuery {
-        sort_by: sort_by.clone(),
-        sort_order: sort_order.clone(),
-        start_index,
-        limit,
-        skip_total_count: q.enable_total_record_count == Some(false),
-        // Generic /Items stays physical unless evaluated in a user browse context.
-        collapse_media_versions: has_user_context,
-        is_folder: requested_is_folder(q),
-        has_subtitles: q.has_subtitles,
-        name_contains: q.normalized_search_term().map(str::to_owned),
-        enable_chinese_search,
-        enable_pinyin_sort,
-        is_played,
-        is_favorite,
-        is_resumable,
-        ids: query_requested_ids,
-        order_by_ids: true,
-        ..Default::default()
-    };
-    apply_metadata_item_filters(q, &mut query)?;
-
-    let access = UserAccessContext::load(state.catalog_access(), ctx.visibility_user_id).await?;
-    access.apply_to_item_query(&mut query);
-
-    if ctx.is_user_scoped {
-        query.user_id = Some(ctx.visibility_user_id);
-    } else if ctx.requested_user_id.is_some() {
-        query.user_id = ctx.requested_user_id;
-    } else if is_played.is_some() || is_favorite.is_some() || is_resumable.is_some() {
-        query.user_id = Some(ctx.visibility_user_id);
+        Ok(query)
     }
 
-    let parent_virtual_library = if parent_collection.is_none() {
-        apply_parent_or_library_filter_detailed(state, &mut query, parent, recursive)
+    async fn chart(
+        &self,
+        access: &UserAccessContext,
+        query: ItemQuery,
+        library: i64,
+        list: Option<i64>,
+    ) -> AppResult<Value> {
+        if query.force_empty {
+            return Ok(empty_items_value());
+        }
+        let filters = external_list_filters_from_items_query(self.q, query);
+        let (items, total) = crate::browse::charts::evaluate_external_list_for_library(
+            self.state,
+            library,
+            list,
+            access,
+            self.ctx.visibility_user_id,
+            &filters,
+            self.q.list_options(ItemProjection::Browse),
+        )
+        .await?;
+        Ok(self.q.paged_items(items, total))
+    }
+
+    async fn media(
+        &self,
+        parent: &ResolvedParent<'_>,
+        collection: Option<emby_db::models::CollectionRow>,
+    ) -> AppResult<Value> {
+        let (state, ctx, q) = (self.state, self.ctx, self.q);
+        let mut query = self.media_filters()?;
+        let access =
+            UserAccessContext::load(state.catalog_access(), ctx.visibility_user_id).await?;
+        access.apply_to_item_query(&mut query);
+        let virtual_parent = if collection.is_none() {
+            apply_parent_or_library_filter_detailed(
+                state,
+                &mut query,
+                parent,
+                q.recursive.unwrap_or(false),
+            )
             .await?
             .and_then(|(lib, config)| config.map(|config| (lib, config)))
-    } else {
-        None
-    };
-    apply_shared_items_query_filters(state, q, &mut query, &access).await?;
-    if let Some((vlib, vcfg)) = parent_virtual_library {
-        if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
-            if query.force_empty {
-                return Ok(empty_items_value());
-            }
-            let (filters, force_empty) = external_list_filters_from_items_query(q, &query)?;
-            if force_empty {
-                return Ok(empty_items_value());
-            }
-            let (items, total) = crate::browse::charts::evaluate_external_list_for_library(
+        } else {
+            None
+        };
+        apply_shared_items_query_filters(state, q, &mut query, &access, &self.exclude_tokens)
+            .await?;
+        if let Some(collection) = collection {
+            let (items, total) = collection_child_items(
                 state,
-                vlib.id,
-                vcfg.external_list_id,
+                &collection,
                 &access,
                 ctx.visibility_user_id,
-                &filters,
-                q.list_options(ItemProjection::Browse),
+                ctx.admin_collection_bypass,
+                q,
+                query,
             )
             .await?;
             return Ok(q.paged_items(items, total));
         }
-        let has_explicit_client_sort = q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty());
-        emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
-            pool,
-            vlib,
-            vcfg,
-            &access,
-            Some(ctx.visibility_user_id),
-            &mut query,
-            has_explicit_client_sort,
-        )
-        .await?;
-    }
-    if let Some(collection) = parent_collection {
-        let (items, total) = collection_child_items(
-            state,
-            &collection,
-            &access,
-            ctx.visibility_user_id,
-            ctx.admin_collection_bypass,
-            q,
-            query,
-        )
-        .await?;
-        return Ok(q.paged_items(items, total));
-    }
-
-    let only_people = query.item_type.as_deref() == Some("Person") && query.item_types.is_none();
-    let allow_people = parent_virtual_library.is_none() && allows_virtual_people(&query);
-    if only_people && !allow_people {
-        return Ok(empty_items_value());
-    }
-    let include_people = allow_people
-        && !ctx.is_user_scoped
-        && q.parent_id.is_none()
-        && q.library_id.is_none()
-        && q.ids.is_none();
-    if only_people
-        && (include_people
-            || !requested_ids.is_empty()
-            || (ctx.is_user_scoped
-                && recursive
-                && q.parent_id.is_none()
-                && q.ids.is_none()
-                && q.list_item_ids.is_none()))
-    {
-        let (items, total) = person_items(
-            state,
-            ctx.visibility_user_id,
-            q,
-            query,
-            &exclude_tokens,
-            include_people,
-        )
-        .await?;
-        return Ok(q.paged_items(items, total as i32));
-    }
-    let mut roots = if !ctx.is_user_scoped && requested_item_ids.has_system_roots() {
-        selected_system_root_items(state, &requested_item_ids.entries, q)
-    } else {
-        Vec::new()
-    };
-    let mut person_ids = if allow_people && !ctx.is_user_scoped && !requested_ids.is_empty() {
-        let mut people = query.clone();
-        people.user_id.get_or_insert(ctx.visibility_user_id);
-        people.exclude_ids = Some(excluded_person_ids(&exclude_tokens));
-        emby_db::repo::people::requested_person_ids(pool, &people, access.visibility_policy())
-            .await?
-    } else {
-        Vec::new()
-    };
-    let has_explicit_media_types = q
-        .media_types
-        .as_deref()
-        .is_some_and(|mt| !mt.trim().is_empty());
-    let mixed_box_set_scope = if !requested_ids.is_empty()
-        && !query.force_empty
-        && !has_explicit_media_types
-        && collection_type_is_allowed(q)
-        && requested_is_folder(q) != Some(false)
-    {
-        match resolve_box_set_parent_scope(state, parent, ctx.visibility_user_id).await? {
-            BoxSetParentScope::AllVisible => Some((None, None)),
-            BoxSetParentScope::Libraries(ids) => Some((Some(ids), None)),
-            BoxSetParentScope::VirtualLibrary {
-                library_ids,
-                entity_ids,
-            } => (!entity_ids.is_empty()).then_some((Some(library_ids), Some(entity_ids))),
-            BoxSetParentScope::Empty => None,
+        if let Some((lib, config)) = virtual_parent {
+            if config.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
+                return self
+                    .chart(&access, query, lib.id, config.external_list_id)
+                    .await;
+            }
+            emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
+                &state.db,
+                lib,
+                config,
+                &access,
+                Some(ctx.visibility_user_id),
+                &mut query,
+                q.sort_by.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            )
+            .await?;
         }
-    } else {
-        None
-    };
-    let has_mixed_box_set_scope = mixed_box_set_scope.is_some();
-    let (mixed_scope_libs, mixed_scope_entities) = mixed_box_set_scope.unwrap_or((None, None));
-    let box_set_filters = BoxSetBrowseFilters {
-        is_folder: requested_is_folder(q),
-        exclude_tokens: &exclude_tokens,
-        name_starts_with: q.name_starts_with.as_deref(),
-        name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
-        name_less_than: q.name_less_than.as_deref(),
-        scope_library_ids: mixed_scope_libs.as_deref(),
-        scope_entity_ids: mixed_scope_entities.as_deref(),
-    };
-    let list_item_ids = if has_mixed_box_set_scope {
-        Some(csv_media_ids(q.list_item_ids.as_deref())?)
-    } else {
-        None
-    };
-    let mut collections = emby_catalog::collections::CollectionQuery {
-        viewer_user_id: ctx.visibility_user_id,
-        actor_is_admin: ctx.actor_is_admin,
-        bypass_user_scope: ctx.admin_collection_bypass,
-        include_user_data: has_user_context && q.enable_user_data != Some(false),
-        is_favorite,
-        start_index: 0,
-        limit: None,
-        list_item_ids: list_item_ids.as_deref().unwrap_or_default(),
-        collection_ids: &requested_ids,
-        extra: &box_set_filters,
-        search_term: q.normalized_search_term(),
-        sort_by: None,
-        sort_order: None,
-        projection: ItemProjection::Browse,
-        fields: q.fields.as_deref(),
-        enable_images: q.enable_images,
-        enable_image_types: q.enable_image_types.as_deref(),
-        image_type_limit: q.image_type_limit,
-    };
-    let mut collection_ids = if list_item_ids.is_some() {
-        let mut keys = collections.browse_query(&access, flags);
-        keys.include_user_data = false;
-        emby_db::repo::collections::requested_collection_ids_in_scope(
-            pool,
-            &keys,
-            box_set_filters.scope_library_ids,
-            box_set_filters.scope_entity_ids,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-
-    // Ordinary media requests keep their SQL limit. A genuine mixed page needs
-    // narrow visible keys from each source before we can place the page boundary.
-    let mixed = !person_ids.is_empty() || !roots.is_empty() || !collection_ids.is_empty();
-    let mut positions = None;
-    let mut mixed_total = None;
-    if mixed {
-        let order =
-            requested_item_positions_with_virtual_entries(&requested_item_ids.entries, &roots);
-        query.start_index = 0;
-        query.limit = None;
-        query.skip_total_count = true;
-        if start_index > 0 || limit.is_some() {
-            let mut media_ids =
-                emby_db::repo::items::query_ordered_version_ids(pool, &query).await?;
-            let (selected, total) = requested_page(
-                &order,
-                media_ids
-                    .iter()
-                    .chain(&person_ids)
-                    .chain(&collection_ids)
-                    .copied(),
-                &roots,
-                start_index,
-                limit,
-            );
-            mixed_total = Some(total);
-            roots.retain(|item| item["Id"].as_str().is_some_and(|id| selected.contains(id)));
-            media_ids.retain(|id| selected.contains(&id.to_string()));
-            person_ids.retain(|id| selected.contains(&id.to_string()));
-            collection_ids.retain(|id| selected.contains(&id.to_string()));
-            query.ids = Some(media_ids);
+        let allow_people = virtual_parent.is_none() && allows_virtual_people(&query);
+        MediaRequest {
+            request: self,
+            query,
+            access,
+            allow_people,
         }
-        positions = Some(order);
+        .execute(parent)
+        .await
+    }
+}
+
+struct MediaRequest<'a> {
+    request: &'a ItemsRequest<'a>,
+    query: ItemQuery,
+    access: UserAccessContext,
+    allow_people: bool,
+}
+
+impl MediaRequest<'_> {
+    fn only_people(&self) -> bool {
+        self.query.item_type.as_deref() == Some("Person") && self.query.item_types.is_none()
     }
 
-    let mut options = q.list_options(if ctx.is_user_scoped {
-        ItemProjection::Browse
-    } else {
-        ItemProjection::GlobalBrowse
-    });
-    if query.user_id.is_none() {
-        options.enable_user_data = Some(false);
-    }
-    query.fields = options.media_fields(Some(&query));
-    let (media, people, total_count) = if include_people {
-        query.user_id.get_or_insert(ctx.visibility_user_id);
-        let page = emby_db::repo::items::query_mixed_items(
-            pool,
-            &query,
-            &excluded_person_ids(&exclude_tokens),
-            q.person_fields(query.skip_total_count),
-        )
-        .await?;
-        (page.media, page.people, page.total_count)
-    } else if only_people || query.ids.as_ref().is_some_and(Vec::is_empty) {
-        (Vec::new(), Vec::new(), 0)
-    } else {
-        let page = emby_db::repo::items::query_items(pool, &query).await?;
-        (page.items, Vec::new(), page.total_count)
-    };
-    let mut items = options
-        .finalize_rows(state, media, ctx.visibility_user_id, &[], &access, None)
-        .await?;
-    if !people.is_empty() {
-        let (positions, profiles): (Vec<_>, Vec<_>) = people
-            .into_iter()
-            .map(|(index, row)| {
-                (
-                    index,
-                    person_record_to_dto(person_record_from_stored(row), Some(&state.server_id)),
+    async fn execute(self, parent: &ResolvedParent<'_>) -> AppResult<Value> {
+        let r = self.request;
+        let (ctx, q) = (r.ctx, r.q);
+        let include_people = self.allow_people
+            && !ctx.is_user_scoped
+            && q.parent_id.is_none()
+            && q.library_id.is_none()
+            && q.ids.is_none();
+        if self.only_people() {
+            if !self.allow_people {
+                return Ok(empty_items_value());
+            }
+            if include_people
+                || !r.ids.resources.is_empty()
+                || (ctx.is_user_scoped
+                    && q.recursive.unwrap_or(false)
+                    && q.parent_id.is_none()
+                    && q.ids.is_none()
+                    && q.list_item_ids.is_none())
+            {
+                let (items, total) = person_items(
+                    r.state,
+                    ctx.visibility_user_id,
+                    q,
+                    self.query,
+                    &r.exclude_tokens,
+                    include_people,
                 )
-            })
-            .unzip();
-        // Media enrichment is batched by type. Restore the SQL positions without
-        // reinterpreting any sort keys or applying the offset a second time.
-        let mut media = items.into_iter();
-        let mut page = Vec::with_capacity(positions.len() + media.len());
-        for (position, person) in positions.into_iter().zip(q.project_people(profiles, true)) {
-            page.extend(media.by_ref().take(position - page.len()));
-            page.push(person);
+                .await?;
+                return Ok(q.paged_items(items, total as i32));
+            }
         }
-        page.extend(media);
-        items = page;
+        if !r.ids.entries.is_empty() {
+            return self.explicit_page(parent).await;
+        }
+        let (items, total) = self.media_page(include_people).await?;
+        Ok(q.paged_items(items, total))
     }
-    if let Some(order) = positions {
-        items.append(&mut roots);
+
+    async fn mixed_scope(&self, parent: &ResolvedParent<'_>) -> AppResult<BoxSetParentScope> {
+        let r = self.request;
+        if r.ids.resources.is_empty()
+            || self.query.force_empty
+            || r.has_media_types()
+            || !collection_type_is_allowed(r.q)
+            || self.query.is_folder == Some(false)
+        {
+            return Ok(BoxSetParentScope::Empty);
+        }
+        resolve_box_set_parent_scope(r.state, parent, r.ctx.visibility_user_id).await
+    }
+
+    async fn requested_people(&self) -> AppResult<Vec<i64>> {
+        let r = self.request;
+        if !self.allow_people || r.ctx.is_user_scoped || r.ids.resources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut people = self.query.clone();
+        people.user_id.get_or_insert(r.ctx.visibility_user_id);
+        people.exclude_ids = Some(excluded_person_ids(&r.exclude_tokens));
+        Ok(emby_db::repo::people::requested_person_ids(
+            &r.state.db,
+            &people,
+            self.access.visibility_policy(),
+        )
+        .await?)
+    }
+
+    async fn explicit_page(mut self, parent: &ResolvedParent<'_>) -> AppResult<Value> {
+        let r = self.request;
+        let (state, q, ctx) = (r.state, r.q, r.ctx);
+        let mut roots = if !ctx.is_user_scoped && r.ids.has_system_roots() {
+            selected_system_root_items(state, &r.ids.entries, q)
+        } else {
+            Vec::new()
+        };
+        let mut person_ids = self.requested_people().await?;
+        let scope = self.mixed_scope(parent).await?;
+        let filters = r.box_filters(&scope);
+        let mut list_ids = Vec::new();
+        let mut collection_ids = if let Some(extra) = &filters {
+            list_ids = csv_media_ids(q.list_item_ids.as_deref())?;
+            let collections = r.box_query(extra, &list_ids, &r.ids.resources);
+            let mut keys = collections.browse_query(&self.access, r.flags);
+            keys.include_user_data = false;
+            emby_db::repo::collections::requested_collection_ids_in_scope(
+                &state.db,
+                &keys,
+                extra.scope_library_ids,
+                extra.scope_entity_ids,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        if person_ids.is_empty() && roots.is_empty() && collection_ids.is_empty() {
+            let (items, total) = self.media_page(false).await?;
+            return Ok(q.paged_items(items, total));
+        }
+
+        // Determine the page using narrow, visible keys. Hydrate only its IDs.
+        let order = requested_item_positions_with_virtual_entries(&r.ids.entries, &roots);
+        self.query.start_index = 0;
+        self.query.limit = None;
+        self.query.skip_total_count = true;
+        let mut media_ids =
+            emby_db::repo::items::query_ordered_version_ids(&state.db, &self.query).await?;
+        let (selected, total) = requested_page(
+            &order,
+            media_ids
+                .iter()
+                .chain(&person_ids)
+                .chain(&collection_ids)
+                .copied(),
+            &roots,
+            q.start_index.unwrap_or(0),
+            q.limit,
+        );
+        roots.retain(|item| item["Id"].as_str().is_some_and(|id| selected.contains(id)));
+        media_ids.retain(|id| selected.contains(&id.to_string()));
+        person_ids.retain(|id| selected.contains(&id.to_string()));
+        collection_ids.retain(|id| selected.contains(&id.to_string()));
+        self.query.limit = q.limit;
         if !person_ids.is_empty() {
-            query.ids = Some(person_ids);
-            items.extend(
+            self.query.ids = Some(person_ids);
+            roots.extend(
                 person_items(
                     state,
                     ctx.visibility_user_id,
                     q,
-                    query,
-                    &exclude_tokens,
+                    self.query.clone(),
+                    &r.exclude_tokens,
                     false,
                 )
                 .await?
                 .0,
             );
         }
-        if !collection_ids.is_empty() {
-            collections.collection_ids = &collection_ids;
-            items.extend(
+        if let Some(extra) = &filters
+            && !collection_ids.is_empty()
+        {
+            let mut page = r.box_query(extra, &list_ids, &collection_ids);
+            page.start_index = 0;
+            page.sort_by = None;
+            page.sort_order = None;
+            roots.extend(
                 crate::cover_generator::browse_collections(
                     state.catalog_access(),
                     &state.server_id,
-                    flags,
-                    collections,
+                    r.flags,
+                    page,
                 )
                 .await?
                 .0,
             );
         }
+        self.query.ids = Some(media_ids);
+        let (mut items, _) = self.media_page(false).await?;
+        items.extend(roots);
         items.sort_by_key(|item| {
             item["Id"]
                 .as_str()
@@ -1135,10 +1078,109 @@ async fn execute_items_query(
                 .copied()
                 .unwrap_or(usize::MAX)
         });
-        let total = mixed_total.unwrap_or(items.len() as i32);
-        return Ok(q.paged_items(items, total));
+        Ok(q.paged_items(items, total))
     }
-    Ok(q.paged_items(items, total_count as i32))
+
+    async fn media_page(self, include_people: bool) -> AppResult<(Vec<Value>, i32)> {
+        let r = self.request;
+        let (state, ctx, q) = (r.state, r.ctx, r.q);
+        let pool = &state.db;
+        let only_people = self.only_people();
+        let access = &self.access;
+        let mut query = self.query;
+        let mut options = q.list_options(if ctx.is_user_scoped {
+            ItemProjection::Browse
+        } else {
+            ItemProjection::GlobalBrowse
+        });
+        if query.user_id.is_none() {
+            options.enable_user_data = Some(false);
+        }
+        query.fields = options.media_fields(Some(&query));
+        let (media, people, total_count) = if include_people {
+            query.user_id.get_or_insert(ctx.visibility_user_id);
+            let page = emby_db::repo::items::query_mixed_items(
+                pool,
+                &query,
+                &excluded_person_ids(&r.exclude_tokens),
+                q.person_fields(query.skip_total_count),
+            )
+            .await?;
+            (page.media, page.people, page.total_count)
+        } else if only_people || query.ids.as_ref().is_some_and(Vec::is_empty) {
+            (Vec::new(), Vec::new(), 0)
+        } else {
+            let page = emby_db::repo::items::query_items(pool, &query).await?;
+            (page.items, Vec::new(), page.total_count)
+        };
+        let mut items = options
+            .finalize_rows(state, media, ctx.visibility_user_id, &[], access, None)
+            .await?;
+        if !people.is_empty() {
+            let (positions, profiles): (Vec<_>, Vec<_>) = people
+                .into_iter()
+                .map(|(index, row)| {
+                    (
+                        index,
+                        person_record_to_dto(
+                            person_record_from_stored(row),
+                            Some(&state.server_id),
+                        ),
+                    )
+                })
+                .unzip();
+            // Media enrichment is batched by type. Restore the SQL positions without
+            // reinterpreting any sort keys or applying the offset a second time.
+            let mut media = items.into_iter();
+            let mut page = Vec::with_capacity(positions.len() + media.len());
+            for (position, person) in positions.into_iter().zip(q.project_people(profiles, true)) {
+                page.extend(media.by_ref().take(position.saturating_sub(page.len())));
+                page.push(person);
+            }
+            page.extend(media);
+            items = page;
+        }
+
+        Ok((items, total_count as i32))
+    }
+}
+
+async fn execute_items_query(
+    state: &Browse,
+    ctx: ItemsQueryContext,
+    mut q: ItemsQuery,
+) -> AppResult<Value> {
+    q.normalize_http_page();
+    let parent = ResolvedParent::new(q.parent_id.as_deref());
+    let recursive = q.recursive.unwrap_or(false);
+    let user = ctx.is_user_scoped || ctx.requested_user_id.is_some();
+    if let Some(mode) = root_browse_mode(state, &parent).await?.filter(|_| {
+        if user {
+            is_user_root_items_request(&q, recursive)
+        } else {
+            is_root_items_request(&q, recursive)
+        }
+    }) {
+        return root_items_response(state, ctx.visibility_user_id, user, mode, &q).await;
+    }
+    let collection = parent.collection(state).await?;
+    let request = ItemsRequest {
+        state,
+        ctx,
+        q: &q,
+        ids: parse_requested_item_ids(q.ids.as_deref())?,
+        exclude_tokens: csv_values(q.exclude_item_ids.as_deref()),
+        flags: state.search_sort_flags().await,
+    };
+    if collection.is_some() {
+        return request.media(&parent, collection).await;
+    }
+    match request.classify(&parent).await? {
+        ItemsRoute::Empty => Ok(empty_items_value()),
+        ItemsRoute::Playlists => execute_playlist_items_query(&request, &parent).await,
+        ItemsRoute::BoxSets(scope) => request.box_sets(scope).await,
+        ItemsRoute::Media => request.media(&parent, None).await,
+    }
 }
 
 pub async fn query_items(
@@ -1160,7 +1202,7 @@ pub async fn query_items(
             "Cannot access another user's items".into(),
         ));
     }
-    let value = execute_items_query(
+    execute_items_query(
         &state,
         ItemsQueryContext {
             visibility_user_id: requested_user_id.unwrap_or(auth.user_id),
@@ -1169,11 +1211,9 @@ pub async fn query_items(
             actor_is_admin: auth.is_admin,
             admin_collection_bypass: auth.is_admin && requested_user_id.is_none(),
         },
-        &ResolvedParent::new(q.parent_id.as_deref()),
-        &q,
+        q,
     )
-    .await?;
-    Ok(value)
+    .await
 }
 
 pub async fn get_item_counts(
@@ -1254,68 +1294,23 @@ pub async fn get_item_prefixes(
             "Cannot access another user's item prefixes".into(),
         ));
     }
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = normalize_prefix_include_types(q.include_item_types.as_deref());
     let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
-    use emby_catalog::virtual_libraries::{ResolvedVirtualScope, resolve_virtual_library_scope};
-    use emby_db::repo::taxonomy::{
-        list_name_prefixes_for_virtual_rule, list_name_prefixes_scoped_with_policy,
-    };
-    let rows = match resolve_virtual_library_scope(
-        pool,
-        parent_id,
-        &access,
+    let resolved = crate::browse::taxonomy::resolve_facet_scope(
+        &state,
         user_id,
-        include_types.clone(),
+        parent_id,
+        recursive,
+        include_types,
         use_pinyin_sort,
     )
-    .await?
-    {
-        ResolvedVirtualScope::Empty => return Ok(Value::Array(Vec::new())),
-        ResolvedVirtualScope::Physical => {
-            list_name_prefixes_scoped_with_policy(
-                pool,
-                &access.visible_library_ids,
-                include_types.as_deref(),
-                parent_id,
-                recursive,
-                use_pinyin_sort,
-                access.visibility_policy(),
-                None,
-            )
-            .await?
-        }
-        ResolvedVirtualScope::Materialized(scope) => {
-            list_name_prefixes_scoped_with_policy(
-                pool,
-                &scope.effective_library_ids,
-                Some(&scope.allowed_lowercase_types),
-                None,
-                recursive,
-                use_pinyin_sort,
-                access.visibility_policy(),
-                Some(&scope.matched_entity_ids),
-            )
-            .await?
-        }
-        ResolvedVirtualScope::UnboundedRule {
-            effective_library_ids,
-            allowed_lowercase_types,
-            query,
-        } => {
-            list_name_prefixes_for_virtual_rule(
-                pool,
-                &effective_library_ids,
-                Some(&allowed_lowercase_types),
-                use_pinyin_sort,
-                access.visibility_policy(),
-                &query,
-            )
-            .await?
-        }
-    };
+    .await?;
+    let rows = resolved
+        .scope()
+        .list_name_prefixes(pool, use_pinyin_sort)
+        .await?;
     let items = rows
         .into_iter()
         .filter(|prefix| !prefix.is_empty())
@@ -1395,7 +1390,6 @@ pub async fn get_user_items(
     // Items endpoint too, including recursive requests.
     q.library_id = None;
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
-    let parent = ResolvedParent::new(q.parent_id.as_deref());
     execute_items_query(
         &state,
         ItemsQueryContext {
@@ -1405,8 +1399,7 @@ pub async fn get_user_items(
             actor_is_admin: auth.is_admin,
             admin_collection_bypass: false,
         },
-        &parent,
-        &q,
+        q,
     )
     .await
 }
@@ -1539,7 +1532,29 @@ mod query_unit_tests {
     }
 
     #[test]
-    fn external_list_filters_preserve_all_extended_item_predicates() {
+    fn http_pages_have_a_finite_ceiling_and_keep_count_only_requests() {
+        for (raw, expected) in [
+            (None, 100_000),
+            (Some(120_000), 100_000),
+            (Some(12_000), 12_000),
+            (Some(0), 0),
+            (Some(-1), 0),
+        ] {
+            let mut q = ItemsQuery {
+                limit: raw,
+                ..Default::default()
+            };
+            q.normalize_http_page();
+            assert_eq!(q.limit, Some(expected));
+            assert_eq!(
+                q.paged_items(Vec::new(), 120_001)["TotalRecordCount"],
+                120_001
+            );
+        }
+    }
+
+    #[test]
+    fn external_list_filters_preserve_all_extended_item_predicates() -> AppResult<()> {
         let q = ItemsQuery {
             search_term: Some("  Dune  ".into()),
             any_provider_id_equals: Some("Tmdb.693134".into()),
@@ -1561,11 +1576,12 @@ mod query_unit_tests {
             ..Default::default()
         };
         let mut item_q = ItemQuery::default();
-        apply_metadata_item_filters(&q, &mut item_q).unwrap();
+        apply_metadata_item_filters(&q, &mut item_q)?;
         apply_person_filters(&mut item_q, q.person_ids.as_deref(), None, None);
-        let (ext, force_empty) = external_list_filters_from_items_query(&q, &item_q).unwrap();
-        assert!(!force_empty);
-        assert_eq!(ext.search_term, Some("Dune"));
+        let filters = external_list_filters_from_items_query(&q, item_q);
+        assert_eq!(filters.search_term, Some("Dune"));
+        let ext = filters.metadata;
+        assert!(!ext.force_empty);
         assert_eq!(
             ext.any_provider_id_equals,
             Some(vec![("Tmdb".into(), "693134".into())])
@@ -1587,5 +1603,6 @@ mod query_unit_tests {
         assert!(ext.min_premiere_date.is_some());
         assert!(ext.max_premiere_date.is_some());
         assert_eq!(ext.person_ids, Some(vec!["42".into()]));
+        Ok(())
     }
 }

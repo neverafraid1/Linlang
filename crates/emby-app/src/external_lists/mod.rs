@@ -40,7 +40,6 @@ use crate::http_client::{apply_tmdb_auth, build_tmdb_endpoint, resolve_tmdb_api_
 const OFFICIAL_TMDB_API_HOST: &str = "api.themoviedb.org";
 const TMDB_POSTER_BASE: &str = "https://image.tmdb.org/t/p/w500";
 const TMDB_BACKDROP_BASE: &str = "https://image.tmdb.org/t/p/w1280";
-const MAX_EXTERNAL_LIST_ITEMS: usize = 500;
 const MAX_TMDB_LIST_PAGES: i32 = 25;
 const TRAKT_PAGE_LIMIT: usize = 100;
 const MAX_TRAKT_PAGES: u32 = 5;
@@ -122,13 +121,6 @@ pub fn builtin_presets() -> Vec<ExternalListPreset> {
             show_missing_items: true,
         },
     ]
-}
-
-fn resolve_max_items(max_items: Option<i32>) -> usize {
-    max_items
-        .filter(|&n| n > 0)
-        .map(|n| (n as usize).min(MAX_EXTERNAL_LIST_ITEMS))
-        .unwrap_or(MAX_EXTERNAL_LIST_ITEMS)
 }
 
 fn normalize_media_type(raw: &str) -> Option<&'static str> {
@@ -307,15 +299,32 @@ struct DedupItemCollector {
 }
 
 impl DedupItemCollector {
-    fn new(max_items: Option<i32>) -> Self {
-        let cap = resolve_max_items(max_items);
-        Self {
+    fn new(max_items: Option<i32>) -> emby_db::DbResult<Self> {
+        let cap = external_lists::fetch_cap(max_items)?;
+        Ok(Self {
             cap,
             seen_tmdb: HashSet::new(),
             seen_imdb: HashSet::new(),
             seen_title: HashSet::new(),
             items: Vec::new(),
+        })
+    }
+
+    fn complete(
+        &self,
+        provider: &str,
+        has_next: bool,
+        at_budget: bool,
+    ) -> Result<bool, SyncStepError> {
+        if self.is_full() || !has_next {
+            return Ok(true);
         }
+        if at_budget {
+            return Err(SyncStepError::Failed(SyncFailure::permanent(
+                AppError::BadGateway(format!("{provider} 榜单超过分页上限，无法获取完整快照")),
+            )));
+        }
+        Ok(false)
     }
 
     fn is_full(&self) -> bool {

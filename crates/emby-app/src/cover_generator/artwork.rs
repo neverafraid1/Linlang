@@ -1,4 +1,78 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const ARTWORK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STORAGE_TIMEOUTS: usize = 2;
+static ARTWORK_SLOTS: Semaphore = Semaphore::const_new(8);
+
+#[derive(Default)]
+pub(super) struct ArtworkReads {
+    stalls: AtomicUsize,
+}
+
+impl ArtworkReads {
+    fn stalled(&self) -> bool {
+        self.stalls.load(Ordering::Relaxed) >= MAX_STORAGE_TIMEOUTS
+    }
+
+    async fn read(&self, path: String) -> Option<Vec<u8>> {
+        let trimmed = path.trim();
+        if trimmed.is_empty()
+            || ["http://", "https://"].iter().any(|scheme| {
+                trimmed
+                    .get(..scheme.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            })
+        {
+            return None;
+        }
+        self.read_with_deadline(async {
+            let permit = match ARTWORK_SLOTS.acquire().await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    warn!(%error, "Cover artwork semaphore closed");
+                    return None;
+                }
+            };
+            if self.stalled() {
+                return None;
+            }
+            // The OS read owns its slot even if prefetch is cancelled or times out.
+            let file = PathBuf::from(trimmed);
+            match crate::image_store::spawn_image_task(permit, move || read_local_file(&file)).await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    debug!(path = trimmed, %error, "Cannot read cover source image");
+                    None
+                }
+                Err(error) => {
+                    warn!(%error, "Cover artwork task failed");
+                    None
+                }
+            }
+        })
+        .await
+    }
+
+    async fn read_with_deadline(
+        &self,
+        read: impl Future<Output = Option<Vec<u8>>>,
+    ) -> Option<Vec<u8>> {
+        if self.stalled() {
+            return None;
+        }
+        match tokio::time::timeout(ARTWORK_READ_TIMEOUT, read).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let stalls = self.stalls.fetch_add(1, Ordering::Relaxed) + 1;
+                warn!(stalls, "Timed out waiting for local cover artwork");
+                None
+            }
+        }
+    }
+}
 
 pub(super) struct SelectedPoster {
     pub(super) entity_id: i64,
@@ -23,6 +97,7 @@ struct PrefetchStage<'a> {
 
 pub(super) async fn append_local_entity_posters_cancellable(
     state: &ImageStore,
+    reads: &ArtworkReads,
     entity_ids: &[i64],
     options: PrefetchOptions,
     posters: &mut Vec<SelectedPoster>,
@@ -38,15 +113,18 @@ pub(super) async fn append_local_entity_posters_cancellable(
     if is_cancelled(cancel_rx) {
         return Ok(false);
     }
-    Ok(prefetch_entity_posters_ordered(
-        entity_ids,
-        &paths,
-        options,
-        posters,
-        cancel_rx,
-        &read_bounded_local_image_owned,
-    )
-    .await)
+    let completed =
+        prefetch_entity_posters_ordered(entity_ids, &paths, options, posters, cancel_rx, &|path| {
+            reads.read(path)
+        })
+        .await;
+    if completed && reads.stalled() && posters.len() < options.limit {
+        // Do not replace an existing cover with a placeholder during an outage.
+        return Err(AppError::InternalError(
+            "Cover artwork storage repeatedly timed out".into(),
+        ));
+    }
+    Ok(completed)
 }
 
 pub(super) async fn prefetch_entity_posters_ordered<F, Fut>(
@@ -163,59 +241,57 @@ where
     (true, consumed)
 }
 
-async fn read_bounded_local_image_owned(path: String) -> Option<Vec<u8>> {
-    read_bounded_local_image(&path).await
+#[cfg(all(test, unix))]
+pub(super) async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {
+    ArtworkReads::default().read(raw_path.to_owned()).await
 }
 
-pub(super) async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-        || trimmed
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-    {
-        return None;
-    }
-    let path = Path::new(trimmed);
-    let mut options = tokio::fs::File::options();
+// runtime-guard: allow-blocking(spawn_image_task owns the artwork permit and entire read)
+fn read_local_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut options = std::fs::File::options();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-
-    let file = match options.open(path).await {
-        Ok(file) => file,
-        Err(error) => {
-            debug!(path = trimmed, %error, "Cannot open cover source image");
-            return None;
-        }
-    };
-    let metadata: std::fs::Metadata = match file.metadata().await {
-        Ok(meta) => meta,
-        Err(error) => {
-            debug!(path = trimmed, %error, "Skipping unavailable cover source image");
-            return None;
-        }
-    };
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_POSTER_FILE_BYTES as u64 {
-        return None;
+        return Ok(None);
     }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_POSTER_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok((!bytes.is_empty() && bytes.len() <= MAX_POSTER_FILE_BYTES).then_some(bytes))
+}
 
-    let capacity = usize::try_from(metadata.len())
-        .unwrap_or(MAX_POSTER_FILE_BYTES)
-        .min(MAX_POSTER_FILE_BYTES);
-    let mut bytes = Vec::with_capacity(capacity);
-    let mut limited = file.take(MAX_POSTER_FILE_BYTES as u64 + 1);
-    if let Err(error) = limited.read_to_end(&mut bytes).await {
-        debug!(path = trimmed, %error, "Cannot read cover source image");
-        return None;
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn repeated_storage_timeouts_stop_new_reads() {
+    let reads = ArtworkReads::default();
+    for _ in 0..MAX_STORAGE_TIMEOUTS {
+        assert!(
+            reads
+                .read_with_deadline(std::future::pending())
+                .await
+                .is_none()
+        );
     }
-    if bytes.is_empty() || bytes.len() > MAX_POSTER_FILE_BYTES {
-        return None;
-    }
-    Some(bytes)
+    assert!(reads.stalled());
+    assert!(
+        reads
+            .read_with_deadline(async { Some(vec![1]) })
+            .await
+            .is_none()
+    );
+    assert!(
+        ArtworkReads::default()
+            .read_with_deadline(async { Some(vec![1]) })
+            .await
+            .is_some()
+    );
 }
 
 pub(super) fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {

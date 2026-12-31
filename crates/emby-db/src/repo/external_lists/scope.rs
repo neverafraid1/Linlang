@@ -27,26 +27,30 @@ pub(super) fn source_ids() -> Expr {
     )
 }
 
-pub(super) fn list_query() -> Select<ExternalLists> {
-    ExternalLists::find().column_as(source_ids(),"source_library_ids")
-        .column_as(Expr::cust(
-            "ARRAY(SELECT e.primary_version_id FROM external_list_pins p
+pub(super) fn pin_ids() -> Expr {
+    Expr::cust("ARRAY(SELECT e.primary_version_id FROM external_list_pins p
              JOIN media_entities e ON e.id=p.entity_id
-             WHERE p.list_id=external_lists.id AND e.primary_version_id IS NOT NULL ORDER BY p.position)"
-        ),"pinned_item_ids")
+             WHERE p.list_id=external_lists.id AND e.primary_version_id IS NOT NULL ORDER BY p.position)")
+}
+
+pub(super) fn list_query() -> Select<ExternalLists> {
+    ExternalLists::find()
+        .column_as(source_ids(), "source_library_ids")
+        .column_as(pin_ids(), "pinned_item_ids")
 }
 
 pub(super) async fn load(
     conn: &impl ConnectionTrait,
     id: i64,
 ) -> DbResult<Option<ExternalListRow>> {
-    Ok(list_query()
+    list_query()
         .filter(Col::Id.eq(id))
         .into_model::<ListSnapshot>()
         .one(conn)
         .await
         .map_err(orm_err)?
-        .map(list_row))
+        .map(list_row)
+        .transpose()
 }
 
 pub(super) struct ListScope {

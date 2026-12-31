@@ -49,7 +49,7 @@ fn decode_misses(raw: &str) -> DbResult<Vec<[u8; 32]>> {
 }
 
 fn validate_misses(items: &[[u8; 32]]) -> DbResult<()> {
-    if items.len() > MAX_EXTERNAL_LIST_CAP
+    if items.len() > MAX_EXTERNAL_LIST_CAP as usize
         || items.iter().collect::<HashSet<_>>().len() != items.len()
     {
         return Err(invalid());
@@ -172,6 +172,29 @@ pub(super) async fn reset_list(tx: &DatabaseTransaction, id: i64) -> DbResult<()
 }
 
 pub async fn failed_credentials(pool: &PgPool) -> DbResult<Vec<(i64, String, [u8; 32])>> {
+    let batch = load_failed_credentials_isolated(pool).await?;
+    if let Some((_, error)) = batch.corrupt.into_iter().next() {
+        return Err(error);
+    }
+    Ok(batch.valid)
+}
+
+#[derive(Default)]
+pub struct FailedCredentialsLoad {
+    pub valid: Vec<(i64, String, [u8; 32])>,
+    pub corrupt: Vec<(i64, DbError)>,
+}
+
+impl FailedCredentialsLoad {
+    fn decode(&mut self, id: i64, provider: &str, raw: &str) {
+        match decode_failure(raw) {
+            Ok(hash) => self.valid.push((id, provider.to_owned(), hash)),
+            Err(error) => self.corrupt.push((id, error)),
+        }
+    }
+}
+
+pub async fn load_failed_credentials_isolated(pool: &PgPool) -> DbResult<FailedCredentialsLoad> {
     let failed = ExternalLists::find()
         .select_only()
         .columns([Col::Id, Col::Provider])
@@ -180,14 +203,14 @@ pub async fn failed_credentials(pool: &PgPool) -> DbResult<Vec<(i64, String, [u8
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    let mut result = Vec::new();
+    let mut result = FailedCredentialsLoad::default();
     for batch in failed.chunks(1000) {
         let keys: Vec<_> = batch.iter().map(|(id, _)| failure_key(*id)).collect();
         let refs: Vec<_> = keys.iter().map(String::as_str).collect();
         let values = settings::get_values(pool, &refs).await?;
         for ((id, provider), key) in batch.iter().zip(keys) {
             if let Some(value) = values.get(&key) {
-                result.push((*id, provider.clone(), decode_failure(value)?));
+                result.decode(*id, provider, value);
             }
         }
     }
@@ -205,6 +228,24 @@ pub async fn failed_credential(pool: &PgPool, id: i64) -> DbResult<Option<[u8; 3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_credential_record_does_not_discard_healthy_lists() {
+        let raw = serde_json::json!({"fingerprint": vec![5u8;32]}).to_string();
+        let mut batch = FailedCredentialsLoad::default();
+        batch.decode(1, "trakt_list", &raw);
+        batch.decode(2, "tmdb_list", "{}");
+        batch.decode(3, "trakt_list", &raw);
+        assert_eq!(
+            batch.valid,
+            [
+                (1, "trakt_list".to_owned(), [5; 32]),
+                (3, "trakt_list".to_owned(), [5; 32])
+            ]
+        );
+        assert_eq!(batch.corrupt.len(), 1);
+        assert_eq!(batch.corrupt[0].0, 2);
+    }
 
     #[test]
     fn strict_retry_state_round_trips_without_normalizing_damage() -> DbResult<()> {

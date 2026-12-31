@@ -51,22 +51,25 @@ fn select_chart_window_for<T: MatchEntry>(
     collection_type: &str,
     max_items: Option<i32>,
     mut entries: Vec<T>,
-) -> Vec<T> {
+) -> emby_db::DbResult<Vec<T>> {
     entries.retain(|entry| {
         collection_type_allows(
             collection_type,
             canonical_external_media_type(entry.match_key().1),
         )
     });
-    if let Some(cap) = max_items.filter(|&n| n > 0) {
-        entries.truncate(cap as usize);
+    if let Some(cap) = external_lists::validated_max_items(max_items)? {
+        entries.truncate(cap);
     }
-    entries
+    Ok(entries)
 }
 
 /// Keep the requested upstream ranks before matching local copies. Lowering
 /// MaxItems must not promote an old, lower-ranked title when a copy is missing.
-pub fn select_chart_window<T: MatchEntry>(list: &ExternalListRow, entries: Vec<T>) -> Vec<T> {
+pub fn select_chart_window<T: MatchEntry>(
+    list: &ExternalListRow,
+    entries: Vec<T>,
+) -> emby_db::DbResult<Vec<T>> {
     select_chart_window_for(&list.collection_type, list.max_items, entries)
 }
 
@@ -118,7 +121,7 @@ pub(super) async fn ranked_items_for_spec(
     visible: &[i64],
     viewer: Option<&UserAccessContext>,
 ) -> emby_db::DbResult<Vec<RankedItem>> {
-    let mut charts = [(spec, ChartRanks::new(spec.max_items))];
+    let mut charts = [(spec, ChartRanks::new(spec.max_items)?)];
     rank_chart_specs(pool, &mut charts, visible, viewer).await?;
     let [(_, ranks)] = charts;
     Ok(ranks.items)
@@ -258,8 +261,8 @@ pub(crate) async fn collection_chart_counts(
     let mut charts: Vec<_> = lists
         .iter()
         .filter(|list| list.uses_dynamic_projection())
-        .map(|list| (list, ChartRanks::new(list.max_items)))
-        .collect();
+        .map(|list| Ok((list, ChartRanks::new(list.max_items)?)))
+        .collect::<emby_db::DbResult<_>>()?;
     if charts.is_empty() {
         return Ok(HashMap::new());
     }
@@ -292,12 +295,7 @@ async fn rank_charts<'a>(
 ) -> emby_db::DbResult<()> {
     let mut specs: Vec<(ChartRankSpec<'a>, ChartRanks)> = charts
         .iter_mut()
-        .map(|(list, ranks)| {
-            (
-                ChartRankSpec::from_row(list),
-                std::mem::replace(ranks, ChartRanks::new(None)),
-            )
-        })
+        .map(|(list, ranks)| (ChartRankSpec::from_row(list), std::mem::take(ranks)))
         .collect();
     rank_chart_specs(pool, &mut specs, visible, viewer).await?;
     for ((_, dst), (_, src)) in charts.iter_mut().zip(specs) {
@@ -337,20 +335,7 @@ async fn rank_chart_specs_with_policy(
 
     let mut list_ids = Vec::new();
     for (list, ranks) in charts.iter_mut() {
-        for pin in list.pinned_item_ids.iter().filter_map(|id| pins.get(id)) {
-            if collection_type_allows(list.collection_type, &pin.media_type)
-                && list
-                    .source_library_ids
-                    .is_none_or(|ids| ids.contains(&pin.library_id))
-            {
-                ranks.push_local(
-                    pin.content_id,
-                    pin.entity_id,
-                    pin.version_id,
-                    pin.media_type.as_str(),
-                );
-            }
-        }
+        ranks.pins(*list, &pins, visible);
         if !ranks.full() && (!visible.is_empty() || list.show_missing_items) {
             list_ids.push(list.id);
         }
@@ -368,7 +353,7 @@ async fn rank_chart_specs_with_policy(
                 grouped.remove(&list.id).unwrap_or_default(),
             )
         })
-        .collect();
+        .collect::<emby_db::DbResult<_>>()?;
     let entries: Vec<_> = charts
         .iter()
         .zip(&windows)
@@ -413,19 +398,14 @@ async fn rank_chart_specs_with_policy(
     };
     for ((list, ranks), window) in charts.iter_mut().zip(windows) {
         for stub in window {
-            if let Some(target) = matches.get(&stub.id) {
-                ranks.push_local(
-                    target.content_id,
-                    target.entity_id,
-                    target.version_id,
-                    stub.media_type,
-                );
-            } else if list.show_missing_items
-                && virtual_entry_allowed_by_policy(&stub.media_type, policy)
-                && !hidden_local_matches.contains_key(&stub.id)
-            {
-                ranks.push_missing(stub.id, stub.media_type);
-            }
+            ranks.entry(
+                *list,
+                policy,
+                stub.id,
+                stub.media_type,
+                matches.get(&stub.id).copied(),
+                hidden_local_matches.contains_key(&stub.id),
+            );
             if ranks.full() {
                 break;
             }
@@ -436,6 +416,7 @@ async fn rank_chart_specs_with_policy(
 
 /// Pinned entries and ranked results share one budget. A visible missing
 /// title consumes a rank without contributing artwork.
+#[derive(Default)]
 struct ChartRanks {
     cap: usize,
     contents: HashSet<i64>,
@@ -443,13 +424,52 @@ struct ChartRanks {
 }
 
 impl ChartRanks {
-    fn new(max_items: Option<i32>) -> Self {
-        Self {
-            cap: max_items
-                .filter(|&n| n > 0)
-                .map_or(usize::MAX, |n| n as usize),
-            contents: HashSet::new(),
-            items: Vec::new(),
+    fn new(max_items: Option<i32>) -> emby_db::DbResult<Self> {
+        Ok(Self {
+            cap: external_lists::validated_max_items(max_items)?.unwrap_or(usize::MAX),
+            ..Default::default()
+        })
+    }
+
+    fn pins(
+        &mut self,
+        list: ChartRankSpec<'_>,
+        pins: &HashMap<i64, external_lists::PinnedMatchTarget>,
+        sources: &[i64],
+    ) {
+        for pin in list.pinned_item_ids.iter().filter_map(|id| pins.get(id)) {
+            if collection_type_allows(list.collection_type, &pin.media_type)
+                && sources.contains(&pin.library_id)
+                && list
+                    .source_library_ids
+                    .is_none_or(|ids| ids.contains(&pin.library_id))
+            {
+                self.push_local(
+                    pin.content_id,
+                    pin.entity_id,
+                    pin.version_id,
+                    pin.media_type.as_str(),
+                );
+            }
+        }
+    }
+
+    fn entry(
+        &mut self,
+        list: ChartRankSpec<'_>,
+        policy: emby_db::repo::VisibilityPolicy<'_>,
+        id: i64,
+        kind: String,
+        target: Option<external_lists::LocalMatchTarget>,
+        hidden: bool,
+    ) {
+        if let Some(target) = target {
+            self.push_local(target.content_id, target.entity_id, target.version_id, kind);
+        } else if !hidden
+            && list.show_missing_items
+            && virtual_entry_allowed_by_policy(&kind, policy)
+        {
+            self.push_missing(id, kind);
         }
     }
 
@@ -480,8 +500,9 @@ impl ChartRanks {
 
 #[cfg(test)]
 #[test]
-fn chart_covers_share_ranks_with_pins_duplicates_and_missing_entries() {
-    let mut ranks = ChartRanks::new(Some(3));
+fn chart_covers_share_ranks_with_pins_duplicates_and_missing_entries() -> emby_db::DbResult<()> {
+    assert!(ChartRanks::new(Some(0)).is_err());
+    let mut ranks = ChartRanks::new(Some(3))?;
     ranks.push_local(100, 1, 11, "Movie");
     ranks.push_local(100, 1, 12, "Movie");
     ranks.push_local(100, 9, 99, "Movie");
@@ -498,6 +519,7 @@ fn chart_covers_share_ranks_with_pins_duplicates_and_missing_entries() {
         cover_slots(summary.items),
         [Some((1, 11)), None, Some((2, 22))]
     );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -570,7 +592,7 @@ pub(crate) async fn cover_versions(
 ) -> emby_db::DbResult<Vec<Option<(i64, i64)>>> {
     let mut charts = [(
         ChartRankSpec::from_row(list),
-        ChartRanks::new(list.max_items),
+        ChartRanks::new(list.max_items)?,
     )];
     rank_chart_specs_with_policy(pool, &mut charts, sources, policy).await?;
     Ok(cover_slots(
@@ -580,6 +602,42 @@ pub(crate) async fn cover_versions(
             .map_or_else(Vec::new, |(_, ranks)| ranks.items),
     ))
 }
+pub(crate) fn verified_cover_slots(
+    list: &ExternalListRow,
+    sources: &[i64],
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+    pins: &HashMap<i64, external_lists::PinnedMatchTarget>,
+    entries: Vec<external_lists::CoverChartRow>,
+) -> emby_db::DbResult<Vec<Option<(i64, i64)>>> {
+    let spec = ChartRankSpec::from_row(list);
+    let mut ranks = ChartRanks::new(spec.max_items)?;
+    ranks.pins(spec, pins, sources);
+    for row in select_chart_window(list, entries)? {
+        let target = match (row.visible, row.content, row.entity, row.version) {
+            (Some(true), Some(content_id), Some(entity_id), Some(version_id)) => {
+                Some(external_lists::LocalMatchTarget {
+                    content_id,
+                    entity_id,
+                    version_id,
+                })
+            }
+            _ => None,
+        };
+        ranks.entry(
+            spec,
+            policy,
+            row.id,
+            row.media_type,
+            target,
+            row.visible.is_some(),
+        );
+        if ranks.full() {
+            break;
+        }
+    }
+    Ok(cover_slots(ranks.items))
+}
+
 fn cover_slots(items: Vec<RankedItem>) -> Vec<Option<(i64, i64)>> {
     items
         .into_iter()
@@ -608,8 +666,8 @@ pub async fn library_chart_counts(
             };
             list.output_mode == "virtual_library" && expected.is_none_or(|id| id == list.id)
         })
-        .map(|list| (list, ChartRanks::new(list.max_items)))
-        .collect();
+        .map(|list| Ok((list, ChartRanks::new(list.max_items)?)))
+        .collect::<emby_db::DbResult<_>>()?;
     if charts.is_empty() {
         return Ok(HashMap::new());
     }

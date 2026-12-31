@@ -41,6 +41,7 @@ pub async fn get_next_up(
     };
 
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let mut rule = None;
     let (effective_library_ids, allowed_series_ids) = if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -49,8 +50,8 @@ pub async fn get_next_up(
     {
         validate_recommendation_parent_id(parent_id)?;
         if let Some(resolved) = parse_media_id(parent_id) {
-            use emby_catalog::virtual_libraries::ResolvedScope;
-            match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+            use emby_catalog::virtual_libraries::ResolvedVirtualScope as Scope;
+            match emby_catalog::virtual_libraries::resolve_virtual_library_scope(
                 pool,
                 Some(resolved),
                 &access,
@@ -60,19 +61,30 @@ pub async fn get_next_up(
             )
             .await?
             {
-                ResolvedScope::Matched(scope) => {
+                Scope::UnboundedRule {
+                    effective_library_ids,
+                    query,
+                    ..
+                } => {
+                    if let Some(series_id) = selected_series_id
+                        && !query.contains_series(pool, series_id).await?
+                    {
+                        return Ok(empty_items_value());
+                    }
+                    rule = Some(query);
+                    (effective_library_ids, None)
+                }
+                Scope::Materialized(scope) => {
                     (scope.effective_library_ids, Some(scope.matched_version_ids))
                 }
-                ResolvedScope::Empty => return Ok(empty_items_value()),
-                ResolvedScope::Physical if access.visible_library_ids.contains(&resolved) => {
+                Scope::Empty => return Ok(empty_items_value()),
+                Scope::Physical if access.visible_library_ids.contains(&resolved) => {
                     (vec![resolved], None)
                 }
-                ResolvedScope::Physical
-                    if emby_db::repo::libraries::exists(pool, resolved).await? =>
-                {
+                Scope::Physical if emby_db::repo::libraries::exists(pool, resolved).await? => {
                     return Ok(empty_items_value());
                 }
-                ResolvedScope::Physical => (access.visible_library_ids.clone(), None),
+                Scope::Physical => (access.visible_library_ids.clone(), None),
             }
         } else {
             (access.visible_library_ids.clone(), None)
@@ -91,8 +103,8 @@ pub async fn get_next_up(
     let policy = access.visibility_policy();
     let options = q.list_options(ItemProjection::Suggestions, false);
     let fields = options.media_fields(None);
-    let (next_up_rows, total) = match selected_series_id {
-        Some(series_id) => {
+    let (next_up_rows, total) = match (selected_series_id, rule) {
+        (Some(series_id), _) => {
             next_up_episode_rows_with_policy(
                 pool,
                 user_id,
@@ -106,7 +118,19 @@ pub async fn get_next_up(
             )
             .await?
         }
-        None => {
+        (None, Some(rule)) => {
+            emby_catalog::feeds::next_up_rule_episode_rows(
+                pool,
+                &rule,
+                user_id,
+                start,
+                limit,
+                q.enable_total_record_count != Some(false),
+                fields,
+            )
+            .await?
+        }
+        (None, None) => {
             next_up_global_scoped_episode_rows_with_policy(
                 pool,
                 user_id,

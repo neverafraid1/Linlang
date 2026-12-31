@@ -217,6 +217,53 @@ pub async fn publish_sync(
         .saved()
 }
 
+async fn lock_bound_libraries(
+    tx: &DatabaseTransaction,
+    id: i64,
+    candidate: Option<i64>,
+    new_id: Option<i64>,
+) -> DbResult<Option<LibraryRow>> {
+    let mut ids: Vec<i64> = candidate.into_iter().chain(new_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut old_library = None;
+    for library_id in ids {
+        let row = libraries::lock_library(tx, library_id).await?;
+        if Some(library_id) == new_id {
+            let destination = row
+                .as_ref()
+                .ok_or_else(|| DbError::NotFound(format!("Library {library_id} not found")))?;
+            validate_destination(destination, Some(id))?;
+        }
+        if Some(library_id) == candidate {
+            old_library = row;
+        }
+    }
+
+    Ok(old_library)
+}
+
+async fn rebind_on(
+    tx: &DatabaseTransaction,
+    current: &ExternalListRow,
+    library: Option<i64>,
+    collection: Option<i64>,
+) -> DbResult<ExternalListRow> {
+    let collection_id = current.target_collection_id;
+    if let Some(target) = collection
+        && Some(target) != collection_id
+    {
+        collections::set_management(tx, target, "external").await?;
+    }
+    let saved = bind_on(tx, current, library, collection).await?;
+    if let Some(old) = collection_id
+        && Some(old) != collection
+    {
+        collections::set_management(tx, old, "manual").await?;
+    }
+    Ok(saved)
+}
+
 /// Discover before locking. If a binding moves, restart in a fresh transaction
 /// rather than acquiring a lower-ranked library lock after the list.
 async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Applied>> {
@@ -237,22 +284,7 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
             tx.rollback().await.map_err(orm_err)?;
             return Ok(None);
         };
-        let mut ids: Vec<i64> = candidate.into_iter().chain(new_id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut old_library = None;
-        for library_id in ids {
-            let row = libraries::lock_library(&tx, library_id).await?;
-            if Some(library_id) == new_id {
-                let destination = row
-                    .as_ref()
-                    .ok_or_else(|| DbError::NotFound(format!("Library {library_id} not found")))?;
-                validate_destination(destination, Some(id))?;
-            }
-            if Some(library_id) == candidate {
-                old_library = row;
-            }
-        }
+        let old_library = lock_bound_libraries(&tx, id, candidate, new_id).await?;
 
         let versions = match &action {
             Action::Sync {
@@ -321,17 +353,7 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
                 library,
                 collection,
             } => {
-                if let Some(target) = collection
-                    && Some(target) != collection_id
-                {
-                    collections::set_management(&tx, target, "external").await?;
-                }
-                let saved = bind_on(&tx, &current, library, collection).await?;
-                if let Some(old) = collection_id
-                    && Some(old) != collection
-                {
-                    collections::set_management(&tx, old, "manual").await?;
-                }
+                let saved = rebind_on(&tx, &current, library, collection).await?;
                 Applied::Saved(Box::new(saved), None)
             }
             Action::Update {

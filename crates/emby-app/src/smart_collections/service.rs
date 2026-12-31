@@ -173,43 +173,38 @@ async fn delete_rule(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
 }
 
 async fn sync_rule_owned(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
-    let guard = lock_smart_collection_sync(id).await;
-    let current = load_smart_collection_for_sync(&state.db, id).await?;
-    let config = parse_smart_collection_config(&current.config)?;
-    let enable_pinyin_sort = state
+    let pinyin = state
         .runtime_config
         .read()
         .await
         .enhancements
         .enable_pinyin_sort;
-    let ordered_version_ids = evaluate_smart_collection_matched_ids(
+    let _guard = refresh_rule(
+        Some(&state.jobs),
         &state.db,
-        current.collection_id,
-        &current.collection_type,
-        &config,
+        id,
         None,
-        enable_pinyin_sort,
+        pinyin,
+        Invalidation::Immediate(state.media_cache.clone()),
+        None,
     )
-    .await?;
-    let pool = state.db.clone();
-    let cache = state.media_cache.clone();
-    state
-        .jobs
-        .run_owned(async move {
-            let _guard = guard;
-            match smart_collections::refresh_members(&pool, &current, &ordered_version_ids).await {
-                Ok(true) => cache.invalidate_media_read_cache().await,
-                Ok(false) => {}
-                Err(error) => {
-                    if is_uncertain_commit_error(&error) {
-                        cache.invalidate_media_read_cache().await;
-                    }
-                    return Err(AppError::from(error));
-                }
-            }
-            reload_collection(&pool, id).await
-        })
-        .await
+    .await?
+    .ok_or_else(|| AppError::InternalError("Unexpected cancellation of manual refresh".into()))?;
+    reload_collection(&state.db, id).await
+}
+
+enum Invalidation {
+    Immediate(emby_catalog::MediaReadCache),
+    Deferred(Arc<super::sync::BatchInvalidationState>),
+}
+
+impl Invalidation {
+    async fn changed(&self) {
+        match self {
+            Self::Immediate(cache) => cache.invalidate_media_read_cache().await,
+            Self::Deferred(batch) => batch.mark_dirty_and_invalidate_if_orphaned().await,
+        }
+    }
 }
 
 async fn load_smart_collection_for_sync(
@@ -240,7 +235,7 @@ pub(super) async fn sync_rule(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<bool> {
     let invalidation = super::sync::BatchInvalidationState::new_for_test(cache.clone());
-    let ran = sync_rule_deferred(None, pool, id, None, false, Some(&invalidation), cancel).await?;
+    let ran = sync_rule_deferred(None, pool, id, None, false, &invalidation, cancel).await?;
     if invalidation.is_dirty() {
         cache.invalidate_media_read_cache().await;
     }
@@ -253,13 +248,37 @@ pub(super) async fn sync_rule_deferred(
     id: i64,
     preloaded_physical: Option<&[(i64, String)]>,
     enable_pinyin_sort: bool,
-    invalidation: Option<&Arc<super::sync::BatchInvalidationState>>,
+    invalidation: &Arc<super::sync::BatchInvalidationState>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<bool> {
+    Ok(refresh_rule(
+        jobs,
+        pool,
+        id,
+        preloaded_physical,
+        enable_pinyin_sort,
+        Invalidation::Deferred(Arc::clone(invalidation)),
+        cancel,
+    )
+    .await?
+    .is_some())
+}
+
+// The publication owns the per-collection lock through commit and invalidation.
+// Manual callers retain it while reading back the response.
+async fn refresh_rule(
+    jobs: Option<&crate::runtime::JobRuntime>,
+    pool: &emby_db::PgPool,
+    id: i64,
+    preloaded_physical: Option<&[(i64, String)]>,
+    enable_pinyin_sort: bool,
+    invalidation: Invalidation,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> AppResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
     let Some(guard) =
         emby_core::concurrency::until_cancelled(cancel, lock_smart_collection_sync(id)).await
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let current = load_smart_collection_for_sync(pool, id).await?;
     let config = parse_smart_collection_config(&current.config)?;
@@ -275,29 +294,21 @@ pub(super) async fn sync_rule_deferred(
     // Finish the current query, then decide whether to begin publication.
     // Once started, publication and marking batch invalidation must complete.
     if cancel.is_some_and(|rx| *rx.borrow()) {
-        return Ok(false);
+        return Ok(None);
     }
     let publish = {
         let pool = pool.clone();
-        let invalidation = invalidation.cloned();
         async move {
-            let _guard = guard;
-            match smart_collections::refresh_members(&pool, &current, &ordered_version_ids).await {
-                Ok(changed) => {
-                    if changed && let Some(state) = &invalidation {
-                        state.mark_dirty_and_invalidate_if_orphaned().await;
-                    }
-                    Ok::<_, AppError>(true)
-                }
-                Err(error) => {
-                    if is_uncertain_commit_error(&error)
-                        && let Some(state) = &invalidation
-                    {
-                        state.mark_dirty_and_invalidate_if_orphaned().await;
-                    }
-                    Err(AppError::from(error))
-                }
+            let result =
+                smart_collections::refresh_members(&pool, &current, &ordered_version_ids).await;
+            if match &result {
+                Ok(changed) => *changed,
+                Err(err) => is_uncertain_commit_error(err),
+            } {
+                invalidation.changed().await;
             }
+            result?;
+            Ok::<_, AppError>(Some(guard))
         }
     };
     if let Some(jobs) = jobs {

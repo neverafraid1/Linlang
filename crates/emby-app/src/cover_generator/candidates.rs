@@ -1,7 +1,7 @@
 use super::*;
 
-pub(super) const MAX_CANDIDATE_PAGE_SIZE: usize = 128;
-pub(super) const MAX_SCANNED_CANDIDATES: usize = 512;
+pub(super) const MAX_CANDIDATE_PAGE_SIZE: usize = emby_db::repo::collections::COVER_PAGE_SIZE;
+pub(super) const MAX_SCANNED_CANDIDATES: usize = emby_db::repo::collections::MAX_COVER_SCAN;
 
 #[derive(Clone, Copy)]
 pub(super) struct CandidatePaginationBudget {
@@ -88,7 +88,14 @@ pub(super) async fn collect_target_posters_cancellable(
         .plan(&state.db, CoverAudience::Shared)
         .await?;
     let plan = &plan;
-    let batch_size = candidate_batch_size(limit);
+    let batch_size = if mode == CoverSelectionMode::Random
+        && matches!(&target.source, TargetSource::Collection(_))
+    {
+        MAX_CANDIDATE_PAGE_SIZE
+    } else {
+        candidate_batch_size(limit)
+    };
+    let pinned = &pinned[..pinned.len().min(MAX_SCANNED_CANDIDATES)];
     let pinned_ids = plan.resolve_pinned_entities(&state.db, pinned).await?;
     if is_cancelled(cancel_rx) {
         return Ok(None);
@@ -108,18 +115,20 @@ pub(super) async fn collect_target_posters_cancellable(
         limit,
     };
 
+    let reads = &ArtworkReads::default();
     collect_posters_paginated(
         pinned_ids,
         budget,
         cancel_rx,
         |offset, page_limit| async move {
-            plan.candidate_entities(&state.db, mode, excluded, offset, page_limit)
+            plan.candidate_entities(&state.db, mode, shuffle_seed, excluded, offset, page_limit)
                 .await
                 .map_err(AppError::from)
         },
         |batch, mut posters| async move {
             let completed = append_local_entity_posters_cancellable(
                 state,
+                reads,
                 &batch,
                 prefetch_options,
                 &mut posters,
@@ -168,11 +177,12 @@ where
     }
 
     let chunk_size = budget.batch_size.max(1);
+    ids.truncate(budget.max_scanned_candidates);
     let mut seen = HashSet::new();
     let mut posters = Vec::with_capacity(budget.limit);
     let mut pagination = PaginationState {
         offset: 0,
-        scanned_candidates: 0,
+        scanned_candidates: ids.len(),
         more: true,
     };
 
@@ -250,17 +260,9 @@ where
     pagination.more = has_next && fetched_len > 0;
     if budget.mode == CoverSelectionMode::Random {
         deterministic_shuffle(&mut candidates, budget.shuffle_seed);
-        // Random collection membership returns the full pool in one call.
-        // Shuffle before capping so the deterministic seed sequence stays
-        // identical while filesystem reads remain bounded.
-        ids.extend(candidates.into_iter().flatten().take(remaining_budget));
-        pagination.scanned_candidates = pagination
-            .scanned_candidates
-            .saturating_add(fetched_len.min(remaining_budget));
-    } else {
-        pagination.scanned_candidates = pagination.scanned_candidates.saturating_add(fetched_len);
-        ids.extend(candidates.into_iter().flatten());
     }
+    ids.extend(candidates.into_iter().take(remaining_budget).flatten());
+    pagination.scanned_candidates = pagination.scanned_candidates.saturating_add(fetched_len);
     if pagination.scanned_candidates >= budget.max_scanned_candidates {
         pagination.more = false;
     }

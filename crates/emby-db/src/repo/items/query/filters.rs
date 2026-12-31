@@ -230,48 +230,25 @@ pub(in crate::repo::items) fn item_query_is_catalog_only(q: &ItemQuery) -> bool 
     }
 }
 
+/// Fast TV paths already implement series/season and parent-index scoping.
+/// Only predicates outside that scope require the general listing plan.
 pub(in crate::repo::items) fn has_extra_filters(q: &ItemQuery) -> bool {
-    q.parent_id.is_some()
-        || q.collection_id.is_some()
-        || q.normalized_name_contains().is_some()
-        || q.name_starts_with.is_some()
-        || q.name_starts_with_or_greater.is_some()
-        || q.name_less_than.is_some()
-        || q.production_year.is_some()
-        || q.production_years.is_some()
-        || q.min_community_rating.is_some()
-        || q.official_ratings.is_some()
-        || q.any_provider_id_equals.is_some()
-        || !q.provider_id_presence.is_empty()
-        || q.has_overview.is_some()
-        || q.issue_filter.is_some()
-        || q.has_official_rating.is_some()
-        || q.has_parental_rating.is_some()
-        || q.is_special_season.is_some()
-        || q.is_unaired.is_some()
-        || q.is_hd.is_some()
-        || q.is_4k.is_some()
-        || q.video_codecs.is_some()
-        || q.audio_codecs.is_some()
-        || q.subtitle_codecs.is_some()
-        || q.containers.is_some()
-        || q.is_locked.is_some()
-        || q.has_subtitles.is_some()
-        || q.is_played.is_some()
-        || q.is_favorite.is_some()
-        || q.is_resumable.is_some()
-        || q.person_ids.is_some()
-        || q.person_names.is_some()
-        || q.person_types.is_some()
-        || q.genres.is_some()
-        || q.studios.is_some()
-        || q.tags.is_some()
-        || q.exclude_tags.is_some()
-        || q.min_premiere_date.is_some()
-        || q.max_premiere_date.is_some()
-        || q.ids.is_some()
-        || q.exclude_ids.is_some()
+    q.collection_id.is_some()
         || q.virtual_rule.is_some()
+        || q.person_types.is_some()
+        || has_name_or_id_filters(q)
+        || has_client_metadata_filters(q)
+        || has_client_taxonomy_or_user_filters(q)
+}
+
+pub(super) fn has_version_filters(q: &ItemQuery) -> bool {
+    q.is_hd.is_some()
+        || q.is_4k.is_some()
+        || has_non_empty_strings(q.video_codecs.as_deref())
+        || has_non_empty_strings(q.audio_codecs.as_deref())
+        || q.subtitle_codecs.as_deref().is_some_and(|v| !v.is_empty())
+        || has_non_empty_strings(q.containers.as_deref())
+        || q.has_subtitles.is_some()
 }
 
 fn type_narrows_pool(q: &ItemQuery, pool_item_types: Option<&[String]>) -> bool {
@@ -295,11 +272,8 @@ fn type_narrows_pool(q: &ItemQuery, pool_item_types: Option<&[String]>) -> bool 
     })
 }
 
-fn has_client_scope_or_name_filters(q: &ItemQuery) -> bool {
+fn has_name_or_id_filters(q: &ItemQuery) -> bool {
     q.parent_id.is_some()
-        || q.series_id.is_some()
-        || q.season_id.is_some()
-        || q.parent_index_number.is_some()
         || q.ids.as_deref().is_some_and(|v| !v.is_empty())
         || q.exclude_ids.as_deref().is_some_and(|v| !v.is_empty())
         || q.normalized_name_contains().is_some()
@@ -308,7 +282,7 @@ fn has_client_scope_or_name_filters(q: &ItemQuery) -> bool {
         || q.name_less_than.is_some()
 }
 
-fn has_client_metadata_or_stream_filters(q: &ItemQuery) -> bool {
+fn has_client_metadata_filters(q: &ItemQuery) -> bool {
     q.production_year.is_some()
         || q.production_years.as_deref().is_some_and(|v| !v.is_empty())
         || q.min_community_rating.is_some()
@@ -321,15 +295,8 @@ fn has_client_metadata_or_stream_filters(q: &ItemQuery) -> bool {
         || q.has_parental_rating.is_some()
         || q.is_special_season.is_some()
         || q.is_unaired.is_some()
-        || q.is_folder.is_some()
         || q.is_locked.is_some()
-        || q.is_hd.is_some()
-        || q.is_4k.is_some()
-        || has_non_empty_strings(q.video_codecs.as_deref())
-        || has_non_empty_strings(q.audio_codecs.as_deref())
-        || q.subtitle_codecs.as_deref().is_some_and(|v| !v.is_empty())
-        || has_non_empty_strings(q.containers.as_deref())
-        || q.has_subtitles.is_some()
+        || has_version_filters(q)
         || q.min_premiere_date.is_some()
         || q.max_premiere_date.is_some()
 }
@@ -351,16 +318,13 @@ pub(super) fn has_bounded_pool_client_filters(
     pool_item_types: Option<&[String]>,
 ) -> bool {
     type_narrows_pool(q, pool_item_types)
-        || has_client_scope_or_name_filters(q)
-        || has_client_metadata_or_stream_filters(q)
+        || q.series_id.is_some()
+        || q.season_id.is_some()
+        || q.parent_index_number.is_some()
+        || q.is_folder.is_some()
+        || has_name_or_id_filters(q)
+        || has_client_metadata_filters(q)
         || has_client_taxonomy_or_user_filters(q)
-}
-
-pub(in crate::repo::items) fn is_filtered_bounded_virtual_pool(q: &ItemQuery) -> bool {
-    q.virtual_rule.as_ref().is_some_and(|vr| {
-        vr.max_pool_items.is_some()
-            && has_bounded_pool_client_filters(q, vr.pool_item_types.as_deref())
-    })
 }
 
 pub(in crate::repo::items) fn visibility(q: &ItemQuery) -> VisibilityPolicy<'_> {
@@ -479,18 +443,6 @@ fn client_scope_condition(plan: &QueryPlan<'_>) -> Condition {
     cond
 }
 
-fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
-    let q = plan.q;
-    library_scope("media_items", q)
-        .add_option(
-            q.collection_id
-                .map(|id| Expr::col(("member", "collection_id")).eq(id)),
-        )
-        .add(client_scope_condition(plan))
-}
-
-// Keep a single literal predicate for partial-index types. Redundant IN and
-// equality predicates cause PostgreSQL to underestimate the matching rows.
 fn type_condition(q: &ItemQuery) -> Condition {
     let types = q.item_types.as_deref().unwrap_or(q.item_type.as_slice());
     let mut cond = Condition::all();
@@ -1093,23 +1045,12 @@ pub(super) fn build_client_item_where_condition(plan: &QueryPlan<'_>) -> Conditi
 
 pub(super) fn build_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
     let q = plan.q;
-    scope_condition(plan)
-        .add(type_condition(q))
-        .add(name_condition(plan))
-        .add(metadata_condition(q))
-        .add(stream_condition(q))
-        .add_option(people_condition(
-            q,
-            q.person_ids.as_deref().unwrap_or_default(),
-            &lower(q.person_names.as_deref().unwrap_or_default()),
-            q.person_types.as_deref().unwrap_or_default(),
-        ))
-        .add_option(name_array("genres", q.genres.as_deref(), false))
-        .add_option(name_array("studios", q.studios.as_deref(), false))
-        .add(tag_condition(
-            lower(q.tags.as_deref().unwrap_or_default()),
-            lower(q.exclude_tags.as_deref().unwrap_or_default()),
-        ))
+    library_scope("media_items", q)
+        .add_option(
+            q.collection_id
+                .map(|id| Expr::col(("member", "collection_id")).eq(id)),
+        )
+        .add(build_client_item_where_condition(plan))
         .add(query_visibility_condition("media_items", q))
 }
 

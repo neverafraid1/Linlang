@@ -14,8 +14,8 @@ use crate::browse::access::parse_emby_query_user_id;
 use crate::browse::params::{csv_tokens, empty_items_value, favorite_filter};
 use crate::resource_ids::{parse_media_id, parse_optional_parent_id};
 use emby_catalog::taxonomy::{
-    VIDEO_ITEM_TYPES, genre_base_item, genre_detail_item, genre_primary_tags, taxonomy_detail_item,
-    taxonomy_id,
+    ResolvedTaxonomyScope, VIDEO_ITEM_TYPES, genre_base_item, genre_detail_item,
+    genre_primary_tags, taxonomy_detail_item, taxonomy_id,
 };
 use emby_catalog::{
     people::{PersonRecord, person_record_from_stored, person_record_to_dto},
@@ -171,84 +171,52 @@ struct PagedTaxonomyValues {
     total: usize,
 }
 
-struct ResolvedTaxonomyScope {
-    access: emby_catalog::access::UserAccessContext,
-    parent_id: Option<i64>,
-    include_types: Option<Vec<String>>,
-    scoped_entity_ids: Option<Vec<i64>>,
-    rule: Option<Box<emby_db::repo::items::ItemQuery>>,
-    force_empty: bool,
-}
-
 async fn resolve_taxonomy_scope(
     state: &Browse,
     viewer_user_id: Uuid,
     query: &TaxonomyQuery,
 ) -> AppResult<ResolvedTaxonomyScope> {
-    use emby_catalog::virtual_libraries::ResolvedVirtualScope;
-    let parent_id = parse_optional_parent_id(query.parent_id.as_deref())?;
-    let include_types = query
-        .include_item_types
-        .as_deref()
-        .and_then(parse_csv_lowercase);
+    resolve_facet_scope(
+        state,
+        viewer_user_id,
+        parse_optional_parent_id(query.parent_id.as_deref())?,
+        query.recursive.unwrap_or(true),
+        query
+            .include_item_types
+            .as_deref()
+            .and_then(parse_csv_lowercase),
+        state.search_sort_flags().await.enable_pinyin_sort,
+    )
+    .await
+}
+
+pub(super) async fn resolve_facet_scope(
+    state: &Browse,
+    viewer_user_id: Uuid,
+    parent_id: Option<i64>,
+    recursive: bool,
+    include_types: Option<Vec<String>>,
+    enable_pinyin_sort: bool,
+) -> AppResult<ResolvedTaxonomyScope> {
     let access =
         emby_catalog::access::UserAccessContext::load(state.catalog_access(), viewer_user_id)
             .await?;
-    match emby_catalog::virtual_libraries::resolve_virtual_library_scope(
+    let membership = emby_catalog::virtual_libraries::resolve_virtual_library_scope(
         &state.db,
         parent_id,
         &access,
         viewer_user_id,
         include_types.clone(),
-        state.search_sort_flags().await.enable_pinyin_sort,
+        enable_pinyin_sort,
     )
-    .await?
-    {
-        ResolvedVirtualScope::Empty => Ok(ResolvedTaxonomyScope {
-            rule: None,
-            access,
-            parent_id: None,
-            include_types: None,
-            scoped_entity_ids: Some(Vec::new()),
-            force_empty: true,
-        }),
-        ResolvedVirtualScope::UnboundedRule {
-            effective_library_ids,
-            allowed_lowercase_types,
-            query,
-        } => {
-            let mut access = access;
-            access.visible_library_ids = effective_library_ids;
-            Ok(ResolvedTaxonomyScope {
-                access,
-                parent_id: None,
-                include_types: Some(allowed_lowercase_types),
-                scoped_entity_ids: None,
-                rule: Some(query),
-                force_empty: false,
-            })
-        }
-        ResolvedVirtualScope::Materialized(scope) => {
-            let mut access = access;
-            access.visible_library_ids = scope.effective_library_ids;
-            Ok(ResolvedTaxonomyScope {
-                access,
-                parent_id: None,
-                include_types: Some(scope.allowed_lowercase_types),
-                scoped_entity_ids: Some(scope.matched_entity_ids),
-                rule: None,
-                force_empty: false,
-            })
-        }
-        ResolvedVirtualScope::Physical => Ok(ResolvedTaxonomyScope {
-            rule: None,
-            access,
-            parent_id,
-            include_types,
-            scoped_entity_ids: None,
-            force_empty: false,
-        }),
-    }
+    .await?;
+    Ok(ResolvedTaxonomyScope {
+        access,
+        membership,
+        parent_id,
+        recursive,
+        include_types,
+    })
 }
 
 /// Return the small, de-duplicated taxonomy set directly from PostgreSQL.
@@ -262,41 +230,14 @@ async fn taxonomy_values_for_query(
 ) -> AppResult<Vec<String>> {
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let resolved = resolve_taxonomy_scope(state, user_id, q).await?;
-    if resolved.force_empty {
-        return Ok(Vec::new());
-    }
-    let recursive = q.recursive.unwrap_or(true);
     let ids = match kind {
         TaxonomyKind::Genres => q.numeric_ids(),
         _ => TaxonomyIds::default(),
     };
-    if let Some(rule) = resolved.rule.as_deref() {
-        return Ok(emby_db::repo::taxonomy::list_values_for_virtual_rule(
-            &state.db,
-            kind,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.access.visibility_policy(),
-            rule,
-            ids,
-        )
-        .await?);
-    }
-    emby_db::repo::taxonomy::list_values_scoped_with_policy(
-        &state.db,
-        kind,
-        VIDEO_ITEM_TYPES,
-        &resolved.access.visible_library_ids,
-        resolved.include_types.as_deref(),
-        resolved.parent_id,
-        recursive,
-        resolved.access.visibility_policy(),
-        resolved.scoped_entity_ids.as_deref(),
-        ids,
-    )
-    .await
-    .map_err(Into::into)
+    Ok(resolved
+        .scope()
+        .list_values(&state.db, kind, VIDEO_ITEM_TYPES, ids)
+        .await?)
 }
 
 pub(super) async fn visible_facet_spellings(
@@ -487,38 +428,11 @@ async fn visible_taxonomy_value(
     q: &TaxonomyQuery,
 ) -> AppResult<VisibleTaxonomyValue> {
     let resolved = resolve_taxonomy_scope(state, viewer_user_id, q).await?;
-    if resolved.force_empty {
-        return Err(AppError::MissingObject);
-    }
-    if let Some(rule) = resolved.rule.as_deref() {
-        return emby_db::repo::taxonomy::find_visible_value_for_virtual_rule(
-            &state.db,
-            kind,
-            &resolved.access.visible_library_ids,
-            VIDEO_ITEM_TYPES,
-            resolved.include_types.as_deref(),
-            requested_name,
-            resolved.access.visibility_policy(),
-            rule,
-        )
+    resolved
+        .scope()
+        .find_visible_value(&state.db, kind, VIDEO_ITEM_TYPES, requested_name)
         .await?
-        .ok_or(AppError::MissingObject);
-    }
-    let found = emby_db::repo::taxonomy::find_visible_value_scoped_with_policy(
-        &state.db,
-        kind,
-        &resolved.access.visible_library_ids,
-        VIDEO_ITEM_TYPES,
-        resolved.include_types.as_deref(),
-        resolved.parent_id,
-        q.recursive.unwrap_or(true),
-        requested_name,
-        resolved.access.visibility_policy(),
-        resolved.scoped_entity_ids.as_deref(),
-    )
-    .await?
-    .ok_or(AppError::MissingObject)?;
-    Ok(found)
+        .ok_or(AppError::MissingObject)
 }
 
 enum LabelKind {
@@ -605,10 +519,10 @@ async fn person_taxonomy_page_for_query(
     favorite: Option<bool>,
 ) -> AppResult<(Vec<PersonRow>, i64)> {
     let resolved = resolve_taxonomy_scope(state, user_id, q).await?;
-    if resolved.force_empty {
+    let scope = resolved.scope();
+    if scope.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let recursive = q.recursive.unwrap_or(true);
     let search = q
         .search_term
         .as_deref()
@@ -629,56 +543,17 @@ async fn person_taxonomy_page_for_query(
     let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
     let sort_by_date_created = sort.is_primary_date_created();
     let descending = sort.primary_direction.is_descending();
-    if let Some(is_favorite) = favorite {
-        // Favorites are identity-based and user-specific. Never cache them
-        // as a shared directory page.
-        let filter = emby_db::repo::people::PeopleFavoriteFilter {
-            person_ids,
-            user_id,
-            is_favorite,
-            include_item_types: resolved.include_types.as_deref(),
-            parent_id: resolved.parent_id,
-            recursive,
-            entity_ids: resolved.scoped_entity_ids.as_deref(),
-            rule: resolved.rule.as_deref(),
-        };
-        return Ok(emby_db::repo::people::people_page(
-            &state.db,
-            &resolved.access.visible_library_ids,
-            resolved.access.visibility_policy(),
-            Some(&filter),
-            search,
-            enable_chinese_search,
-            sort_by_date_created,
-            descending,
-            false,
-            start,
-            limit,
-            include_total,
-            Some(fields),
-        )
-        .await?);
-    }
-    if include_total
+    if favorite.is_none()
+        && include_total
         && person_ids.include.is_none()
         && person_ids.exclude.is_empty()
-        && resolved.rule.is_none()
-        && resolved.access.block_unrated.is_empty()
-        && emby_db::repo::taxonomy::can_use_fast_person_taxonomy(
-            VIDEO_ITEM_TYPES,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            resolved.access.parental_rating_limit,
-            resolved.access.policy_tags(),
-            resolved.scoped_entity_ids.as_deref(),
-            search,
-        )
+        && scope.can_use_fast_person_page(VIDEO_ITEM_TYPES, search)
     {
         let page = state
             .media_cache
             .person_directory_page(
                 &state.db,
-                &resolved.access.visible_library_ids,
+                scope.visible_library_ids,
                 sort_by_date_created,
                 descending,
                 start,
@@ -688,65 +563,23 @@ async fn person_taxonomy_page_for_query(
             .await?;
         return Ok((page.items, page.total_count));
     }
-    let page = if sort_by_date_created {
-        emby_db::repo::people::list_person_page_scoped_by_date(
+    let page = scope
+        .list_person_page(
             &state.db,
-            &resolved.access.visible_library_ids,
-            resolved.access.visibility_policy(),
-            emby_db::repo::people::PersonDirectoryScope {
-                video_item_types: VIDEO_ITEM_TYPES,
-                include_item_types: resolved.include_types.as_deref(),
-                parent_id: resolved.parent_id,
-                recursive,
-                scoped_entity_ids: resolved.scoped_entity_ids.as_deref(),
-                rule: resolved.rule.as_deref(),
+            VIDEO_ITEM_TYPES,
+            emby_db::repo::taxonomy::PersonPageQuery {
                 search,
                 enable_chinese_search,
-                person_ids,
                 descending,
+                by_date: sort_by_date_created,
+                favorite: favorite.map(|value| (user_id, value)),
+                start,
+                limit,
+                fields,
+                ids: person_ids,
             },
-            start,
-            limit,
-            fields,
         )
-        .await?
-    } else if let Some(rule) = resolved.rule.as_deref() {
-        emby_db::repo::taxonomy::list_person_page_for_virtual_rule(
-            &state.db,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.access.visibility_policy(),
-            rule,
-            search,
-            enable_chinese_search,
-            descending,
-            start,
-            limit,
-            fields,
-            person_ids,
-        )
-        .await?
-    } else {
-        emby_db::repo::taxonomy::list_person_page_scoped_with_policy(
-            &state.db,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            recursive,
-            resolved.access.visibility_policy(),
-            resolved.scoped_entity_ids.as_deref(),
-            search,
-            enable_chinese_search,
-            descending,
-            start,
-            limit,
-            fields,
-            person_ids,
-        )
-        .await?
-    };
+        .await?;
     Ok((page.items, if include_total { page.total_count } else { 0 }))
 }
 
@@ -938,30 +771,7 @@ pub async fn list_official_ratings(
         return Ok(empty_items_value());
     }
     let resolved = resolve_taxonomy_scope(&state, policy_user_id, &q).await?;
-    if resolved.force_empty {
-        return Ok(empty_items_value());
-    }
-    let rows = if let Some(rule) = resolved.rule.as_deref() {
-        emby_db::repo::taxonomy::list_official_ratings_for_virtual_rule(
-            &state.db,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.access.visibility_policy(),
-            rule,
-        )
-        .await?
-    } else {
-        emby_db::repo::taxonomy::list_official_ratings_scoped_with_policy(
-            &state.db,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            q.recursive.unwrap_or(true),
-            resolved.access.visibility_policy(),
-            resolved.scoped_entity_ids.as_deref(),
-        )
-        .await?
-    };
+    let rows = resolved.scope().list_official_ratings(&state.db).await?;
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let page = paged_taxonomy_values(rows, &q, enable_chinese_search, LabelKind::Name);
     let ratings: Vec<Value> = page.items.iter().map(|r| json!({ "Name": r })).collect();
@@ -998,34 +808,10 @@ pub async fn list_tag_dictionary(
 ) -> AppResult<Value> {
     let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
     let resolved = resolve_taxonomy_scope(&state, user_id, &q).await?;
-    if resolved.force_empty {
-        return Ok(empty_items_value());
-    }
-    let values = if let Some(rule) = resolved.rule.as_deref() {
-        emby_db::repo::taxonomy::list_dictionary_values_for_virtual_rule(
-            &state.db,
-            kind,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.access.visibility_policy(),
-            rule,
-        )
-        .await?
-    } else {
-        emby_db::repo::taxonomy::list_dictionary_values_scoped_with_policy(
-            &state.db,
-            kind,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            q.recursive.unwrap_or(true),
-            resolved.access.visibility_policy(),
-            resolved.scoped_entity_ids.as_deref(),
-        )
-        .await?
-    };
+    let values = resolved
+        .scope()
+        .list_dictionary_values(&state.db, kind, VIDEO_ITEM_TYPES)
+        .await?;
     let chinese = q.search_term.is_some() && state.search_sort_flags().await.enable_chinese_search;
     let labels = match kind {
         DictionaryKind::Years => LabelKind::Year,

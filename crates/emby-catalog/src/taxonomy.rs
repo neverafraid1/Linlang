@@ -3,7 +3,9 @@ use super::{
     presentation::{emby_date, ensure_json_object},
     user_data::default_user_data_json,
 };
-use emby_db::repo::taxonomy::GenreRow;
+use crate::access::UserAccessContext;
+use crate::virtual_libraries::ResolvedVirtualScope;
+use emby_db::repo::taxonomy::{EntityScope, GenreRow, TaxonomyScope};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -144,6 +146,51 @@ pub fn taxonomy_detail_item(
 }
 
 pub const VIDEO_ITEM_TYPES: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+
+/// Own the resolved request once. Repository reads borrow the same ACL and
+/// either a materialized membership set or a pure SQL rule, never both.
+pub struct ResolvedTaxonomyScope {
+    pub access: UserAccessContext,
+    pub membership: ResolvedVirtualScope,
+    pub parent_id: Option<i64>,
+    pub recursive: bool,
+    pub include_types: Option<Vec<String>>,
+}
+
+impl ResolvedTaxonomyScope {
+    pub fn scope(&self) -> TaxonomyScope<'_> {
+        let mut scope = TaxonomyScope {
+            visible_library_ids: &self.access.visible_library_ids,
+            policy: self.access.visibility_policy(),
+            parent_id: None,
+            recursive: self.recursive,
+            include_item_types: None,
+            entity_scope: EntityScope::All,
+        };
+        match &self.membership {
+            ResolvedVirtualScope::Physical => {
+                scope.parent_id = self.parent_id;
+                scope.include_item_types = self.include_types.as_deref();
+            }
+            ResolvedVirtualScope::Empty => scope.entity_scope = EntityScope::EntityIds(&[]),
+            ResolvedVirtualScope::UnboundedRule {
+                effective_library_ids,
+                allowed_lowercase_types,
+                query,
+            } => {
+                scope.visible_library_ids = effective_library_ids;
+                scope.include_item_types = Some(allowed_lowercase_types);
+                scope.entity_scope = EntityScope::VirtualRule(query);
+            }
+            ResolvedVirtualScope::Materialized(matched) => {
+                scope.visible_library_ids = &matched.effective_library_ids;
+                scope.include_item_types = Some(&matched.allowed_lowercase_types);
+                scope.entity_scope = EntityScope::EntityIds(&matched.matched_entity_ids);
+            }
+        }
+        scope
+    }
+}
 
 pub async fn visible_genre_by_id(
     service: crate::access::AccessService<'_>,

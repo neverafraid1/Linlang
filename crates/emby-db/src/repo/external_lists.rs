@@ -32,6 +32,8 @@ use crate::{
 pub mod recovery;
 mod scope;
 use scope::{ListScope, ListSnapshot, list_query};
+mod charts;
+pub use charts::{CoverChartRow, cover_chart_rows_tx, cover_lists_tx, visible_chart_pins_tx};
 mod targets;
 pub use targets::{
     DeletedExternalList, SyncChange, delete, delete_with_targets, insert, insert_with_library,
@@ -39,7 +41,8 @@ pub use targets::{
 };
 
 const INSERT_CHUNK_SIZE: usize = 200;
-const MAX_EXTERNAL_LIST_CAP: usize = 500;
+const MAX_EXTERNAL_LIST_CAP: i32 = 500;
+const MAX_REFRESH_HOURS: i32 = 720;
 pub const PERMANENT_ERROR_PREFIX: &str = "[永久错误] ";
 
 pub fn is_permanent_sync_error(row: &ExternalListRow) -> bool {
@@ -50,17 +53,30 @@ pub fn is_permanent_sync_error(row: &ExternalListRow) -> bool {
             .is_some_and(|msg| msg.starts_with(PERMANENT_ERROR_PREFIX))
 }
 
-fn effective_cap(max_items: Option<i32>) -> usize {
-    max_items
-        .filter(|&n| n > 0)
-        .map(|n| (n as usize).min(MAX_EXTERNAL_LIST_CAP))
-        .unwrap_or(MAX_EXTERNAL_LIST_CAP)
+pub fn validated_max_items(max_items: Option<i32>) -> DbResult<Option<usize>> {
+    match max_items {
+        None => Ok(None),
+        Some(n @ 1..=MAX_EXTERNAL_LIST_CAP) => Ok(Some(n as usize)),
+        Some(n) => Err(crate::DbError::ValidationError(format!(
+            "Invalid external_lists.max_items {n}"
+        ))),
+    }
 }
 
-/// Returns `true` when a same-source edit widens the requested media type or
-/// item cap such that previously filtered/truncated upstream entries may now be
-/// eligible and should be scheduled for a bounded refresh without discarding
-/// the last successful snapshot.
+pub fn fetch_cap(max_items: Option<i32>) -> DbResult<usize> {
+    Ok(validated_max_items(max_items)?.unwrap_or(MAX_EXTERNAL_LIST_CAP as usize))
+}
+
+fn validate_limits(max_items: Option<i32>, hours: i32) -> DbResult<()> {
+    validated_max_items(max_items)?;
+    if !(0..=MAX_REFRESH_HOURS).contains(&hours) {
+        return Err(crate::DbError::ValidationError(format!(
+            "Invalid external_lists.auto_refresh_hours {hours}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn same_source_widens_scope(
     existing: &ExternalListRow,
     collection_type: &str,
@@ -71,14 +87,12 @@ pub fn same_source_widens_scope(
     }
     let old_type = existing.collection_type.trim().to_ascii_lowercase();
     let new_type = collection_type.trim().to_ascii_lowercase();
-    let old_cap = effective_cap(existing.max_items);
-    let new_cap = effective_cap(max_items);
+    let old_cap = existing.max_items.unwrap_or(MAX_EXTERNAL_LIST_CAP);
+    let new_cap = max_items.unwrap_or(MAX_EXTERNAL_LIST_CAP);
     let type_widened = old_type != new_type
         && match (old_type.as_str(), new_type.as_str()) {
             ("movies", "tvshows" | "mixed") | ("tvshows", "movies" | "mixed") => true,
-            ("mixed", "movies" | "tvshows") => {
-                usize::try_from(existing.total_entries).unwrap_or(0) >= old_cap
-            }
+            ("mixed", "movies" | "tvshows") => existing.total_entries >= old_cap,
             _ => false,
         };
     let cap_widened = new_cap > old_cap;
@@ -193,8 +207,9 @@ fn list_row(
         source_library_ids,
         pinned_item_ids,
     }: ListSnapshot,
-) -> ExternalListRow {
-    ExternalListRow {
+) -> DbResult<ExternalListRow> {
+    validate_limits(model.max_items, model.auto_refresh_hours)?;
+    Ok(ExternalListRow {
         id: model.id,
         name: model.name,
         provider: model.provider,
@@ -217,7 +232,7 @@ fn list_row(
         matched_entries: model.matched_entries,
         created_at: model.created_at.into(),
         updated_at: model.updated_at.into(),
-    }
+    })
 }
 
 fn item_row(model: external_list_items::Model) -> ExternalListItemRow {
@@ -249,7 +264,7 @@ pub async fn get_all(pool: &PgPool) -> DbResult<Vec<ExternalListRow>> {
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(list_row).collect())
+    rows.into_iter().map(list_row).collect()
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<ExternalListRow>> {
@@ -296,7 +311,7 @@ async fn get_by_targets(pool: &PgPool, target: Col, ids: &[i64]) -> DbResult<Vec
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(list_row).collect())
+    rows.into_iter().map(list_row).collect()
 }
 
 /// Bind the list at insertion so a concurrent adoption cannot observe a partial target.
@@ -332,6 +347,7 @@ async fn insert_on(
     input: &NewExternalList<'_>,
     scope: ListScope,
 ) -> DbResult<ExternalListRow> {
+    validate_limits(input.max_items, input.auto_refresh_hours)?;
     let row = ExternalLists::insert(external_lists::ActiveModel {
         name: Set(input.name.to_owned()),
         provider: Set(input.provider.to_owned()),
@@ -399,6 +415,7 @@ async fn update_and_reset_on(
     scope: ListScope,
     target_changed: bool,
 ) -> DbResult<ExternalListRow> {
+    validate_limits(input.max_items, input.auto_refresh_hours)?;
     if source_changed && input.local_matches.is_some() {
         return Err(crate::DbError::Conflict(
             "Cannot reuse entries from the previous list source".into(),
@@ -724,6 +741,7 @@ pub async fn list_items_by_ids(
 }
 
 struct JoinedExternalListItemRow {
+    hours: i32,
     item: ExternalListItemRow,
     access: ExternalListAccess,
 }
@@ -731,6 +749,7 @@ struct JoinedExternalListItemRow {
 impl FromQueryResult for JoinedExternalListItemRow {
     fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, DbErr> {
         Ok(Self {
+            hours: row.try_get(prefix, "auto_refresh_hours")?,
             item: item_row(external_list_items::Model::from_query_result(row, prefix)?),
             access: ExternalListAccessQueryRow::from_query_result(row, prefix)?.into(),
         })
@@ -750,26 +769,23 @@ pub async fn get_item_by_id(
             Col::ShowMissingItems,
             Col::CollectionType,
             Col::MaxItems,
+            Col::AutoRefreshHours,
         ])
         .column_as(
             Expr::col((ExternalLists, Col::LastSyncedAt)).is_not_null(),
             "has_synced",
         )
         .column_as(scope::source_ids(), "source_library_ids")
-        .column_as(
-            Expr::cust(
-                "ARRAY(SELECT e.primary_version_id FROM external_list_pins p
-                 JOIN media_entities e ON e.id = p.entity_id
-                 WHERE p.list_id = external_lists.id AND e.primary_version_id IS NOT NULL
-                 ORDER BY p.position)",
-            ),
-            "pinned_item_ids",
-        )
+        .column_as(scope::pin_ids(), "pinned_item_ids")
         .into_model::<JoinedExternalListItemRow>()
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(row.map(|row| (row.item, row.access)))
+    row.map(|row| {
+        validate_limits(row.access.max_items, row.hours)?;
+        Ok((row.item, row.access))
+    })
+    .transpose()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -838,6 +854,23 @@ pub async fn filter_visible_pinned_targets(
     collection_type: &str,
     policy: VisibilityPolicy<'_>,
 ) -> DbResult<Vec<PinnedMatchTarget>> {
+    visible_pins(
+        &orm_db(pool),
+        pinned_ids,
+        allowed_library_ids,
+        collection_type,
+        policy,
+    )
+    .await
+}
+
+async fn visible_pins(
+    conn: &impl ConnectionTrait,
+    pinned_ids: &[i64],
+    allowed_library_ids: &[i64],
+    collection_type: &str,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<PinnedMatchTarget>> {
     if pinned_ids.is_empty() || allowed_library_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -861,7 +894,7 @@ pub async fn filter_visible_pinned_targets(
     }
     let rows = query
         .into_model::<PinnedMatchTargetQueryRow>()
-        .all(&orm_db(pool))
+        .all(conn)
         .await
         .map_err(orm_err)?;
     let mut by_version: HashMap<_, _> = rows
@@ -1113,6 +1146,16 @@ pub async fn find_matched_provider_keys(
     Ok((tmdb, imdb))
 }
 
+// Include corrupt rows even when a negative interval would otherwise make them invisible.
+fn scheduled_or_invalid(eligible: Condition) -> Condition {
+    Condition::any()
+        .add(eligible)
+        .add(Col::AutoRefreshHours.lt(0))
+        .add(Col::AutoRefreshHours.gt(MAX_REFRESH_HOURS))
+        .add(Col::MaxItems.lte(0))
+        .add(Col::MaxItems.gt(MAX_EXTERNAL_LIST_CAP))
+}
+
 fn scheduled() -> Condition {
     Condition::all()
         .add(Col::Enabled.eq(true))
@@ -1141,21 +1184,24 @@ fn due_at(now: DateTime<Utc>) -> Condition {
 }
 
 pub async fn due_ids(pool: &PgPool, now: DateTime<Utc>) -> DbResult<Vec<i64>> {
-    ExternalLists::find()
+    let rows = ExternalLists::find()
         .select_only()
-        .column(Col::Id)
-        .filter(due_at(now))
+        .columns([Col::Id, Col::MaxItems, Col::AutoRefreshHours])
+        .filter(scheduled_or_invalid(due_at(now)))
         .order_by_with_nulls(Col::LastSyncedAt, Order::Asc, NullOrdering::First)
         .order_by_asc(Col::Id)
-        .into_tuple::<i64>()
+        .into_tuple::<(i64, Option<i32>, i32)>()
         .all(&orm_db(pool))
         .await
-        .map_err(orm_err)
+        .map_err(orm_err)?;
+    rows.into_iter()
+        .map(|(id, max_items, hours)| {
+            validate_limits(max_items, hours)?;
+            Ok(id)
+        })
+        .collect()
 }
 
-/// Clear persisted permanent-error suppression so lists whose global provider
-/// credentials or HTTP proxy changed resume scheduled syncs across restarts and
-/// multiple processes.
 pub async fn clear_permanent_sync_errors(
     pool: &PgPool,
     providers: Option<&[&str]>,
@@ -1212,18 +1258,41 @@ async fn scheduled_list(
 ) -> DbResult<Option<ExternalListRow>> {
     list_query()
         .filter(Col::Id.eq(id))
-        .filter(eligibility)
+        .filter(scheduled_or_invalid(eligibility))
         .into_model::<ListSnapshot>()
         .one(&orm_db(pool))
         .await
-        .map_err(orm_err)
-        .map(|row| row.map(list_row))
+        .map_err(orm_err)?
+        .map(list_row)
+        .transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn persisted_limits_are_never_clamped_or_disabled() -> DbResult<()> {
+        for cap in [None, Some(1), Some(500)] {
+            for hours in [0, 1, 720] {
+                validate_limits(cap, hours)?;
+            }
+        }
+        for (cap, hours) in [
+            (Some(-1), 1),
+            (Some(0), 0),
+            (Some(501), 720),
+            (None, -1),
+            (None, 721),
+        ] {
+            assert!(matches!(
+                validate_limits(cap, hours),
+                Err(crate::DbError::ValidationError(_))
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn prepare_replacement_items_preserves_ids_and_enriched_fields_without_reuse() {

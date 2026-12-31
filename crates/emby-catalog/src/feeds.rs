@@ -2,6 +2,21 @@
 use crate::access::UserAccessContext;
 use uuid::Uuid;
 
+pub async fn next_up_rule_episode_rows(
+    pool: &emby_db::PgPool,
+    rule: &emby_db::repo::items::ItemQuery,
+    user: Uuid,
+    start: i64,
+    limit: i64,
+    total: bool,
+    fields: emby_db::repo::items::MediaItemFields,
+) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    emby_db::repo::items::VirtualLibraryQuery::next_up_for_rule(
+        pool, rule, user, start, limit, total, fields,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn next_up_episode_rows(
     pool: &emby_db::PgPool,

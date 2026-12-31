@@ -170,14 +170,6 @@ pub async fn get_video_additional_parts(
     else {
         return Ok(empty_items_value());
     };
-    let sibling_paths = emby_db::repo::items::list_scoped_physical_paths_after(
-        &state.db,
-        item.library_id,
-        &[parent_dir],
-        None,
-        1_000,
-    )
-    .await?;
     let sibling_number = |id: i64, path: &str| {
         if id == item.id || path == item_path {
             return None;
@@ -186,10 +178,37 @@ pub async fn get_video_additional_parts(
         (info.dir_key == current_part.dir_key && info.base_key == current_part.base_key)
             .then_some(info.part_number)
     };
-    let matching_ids: Vec<_> = sibling_paths
-        .into_iter()
-        .filter_map(|(id, path)| sibling_number(id, &path).map(|_| id))
-        .collect();
+    const PAGE: i64 = 1_000;
+    let mut matching_ids = Vec::new();
+    let mut after_id = None;
+    loop {
+        let paths = emby_db::repo::items::list_scoped_physical_paths_after(
+            &state.db,
+            item.library_id,
+            &[parent_dir],
+            after_id,
+            PAGE,
+        )
+        .await?;
+        let Some(&(last_id, _)) = paths.last() else {
+            break;
+        };
+        if after_id.is_some_and(|id| last_id <= id) {
+            return Err(AppError::InternalError(
+                "Multipart path cursor did not advance".into(),
+            ));
+        }
+        let end = paths.len() < PAGE as usize;
+        matching_ids.extend(
+            paths
+                .into_iter()
+                .filter_map(|(id, path)| sibling_number(id, &path).map(|_| id)),
+        );
+        if end {
+            break;
+        }
+        after_id = Some(last_id);
+    }
     if matching_ids.is_empty() {
         return Ok(empty_items_value());
     }

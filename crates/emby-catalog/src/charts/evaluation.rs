@@ -159,73 +159,74 @@ impl ExternalListEvalFilters<'_> {
     }
 
     fn has_extended_predicates(&self) -> bool {
-        !self.tags.is_empty()
-            || !self.exclude_tags.is_empty()
-            || self.any_provider_id_equals.is_some()
-            || !self.provider_id_presence.is_empty()
-            || self.has_overview.is_some()
-            || self.has_official_rating.is_some()
-            || self.has_parental_rating.is_some()
-            || has_non_empty_list(&self.official_ratings)
-            || self.min_premiere_date.is_some()
-            || self.max_premiere_date.is_some()
-            || self.is_hd.is_some()
-            || self.is_4k.is_some()
-            || self.is_locked.is_some()
-            || self.has_subtitles.is_some()
-            || has_non_empty_list(&self.video_codecs)
-            || has_non_empty_list(&self.audio_codecs)
-            || has_non_empty_list(&self.subtitle_codecs)
-            || has_non_empty_list(&self.containers)
-            || self.is_special_season.is_some()
-            || self.is_unaired.is_some()
-            || self.parent_index_number.is_some()
-            || has_non_empty_list(&self.person_ids)
-            || has_non_empty_list(&self.person_names)
+        self.metadata.tags.is_some()
+            || self.metadata.exclude_tags.is_some()
+            || self.metadata.any_provider_id_equals.is_some()
+            || !self.metadata.provider_id_presence.is_empty()
+            || self.metadata.has_overview.is_some()
+            || self.metadata.has_official_rating.is_some()
+            || self.metadata.has_parental_rating.is_some()
+            || has_non_empty_list(&self.metadata.official_ratings)
+            || self.metadata.min_premiere_date.is_some()
+            || self.metadata.max_premiere_date.is_some()
+            || self.metadata.is_hd.is_some()
+            || self.metadata.is_4k.is_some()
+            || self.metadata.is_locked.is_some()
+            || self.metadata.has_subtitles.is_some()
+            || has_non_empty_list(&self.metadata.video_codecs)
+            || has_non_empty_list(&self.metadata.audio_codecs)
+            || has_non_empty_list(&self.metadata.subtitle_codecs)
+            || has_non_empty_list(&self.metadata.containers)
+            || self.metadata.is_special_season.is_some()
+            || self.metadata.is_unaired.is_some()
+            || self.metadata.parent_index_number.is_some()
+            || has_non_empty_list(&self.metadata.person_ids)
+            || has_non_empty_list(&self.metadata.person_names)
     }
 
     /// Returns `true` when at least one extended predicate cannot possibly be
     /// satisfied by any virtual missing chart entry (fail-closed for missing
     /// media-file, rating, person, or unsupported provider attributes).
     fn virtual_impossible_for_extended_predicates(&self) -> bool {
-        let missing_media_attr = !self.tags.is_empty()
-            || self.is_hd.is_some()
-            || self.is_4k.is_some()
-            || self.has_subtitles == Some(true)
-            || self.has_official_rating == Some(true)
-            || self.has_parental_rating == Some(true)
-            || self.is_locked == Some(true)
-            || self.is_special_season.is_some()
-            || self.is_unaired.is_some()
-            || self.parent_index_number.is_some()
-            || has_non_empty_list(&self.official_ratings)
-            || has_non_empty_list(&self.video_codecs)
-            || has_non_empty_list(&self.audio_codecs)
-            || has_non_empty_list(&self.subtitle_codecs)
-            || has_non_empty_list(&self.containers)
-            || has_non_empty_list(&self.person_ids)
-            || has_non_empty_list(&self.person_names);
+        let missing_media_attr = self.metadata.tags.is_some()
+            || self.metadata.is_hd.is_some()
+            || self.metadata.is_4k.is_some()
+            || self.metadata.has_subtitles == Some(true)
+            || self.metadata.has_official_rating == Some(true)
+            || self.metadata.has_parental_rating == Some(true)
+            || self.metadata.is_locked == Some(true)
+            || self.metadata.is_special_season.is_some()
+            || self.metadata.is_unaired.is_some()
+            || self.metadata.parent_index_number.is_some()
+            || has_non_empty_list(&self.metadata.official_ratings)
+            || has_non_empty_list(&self.metadata.video_codecs)
+            || has_non_empty_list(&self.metadata.audio_codecs)
+            || has_non_empty_list(&self.metadata.subtitle_codecs)
+            || has_non_empty_list(&self.metadata.containers)
+            || has_non_empty_list(&self.metadata.person_ids)
+            || has_non_empty_list(&self.metadata.person_names);
         if missing_media_attr {
             return true;
         }
-        if let Some(pairs) = self.any_provider_id_equals.as_deref()
+        if let Some(pairs) = self.metadata.any_provider_id_equals.as_deref()
             && !pairs
                 .iter()
                 .any(|(provider, _)| is_virtual_known_provider(provider))
         {
             return true;
         }
-        self.provider_id_presence
+        self.metadata
+            .provider_id_presence
             .iter()
             .any(|(provider, expected)| *expected && !is_virtual_known_provider(provider))
     }
 
     fn needs_virtual_extended_metadata(&self) -> bool {
-        self.any_provider_id_equals.is_some()
-            || !self.provider_id_presence.is_empty()
-            || self.has_overview.is_some()
-            || self.min_premiere_date.is_some()
-            || self.max_premiere_date.is_some()
+        self.metadata.any_provider_id_equals.is_some()
+            || !self.metadata.provider_id_presence.is_empty()
+            || self.metadata.has_overview.is_some()
+            || self.metadata.min_premiere_date.is_some()
+            || self.metadata.max_premiere_date.is_some()
     }
 
     /// Slice ranks when they already determine membership and order, or the
@@ -241,7 +242,8 @@ impl ExternalListEvalFilters<'_> {
 // The date parser and PostgreSQL timestamptz both use microsecond precision.
 // A year alone proves an inclusive bound only if the entire interval fits.
 fn year_matches_premiere_bounds(year: Option<i32>, filters: &ExternalListEvalFilters<'_>) -> bool {
-    if filters.min_premiere_date.is_none() && filters.max_premiere_date.is_none() {
+    if filters.metadata.min_premiere_date.is_none() && filters.metadata.max_premiere_date.is_none()
+    {
         return true;
     }
     let Some(year) = year else { return false };
@@ -250,9 +252,11 @@ fn year_matches_premiere_bounds(year: Option<i32>, filters: &ExternalListEvalFil
         .and_then(|d| d.and_hms_micro_opt(23, 59, 59, 999_999));
     start.zip(end).is_some_and(|(first, last)| {
         filters
+            .metadata
             .min_premiere_date
             .is_none_or(|min| first.and_utc() >= min)
             && filters
+                .metadata
                 .max_premiere_date
                 .is_none_or(|max| last.and_utc() <= max)
     })
@@ -286,14 +290,14 @@ fn virtual_matches_extended_filters(
     if filters.virtual_impossible_for_extended_predicates() {
         return false;
     }
-    if let Some(pairs) = filters.any_provider_id_equals.as_deref()
+    if let Some(pairs) = filters.metadata.any_provider_id_equals.as_deref()
         && !pairs
             .iter()
             .any(|(provider, value)| virtual_matches_provider_pair(item, provider, value))
     {
         return false;
     }
-    for (provider, expected) in &filters.provider_id_presence {
+    for (provider, expected) in &filters.metadata.provider_id_presence {
         let present = if provider.trim().eq_ignore_ascii_case("tmdb") {
             item.tmdb_id
                 .as_deref()
@@ -309,7 +313,7 @@ fn virtual_matches_extended_filters(
             return false;
         }
     }
-    if let Some(expected) = filters.has_overview {
+    if let Some(expected) = filters.metadata.has_overview {
         let has = item
             .overview
             .as_deref()
@@ -332,33 +336,7 @@ fn build_local_extended_filter_query(
         collapse_media_versions: false,
         skip_total_count: true,
         user_id: Some(query.user_id),
-        any_provider_id_equals: filters.any_provider_id_equals.clone(),
-        provider_id_presence: filters.provider_id_presence.clone(),
-        has_overview: filters.has_overview,
-        has_official_rating: filters.has_official_rating,
-        has_parental_rating: filters.has_parental_rating,
-        official_ratings: filters.official_ratings.clone(),
-        // Use the same exact local premiere and tag predicates as ordinary Items.
-        // Tag tokens are already split at the API boundary and retain whitespace.
-        tags: (!filters.tags.is_empty()).then(|| filters.tags.clone()),
-        exclude_tags: (!filters.exclude_tags.is_empty()).then(|| filters.exclude_tags.clone()),
-        min_premiere_date: filters.min_premiere_date,
-        max_premiere_date: filters.max_premiere_date,
-        is_hd: filters.is_hd,
-        is_4k: filters.is_4k,
-        is_locked: filters.is_locked,
-        has_subtitles: filters.has_subtitles,
-        video_codecs: filters.video_codecs.clone(),
-        audio_codecs: filters.audio_codecs.clone(),
-        subtitle_codecs: filters.subtitle_codecs.clone(),
-        containers: filters.containers.clone(),
-        is_special_season: filters.is_special_season,
-        is_unaired: filters.is_unaired,
-        parent_index_number: filters.parent_index_number,
-        person_ids: filters.person_ids.clone(),
-        person_names: filters.person_names.clone(),
-        person_types: filters.person_types.clone(),
-        ..Default::default()
+        ..filters.metadata.clone()
     };
     query.access.apply_to_item_query(&mut local_q);
     local_q.library_ids = Some(query.visible_physical_ids.to_vec());
@@ -1064,7 +1042,8 @@ mod extended_filter_and_sort_tests {
     }
 
     #[test]
-    fn year_only_premieres_require_the_entire_year_inside_the_bounds() {
+    fn year_only_premieres_require_the_entire_year_inside_the_bounds()
+    -> Result<(), chrono::ParseError> {
         for (date, min_ok, max_ok) in [
             ("2023-12-31T23:59:59Z", true, false),
             ("2024-01-01T00:00:00Z", true, false),
@@ -1074,13 +1053,19 @@ mod extended_filter_and_sort_tests {
             ("2024-12-31T23:59:59.999999Z", false, true),
             ("2025-01-01T00:00:00Z", false, true),
         ] {
-            let bound = date.parse::<DateTime<Utc>>().unwrap();
+            let bound = date.parse::<DateTime<Utc>>()?;
             let min = ExternalListEvalFilters {
-                min_premiere_date: Some(bound),
+                metadata: ItemQuery {
+                    min_premiere_date: Some(bound),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let max = ExternalListEvalFilters {
-                max_premiere_date: Some(bound),
+                metadata: ItemQuery {
+                    max_premiere_date: Some(bound),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             assert_eq!(year_matches_premiere_bounds(Some(2024), &min), min_ok);
@@ -1088,10 +1073,12 @@ mod extended_filter_and_sort_tests {
             assert!(!year_matches_premiere_bounds(None, &min));
             assert!(!year_matches_premiere_bounds(None, &max));
         }
+        Ok(())
     }
 
     #[test]
-    fn local_chart_predicates_use_exact_item_dates_and_significant_tag_whitespace() {
+    fn local_chart_predicates_use_exact_item_dates_and_significant_tag_whitespace()
+    -> Result<(), chrono::ParseError> {
         let access = UserAccessContext {
             is_admin: false,
             can_download: false,
@@ -1109,27 +1096,32 @@ mod extended_filter_and_sort_tests {
             fields: MediaItemFields::BASIC,
         };
         let filters = ExternalListEvalFilters {
-            min_premiere_date: Some("2024-06-01T00:00:00Z".parse().unwrap()),
-            max_premiere_date: Some("2024-12-20T12:34:56Z".parse().unwrap()),
-            tags: vec![" ".into(), " Drama ".into()],
-            exclude_tags: vec![" Crime ".into()],
+            metadata: ItemQuery {
+                min_premiere_date: Some("2024-06-01T00:00:00Z".parse()?),
+                max_premiere_date: Some("2024-12-20T12:34:56Z".parse()?),
+                tags: Some(vec![" ".into(), " Drama ".into()]),
+                exclude_tags: Some(vec![" Crime ".into()]),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let local = build_local_extended_filter_query(&query, &filters, vec![42]);
         assert_eq!(local.ids.as_deref(), Some([42].as_slice()));
-        assert_eq!(local.min_premiere_date, filters.min_premiere_date);
-        assert_eq!(local.max_premiere_date, filters.max_premiere_date);
-        let exact = "2024-12-20T12:34:56Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(local.min_premiere_date, filters.metadata.min_premiere_date);
+        assert_eq!(local.max_premiere_date, filters.metadata.max_premiere_date);
+        let exact = "2024-12-20T12:34:56Z".parse::<DateTime<Utc>>()?;
         assert!(local.min_premiere_date.is_some_and(|min| min <= exact));
         assert!(local.max_premiere_date.is_some_and(|max| exact <= max));
         assert!(!year_matches_premiere_bounds(Some(2024), &filters));
         assert!(filters.virtual_impossible_for_extended_predicates());
-        assert_eq!(local.tags, Some(filters.tags));
-        assert_eq!(local.exclude_tags, Some(filters.exclude_tags));
+        assert_eq!(local.tags, filters.metadata.tags);
+        assert_eq!(local.exclude_tags, filters.metadata.exclude_tags);
+        Ok(())
     }
 
     #[test]
-    fn virtual_extended_filters_evaluate_metadata_and_fail_closed_for_media_fields() {
+    fn virtual_extended_filters_evaluate_metadata_and_fail_closed_for_media_fields()
+    -> Result<(), chrono::ParseError> {
         let item = sample_virtual(
             100,
             "Interstellar",
@@ -1140,27 +1132,28 @@ mod extended_filter_and_sort_tests {
 
         // Available metadata predicates match accurately.
         let matching_provider = ExternalListEvalFilters {
-            any_provider_id_equals: Some(vec![("tmdb".into(), "157336".into())]),
-            provider_id_presence: vec![
-                ("Tmdb".into(), true),
-                ("Imdb".into(), true),
-                ("Tvdb".into(), false),
-            ],
-            has_overview: Some(true),
-            has_official_rating: Some(false),
-            has_parental_rating: Some(false),
-            has_subtitles: Some(false),
-            is_locked: Some(false),
-            min_premiere_date: Some(
-                chrono::DateTime::parse_from_rfc3339("2014-01-01T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
-            ),
-            max_premiere_date: Some(
-                chrono::DateTime::parse_from_rfc3339("2014-12-31T23:59:59.999999Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
-            ),
+            metadata: ItemQuery {
+                any_provider_id_equals: Some(vec![("tmdb".into(), "157336".into())]),
+                provider_id_presence: vec![
+                    ("Tmdb".into(), true),
+                    ("Imdb".into(), true),
+                    ("Tvdb".into(), false),
+                ],
+                has_overview: Some(true),
+                has_official_rating: Some(false),
+                has_parental_rating: Some(false),
+                has_subtitles: Some(false),
+                is_locked: Some(false),
+                min_premiere_date: Some(
+                    chrono::DateTime::parse_from_rfc3339("2014-01-01T00:00:00Z")?
+                        .with_timezone(&Utc),
+                ),
+                max_premiere_date: Some(
+                    chrono::DateTime::parse_from_rfc3339("2014-12-31T23:59:59.999999Z")?
+                        .with_timezone(&Utc),
+                ),
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(virtual_matches_extended_filters(&item, &matching_provider));
@@ -1169,14 +1162,20 @@ mod extended_filter_and_sort_tests {
         assert!(!virtual_matches_extended_filters(
             &item,
             &ExternalListEvalFilters {
-                any_provider_id_equals: Some(vec![("tmdb".into(), "999".into())]),
+                metadata: ItemQuery {
+                    any_provider_id_equals: Some(vec![("tmdb".into(), "999".into())]),
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         ));
         assert!(!virtual_matches_extended_filters(
             &item,
             &ExternalListEvalFilters {
-                any_provider_id_equals: Some(vec![]),
+                metadata: ItemQuery {
+                    any_provider_id_equals: Some(vec![]),
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         ));
@@ -1184,75 +1183,129 @@ mod extended_filter_and_sort_tests {
         // Unavailable media-file, rating, codec, person, and tvdb-presence predicates fail closed.
         let fail_closed_cases = [
             ExternalListEvalFilters {
-                is_hd: Some(true),
+                metadata: ItemQuery {
+                    is_hd: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                is_hd: Some(false),
+                metadata: ItemQuery {
+                    is_hd: Some(false),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                is_4k: Some(true),
+                metadata: ItemQuery {
+                    is_4k: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                has_subtitles: Some(true),
+                metadata: ItemQuery {
+                    has_subtitles: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                has_official_rating: Some(true),
+                metadata: ItemQuery {
+                    has_official_rating: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                has_parental_rating: Some(true),
+                metadata: ItemQuery {
+                    has_parental_rating: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                is_locked: Some(true),
+                metadata: ItemQuery {
+                    is_locked: Some(true),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                official_ratings: Some(vec!["PG-13".into()]),
+                metadata: ItemQuery {
+                    official_ratings: Some(vec!["PG-13".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                video_codecs: Some(vec!["hevc".into()]),
+                metadata: ItemQuery {
+                    video_codecs: Some(vec!["hevc".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                audio_codecs: Some(vec!["aac".into()]),
+                metadata: ItemQuery {
+                    audio_codecs: Some(vec!["aac".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                subtitle_codecs: Some(vec!["srt".into()]),
+                metadata: ItemQuery {
+                    subtitle_codecs: Some(vec!["srt".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                containers: Some(vec!["mkv".into()]),
+                metadata: ItemQuery {
+                    containers: Some(vec!["mkv".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                person_ids: Some(vec!["123".into()]),
+                metadata: ItemQuery {
+                    person_ids: Some(vec!["123".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                person_names: Some(vec!["Nolan".into()]),
+                metadata: ItemQuery {
+                    person_names: Some(vec!["Nolan".into()]),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                provider_id_presence: vec![("Tvdb".into(), true)],
+                metadata: ItemQuery {
+                    provider_id_presence: vec![("Tvdb".into(), true)],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                is_special_season: Some(false),
+                metadata: ItemQuery {
+                    is_special_season: Some(false),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                is_unaired: Some(false),
+                metadata: ItemQuery {
+                    is_unaired: Some(false),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ExternalListEvalFilters {
-                parent_index_number: Some(1),
+                metadata: ItemQuery {
+                    parent_index_number: Some(1),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         ];
@@ -1263,6 +1316,7 @@ mod extended_filter_and_sort_tests {
             );
             assert!(!virtual_matches_extended_filters(&item, &filters));
         }
+        Ok(())
     }
 
     #[test]

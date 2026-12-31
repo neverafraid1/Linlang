@@ -1,6 +1,7 @@
 //! Dynamic Emby catalog reads. Build a single normalized plan for rows, IDs,
 //! and virtual-library membership so filters and representative selection agree.
 mod counts;
+mod discovery;
 pub use counts::count_rule_libraries;
 mod filters;
 mod mixed;
@@ -23,9 +24,7 @@ pub(super) use filters::{
     escaped_substring_pattern, hdr_stream_predicate_sql, item_query_can_include_series,
     item_query_is_catalog_only, virtual_rule_has_predicates,
 };
-pub(super) use filters::{
-    has_extra_filters, hierarchy_scope, is_filtered_bounded_virtual_pool, library_scope, visibility,
-};
+pub(super) use filters::{has_extra_filters, hierarchy_scope, library_scope, visibility};
 use pagination::bounded_pool_count_select;
 pub(super) use pagination::ranked_episodes;
 #[cfg(test)]
@@ -574,6 +573,7 @@ struct QueryPlan<'a> {
     sort: SortSpec,
     terms: Vec<SqlSortTerm>,
     sort_user: Option<Uuid>,
+    filtered_pool: Option<&'a VirtualLibraryQuery>,
     collapse: bool,
     entity: bool,
     window: bool,
@@ -644,14 +644,19 @@ impl<'a> QueryPlan<'a> {
         } else {
             (q.start_index.max(0), effective_item_query_limit(q))
         };
-        let window =
-            projection == Projection::Rows && counts::should_use_window_total_count(q, limit);
+        let filtered_pool = q.virtual_rule.as_ref().filter(|rule| {
+            rule.max_pool_items.is_some()
+                && q.has_bounded_pool_client_filters(rule.pool_item_types.as_deref())
+        });
+        let window = projection == Projection::Rows
+            && counts::should_use_window_total_count(q, limit, filtered_pool.is_some());
         Self {
             q,
             projection,
             sort,
             terms,
             sort_user,
+            filtered_pool,
             collapse,
             entity,
             window,

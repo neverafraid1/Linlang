@@ -298,7 +298,7 @@ pub(super) async fn fetch_tmdb_list_items(
         .map_err(|err| SyncStepError::Failed(SyncFailure::permanent(err)))?;
     let api_base = resolve_tmdb_api_base(tmdb_api_base_override);
     let endpoint = build_tmdb_endpoint(&api_base, &format!("list/{list_id}"));
-    let mut collector = DedupItemCollector::new(list.max_items);
+    let mut collector = DedupItemCollector::new(list.max_items)?;
     let mut max_page = 1;
     let mut expected = None;
     let mut received = 0;
@@ -354,7 +354,7 @@ pub(super) async fn fetch_tmdb_list_items(
         // A filtered page may contain no movies or only duplicates. Only the
         // source's page boundary and the number of distinct matches end a scan.
         collector.push_all(parsed.items);
-        if collector.is_full() || page >= max_page {
+        if collector.complete("TMDB", page < max_page, page == MAX_TMDB_LIST_PAGES)? {
             break;
         }
     }

@@ -909,6 +909,13 @@ pub(super) async fn write_current_metadata(
     Ok(true)
 }
 
+#[derive(Debug)]
+pub struct ManualIdentificationOutcome {
+    pub version_id: i64,
+    pub unlocked_descendant_ids: Vec<i64>,
+    pub transferred_queue: TransferredScrapeQueue,
+}
+
 /// Atomically apply manual remote-search identification in ONE transaction:
 /// verifies the source has neither item nor field locks, resets it (+ unlocked Series
 /// descendants & `remote_episode_catalog` when identifying a Series), binds or
@@ -922,6 +929,19 @@ pub async fn apply_manual_identification(
     id: i64,
     provider_ids: &JsonValue,
 ) -> DbResult<Option<(i64, Vec<i64>)>> {
+    Ok(
+        apply_manual_identification_with_transfer(pool, id, provider_ids)
+            .await?
+            .map(|outcome| (outcome.version_id, outcome.unlocked_descendant_ids)),
+    )
+}
+
+/// Return the queue movement committed in the same transaction as the redirect.
+pub async fn apply_manual_identification_with_transfer(
+    pool: &PgPool,
+    id: i64,
+    provider_ids: &JsonValue,
+) -> DbResult<Option<ManualIdentificationOutcome>> {
     if !provider_ids.is_object() {
         return Err(DbError::ValidationError(
             "provider_ids must be a JSON object".into(),
@@ -984,10 +1004,11 @@ pub async fn apply_manual_identification(
         sync_canonical_keys_in_tx_orm(&transaction, &canonical, true).await?;
 
         transaction.commit().await.map_err(orm_err)?;
-        return Ok(Some((
-            canonical.version_id,
-            canonical.unlocked_descendant_representative_ids,
-        )));
+        return Ok(Some(ManualIdentificationOutcome {
+            version_id: canonical.version_id,
+            unlocked_descendant_ids: canonical.unlocked_descendant_representative_ids,
+            transferred_queue: canonical.transferred_queue,
+        }));
     }
 
     Err(DbError::InternalError(

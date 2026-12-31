@@ -492,6 +492,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
         entity,
         Some((version, initial.path.as_deref())),
         Some(&original),
+        None,
         &artwork,
         &replacements,
     )
@@ -500,10 +501,17 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
     assert_eq!(first.0["Primary"], "poster");
     assert_eq!(first.1, ["a", "b", "c"]);
     assert!(
-        images::publish_local_images(&pool, entity, None, None, &artwork[2..], &replacements)
-            .await
-            .unwrap()
-            .is_none()
+        images::publish_local_images(
+            &pool,
+            entity,
+            None,
+            None,
+            None,
+            &artwork[2..],
+            &replacements,
+        )
+        .await?
+        .is_none()
     );
     // The old path must fail even with a current identity and an authorized
     // replacement for a slot that would otherwise actually change.
@@ -514,6 +522,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
             entity,
             Some((version, initial.path.as_deref())),
             Some(&original),
+            None,
             &artwork[..1],
             &[path("old").into()],
         )
@@ -662,6 +671,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
             entity,
             Some((version, current.path.as_deref())),
             Some(&before_identify),
+            None,
             &artwork[..1],
             &[path("old").into()],
         )

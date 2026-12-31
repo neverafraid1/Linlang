@@ -63,23 +63,17 @@ fn classify_local_image_error(path: &Path, error: std::io::Error) -> LocalImageE
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_local_images(
-    pool: &PgPool,
-    item_id: i64,
-    expected_identity: &ObservedScrapeIdentity,
-    expected_version_path: Option<&str>,
-    media_type: MediaType,
-    media_path: Option<&Path>,
-    local_image_paths: &[PathBuf],
-    replace_local_image_paths: &[PathBuf],
+    session: &ScrapeSession<'_>,
     image_tags: &mut HashMap<String, String>,
     backdrop_tags: &mut Vec<String>,
 ) -> anyhow::Result<bool> {
+    let item_id = session.item_id;
+    let replace_local_image_paths = &session.options.replace_local_image_paths;
     let candidates = local_artwork_candidates(
-        media_type,
-        media_path,
-        local_image_paths,
+        session.media_type,
+        session.media_path,
+        session.local_image_paths,
         replace_local_image_paths,
         |kind| image_tags.contains_key(kind),
         backdrop_tags.len(),
@@ -129,15 +123,16 @@ pub(super) async fn apply_local_images(
     }
     // The suffix orders new files only. A user may have reordered existing images.
     // Revalidate live version ownership and stored path atomically inside the
-    // publication transaction under `media_entities -> media_versions` locks so
+    // publication transaction under entity, version and queue locks so
     // a concurrent rename, detach, or re-identification cannot publish obsolete
     // sidecar artwork onto a moved item.
     staged.sort_by_key(|image| backdrop_number(Path::new(&image.path)));
     let Some((tags, backdrops)) = emby_db::repo::images::publish_local_images(
-        pool,
-        expected_identity.entity_id,
-        Some((item_id, expected_version_path)),
-        Some(expected_identity),
+        session.pool,
+        session.observed_identity.entity_id,
+        Some((item_id, session.expected_version_path)),
+        Some(&session.observed_identity),
+        Some(&session.queue_settlement),
         &staged,
         replace_local_image_paths,
     )

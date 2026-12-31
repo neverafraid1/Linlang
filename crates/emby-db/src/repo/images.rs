@@ -27,13 +27,17 @@ use crate::{
         libraries,
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
+        metadata_scrape_queue::Entity as MetadataScrapeQueue,
         people, taxonomy_items,
         user_images::{self, Column as UserCol, Entity as UserImages},
         users,
     },
     models::{ImageRow, UserImageRow},
     orm::{col_eq_any, col_in_scope, orm_db, orm_err},
-    repo::locks::lock_id_exists,
+    repo::{
+        locks::lock_id_exists,
+        scrape_tracking::{QueueSettlement, queue_model_to_snapshot},
+    },
 };
 
 fn string_column(rows: Vec<QueryResult>) -> DbResult<Vec<String>> {
@@ -1130,6 +1134,45 @@ pub async fn publish_scraped_image(
     Ok(allowed)
 }
 
+// The entity and version are already locked. A synthetic primary path alone
+// cannot authorize artwork collected from another library root.
+async fn permits_local_queue_paths(
+    tx: &DatabaseTransaction,
+    expected_queue: Option<&QueueSettlement>,
+    version_id: Option<i64>,
+    images: &[StagedImage],
+    replacements: &[std::path::PathBuf],
+) -> DbResult<bool> {
+    let expected = match expected_queue {
+        Some(QueueSettlement::Queued(Some(expected))) => expected,
+        Some(QueueSettlement::Queued(None)) => return Ok(false),
+        None | Some(QueueSettlement::Manual(_) | QueueSettlement::CatchUp) => return Ok(true),
+    };
+    if version_id != Some(expected.version_id) {
+        return Ok(false);
+    }
+    let Some(model) = MetadataScrapeQueue::find_by_id(expected.version_id)
+        .lock_shared()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(false);
+    };
+    let live = queue_model_to_snapshot(&model)?;
+    if live != *expected {
+        return Ok(false);
+    }
+    Ok(images.iter().all(|image| {
+        live.image_paths.contains(&image.path)
+            || live.replace_local_image_paths.contains(&image.path)
+    }) && replacements.iter().all(|path| {
+        live.replace_local_image_paths
+            .iter()
+            .any(|allowed| path.to_str() == Some(allowed.as_str()))
+    }))
+}
+
 /// Publish only changed local files. Read slots under the same owner lock as
 /// manual reorder and deletion; all file I/O has already completed.
 pub async fn publish_local_images(
@@ -1137,6 +1180,7 @@ pub async fn publish_local_images(
     entity_id: i64,
     expected_version: Option<(i64, Option<&str>)>,
     expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
+    expected_queue: Option<&QueueSettlement>,
     images: &[StagedImage],
     replacements: &[std::path::PathBuf],
 ) -> DbResult<Option<(HashMap<String, String>, Vec<String>)>> {
@@ -1144,9 +1188,9 @@ pub async fn publish_local_images(
         return Ok(None);
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if !lock_image_owner_exists(&tx, "Entity", entity_id).await? {
+    if !lock_id_exists(&tx, MediaEntities, EntCol::Id, entity_id, LockType::Update).await? {
         tx.commit().await.map_err(orm_err)?;
-        if expected_version.is_some() || expected_identity.is_some() {
+        if expected_version.is_some() || expected_identity.is_some() || expected_queue.is_some() {
             return Ok(None);
         }
         return Err(DbError::NotFound(format!("Entity {entity_id} not found")));
@@ -1161,6 +1205,14 @@ pub async fn publish_local_images(
         None,
     )
     .await?
+        || !permits_local_queue_paths(
+            &tx,
+            expected_queue,
+            expected_version.map(|(id, _)| id),
+            images,
+            replacements,
+        )
+        .await?
     {
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);

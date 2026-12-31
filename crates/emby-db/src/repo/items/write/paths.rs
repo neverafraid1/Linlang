@@ -3,8 +3,8 @@ use std::path::Path;
 
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
-    TransactionTrait,
+    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    Statement, TransactionTrait,
     sea_query::{Expr, LikeExpr, LockType, Query},
 };
 
@@ -408,6 +408,30 @@ async fn update_renamed_versions(
     Ok(())
 }
 
+fn queued_directory_companions(library_id: i64, old: &str) -> sea_orm::Select<MetadataScrapeQueue> {
+    // A synthetic season or series can collect companions from a second
+    // root. Its primary version need not be in the renamed directory.
+    let companion = Condition::any()
+        .add(in_directory(QueueCol::MediaPath, old))
+        .add(in_directory(QueueCol::NfoPath, old))
+        .add(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements_text(image_paths) AS img(path)
+                  WHERE img.path = $1 OR starts_with(img.path, $2))",
+            [old.to_owned(), format!("{}/", old.trim_end_matches('/'))],
+        ))
+        .add(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements_text(replace_image_paths) AS img(path)
+                  WHERE img.path = $1 OR starts_with(img.path, $2))",
+            [old.to_owned(), format!("{}/", old.trim_end_matches('/'))],
+        ));
+    MetadataScrapeQueue::find()
+        .select_only()
+        .inner_join(MediaVersions)
+        .filter(VerCol::LibraryId.eq(library_id))
+        .filter(VerCol::IsSynthetic.eq(true))
+        .filter(companion)
+}
+
 // A shared entity's poster may come from a secondary folder. Scope by the
 // image's own path and library, independently of the representative version.
 // Follow the same owner order as image edits before locking groups and files.
@@ -415,7 +439,13 @@ async fn lock_image_owners(
     tx: &DatabaseTransaction,
     library_id: i64,
     paths: &Condition,
+    directory: &str,
 ) -> DbResult<Vec<i64>> {
+    // Include pending first publications in this same sorted lock pass.
+    // A publisher waiting here must see the rewritten queue when it resumes.
+    let pending = queued_directory_companions(library_id, directory)
+        .column(VerCol::EntityId)
+        .into_query();
     let owners = Query::select()
         .column(ImgCol::EntityId)
         .from(Images)
@@ -425,7 +455,11 @@ async fn lock_image_owners(
         .select_only()
         .column(EntCol::Id)
         .filter(EntCol::LibraryId.eq(library_id))
-        .filter(EntCol::Id.in_subquery(owners))
+        .filter(
+            Condition::any()
+                .add(EntCol::Id.in_subquery(owners))
+                .add(EntCol::Id.in_subquery(pending)),
+        )
         .order_by_asc(EntCol::Id)
         .lock(LockType::NoKeyUpdate)
         .into_tuple::<i64>()
@@ -441,7 +475,7 @@ async fn rename_directory_images(
     new: &str,
 ) -> DbResult<()> {
     let paths = in_directory(ImgCol::Path, old);
-    let ids = lock_image_owners(tx, library_id, &paths).await?;
+    let ids = lock_image_owners(tx, library_id, &paths, old).await?;
     if !ids.is_empty() {
         Images::update_many()
             .col_expr(
@@ -516,28 +550,8 @@ async fn edit_queued_paths(
 ) -> DbResult<()> {
     let mut targets = ids.to_vec();
     if let Some(old) = directory {
-        // A synthetic season or series can collect companions from a second
-        // root. Its primary version need not be in the renamed directory.
-        let companion = Condition::any()
-            .add(in_directory(QueueCol::MediaPath, old))
-            .add(in_directory(QueueCol::NfoPath, old))
-            .add(Expr::cust_with_values(
-                "EXISTS (SELECT 1 FROM jsonb_array_elements_text(image_paths) AS img(path)
-                          WHERE starts_with(img.path, $1))",
-                [format!("{}/", old.trim_end_matches('/'))],
-            ))
-            .add(Expr::cust_with_values(
-                "EXISTS (SELECT 1 FROM jsonb_array_elements_text(replace_image_paths) AS img(path)
-                          WHERE starts_with(img.path, $1))",
-                [format!("{}/", old.trim_end_matches('/'))],
-            ));
-        let folders = MetadataScrapeQueue::find()
-            .select_only()
+        let folders = queued_directory_companions(library_id, old)
             .column(QueueCol::VersionId)
-            .inner_join(MediaVersions)
-            .filter(VerCol::LibraryId.eq(library_id))
-            .filter(VerCol::IsSynthetic.eq(true))
-            .filter(companion)
             .into_tuple::<i64>()
             .all(tx)
             .await
@@ -657,17 +671,29 @@ pub(super) async fn detach_directory_links(
         paths
     }
     let paths = detached(ImgCol::Path, root, retained);
-    let owners = lock_image_owners(tx, library_id, &paths).await?;
+    let owners = lock_image_owners(tx, library_id, &paths, root).await?;
     crate::repo::images::detach_local_images(tx, owners, paths).await?;
-    MediaVersions::update_many()
-        .col_expr(VerCol::Path, Expr::val(Option::<String>::None))
-        .col_expr(VerCol::DateModified, Expr::current_timestamp())
+    let versions = MediaVersions::find()
+        .select_only()
+        .column(VerCol::Id)
         .filter(VerCol::LibraryId.eq(library_id))
         .filter(VerCol::IsSynthetic.eq(true))
         .filter(detached(VerCol::Path, root, retained))
-        .exec(tx)
+        .order_by_asc(VerCol::Id)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<i64>()
+        .all(tx)
         .await
         .map_err(orm_err)?;
+    if !versions.is_empty() {
+        MediaVersions::update_many()
+            .col_expr(VerCol::Path, Expr::val(Option::<String>::None))
+            .col_expr(VerCol::DateModified, Expr::current_timestamp())
+            .filter(col_eq_any(VerCol::Id, versions))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
 
     let removed = |path: &str| {
         let path = Path::new(path);

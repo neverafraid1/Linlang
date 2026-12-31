@@ -1222,7 +1222,8 @@ mod decoupling_unit_tests {
             catalog_written: AtomicBool::new(false),
             stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
-            queue_transfers: Vec::new(),
+            preserved_field_lock: false,
+            queue_settlement: QueueSettlement::Manual(None),
         }
     }
 
@@ -1641,7 +1642,8 @@ mod decoupling_unit_tests {
             catalog_written: AtomicBool::new(false),
             stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
-            queue_transfers: Vec::new(),
+            preserved_field_lock: false,
+            queue_settlement: QueueSettlement::Manual(None),
         };
         let tvdb = ScrapeSource {
             name: "TheTvDb",

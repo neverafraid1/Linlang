@@ -6,7 +6,7 @@ use emby_db::{
     models::MediaItemRow,
     repo::{
         items,
-        scrape_tracking::{QueueRowSnapshot, queue_row_snapshot},
+        scrape_tracking::{QueueRowSnapshot, TransferredScrapeQueue, queue_row_snapshot},
     },
 };
 use futures_util::{StreamExt, stream};
@@ -85,13 +85,25 @@ impl ScrapeService {
                     && job.image_paths.is_empty()
                     && job.replace_local_image_paths.is_empty()
             });
-        let Some((item_id, descendants)) =
-            items::apply_manual_identification(&self.db, item_id, &provider_ids).await?
+        let Some(outcome) =
+            items::apply_manual_identification_with_transfer(&self.db, item_id, &provider_ids)
+                .await?
         else {
             return Ok(None);
         };
+        let item_id = outcome.version_id;
         if item_id != requested_item_id {
-            owned_queue = None;
+            let moved = TransferredScrapeQueue::MovedUncontested {
+                from: requested_item_id,
+                to: item_id,
+            };
+            if outcome.transferred_queue == moved
+                && let Some(job) = &mut owned_queue
+            {
+                job.version_id = item_id;
+            } else {
+                owned_queue = None;
+            }
             drop(guard);
             guard = lock_version_scrape(item_id).await;
             let Some(surviving) =
@@ -124,7 +136,7 @@ impl ScrapeService {
         Ok(Some(Identification {
             row,
             owned_queue,
-            descendants,
+            descendants: outcome.unlocked_descendant_ids,
             guard,
             lib_opts,
             providers,

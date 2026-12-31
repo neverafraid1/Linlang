@@ -1313,7 +1313,13 @@ enum BangumiEpisodeNumber {
 }
 
 fn classify_episode_number(ep: &BangumiEpisode) -> BangumiEpisodeNumber {
-    let candidate = ep.ep.filter(|v| *v >= 1.0).unwrap_or(ep.sort);
+    let candidate = match ep.ep {
+        Some(v) if !v.is_finite() || !(0.0..=f64::from(i32::MAX)).contains(&v) => {
+            return BangumiEpisodeNumber::Malformed;
+        }
+        Some(v) if v > 0.0 => v,
+        _ => ep.sort,
+    };
     if !candidate.is_finite() || candidate <= 0.0 || candidate > f64::from(i32::MAX) {
         return BangumiEpisodeNumber::Malformed;
     }
@@ -1351,7 +1357,9 @@ fn append_catalog_entries(
             }
         };
         if !seen.insert((season_number, episode_number)) {
-            continue;
+            return Err(MetadataError::BadGateway(format!(
+                "Duplicate Bangumi episode coordinate in season {season_number}: episode {episode_number}"
+            )));
         }
         let premiere_date = non_empty(ep.airdate);
         let production_year = provider_year(None, premiere_date.as_deref());
@@ -1907,7 +1915,7 @@ mod tests {
                     "data": [
                         { "id": 900101, "type": 0, "name": "冒険の終わり", "name_cn": "冒险的终点", "sort": 1.0, "ep": 1.0, "airdate": "2023-09-29", "duration": "00:24:00", "desc": "第一话" },
                         { "id": 900102, "type": 0, "name": "Recap", "name_cn": "总集篇", "sort": 1.5, "ep": 1.5, "airdate": "2023-10-06", "duration": "24m", "desc": "" },
-                        { "id": 900103, "type": 0, "name": "Duplicate", "name_cn": "重复", "sort": 1.0, "ep": 1.0, "airdate": "2023-09-29", "duration": "24m", "desc": "" }
+                        { "id": 900103, "type": 0, "name": "Preview", "name_cn": "预告", "sort": 2.0, "ep": 0.5, "airdate": "2023-09-29", "duration": "24m", "desc": "" }
                     ]
                 })
                 .to_string(),
@@ -1998,7 +2006,7 @@ mod tests {
         );
 
         // Catalog merges Season 0 (type=1), Season 1 (type=0), and sequel Season 2 (type=0)
-        // while skipping fractional/duplicate episodes
+        // while skipping fractional entries even when sort is an integer.
         let catalog = provider.get_episode_catalog("400602", None).await?;
         assert_eq!(catalog.len(), 3);
         assert_eq!(catalog[0].season_number, 0);
@@ -2632,6 +2640,65 @@ mod tests {
             Some("https://img.example/frieren.jpg")
         );
         assert_eq!(results[0].provider_ids["Bangumi"], "400602");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_episode_number_takes_precedence_over_valid_sort() {
+        let classify = |ep| {
+            classify_episode_number(&BangumiEpisode {
+                sort: 7.0,
+                ep,
+                ..Default::default()
+            })
+        };
+        for bad in [
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from(i32::MAX) + 1.0,
+        ] {
+            assert!(matches!(
+                classify(Some(bad)),
+                BangumiEpisodeNumber::Malformed
+            ));
+        }
+        for recap in [0.5, 1.5] {
+            assert!(matches!(
+                classify(Some(recap)),
+                BangumiEpisodeNumber::Fractional
+            ));
+        }
+        for missing in [None, Some(0.0)] {
+            assert!(matches!(
+                classify(missing),
+                BangumiEpisodeNumber::Integer(7)
+            ));
+        }
+        assert!(matches!(
+            classify(Some(2.0)),
+            BangumiEpisodeNumber::Integer(2)
+        ));
+    }
+
+    #[test]
+    fn duplicate_bangumi_coordinates_across_pages_fail_replacement() -> ProviderResult<()> {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let page = |id| {
+            vec![BangumiEpisode {
+                id,
+                sort: 3.0,
+                ..Default::default()
+            }]
+        };
+        append_catalog_entries(&mut entries, &mut seen, 0, page(1))?;
+        append_catalog_entries(&mut entries, &mut seen, 1, page(2))?;
+        assert!(matches!(
+            append_catalog_entries(&mut entries, &mut seen, 1, page(3)),
+            Err(MetadataError::BadGateway(_))
+        ));
         Ok(())
     }
 

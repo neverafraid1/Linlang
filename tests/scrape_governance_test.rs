@@ -18,7 +18,7 @@ use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
 };
-use emby_scraping::execution::ScrapeMode;
+use emby_scraping::execution::{ScrapeError, ScrapeHooks, ScrapeMode};
 use emby_scraping::scraper::ScrapeRequest;
 use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
 use emby_scraping::search::item_library_options;
@@ -87,6 +87,7 @@ enum OfflineProvider {
     Timeout,
     Invalid,
     Cancelled,
+    CancelCatalog,
     Poster(String),
     Tied([u64; 2], Option<String>),
     ForbiddenFallback,
@@ -157,6 +158,11 @@ impl MetadataProvider for OfflineProvider {
             Self::Timeout => Err(MetadataError::GatewayTimeout("detail timed out".into())),
             Self::Invalid => Err(MetadataError::BadGateway("invalid payload".into())),
             Self::Cancelled => Err(MetadataError::Cancelled("stopped".into())),
+            Self::CancelCatalog => Ok(MetadataResult {
+                provider_ids: [("Tmdb".to_owned(), id.to_owned())].into(),
+                overview: Some("Committed before catalog cancellation".into()),
+                ..Default::default()
+            }),
             Self::Poster(_) => Ok(MetadataResult {
                 provider_ids: [("Tmdb".to_owned(), id.to_owned())].into(),
                 ..Default::default()
@@ -165,6 +171,17 @@ impl MetadataProvider for OfflineProvider {
                 panic!("fetched unconfirmed details for {id}")
             }
         }
+    }
+
+    async fn get_episode_catalog(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> ProviderResult<Vec<emby_metadata::provider::EpisodeCatalogEntry>> {
+        if matches!(self, Self::CancelCatalog) {
+            return Err(MetadataError::Cancelled("catalog cancelled".into()));
+        }
+        Ok(Vec::new())
     }
 
     async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
@@ -305,8 +322,166 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     assert!(tracking::can_catch_up(pool, id).await?);
     verify_queued_sidecar_after_rescan(&app, lib).await?;
     verify_failed_scrape_queue(&app, lib).await?;
+    verify_field_locked_replay(&app, lib).await?;
+    verify_catalog_cancel_invalidation(&app, lib).await?;
     libraries::delete(pool, lib).await?;
     users::delete(pool, admin).await?;
+    Ok(())
+}
+
+struct InvalidationCounter(AtomicUsize);
+
+#[async_trait::async_trait]
+impl ScrapeHooks for InvalidationCounter {
+    async fn settings(&self) -> emby_scraping::settings::ScrapeSettings {
+        unreachable!("this test supplies the provider directly")
+    }
+
+    async fn invalidate(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn identified(&self, _: i64, _: Vec<i64>, _: bool) {}
+}
+
+async fn verify_catalog_cancel_invalidation(app: &TestApp, library: i64) -> Result<()> {
+    let pool = &app.state.db;
+    let ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+    let mut job = synthetic_show(pool, library, ids.clone()).await?;
+    job.image_paths.clear();
+    job.replace_local_image_paths.clear();
+    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    let original = tracking::queue_row_snapshot(pool, job.item_id)
+        .await?
+        .context("queued series")?;
+    let mut service = app.state.scraping();
+    let counter = Arc::new(InvalidationCounter(AtomicUsize::new(0)));
+    service.hooks = counter.clone();
+    let sources = [ScrapeSource {
+        name: "TheMovieDb",
+        priority: 1,
+        provider: &OfflineProvider::CancelCatalog,
+    }];
+    let options = ScrapeOptions {
+        image_fetchers_configured: true,
+        ..Default::default()
+    };
+    let request = ScrapeRequest {
+        item_id: job.item_id,
+        name: &job.name,
+        year: None,
+        item_type: "Series",
+        sources: &sources,
+        media_path: None,
+        nfo_path: None,
+        image_paths: &[],
+        language: "en",
+        proxy_url: None,
+        options: &options,
+    };
+    assert!(matches!(
+        service.run(request, ScrapeMode::Queued, None).await,
+        Err(ScrapeError::Cancelled)
+    ));
+    let row = items::get_by_id(pool, job.item_id)
+        .await?
+        .context("committed series")?;
+    assert_eq!(row.provider_ids, ids);
+    assert_eq!(
+        row.overview.as_deref(),
+        Some("Committed before catalog cancellation")
+    );
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tracking::queue_row_snapshot(pool, job.item_id).await?,
+        Some(original)
+    );
+    assert!(history(pool, job.item_id).await?.attempted_at.is_none());
+    Ok(())
+}
+
+async fn verify_field_locked_replay(app: &TestApp, library: i64) -> Result<()> {
+    let pool = &app.state.db;
+    let mut job = movie(pool, library, "Field locked", true).await?;
+    let id = job.item_id;
+    let dir = tempfile::tempdir()?;
+    let nfo = dir.path().join("movie.nfo");
+    fs::write(
+        &nfo,
+        format!(
+            "<movie><title>Replacement</title><tmdbid>{}</tmdbid></movie>",
+            unique_tmdb_id()
+        ),
+    )
+    .await?;
+    job.nfo_path = Some(nfo.to_string_lossy().into_owned());
+    job.force_title_search = true;
+    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    let queue = QueueSettlement::Queued(tracking::queue_row_snapshot(pool, id).await?);
+    let unlocked = observe(pool, id).await?;
+    assert_eq!(
+        tracking::settle_scrape_attempt(
+            pool,
+            id,
+            ScrapeResult::FieldLocked,
+            Some(&unlocked),
+            &queue
+        )
+        .await?,
+        SettlementOutcome::SkippedStaleOrSuperseded
+    );
+    for locked in [true, false] {
+        items::update_metadata(
+            pool,
+            id,
+            &items::MediaItemUpdate {
+                is_locked: Some(locked),
+                locked_fields: Some(json!(["Overview"])),
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    let observed = observe(pool, id).await?;
+    assert!(!observed.is_locked && !observed.locked_fields.is_empty());
+    // Even a fresh identity cannot turn an obsolete full lock into a field lock.
+    assert_eq!(
+        tracking::settle_scrape_attempt(pool, id, ScrapeResult::Locked, Some(&observed), &queue)
+            .await?,
+        SettlementOutcome::SkippedStaleOrSuperseded
+    );
+    assert!(tracking::scrape_queue_item_due(pool, id).await?);
+    let options = ScrapeOptions {
+        read_local_metadata: true,
+        ..Default::default()
+    };
+    let request = || ScrapeRequest {
+        item_id: id,
+        name: &job.name,
+        year: None,
+        item_type: "Movie",
+        sources: &[],
+        media_path: None,
+        nfo_path: None,
+        image_paths: &[],
+        language: "en",
+        proxy_url: None,
+        options: &options,
+    };
+    let service = app.state.scraping();
+    assert_eq!(
+        service.run(request(), ScrapeMode::Queued, None).await?,
+        Some(ScrapeOutcome::SkippedLocked)
+    );
+    assert_eq!(observe(pool, id).await?, observed);
+    assert!(tracking::queue_row_snapshot(pool, id).await?.is_none());
+    assert!(!tracking::scrape_queue_item_due(pool, id).await?);
+    assert!(
+        service
+            .run(request(), ScrapeMode::Queued, None)
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -508,7 +683,9 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
                 );
                 assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 1, 0));
             }
-            OfflineProvider::Tied(..) | OfflineProvider::ForbiddenFallback => unreachable!(),
+            OfflineProvider::CancelCatalog
+            | OfflineProvider::Tied(..)
+            | OfflineProvider::ForbiddenFallback => unreachable!(),
         }
         assert_eq!(state.status.as_deref(), Some("failed"));
         assert!(!tracking::can_catch_up(pool, id).await?);
@@ -969,6 +1146,8 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     let library = insert_test_library(&pool, &Uuid::new_v4().to_string(), "mixed").await;
     verify_superseded_success(&pool, library).await?;
     verify_competing_sibling(&pool, library).await?;
+    verify_superseded_rebind(&pool, library).await?;
+    verify_secondary_artwork(&pool).await?;
     for coalesced in [false, true] {
         verify_synthetic_transfer(&pool, library, coalesced).await?;
     }
@@ -980,61 +1159,87 @@ async fn observe(pool: &PgPool, version: i64) -> Result<ObservedScrapeIdentity> 
     let row = items::get_by_id(pool, version)
         .await?
         .context("observe version")?;
-    Ok(ObservedScrapeIdentity::from_row(&row)?)
+    Ok(ObservedScrapeIdentity::from_row(&row)?.with_scrape_state(history(pool, version).await?))
 }
 
-// Force the newer settlement to hold the entity lock while it waits for
-// the queue row. Release it only once the old success is blocked behind it.
+enum LockGate {
+    Version(i64),
+    Queue(i64),
+}
+
+// The first operation must hold the entity while blocked on the gated row.
+// Start the second only then, and prove it waits on the first backend before
+// releasing the gate. No query is cancelled to break contention.
+async fn contend_on_owner<A, B>(
+    pool: &PgPool,
+    gate: LockGate,
+    first: impl Future<Output = emby_db::DbResult<A>>,
+    second: impl Future<Output = emby_db::DbResult<B>>,
+) -> Result<(A, B)> {
+    let mut tx = pool.begin().await?;
+    let blocker: i32 = match gate {
+        LockGate::Version(id) => {
+            sqlx::query_scalar(
+                "SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+        LockGate::Queue(id) => sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM metadata_scrape_queue WHERE version_id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?,
+    };
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    let release = async move {
+        let (writer, _) = wait_for_blocked_query(&mut tx, blocker).await?;
+        ready
+            .send(())
+            .map_err(|_| anyhow::anyhow!("second operation stopped"))?;
+        let (_, query) = wait_for_blocked_query(&mut tx, writer).await?;
+        anyhow::ensure!(
+            query.contains("media_entities"),
+            "unexpected lock waiter: {query}"
+        );
+        tx.rollback().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let follower = async move {
+        waiting.await?;
+        Ok::<_, anyhow::Error>(second.await?)
+    };
+    let (writer, follower, released) = tokio::join!(first, follower, release);
+    released?;
+    Ok((writer?, follower?))
+}
+
 async fn race_settlements(
     pool: &PgPool,
     observed: &ObservedScrapeIdentity,
     newer_result: ScrapeResult<'_>,
+    older: QueueSettlement,
 ) -> Result<()> {
     let version = observed.version_id;
     let snapshot = tracking::queue_row_snapshot(pool, version)
         .await?
         .context("pending row")?;
-    let newer = QueueSettlement::Queued(Some(snapshot.clone()));
-    let older = QueueSettlement::Manual(Some(snapshot));
-    let mut gate = pool.begin().await?;
-    let blocker: i32 = sqlx::query_scalar(
-        "SELECT pg_backend_pid() FROM metadata_scrape_queue WHERE version_id = $1 FOR UPDATE",
-    )
-    .bind(version)
-    .fetch_one(&mut *gate)
-    .await?;
-    let (ready, waiting) = tokio::sync::oneshot::channel();
-    let release = async move {
-        let (writer, _) = wait_for_blocked_query(&mut gate, blocker).await?;
-        ready
-            .send(())
-            .map_err(|_| anyhow::anyhow!("older settlement stopped"))?;
-        wait_for_blocked_query(&mut gate, writer).await?;
-        gate.rollback().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let stale_success = async {
-        waiting.await?;
-        let outcome = tracking::settle_scrape_attempt(
-            pool,
-            version,
-            ScrapeResult::Ok,
-            Some(observed),
-            &older,
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(outcome)
-    };
-    let (writer, stale, released) = tokio::join!(
+    let newer = QueueSettlement::Queued(Some(snapshot));
+    let (writer, stale) = contend_on_owner(
+        pool,
+        LockGate::Queue(version),
         tracking::settle_scrape_attempt(pool, version, newer_result, Some(observed), &newer),
-        stale_success,
-        release,
-    );
-    released?;
-    assert_eq!(writer?, SettlementOutcome::Settled);
-    assert_eq!(stale?, SettlementOutcome::SkippedStaleOrSuperseded);
+        tracking::settle_scrape_attempt(pool, version, ScrapeResult::Ok, Some(observed), &older),
+    )
+    .await?;
+    assert_eq!(writer, SettlementOutcome::Settled);
+    assert_eq!(stale, SettlementOutcome::SkippedStaleOrSuperseded);
+    // Isolate the owned-row guard from the separate history check.
+    let fresh = observe(pool, version).await?;
     assert_eq!(
-        tracking::settle_scrape_attempt(pool, version, ScrapeResult::Ok, Some(observed), &newer,)
+        tracking::settle_scrape_attempt(pool, version, ScrapeResult::Ok, Some(&fresh), &newer)
             .await?,
         SettlementOutcome::SkippedStaleOrSuperseded
     );
@@ -1050,6 +1255,7 @@ async fn verify_superseded_success(pool: &PgPool, library: i64) -> Result<()> {
         pool,
         &observed,
         ScrapeResult::RetryableFailure("new failure"),
+        QueueSettlement::Manual(tracking::queue_row_snapshot(pool, id).await?),
     )
     .await?;
     let failed = history(pool, id).await?;
@@ -1067,7 +1273,14 @@ async fn verify_superseded_success(pool: &PgPool, library: i64) -> Result<()> {
         1
     );
 
-    race_settlements(pool, &observed, ScrapeResult::NeedsConfirmation("new tie")).await?;
+    let observed = observe(pool, id).await?;
+    race_settlements(
+        pool,
+        &observed,
+        ScrapeResult::NeedsConfirmation("new tie"),
+        QueueSettlement::Manual(tracking::queue_row_snapshot(pool, id).await?),
+    )
+    .await?;
     assert!(tracking::queue_row_snapshot(pool, id).await?.is_none());
     let pending = history(pool, id).await?;
     assert_eq!(pending.status.as_deref(), Some("needs_confirmation"));
@@ -1105,6 +1318,52 @@ async fn verify_superseded_success(pool: &PgPool, library: i64) -> Result<()> {
     Ok(())
 }
 
+async fn verify_superseded_rebind(pool: &PgPool, library: i64) -> Result<()> {
+    let ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+    let source = synthetic_show(pool, library, json!({})).await?;
+    let target = synthetic_show(pool, library, ids.clone()).await?;
+    let to = target.item_id;
+    let prior = observe(pool, source.item_id).await?;
+    assert!(
+        tracking::queue_row_snapshot(pool, source.item_id)
+            .await?
+            .is_none()
+    );
+    tracking::enqueue_scrape_queue_items(pool, &[target]).await?;
+    let bound = items::MediaItemUpdate {
+        provider_ids: Some(ids),
+        ..Default::default()
+    }
+    .bind_scraped_if_unchanged(pool, &prior, false)
+    .await?
+    .context("rebind")?;
+    assert_eq!(bound.write.version_id, to);
+    assert_eq!(bound.transferred_queue, TransferredScrapeQueue::None);
+    let observed = bound.post_bind_snapshot;
+    assert_eq!(observed.scrape_state, Some(EntityScrapeState::default()));
+    race_settlements(
+        pool,
+        &observed,
+        ScrapeResult::PermanentFailure("terminal"),
+        QueueSettlement::Manual(None),
+    )
+    .await?;
+    assert!(tracking::queue_row_snapshot(pool, to).await?.is_none());
+    let state = history(pool, to).await?;
+    assert_eq!(state.status.as_deref(), Some("failed"));
+    assert_eq!(state.error.as_deref(), Some("terminal"));
+    assert!(state.next_retry_at.is_none());
+    let live = observe(pool, to).await?;
+    assert!(
+        observed
+            .clone()
+            .with_scrape_state(state)
+            .matches_live(&live)
+    );
+    assert!(!observed.matches_live(&live));
+    Ok(())
+}
+
 async fn verify_competing_sibling(pool: &PgPool, library: i64) -> Result<()> {
     let first = movie(pool, library, "Original", true).await?;
     let id = first.item_id;
@@ -1123,15 +1382,20 @@ async fn verify_competing_sibling(pool: &PgPool, library: i64) -> Result<()> {
         observe(pool, sibling.item_id).await?.entity_id,
         observed.entity_id
     );
-    assert!(tracking::can_catch_up(pool, id).await?);
     let sibling_id = sibling.item_id;
-    tracking::enqueue_scrape_queue_items(pool, &[sibling]).await?;
     for queue in [QueueSettlement::CatchUp, QueueSettlement::Manual(None)] {
-        assert_eq!(
-            tracking::settle_scrape_attempt(pool, id, ScrapeResult::Ok, Some(&observed), &queue,)
-                .await?,
-            SettlementOutcome::SkippedStaleOrSuperseded
-        );
+        tracking::complete_scrape_queue_item(pool, sibling_id).await?;
+        assert!(tracking::can_catch_up(pool, id).await?);
+        let (enqueued, settled) = contend_on_owner(
+            pool,
+            LockGate::Version(sibling_id),
+            tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&sibling)),
+            tracking::settle_scrape_attempt(pool, id, ScrapeResult::Ok, Some(&observed), &queue),
+        )
+        .await?;
+        assert_eq!(enqueued, 1);
+        assert_eq!(settled, SettlementOutcome::SkippedStaleOrSuperseded);
+        assert!(tracking::scrape_queue_item_due(pool, sibling_id).await?);
     }
     assert!(history(pool, id).await?.attempted_at.is_none());
     assert!(
@@ -1173,16 +1437,41 @@ async fn verify_synthetic_transfer(pool: &PgPool, library: i64, coalesced: bool)
         .context("source")?;
     let mut owned = QueueSettlement::Queued(Some(original));
     let observed = observe(pool, from).await?;
-    // The target's independent watcher can enqueue during the source lookup.
-    if coalesced {
-        tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&target)).await?;
-    }
-    let bound = items::MediaItemUpdate {
+    let patch = items::MediaItemUpdate {
         provider_ids: Some(ids),
         ..Default::default()
+    };
+    let bind = patch.bind_scraped_if_unchanged(pool, &observed, false);
+    let bound = if coalesced {
+        // A target watcher owns a shared entity lock before the merge begins.
+        let (enqueued, bound) = contend_on_owner(
+            pool,
+            LockGate::Version(to),
+            tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&target)),
+            bind,
+        )
+        .await?;
+        assert_eq!(enqueued, 1);
+        bound
+    } else {
+        // The merge owns both entities before a target catch-up tries to settle.
+        let prior = observe(pool, to).await?;
+        let (bound, stale) = contend_on_owner(
+            pool,
+            LockGate::Queue(from),
+            bind,
+            tracking::settle_scrape_attempt(
+                pool,
+                to,
+                ScrapeResult::Ok,
+                Some(&prior),
+                &QueueSettlement::CatchUp,
+            ),
+        )
+        .await?;
+        assert_eq!(stale, SettlementOutcome::SkippedStaleOrSuperseded);
+        bound
     }
-    .bind_scraped_if_unchanged(pool, &observed, false)
-    .await?
     .context("bind source")?;
     assert_eq!(bound.write.version_id, to);
     let transfer = if coalesced {
@@ -1224,28 +1513,250 @@ async fn verify_synthetic_transfer(pool: &PgPool, library: i64, coalesced: bool)
     Ok(())
 }
 
+enum IdentifyQueue {
+    OnlyTarget,
+    Coalesced,
+    SourceMetadata,
+    SourceWatcher,
+}
+
 async fn verify_identification_keeps_watcher(app: &TestApp) -> Result<()> {
     let pool = &app.state.db;
     let library = insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
+    for scenario in [
+        IdentifyQueue::OnlyTarget,
+        IdentifyQueue::Coalesced,
+        IdentifyQueue::SourceMetadata,
+        IdentifyQueue::SourceWatcher,
+    ] {
+        verify_identification_transfer(app, library, scenario).await?;
+    }
+    libraries::delete(pool, library).await?;
+    Ok(())
+}
+
+async fn verify_identification_transfer(
+    app: &TestApp,
+    library: i64,
+    scenario: IdentifyQueue,
+) -> Result<()> {
+    let pool = &app.state.db;
     let tmdb = unique_tmdb_id().to_string();
-    let source = synthetic_show(pool, library, json!({})).await?;
+    let mut source = synthetic_show(pool, library, json!({})).await?;
     let mut target = synthetic_show(pool, library, json!({"Tmdb": tmdb})).await?;
-    target.nfo_path = Some(format!("/media/{library}/{}/tvshow.nfo", target.name));
     let id = target.item_id;
-    tracking::enqueue_scrape_queue_items(pool, &[target]).await?;
-    let watcher = tracking::queue_row_snapshot(pool, id)
+    let from = source.item_id;
+    source.image_paths.clear();
+    source.replace_local_image_paths.clear();
+    target.nfo_path = Some(format!("/media/{library}/{}/tvshow.nfo", target.name));
+    if matches!(scenario, IdentifyQueue::SourceWatcher) {
+        source.nfo_path = Some(format!("/media/{library}/{}/tvshow.nfo", source.name));
+    }
+    // A single batch gives both jobs the same deadline, so no timing
+    // assumption is needed when comparing the target watcher snapshot.
+    let jobs = match scenario {
+        IdentifyQueue::OnlyTarget => vec![target],
+        IdentifyQueue::Coalesced => vec![source, target],
+        IdentifyQueue::SourceMetadata | IdentifyQueue::SourceWatcher => vec![source],
+    };
+    assert_eq!(
+        tracking::enqueue_scrape_queue_items(pool, &jobs).await?,
+        jobs.len() as u64
+    );
+    let watcher = matches!(
+        scenario,
+        IdentifyQueue::OnlyTarget | IdentifyQueue::Coalesced
+    );
+    let mut expected = tracking::queue_row_snapshot(pool, if watcher { id } else { from })
         .await?
-        .context("watcher job")?;
+        .context("original queue row")?;
+    expected.version_id = id;
     let service = app.state.scraping();
     let identification = service
-        .identify(source.item_id, &json!({}), [("Tmdb", tmdb)].into(), false)
+        .identify(from, &json!({}), [("Tmdb", tmdb)].into(), false)
         .await?
         .context("identified source")?;
-    assert!(items::get_by_id(pool, source.item_id).await?.is_none());
+    assert!(items::get_by_id(pool, from).await?.is_none());
+    assert_eq!(
+        tracking::queue_row_snapshot(pool, id).await?,
+        Some(expected.clone())
+    );
     identification.complete(&service).await?;
-    assert_eq!(tracking::queue_row_snapshot(pool, id).await?, Some(watcher));
-    assert!(tracking::scrape_queue_item_due(pool, id).await?);
-    libraries::delete(pool, library).await?;
+    let preserved = !matches!(scenario, IdentifyQueue::SourceMetadata);
+    assert_eq!(
+        tracking::queue_row_snapshot(pool, id).await?,
+        preserved.then_some(expected)
+    );
+    assert_eq!(tracking::scrape_queue_item_due(pool, id).await?, preserved);
+    Ok(())
+}
+
+const PRIMARY_SHOW: &str = "/media/lib/Root1/Show";
+const OTHER_ROOT: &str = "/media/lib/Root2";
+const OLD_POSTER: &str = "/media/lib/Root2/Show/poster.jpg";
+const NEW_POSTER: &str = "/media/lib/Renamed/Show/poster.jpg";
+
+#[derive(Clone, Copy)]
+enum DirectoryEdit {
+    Rename,
+    Detach,
+}
+
+async fn edit_secondary_root(
+    pool: &PgPool,
+    library: i64,
+    edit: DirectoryEdit,
+) -> emby_db::DbResult<()> {
+    match edit {
+        DirectoryEdit::Rename => {
+            let changed = items::migrate_renamed_directory_paths(
+                pool,
+                library,
+                OTHER_ROOT,
+                "/media/lib/Renamed",
+            )
+            .await?;
+            assert!(!changed.conflicted);
+            assert_eq!(changed.migrated_count, 0);
+        }
+        DirectoryEdit::Detach => {
+            let tx = emby_db::begin_tx(pool).await?;
+            let retained = ["/media/lib/Root1".to_owned()];
+            let changed = libraries::update_locked_with_tx(&tx, library, |_| {
+                Ok::<_, emby_db::DbError>(Some((Some(json!(retained)), None)))
+            })
+            .await?;
+            assert_eq!(changed, Some(true));
+            items::detach_library_root(&tx, library, OTHER_ROOT, &retained, false).await?;
+            tx.commit().await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_secondary_artwork(pool: &PgPool) -> Result<()> {
+    for edit in [DirectoryEdit::Rename, DirectoryEdit::Detach] {
+        for publish_first in [false, true] {
+            let library = insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
+            libraries::update_locked_with(pool, library, |_| {
+                Ok(Some((Some(json!(["/media/lib/Root1", OTHER_ROOT])), None)))
+            })
+            .await?;
+            verify_secondary_publication(pool, library, edit, publish_first).await?;
+            libraries::delete(pool, library).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn publish_secondary_poster(
+    pool: &PgPool,
+    observed: &ObservedScrapeIdentity,
+    queue: &QueueSettlement,
+    replacements: &[PathBuf],
+    tag: &str,
+) -> emby_db::DbResult<bool> {
+    let staged = [images::StagedImage {
+        reused_blob: false,
+        image_type: "Primary".into(),
+        image_index: 0,
+        path: OLD_POSTER.into(),
+        tag: tag.into(),
+        width: None,
+        height: None,
+        size: Some(42),
+        format: "jpg".into(),
+    }];
+    Ok(images::publish_local_images(
+        pool,
+        observed.entity_id,
+        Some((observed.version_id, Some(PRIMARY_SHOW))),
+        Some(observed),
+        Some(queue),
+        &staged,
+        replacements,
+    )
+    .await?
+    .is_some())
+}
+
+async fn verify_secondary_publication(
+    pool: &PgPool,
+    library: i64,
+    edit: DirectoryEdit,
+    publish_first: bool,
+) -> Result<()> {
+    let mut job = synthetic_show(pool, library, json!({})).await?;
+    let id = job.item_id;
+    items::update_version_path(pool, id, PRIMARY_SHOW).await?;
+    job.observed_version_path = Some(PRIMARY_SHOW.into());
+    job.media_path = Some(PRIMARY_SHOW.into());
+    job.image_paths = vec![OLD_POSTER.into()];
+    job.replace_local_image_paths.clone_from(&job.image_paths);
+    tracking::enqueue_scrape_queue_items(pool, &[job]).await?;
+    let observed = observe(pool, id).await?;
+    let original = tracking::queue_row_snapshot(pool, id)
+        .await?
+        .context("poster job")?;
+    let mut stale = original.clone();
+    stale.name.push_str(" before rescan");
+    let stale = QueueSettlement::Queued(Some(stale));
+    let owned = QueueSettlement::Queued(Some(original));
+    let replacements = [PathBuf::from(OLD_POSTER)];
+    // Check ownership and replacement authority separately, while the staged
+    // file is still listed in the live queue and the slot is vacant.
+    assert!(!publish_secondary_poster(pool, &observed, &stale, &replacements, "stale").await?);
+    assert!(
+        !publish_secondary_poster(
+            pool,
+            &observed,
+            &owned,
+            &[PathBuf::from(NEW_POSTER)],
+            "wrong replacement"
+        )
+        .await?
+    );
+    let publish = publish_secondary_poster(pool, &observed, &owned, &replacements, "secondary");
+    let change = edit_secondary_root(pool, library, edit);
+    let gate = LockGate::Queue(id);
+    // Start with no images. Only the pending secondary paths can identify
+    // this owner before the first publication reaches its slot insert.
+    let published = if publish_first {
+        contend_on_owner(pool, gate, publish, change).await?.0
+    } else {
+        contend_on_owner(pool, gate, change, publish).await?.1
+    };
+    assert_eq!(published, publish_first);
+    let current = items::get_by_id(pool, id)
+        .await?
+        .context("surviving series")?;
+    assert_eq!(current.path.as_deref(), Some(PRIMARY_SHOW));
+    assert!(observed.matches_media_row(&current)?);
+    let live = tracking::queue_row_snapshot(pool, id)
+        .await?
+        .context("updated queue")?;
+    let expected = match edit {
+        DirectoryEdit::Rename => vec![NEW_POSTER.to_owned()],
+        DirectoryEdit::Detach => Vec::new(),
+    };
+    assert_eq!(live.image_paths, expected);
+    assert_eq!(live.replace_local_image_paths, expected);
+    // A stale snapshot, a current snapshot with an obsolete path, and lost
+    // ownership must all reject a different tag for the old file.
+    for queue in [
+        owned,
+        QueueSettlement::Queued(Some(live)),
+        QueueSettlement::Queued(None),
+    ] {
+        assert!(!publish_secondary_poster(pool, &observed, &queue, &replacements, "late").await?);
+        assert!(!publish_secondary_poster(pool, &observed, &queue, &[], "unlisted").await?);
+    }
+    let image = images::get_owner_image(pool, "Entity", observed.entity_id, "Primary", 0).await?;
+    let stored = image.as_ref().map(|row| row.path.as_str());
+    assert_eq!(
+        stored,
+        (publish_first && matches!(edit, DirectoryEdit::Rename)).then_some(NEW_POSTER)
+    );
     Ok(())
 }
 

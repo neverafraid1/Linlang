@@ -17,6 +17,7 @@ use crate::{
     entities::content_keys::{Column as Key, Entity as Keys},
     projections::media_item::Catalog as Entry,
 };
+use chrono::{DateTime, Utc};
 use emby_core::episode_range::{EpisodeCoords, EpisodeSpan};
 use std::collections::{HashMap, HashSet};
 
@@ -47,6 +48,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions, Relation as VerRel},
         remote_episode_catalog::{Column as CatalogCol, Entity as Catalog},
     },
+    models::EntityScrapeState,
     orm::{col_eq_any, fetch_optional_value, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
         VisibilityPolicy, images,
@@ -134,6 +136,9 @@ struct LockedEntitySnapshot {
     id: i64,
     item_type: String,
     scrape_status: Option<String>,
+    scrape_error: Option<String>,
+    scrape_attempted_at: Option<DateTime<Utc>>,
+    scrape_next_retry_at: Option<DateTime<Utc>>,
     is_locked: bool,
     locked_fields: JsonValue,
     provider_ids: JsonValue,
@@ -169,6 +174,12 @@ impl LockedEntitySnapshot {
             entity_id: self.id,
             normalized_provider_ids,
             is_locked: self.is_locked,
+            scrape_state: Some(EntityScrapeState {
+                status: self.scrape_status.clone(),
+                error: self.scrape_error.clone(),
+                attempted_at: self.scrape_attempted_at,
+                next_retry_at: self.scrape_next_retry_at,
+            }),
             locked_fields: super::decode_locked_fields(&self.locked_fields)?,
             series_entity_id: self.series_entity_id,
             parent_provider_ids,
@@ -226,6 +237,9 @@ async fn load_locked_entity_snapshots(
         .column((MediaEntities, EntCol::LockedFields))
         .column((MediaEntities, EntCol::IsLocked))
         .column((MediaEntities, EntCol::ScrapeStatus))
+        .column((MediaEntities, EntCol::ScrapeError))
+        .column((MediaEntities, EntCol::ScrapeAttemptedAt))
+        .column((MediaEntities, EntCol::ScrapeNextRetryAt))
         .column((MediaEntities, Entry::SeriesEntityId))
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
         .and_where(col_eq_any(EntCol::Id, ids.clone()));
@@ -1504,7 +1518,7 @@ pub(super) async fn attach_version_to_existing_entity_checked(
     transaction.commit().await.map_err(orm_err)?;
     Ok(Some(ScrapeAttachOutcome::Attached {
         version_id: canonical.version_id,
-        post_attach_snapshot,
+        post_attach_snapshot: Box::new(post_attach_snapshot),
         transferred_queue: canonical.transferred_queue,
     }))
 }
@@ -1871,6 +1885,7 @@ mod tests {
             }))?,
             is_locked: false,
             locked_fields: vec!["Overview".into()],
+            scrape_state: Some(EntityScrapeState::default()),
             series_entity_id: Some(7),
             parent_provider_ids: Some(vec![("tmdb".into(), "1396".into())]),
             parent_index_number: Some(1),
@@ -1887,6 +1902,7 @@ mod tests {
             ],
             is_locked: false,
             locked_fields: vec!["Overview".into()],
+            scrape_state: Some(EntityScrapeState::default()),
             series_entity_id: Some(7),
             parent_provider_ids: Some(vec![("tmdb".into(), "1396".into())]),
             parent_index_number: Some(1),
@@ -1894,6 +1910,16 @@ mod tests {
             index_number_end: None,
         };
         assert!(observed.matches_live(&base_live));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            scrape_state: None,
+            ..base_live.clone()
+        }));
+        assert!(
+            !observed.matches_live(&base_live.clone().with_scrape_state(EntityScrapeState {
+                error: Some("later failure".into()),
+                ..Default::default()
+            }))
+        );
         // Different entity ID (version moved/split concurrently)
         assert!(!observed.matches_live(&ObservedScrapeIdentity {
             entity_id: 43,

@@ -762,7 +762,7 @@ impl ScrapeSession<'_> {
             };
         self.catalog_written.store(true, Ordering::Relaxed);
         self.item_id = bound_id;
-        self.observed_identity = post_attach_snapshot;
+        self.observed_identity = *post_attach_snapshot;
         self.record_queue_transfer(transferred_queue);
         if self.path_drifted(target_row) {
             return Ok(Some(self.stale_outcome()));

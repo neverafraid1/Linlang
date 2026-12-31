@@ -50,6 +50,9 @@ pub struct ObservedScrapeIdentity {
     pub normalized_provider_ids: Vec<(String, String)>,
     pub is_locked: bool,
     pub locked_fields: Vec<String>,
+    /// Row-only callers lack history. Tracked attempts also guard the outcome
+    /// observed on the current owner, even after its queue row disappears.
+    pub scrape_state: Option<EntityScrapeState>,
     pub series_entity_id: Option<i64>,
     /// Normalized provider bindings of the parent `Series` entity when child
     /// lookup resolved through the parent series or when captured post-bind.
@@ -97,6 +100,7 @@ impl ObservedScrapeIdentity {
             normalized_provider_ids: normalize_observed_provider_map(&row.provider_ids)?,
             is_locked: row.is_locked,
             locked_fields: super::items::decode_locked_fields(&row.locked_fields)?,
+            scrape_state: None,
             series_entity_id: row.series_entity_id,
             parent_provider_ids: None,
             parent_index_number: row.parent_index_number,
@@ -105,7 +109,17 @@ impl ObservedScrapeIdentity {
         })
     }
 
+    pub fn with_scrape_state(mut self, state: EntityScrapeState) -> Self {
+        self.scrape_state = Some(state);
+        self
+    }
+
     pub fn matches_live(&self, live: &Self) -> bool {
+        if let Some(expected) = &self.scrape_state
+            && live.scrape_state.as_ref() != Some(expected)
+        {
+            return false;
+        }
         if self.version_id != live.version_id
             || self.entity_id != live.entity_id
             || self.is_locked != live.is_locked
@@ -166,7 +180,7 @@ pub struct ScrapeBindOutcome {
 pub enum ScrapeAttachOutcome {
     Attached {
         version_id: i64,
-        post_attach_snapshot: ObservedScrapeIdentity,
+        post_attach_snapshot: Box<ObservedScrapeIdentity>,
         transferred_queue: TransferredScrapeQueue,
     },
     TargetChanged,
@@ -363,6 +377,10 @@ struct LockedObservedEntityRow {
     id: i64,
     is_locked: bool,
     locked_fields: JsonValue,
+    scrape_status: Option<String>,
+    scrape_error: Option<String>,
+    scrape_attempted_at: Option<DateTime<Utc>>,
+    scrape_next_retry_at: Option<DateTime<Utc>>,
     series_entity_id: Option<i64>,
     series_provider_ids: Option<JsonValue>,
     parent_index_number: Option<i32>,
@@ -383,6 +401,10 @@ pub(crate) async fn load_observed_scrape_identity_tx(
         .column((MediaEntities, EntCol::Id))
         .column((MediaEntities, EntCol::IsLocked))
         .column((MediaEntities, EntCol::LockedFields))
+        .column((MediaEntities, EntCol::ScrapeStatus))
+        .column((MediaEntities, EntCol::ScrapeError))
+        .column((MediaEntities, EntCol::ScrapeAttemptedAt))
+        .column((MediaEntities, EntCol::ScrapeNextRetryAt))
         .column((MediaEntities, Entry::SeriesEntityId))
         .and_where(Expr::col((MediaEntities, EntCol::Id)).eq(entity_id));
     let Some(row) = fetch_rows::<LockedObservedEntityRow>(tx, &query)
@@ -414,6 +436,12 @@ pub(crate) async fn load_observed_scrape_identity_tx(
     Ok(Some(ObservedScrapeIdentity {
         version_id,
         entity_id: row.id,
+        scrape_state: Some(EntityScrapeState {
+            status: row.scrape_status,
+            error: row.scrape_error,
+            attempted_at: row.scrape_attempted_at,
+            next_retry_at: row.scrape_next_retry_at,
+        }),
         normalized_provider_ids,
         is_locked: row.is_locked,
         locked_fields: super::items::decode_locked_fields(&row.locked_fields)?,
@@ -441,7 +469,7 @@ fn decode_queue_string_vec(value: &JsonValue, column: &str, item_id: i64) -> DbR
     })
 }
 
-fn queue_model_to_snapshot(m: &QueueModel) -> DbResult<QueueRowSnapshot> {
+pub(super) fn queue_model_to_snapshot(m: &QueueModel) -> DbResult<QueueRowSnapshot> {
     let item_id = m.version_id;
     let image_paths = decode_queue_string_vec(&m.image_paths, "image_paths", item_id)?;
     let replace_local_image_paths =
@@ -662,9 +690,23 @@ query_result! {
         pub item_type: String,
         pub is_locked: bool,
         pub scrape_status: Option<String>,
+        pub scrape_error: Option<String>,
+        pub scrape_attempted_at: Option<DateTime<Utc>>,
+        pub scrape_next_retry_at: Option<DateTime<Utc>>,
     }
     #[derive(FromQueryResult)]
     struct ScrapeTargetRow;
+}
+
+impl ScrapeTarget {
+    pub fn into_scrape_state(self) -> EntityScrapeState {
+        EntityScrapeState {
+            status: self.scrape_status,
+            error: self.scrape_error,
+            attempted_at: self.scrape_attempted_at,
+            next_retry_at: self.scrape_next_retry_at,
+        }
+    }
 }
 
 /// A provider match may rebind a version. Resolve its current owner at
@@ -674,7 +716,14 @@ pub async fn scrape_target(pool: &PgPool, version_id: i64) -> DbResult<Option<Sc
         .select_only()
         .column_as(EntCol::Id, "entity_id")
         .column_as(EntCol::Type, "item_type")
-        .columns([EntCol::LibraryId, EntCol::IsLocked, EntCol::ScrapeStatus])
+        .columns([
+            EntCol::LibraryId,
+            EntCol::IsLocked,
+            EntCol::ScrapeStatus,
+            EntCol::ScrapeError,
+            EntCol::ScrapeAttemptedAt,
+            EntCol::ScrapeNextRetryAt,
+        ])
         .join(
             JoinType::InnerJoin,
             media_versions::Relation::MediaEntities.def().rev(),
@@ -1206,6 +1255,8 @@ pub enum ScrapeResult<'a> {
     RetryableFailure(&'a str),
     PermanentFailure(&'a str),
     Locked,
+    /// A reset or redirect would discard fields protected on the locked owner.
+    FieldLocked,
 }
 
 // One initial attempt followed by at most one retry per interval.
@@ -1226,6 +1277,7 @@ struct ScrapeTargetLock {
     entity_id: i64,
     item_type: String,
     is_locked: bool,
+    locked_fields: JsonValue,
     scrape_status: Option<String>,
     now: DateTime<Utc>,
     previous_minutes: Option<i64>,
@@ -1274,7 +1326,7 @@ async fn load_scrape_target_lock(
     // arch-guard: allow-raw-sql(PostgreSQL interval extraction for the previous retry delay under the validated owner lock)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT e.id AS entity_id, e.type AS item_type, e.is_locked, e.scrape_status,
+        "SELECT e.id AS entity_id, e.type AS item_type, e.is_locked, e.locked_fields, e.scrape_status,
                 NOW() AS now,
                 CASE WHEN e.scrape_status = 'failed' THEN
                     EXTRACT(EPOCH FROM e.scrape_next_retry_at - e.scrape_attempted_at)::bigint / 60
@@ -1323,7 +1375,11 @@ async fn apply_owned_queue_settlement(
             None
         }
         ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
-        _ => None,
+        ScrapeResult::Locked
+        | ScrapeResult::FieldLocked
+        | ScrapeResult::Ok
+        | ScrapeResult::NeedsConfirmation(_)
+        | ScrapeResult::PermanentFailure(_) => None,
     };
     complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
     Ok(Some(retry))
@@ -1331,7 +1387,7 @@ async fn apply_owned_queue_settlement(
 
 fn scrape_result_status<'a>(result: &ScrapeResult<'a>) -> Option<(&'static str, Option<&'a str>)> {
     match *result {
-        ScrapeResult::Locked => None,
+        ScrapeResult::Locked | ScrapeResult::FieldLocked => None,
         ScrapeResult::Ok => Some(("ok", None)),
         ScrapeResult::NoMatch => Some(("no_match", None)),
         ScrapeResult::NeedsConfirmation(reason) => Some(("needs_confirmation", Some(reason))),
@@ -1350,26 +1406,32 @@ fn default_entity_retry(
             retry_delay(None, target.previous_minutes).map(|delay| target.now + delay)
         }
         ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
-        _ => None,
+        ScrapeResult::Locked
+        | ScrapeResult::FieldLocked
+        | ScrapeResult::Ok
+        | ScrapeResult::NeedsConfirmation(_)
+        | ScrapeResult::PermanentFailure(_) => None,
     }
 }
 
 async fn settle_locked_attempt_tx(
     tx: &sea_orm::DatabaseTransaction,
     target: &ScrapeTargetLock,
-    _observed: Option<&ObservedScrapeIdentity>,
+    result: &ScrapeResult<'_>,
     queue: &QueueSettlement,
 ) -> DbResult<bool> {
-    if !target.is_locked && target.scrape_status.as_deref() != Some("needs_confirmation") {
+    if !target.is_locked
+        && target.scrape_status.as_deref() != Some("needs_confirmation")
+        && (!matches!(result, ScrapeResult::FieldLocked)
+            || super::items::decode_locked_fields(&target.locked_fields)?.is_empty())
+    {
         return Ok(false);
     }
     match queue {
         QueueSettlement::Queued(Some(expected_q)) | QueueSettlement::Manual(Some(expected_q)) => {
-            Ok(
-                apply_owned_queue_settlement(tx, target, &ScrapeResult::Locked, expected_q)
-                    .await?
-                    .is_some(),
-            )
+            Ok(apply_owned_queue_settlement(tx, target, result, expected_q)
+                .await?
+                .is_some())
         }
         QueueSettlement::Queued(None) => Ok(false),
         QueueSettlement::Manual(None) | QueueSettlement::CatchUp => Ok(true),
@@ -1435,16 +1497,11 @@ pub async fn settle_scrape_attempt(
         return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
     };
 
-    if matches!(result, ScrapeResult::Locked) {
-        if !settle_locked_attempt_tx(&tx, &target, observed, queue).await? {
+    let Some((status, error)) = scrape_result_status(&result) else {
+        if !settle_locked_attempt_tx(&tx, &target, &result, queue).await? {
             tx.rollback().await.map_err(orm_err)?;
             return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
         }
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(SettlementOutcome::Settled);
-    }
-
-    let Some((status, error)) = scrape_result_status(&result) else {
         tx.commit().await.map_err(orm_err)?;
         return Ok(SettlementOutcome::Settled);
     };
@@ -1498,7 +1555,8 @@ async fn finish_scrape_attempt_inner(
     result: ScrapeResult<'_>,
 ) -> DbResult<()> {
     let Some((status, error)) = scrape_result_status(&result) else {
-        complete_scrape_queue_item(pool, item_id).await?;
+        let queue = QueueSettlement::Manual(queue_row_snapshot(pool, item_id).await?);
+        settle_scrape_attempt(pool, item_id, result, None, &queue).await?;
         return Ok(());
     };
     let db = orm_db(pool);

@@ -180,8 +180,9 @@ struct ScrapeSession<'a> {
     // Authoritative identity, hierarchy, and lock snapshot carried continuously
     // from pre-lookup -> bind -> artwork -> metadata apply -> settlement.
     observed_identity: ObservedScrapeIdentity,
-    // Queue ownership transfers observed during synthetic hierarchy merges.
-    queue_transfers: Vec<TransferredScrapeQueue>,
+    preserved_field_lock: bool,
+    // Artwork publication and settlement must use the same live ownership.
+    queue_settlement: QueueSettlement,
     // Held until persistence completes, strictly after the entity lock.
     provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -201,9 +202,13 @@ impl ScrapeSession<'_> {
     }
 
     fn record_queue_transfer(&mut self, transfer: TransferredScrapeQueue) {
-        if transfer != TransferredScrapeQueue::None {
-            self.queue_transfers.push(transfer);
-        }
+        self.queue_settlement.apply_transfer(transfer);
+    }
+
+    fn preserved_outcome(&mut self, changed: bool) -> ScrapeOutcome {
+        self.preserved_field_lock =
+            !self.observed_identity.is_locked && !self.observed_identity.locked_fields.is_empty();
+        ScrapeOutcome::locked(changed)
     }
 }
 
@@ -255,6 +260,7 @@ pub(crate) struct ScrapeAttempt<'a> {
     observed_version_path: Option<&'a str>,
     pub(crate) catalog_written: bool,
     stale_snapshot: bool,
+    preserved_field_lock: bool,
 }
 
 impl<'a> ScrapeAttempt<'a> {
@@ -264,6 +270,7 @@ impl<'a> ScrapeAttempt<'a> {
             observed_version_path,
             catalog_written: false,
             stale_snapshot: false,
+            preserved_field_lock: false,
         }
     }
 }
@@ -323,11 +330,13 @@ pub(crate) async fn scrape_tracked(
     {
         return Ok(ScrapeOutcome::SkippedLocked);
     }
-    let mut observed = ObservedScrapeIdentity::from_row(&current_row)?;
+    let retrying = current_target.scrape_status.as_deref() == Some("failed");
+    let pending_confirmation =
+        current_target.scrape_status.as_deref() == Some("needs_confirmation");
+    let mut observed = ObservedScrapeIdentity::from_row(&current_row)?
+        .with_scrape_state(current_target.into_scrape_state());
     let options = request.options;
-    let mut result = if current_row.is_locked()
-        || current_target.scrape_status.as_deref() == Some("needs_confirmation")
-    {
+    let mut result = if current_row.is_locked() || pending_confirmation {
         Ok(ScrapeOutcome::SkippedLocked)
     } else {
         scrape_version(
@@ -337,7 +346,7 @@ pub(crate) async fn scrape_tracked(
             artwork,
             request,
             actor_enrichment,
-            current_target.scrape_status.as_deref() == Some("failed"),
+            retrying,
             &mut observed,
             attempt,
         )
@@ -350,7 +359,11 @@ pub(crate) async fn scrape_tracked(
             Ok(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting) => ScrapeResult::Ok,
             Ok(ScrapeOutcome::NoMatch) => ScrapeResult::NoMatch,
             Ok(ScrapeOutcome::SkippedLocked | ScrapeOutcome::LockedAfterChange) => {
-                ScrapeResult::Locked
+                if attempt.preserved_field_lock {
+                    ScrapeResult::FieldLocked
+                } else {
+                    ScrapeResult::Locked
+                }
             }
             Err(err) => {
                 // A cancelled request leaves the durable job and its budget intact.
@@ -515,7 +528,8 @@ async fn scrape_version(
         catalog_written: AtomicBool::new(false),
         stale_snapshot: AtomicBool::new(false),
         observed_identity: observed.clone(),
-        queue_transfers: Vec::new(),
+        preserved_field_lock: false,
+        queue_settlement: std::mem::replace(&mut attempt.queue, QueueSettlement::Queued(None)),
         provider_guard: None,
     };
     let mut identity = IdentityResolution::new_with_lock(
@@ -573,9 +587,8 @@ async fn scrape_version(
     attempt.catalog_written = session.catalog_written.into_inner();
     attempt.stale_snapshot = session.stale_snapshot.into_inner();
     *observed = session.observed_identity;
-    for transfer in session.queue_transfers {
-        attempt.queue.apply_transfer(transfer);
-    }
+    attempt.preserved_field_lock = session.preserved_field_lock;
+    attempt.queue = session.queue_settlement;
     result
 }
 
@@ -623,7 +636,9 @@ async fn bind_and_load_target(
     session.observed_identity = bind_outcome.post_bind_snapshot;
     let rebound = binding.entity_id != session.row.entity_id || item_id != session.row.id;
     if binding.preserved_locked_target {
-        return Ok(BoundScrapeTarget::Finished(ScrapeOutcome::locked(rebound)));
+        return Ok(BoundScrapeTarget::Finished(
+            session.preserved_outcome(rebound),
+        ));
     }
     if binding_changed {
         session.catalog_written.store(true, Ordering::Relaxed);
@@ -729,8 +744,10 @@ async fn persist_scrape(
         let changed = session.catalog_written.load(Ordering::Relaxed)
             || write.entity_id != existing_row.entity_id
             || metadata_item_id != item_id;
-        return Ok(ScrapeOutcome::locked(changed));
+        return Ok(session.preserved_outcome(changed));
     }
+    // Metadata is durable even if the episode catalog provider cancels next.
+    session.catalog_written.store(true, Ordering::Relaxed);
     refresh_related_metadata(session, write, ordered_providers, merged, &update).await?;
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
     if !merged.lock_data

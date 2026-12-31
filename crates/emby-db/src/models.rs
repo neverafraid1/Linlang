@@ -419,7 +419,7 @@ pub struct UserScrobbleAccountRow {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntityScrapeState {
     pub status: Option<String>,
     pub error: Option<String>,

@@ -18,19 +18,7 @@ impl ScrapeSession<'_> {
                 backdrops,
             });
         }
-        let changed = apply_local_images(
-            self.pool,
-            item_id,
-            &self.observed_identity,
-            self.expected_version_path,
-            self.media_type,
-            self.media_path,
-            self.local_image_paths,
-            &self.options.replace_local_image_paths,
-            &mut tags,
-            &mut backdrops,
-        )
-        .await?;
+        let changed = apply_local_images(self, &mut tags, &mut backdrops).await?;
         if changed {
             self.catalog_written.store(true, Ordering::Relaxed);
         }

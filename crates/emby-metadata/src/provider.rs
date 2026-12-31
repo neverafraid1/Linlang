@@ -766,6 +766,35 @@ pub struct MetadataSearchResult {
     pub provider_ids: HashMap<String, String>,
 }
 
+pub(crate) fn provider_id_ci<'a>(ids: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    ids.iter().find_map(|(name, id)| {
+        let id = id.trim();
+        (name.eq_ignore_ascii_case(key) && !id.is_empty()).then_some(id)
+    })
+}
+
+pub(crate) fn direct_search_result(
+    provider: &str,
+    key: &str,
+    requested_id: &str,
+    meta: MetadataResult,
+) -> MetadataSearchResult {
+    MetadataSearchResult {
+        provider_name: provider.into(),
+        external_id: provider_id_ci(&meta.provider_ids, key)
+            .unwrap_or(requested_id)
+            .to_owned(),
+        name: meta.title.unwrap_or_default(),
+        original_name: meta.original_title,
+        alternate_names: Vec::new(),
+        year: meta.year,
+        premiere_date: meta.premiere_date,
+        overview: meta.overview,
+        image_url: meta.primary_image_url,
+        provider_ids: meta.provider_ids,
+    }
+}
+
 /// Full metadata result from a provider.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataResult {
@@ -926,6 +955,26 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_lookup_uses_canonical_result_id_or_requested_fallback() {
+        let meta = MetadataResult {
+            provider_ids: HashMap::from([
+                ("tVdB".into(), " 42 ".into()),
+                ("Imdb".into(), " ".into()),
+            ]),
+            title: Some("Series".into()),
+            primary_image_url: Some("poster".into()),
+            ..Default::default()
+        };
+        assert_eq!(provider_id_ci(&meta.provider_ids, "IMDB"), None);
+        let hit = direct_search_result("TheTvDb", "Tvdb", "7", meta);
+        assert_eq!(hit.external_id, "42");
+        assert_eq!(hit.name, "Series");
+        assert_eq!(hit.image_url.as_deref(), Some("poster"));
+        let fallback = direct_search_result("Bangumi", "Bangumi", "7", MetadataResult::default());
+        assert_eq!(fallback.external_id, "7");
+    }
 
     #[test]
     fn fallback_queries_are_ordered_and_deduplicated() {

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::error::{MetadataError, ProviderResult};
-use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
@@ -14,9 +13,14 @@ use serde::Deserialize;
 
 use crate::provider::{
     EpisodeCatalogEntry, MIN_AUTO_MATCH_SCORE, MediaType, MetadataProvider, MetadataResult,
-    MetadataSearchQuery, MetadataSearchResult, PersonInfo, ProviderHttp, RemoteImageResult,
-    provider_year, score_search_result, validate_numeric_external_id,
+    MetadataSearchQuery, MetadataSearchResult, PersonInfo, ProviderHttp, ProviderRateLimiter,
+    RemoteImageResult, direct_search_result, provider_id_ci, provider_year, score_search_result,
+    validate_numeric_external_id,
 };
+
+mod mapping;
+mod schema;
+use schema::TmdbDetail;
 
 const TMDB_BASE: &str = "https://api.themoviedb.org/3";
 const TMDB_IMAGE_BASE: &str = "https://image.tmdb.org/t/p";
@@ -982,47 +986,24 @@ impl MetadataProvider for TmdbProvider {
 
         // Support direct manual identification by ProviderIds (Tmdb / Imdb),
         // even when Name is left blank in Emby / WebUI Identify dialogs.
-        if let Some(tmdb_id) = query
-            .provider_ids
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("tmdb"))
-            .map(|(_, v)| v.trim())
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(tmdb_id) = provider_id_ci(&query.provider_ids, "Tmdb") {
             match self
                 .get_metadata(tmdb_id, media_type, Some(search_language))
                 .await
             {
                 Ok(meta) => {
-                    let external_id = meta
-                        .provider_ids
-                        .get("Tmdb")
-                        .cloned()
-                        .unwrap_or_else(|| tmdb_id.to_string());
-                    return Ok(vec![MetadataSearchResult {
-                        provider_name: self.name().into(),
-                        external_id,
-                        name: meta.title.unwrap_or_default(),
-                        original_name: meta.original_title,
-                        alternate_names: Vec::new(),
-                        year: meta.year,
-                        premiere_date: meta.premiere_date,
-                        overview: meta.overview,
-                        image_url: meta.primary_image_url,
-                        provider_ids: meta.provider_ids,
-                    }]);
+                    return Ok(vec![direct_search_result(
+                        self.name(),
+                        "Tmdb",
+                        tmdb_id,
+                        meta,
+                    )]);
                 }
                 Err(MetadataError::NotFound(_)) if !query.name.trim().is_empty() => {}
                 Err(error) => return Err(error),
             }
         }
-        if let Some(imdb_id) = query
-            .provider_ids
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("imdb"))
-            .map(|(_, v)| v.trim())
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(imdb_id) = provider_id_ci(&query.provider_ids, "Imdb") {
             #[derive(Deserialize)]
             struct FindResponse {
                 #[serde(default)]
@@ -1145,86 +1126,6 @@ impl MetadataProvider for TmdbProvider {
         };
         let params = [("language", lang), ("append_to_response", appended)];
 
-        #[derive(Deserialize, Default)]
-        struct TmdbDetail {
-            title: Option<String>,
-            name: Option<String>,
-            original_title: Option<String>,
-            original_name: Option<String>,
-            overview: Option<String>,
-            biography: Option<String>,
-            tagline: Option<String>,
-            profile_path: Option<String>,
-            imdb_id: Option<String>,
-            release_date: Option<String>,
-            first_air_date: Option<String>,
-            last_air_date: Option<String>,
-            birthday: Option<String>,
-            place_of_birth: Option<String>,
-            status: Option<String>,
-            runtime: Option<i32>,
-            #[serde(default)]
-            episode_run_time: Vec<i32>,
-            vote_average: Option<f32>,
-            #[serde(default)]
-            genres: Vec<TmdbGenre>,
-            #[serde(default)]
-            production_companies: Vec<TmdbCompany>,
-            #[serde(default)]
-            networks: Vec<TmdbCompany>,
-            #[serde(default)]
-            production_countries: Vec<TmdbCountry>,
-            credits: Option<TmdbCredits>,
-            external_ids: Option<TmdbExternalIds>,
-            content_ratings: Option<TmdbResults<TmdbRating>>,
-            release_dates: Option<TmdbResults<TmdbReleaseCountry>>,
-            belongs_to_collection: Option<TmdbBelongsToCollection>,
-        }
-        #[derive(Deserialize)]
-        struct TmdbBelongsToCollection {
-            id: i64,
-            name: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct TmdbGenre {
-            id: i64,
-            name: String,
-        }
-        #[derive(Deserialize)]
-        struct TmdbCompany {
-            name: String,
-        }
-        #[derive(Deserialize)]
-        struct TmdbCountry {
-            name: String,
-        }
-        #[derive(Deserialize, Default)]
-        struct TmdbCredits {
-            #[serde(default)]
-            cast: Vec<TmdbCastMember>,
-            #[serde(default)]
-            crew: Vec<TmdbCrewMember>,
-        }
-        #[derive(Deserialize, Default)]
-        struct TmdbExternalIds {
-            imdb_id: Option<String>,
-            tvdb_id: Option<i64>,
-        }
-        #[derive(Deserialize)]
-        struct TmdbRating {
-            iso_3166_1: String,
-            rating: String,
-        }
-        #[derive(Deserialize)]
-        struct TmdbReleaseCountry {
-            iso_3166_1: String,
-            release_dates: Vec<TmdbReleaseDate>,
-        }
-        #[derive(Deserialize)]
-        struct TmdbReleaseDate {
-            certification: String,
-        }
-
         let mut detail: TmdbDetail = self.get(&endpoint, &params).await?;
 
         if matches!(media_type, MediaType::Movie | MediaType::Series) {
@@ -1239,149 +1140,13 @@ impl MetadataProvider for TmdbProvider {
             .await?;
         }
 
-        let title = detail.title.or(detail.name);
-        let original_title = detail.original_title.or(detail.original_name);
-        let premiere_date = detail.release_date.or(detail.first_air_date);
-        let year = provider_year(None, premiere_date.as_deref());
-
-        let mut provider_ids = HashMap::new();
-        provider_ids.insert("Tmdb".into(), external_id.to_string());
-        if let Some(imdb) = detail.imdb_id.as_deref().or_else(|| {
-            detail
-                .external_ids
-                .as_ref()
-                .and_then(|ext| ext.imdb_id.as_deref())
-        }) {
-            provider_ids.insert("Imdb".into(), imdb.to_string());
-        }
-        if let Some(ref ext) = detail.external_ids
-            && let Some(tvdb) = ext.tvdb_id
-        {
-            provider_ids.insert("Tvdb".into(), tvdb.to_string());
-        }
-
-        let credits = detail.credits.unwrap_or_default();
-        let (actors, directors, writers) = map_tmdb_credits(credits.cast, credits.crew);
-
-        // Official rating respecting preferred MetadataCountryCode with clean fallback chain.
-        let country_priority = certification_country_chain(&self.country_code);
-        let official_rating = detail
-            .content_ratings
-            .as_ref()
-            .and_then(|cr| {
-                let pairs: Vec<(&str, &str)> = cr
-                    .results
-                    .iter()
-                    .map(|r| (r.iso_3166_1.as_str(), r.rating.as_str()))
-                    .collect();
-                pick_rating_for_countries(&pairs, &country_priority)
-            })
-            .or_else(|| {
-                detail.release_dates.as_ref().and_then(|rd| {
-                    let pairs: Vec<(&str, &str)> = rd
-                        .results
-                        .iter()
-                        .filter_map(|r| {
-                            r.release_dates
-                                .iter()
-                                .map(|d| d.certification.trim())
-                                .find(|cert| !cert.is_empty())
-                                .map(|cert| (r.iso_3166_1.as_str(), cert))
-                        })
-                        .collect();
-                    pick_rating_for_countries(&pairs, &country_priority)
-                })
-            });
-
-        let (collection_id, collection_name) = match detail.belongs_to_collection {
-            Some(collection) => (
-                Some(collection.id.to_string()),
-                collection.name.filter(|v| !v.trim().is_empty()),
-            ),
-            None => (None, None),
-        };
-
-        let runtime_minutes = tmdb_runtime_minutes(detail.runtime).or_else(|| {
-            detail
-                .episode_run_time
-                .into_iter()
-                .find(|minutes| *minutes > 0)
-        });
-        let mut studios: Vec<String> = detail
-            .production_companies
-            .into_iter()
-            .map(|company| company.name)
-            .filter(|name| !name.trim().is_empty())
-            .collect();
-        for network in detail.networks {
-            if !network.name.trim().is_empty() && !studios.iter().any(|name| name == &network.name)
-            {
-                studios.push(network.name);
-            }
-        }
-
-        Ok(MetadataResult {
-            title,
-            original_title,
-            overview: if media_type == MediaType::Person {
-                detail.biography.or(detail.overview)
-            } else {
-                detail.overview
-            },
-            tagline: detail.tagline.filter(|value| !value.trim().is_empty()),
-            year,
-            premiere_date: if media_type == MediaType::Person {
-                detail
-                    .birthday
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-                    .or(premiere_date)
-            } else {
-                premiere_date
-            },
-            end_date: detail.last_air_date,
-            status: detail.status,
-            runtime_minutes,
-            community_rating: tmdb_community_rating(detail.vote_average),
-            official_rating,
-            genres: detail
-                .genres
-                .into_iter()
-                .map(|g| localize_tmdb_genre(g.id, &g.name, lang))
-                .collect(),
-            studios,
-            production_locations: if media_type == MediaType::Person {
-                detail
-                    .place_of_birth
-                    .into_iter()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .collect()
-            } else {
-                detail
-                    .production_countries
-                    .into_iter()
-                    .map(|c| c.name)
-                    .collect()
-            },
-            directors,
-            writers,
-            actors,
-            provider_ids,
-            collection_id,
-            collection_name,
-            primary_image_url: (media_type == MediaType::Person)
-                .then(|| {
-                    detail
-                        .profile_path
-                        .as_deref()
-                        .map(|path| Self::image_url(path, "original"))
-                })
-                .flatten(),
-            ..Default::default()
-        })
+        Ok(mapping::map_detail(
+            detail,
+            external_id,
+            media_type,
+            lang,
+            &self.country_code,
+        ))
     }
 
     async fn get_images(

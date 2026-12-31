@@ -31,7 +31,7 @@ const MAX_RECENT_ENTRY_BYTES: usize = 512;
 pub const MAX_DIRECT_PATH_BYTES: usize = 4096;
 pub const MAX_DIRECT_ENTRIES_PER_SESSION: usize = 64;
 pub const MAX_DIRECT_ENTRIES_GLOBAL: usize = 4096;
-const MAX_NEXT_HINT_ATTEMPTS: u8 = 3;
+const MAX_PREFETCH_ATTEMPTS: u8 = 3;
 const MAX_VIDEO_SIBLINGS_SCAN: usize = 50_000;
 
 fn truncate_recent_entry(entry: &str) -> String {
@@ -109,6 +109,62 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
     &digits[first_non_zero..]
 }
 
+#[derive(Default)]
+struct NextVideo {
+    scanned: usize,
+    matched_current: bool,
+    next: Option<String>,
+}
+
+impl NextVideo {
+    fn consider(&mut self, current: &str, name: String, directory: bool) {
+        if self.scanned >= MAX_VIDEO_SIBLINGS_SCAN
+            || directory
+            || name.contains(['/', '\\'])
+            || !is_video_filename(&name)
+        {
+            return;
+        }
+        self.scanned += 1;
+        match natural_cmp(&name, current) {
+            Ordering::Equal => self.matched_current = true,
+            Ordering::Greater
+                if self
+                    .next
+                    .as_ref()
+                    .is_none_or(|n| natural_cmp(&name, n).is_lt()) =>
+            {
+                self.next = Some(name);
+            }
+            _ => {}
+        }
+    }
+
+    fn selected(self) -> Option<String> {
+        self.next.filter(|_| self.matched_current)
+    }
+}
+
+async fn next_video_path(
+    client: &CloudDriveClient,
+    path: &str,
+) -> Result<Option<String>, GrpcWebError> {
+    let Some((parent, current)) = path.rsplit_once('/').filter(|(_, name)| !name.is_empty()) else {
+        return Ok(None);
+    };
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let mut selector = NextVideo::default();
+    client
+        .stream_sub_files(parent, false, |file| {
+            selector.consider(current, file.name, file.is_directory);
+            Ok(())
+        })
+        .await?;
+    Ok(selector
+        .selected()
+        .map(|name| format!("{}/{name}", parent.trim_end_matches('/'))))
+}
+
 fn head_bytes(cfg: &CloudDriveConfig) -> u64 {
     u64::try_from(cfg.prefetch_head_megabytes.max(1)).unwrap_or(1) * 1024 * 1024
 }
@@ -160,16 +216,15 @@ impl PlaybackInstanceKey {
     }
 }
 
-/// At most one next-file request per playing instance. The attempt budget
-/// belongs to the hint itself, not to periodic playback heartbeats.
+/// Resolution and next-file hints have independent, finite retry budgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NextHint {
+enum AttemptBudget {
     Ready(u8),
     InFlight(u8),
     Done,
 }
 
-impl NextHint {
+impl AttemptBudget {
     fn begin(&mut self) -> bool {
         let Self::Ready(remaining) = *self else {
             return false;
@@ -194,7 +249,8 @@ struct ActivePlaybackInstance {
     canon_server_path: String,
     cloud_path: Option<String>,
     last_seen: Instant,
-    next_hint: NextHint,
+    resolution: AttemptBudget,
+    next_hint: AttemptBudget,
 }
 
 impl ActivePlaybackInstance {
@@ -381,36 +437,34 @@ impl PrefetchState {
         released
     }
 
-    fn insert_or_replace_instance(
+    /// Repeated Playing and Progress refresh ownership without resetting the
+    /// reader, an in-flight lookup, or the retry budget for this exact path.
+    fn touch_instance(
         &mut self,
-        key: PlaybackInstanceKey,
-        canon_path: String,
+        key: &PlaybackInstanceKey,
+        canon_path: &str,
         now: Instant,
-    ) -> (u64, Option<String>) {
+    ) -> Option<String> {
+        if let Some(instance) = self.instances.get_mut(key)
+            && instance.canon_server_path == canon_path
+        {
+            instance.last_seen = now;
+            return None;
+        }
         let generation = self.next_generation();
-        // If a client re-emits Playing on the same `(auth_session_id,
-        // play_session_id)` for the exact same file (e.g. seek/track-switch or
-        // clients that omit PlaySessionId), retain its active cloud_path ref so
-        // we never close the live CloudDrive2 reader mid-stream.
-        let preserved_cloud_path = self
-            .instances
-            .get(&key)
-            .filter(|old| old.canon_server_path == canon_path)
-            .and_then(|old| old.cloud_path.clone());
         let prev = self.instances.insert(
-            key,
+            key.clone(),
             ActivePlaybackInstance {
                 generation,
-                canon_server_path: canon_path,
-                cloud_path: preserved_cloud_path,
+                canon_server_path: canon_path.to_owned(),
+                cloud_path: None,
                 last_seen: now,
-                next_hint: NextHint::Ready(MAX_NEXT_HINT_ATTEMPTS),
+                resolution: AttemptBudget::Ready(MAX_PREFETCH_ATTEMPTS),
+                next_hint: AttemptBudget::Ready(MAX_PREFETCH_ATTEMPTS),
             },
         );
-        let released = prev
-            .and_then(|old| old.cloud_path)
-            .filter(|cp| !self.has_active_cloud_ref(cp));
-        (generation, released)
+        prev.and_then(|old| old.cloud_path)
+            .filter(|cp| !self.has_active_cloud_ref(cp))
     }
 
     fn release_keys<'a>(
@@ -452,10 +506,11 @@ impl PrefetchState {
                 self.direct
                     .remove(&(key.auth_session_id.clone(), path.to_string()));
             }
-            None => {
+            None if key.play_session_id.is_empty() => {
                 self.direct
                     .retain(|(sid, _), _| sid != &key.auth_session_id);
             }
+            None => {} // An old ID cannot retire a newer path's direct marker.
         }
 
         if key.play_session_id.is_empty() {
@@ -611,8 +666,12 @@ impl PlaybackPrefetchService {
             guard.record(format!("skip start (client-direct) {canon}"));
             return None;
         }
-        let (generation, released_previous_cloud) =
-            guard.insert_or_replace_instance(key.clone(), canon.clone(), now);
+        let released_previous_cloud = guard.touch_instance(&key, &canon, now);
+        let instance = guard.instances.get_mut(&key)?;
+        if !instance.resolution.begin() {
+            return None;
+        }
+        let generation = instance.generation;
         Some(StartedPlaybackToken {
             key,
             canon_path: canon,
@@ -638,19 +697,23 @@ impl PlaybackPrefetchService {
         {
             return None;
         }
-        let resolved = client.resolve_path(path).await;
+        let resolved = client.resolve_file(path).await;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let inst = guard.current_instance_mut(key, generation)?;
-        let Some(cloud_path) = resolved.cloud_path.filter(|_| resolved.found) else {
-            // Repeated Playing may still own a reader from its first successful resolve.
-            if inst.cloud_path.is_none() {
-                guard.instances.remove(key);
+        inst.resolution.finish(resolved.as_ref().err());
+        match resolved {
+            Ok((cloud_path, size)) => {
+                inst.cloud_path = Some(cloud_path.clone());
+                inst.last_seen = Instant::now();
+                Some((cloud_path, size))
             }
-            return None;
-        };
-        inst.cloud_path = Some(cloud_path.clone());
-        inst.last_seen = Instant::now();
-        Some((cloud_path, resolved.size))
+            Err(error) => {
+                // Keep the instance (and exhausted budget) until Stop, a path
+                // switch, config reload or inactivity retires it.
+                guard.last_error = Some(format!("resolve playback path: {error}"));
+                None
+            }
+        }
     }
 
     pub(crate) async fn complete_start(
@@ -752,26 +815,17 @@ impl PlaybackPrefetchService {
             return None;
         }
 
-        let mut released_previous_cloud = None;
-        let same_existing = guard
-            .instances
-            .get(&key)
-            .is_some_and(|inst| inst.canon_server_path == canon);
-        if !same_existing {
-            let (_, released) = guard.insert_or_replace_instance(key.clone(), canon.clone(), now);
-            released_previous_cloud = released;
-        }
-
+        let released_previous_cloud = guard.touch_instance(&key, &canon, now);
         let inst = guard.instances.get_mut(&key)?;
-        inst.last_seen = now;
-        // An existing unresolved instance already has a resolver in flight.
-        // Heartbeats touch it without sending a competing FindFileByPath.
-        if same_existing && inst.cloud_path.is_none() {
+        let resolve = inst.cloud_path.is_none();
+        if resolve && !inst.resolution.begin() {
             return None;
         }
         let generation = inst.generation;
-        let trigger_next_hint = past_threshold && inst.next_hint.begin();
-        if same_existing && !trigger_next_hint {
+        // Reserve the hint only after a successful lookup. Failed resolution
+        // must not spend a hint attempt or leave one permanently in flight.
+        let trigger_next_hint = past_threshold && (resolve || inst.next_hint.begin());
+        if !resolve && !trigger_next_hint {
             return None;
         }
 
@@ -805,92 +859,46 @@ impl PlaybackPrefetchService {
                 else {
                     return;
                 };
+                if !action.trigger_next_hint
+                    || !self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .current_instance_mut(&action.key, action.generation)
+                        .is_some_and(|inst| inst.next_hint.begin())
+                {
+                    return;
+                }
                 path
             }
         };
-
-        if !action.trigger_next_hint {
-            return;
-        }
-
-        let finish_attempt = |error: Option<GrpcWebError>| {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                inst.next_hint.finish(error.as_ref());
-                if let Some(error) = error {
-                    guard.last_error = Some(format!("prefetch next: {error}"));
-                }
-            }
-        };
-
-        let Some((parent, current_name)) = cloud_path.rsplit_once('/') else {
-            finish_attempt(None);
-            return;
-        };
-        if current_name.is_empty() {
-            finish_attempt(None);
-            return;
-        }
-
-        let parent = if parent.is_empty() { "/" } else { parent };
-
-        // Stream only video filenames (ignoring .nfo, .srt, artwork) without buffering full file objects.
-        let mut scanned = 0;
-        let mut matched_current = false;
-        let mut next: Option<String> = None;
-        let stream_res = client
-            .stream_sub_files(parent, false, |file| {
-                if !file.is_directory
-                    && !file.name.is_empty()
-                    && is_video_filename(&file.name)
-                    && scanned < MAX_VIDEO_SIBLINGS_SCAN
-                {
-                    scanned += 1;
-                    match natural_cmp(&file.name, current_name) {
-                        Ordering::Equal => matched_current = true,
-                        Ordering::Greater
-                            if next
-                                .as_ref()
-                                .is_none_or(|n| natural_cmp(&file.name, n).is_lt()) =>
-                        {
-                            next = Some(file.name);
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(())
-            })
+        let result = self
+            .submit_next_hint(
+                client,
+                cfg,
+                &action.key,
+                action.generation,
+                &action.canon_path,
+                &cloud_path,
+            )
             .await;
+        self.finish_next_hint(&action.key, action.generation, result);
+    }
 
-        if let Err(error) = stream_res {
-            finish_attempt(Some(error));
-            return;
-        }
-
-        let Some(next_name) = next.filter(|_| matched_current) else {
-            finish_attempt(None);
-            return;
+    async fn submit_next_hint(
+        &self,
+        client: &CloudDriveClient,
+        cfg: &CloudDriveConfig,
+        key: &PlaybackInstanceKey,
+        generation: u64,
+        canon: &str,
+        cloud_path: &str,
+    ) -> Result<Option<String>, GrpcWebError> {
+        let Some(path) = next_video_path(client, cloud_path).await? else {
+            return Ok(None);
         };
-        // Ensure instance is still active and not marked direct before issuing next-file hint.
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.is_current_instance(&action.key, action.generation)
-                || guard.is_direct(
-                    &action.key.auth_session_id,
-                    &action.canon_path,
-                    Instant::now(),
-                )
-            {
-                if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                    inst.next_hint = NextHint::Done;
-                }
-                return;
-            }
-        }
-
-        let next_path = format!("{}/{next_name}", parent.trim_end_matches('/'));
         let request = PrefetchFileRangesRequest {
-            path: next_path.clone(),
+            path: path.clone(),
             ranges: vec![ByteRange {
                 start: 0,
                 length: head_bytes(cfg),
@@ -899,19 +907,38 @@ impl PlaybackPrefetchService {
             ttl_seconds: HINT_TTL_SECONDS,
             replace_existing: false,
         };
+        let lock = self.lock_for_cloud_path(&path);
+        let _path_guard = lock.lock().await;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.is_current_instance(key, generation)
+                || state.is_direct(&key.auth_session_id, canon, Instant::now())
+            {
+                return Ok(None);
+            }
+        }
+        client.prefetch_file_ranges(&request).await?;
+        Ok(Some(path))
+    }
 
-        match client.prefetch_file_ranges(&request).await {
-            Ok(_) => {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                    inst.next_hint = NextHint::Done;
-                }
-                guard.next_file_hints += 1;
-                guard.record(format!("next {next_path}"));
+    fn finish_next_hint(
+        &self,
+        key: &PlaybackInstanceKey,
+        generation: u64,
+        result: Result<Option<String>, GrpcWebError>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(instance) = state.current_instance_mut(key, generation) else {
+            return;
+        };
+        instance.next_hint.finish(result.as_ref().err());
+        match result {
+            Ok(Some(path)) => {
+                state.next_file_hints += 1;
+                state.record(format!("next {path}"));
             }
-            Err(error) => {
-                finish_attempt(Some(error));
-            }
+            Ok(None) => {}
+            Err(error) => state.last_error = Some(format!("prefetch next: {error}")),
         }
     }
 
@@ -992,6 +1019,13 @@ impl PlaybackPrefetchService {
         self.prune_unused_path_locks();
     }
 
+    pub(crate) fn reset_failed_lookups(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .instances
+            .retain(|_, inst| inst.cloud_path.is_some() || inst.resolution != AttemptBudget::Done);
+    }
+
     pub(crate) fn drain_all_cloud_paths(&self) -> Vec<String> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.drain_all_cloud_paths()
@@ -1059,14 +1093,14 @@ mod tests {
 
     #[test]
     fn only_transient_hint_failures_can_retry_and_the_budget_is_finite() {
-        let mut hint = super::NextHint::Ready(3);
+        let mut hint = super::AttemptBudget::Ready(3);
         for _ in 0..3 {
             assert!(hint.begin());
             assert!(!hint.begin());
             hint.finish(Some(&GrpcWebError::Timeout("timed out".into())));
         }
         assert!(!hint.begin());
-        let mut hint = super::NextHint::Ready(3);
+        let mut hint = super::AttemptBudget::Ready(3);
         assert!(hint.begin());
         hint.finish(Some(&GrpcWebError::Framing("missing status".into())));
         assert!(!hint.begin());
@@ -1082,6 +1116,45 @@ mod tests {
             is_mounted: true,
         }];
         state
+    }
+
+    #[test]
+    fn next_video_requires_current_and_obeys_bound_and_natural_order() {
+        let mut selector = NextVideo::default();
+        for name in ["E20.mkv", "E10.mkv", "E9.srt", "../E11.mkv", "E9.mkv"] {
+            selector.consider("E9.mkv", name.into(), false);
+        }
+        selector.scanned = MAX_VIDEO_SIBLINGS_SCAN;
+        selector.consider("E9.mkv", "E9a.mkv".into(), false);
+        assert_eq!(selector.selected().as_deref(), Some("E10.mkv"));
+        let mut missing = NextVideo::default();
+        missing.consider("E9.mkv", "E10.mkv".into(), false);
+        assert!(missing.selected().is_none());
+    }
+
+    #[tokio::test]
+    async fn permanent_lookup_failure_is_scoped_to_instance_and_path() -> Result<(), GrpcWebError> {
+        let state = base_state();
+        let server = MockServer::start(state.clone()).await;
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
+            ..Default::default()
+        };
+        let client = CloudDriveClient::new(cfg.clone())?;
+        let svc = PlaybackPrefetchService::new();
+        for (id, file, calls) in [("a", "one", 1), ("a", "two", 2), ("b", "two", 3)] {
+            let key = PlaybackInstanceKey::new("session", Some(id));
+            let path = format!("/CloudNAS/115/{file}.mkv");
+            for _ in 0..5 {
+                svc.on_playback_progress(&client, &cfg, key.clone(), &path, 95, Some(100))
+                    .await;
+            }
+            assert_eq!(state.find_file_calls.load(Ordering::SeqCst), calls);
+        }
+        assert!(svc.status(&cfg).last_error.is_some());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1205,6 +1278,26 @@ mod tests {
     }
 
     #[test]
+    fn superseded_stop_without_history_only_releases_its_own_reader() {
+        let mut state = PrefetchState::default();
+        let now = Instant::now();
+        let old = PlaybackInstanceKey::new("login", Some("old"));
+        let new = PlaybackInstanceKey::new("login", Some("new"));
+        for (key, path) in [(&old, "/old"), (&new, "/new")] {
+            state.touch_instance(key, path, now);
+            let Some(instance) = state.instances.get_mut(key) else {
+                panic!("missing playback instance");
+            };
+            instance.cloud_path = Some(path.into());
+        }
+        state.insert_direct_bounded("login", "/direct".into(), now, 4, 4);
+        assert_eq!(state.release_stopped(&old, None), ["/old"]);
+        assert!(state.release_stopped(&old, None).is_empty());
+        assert!(state.instances.contains_key(&new));
+        assert!(state.is_direct("login", "/direct", now));
+    }
+
+    #[test]
     fn stop_releases_explicit_id_then_only_the_matching_fallback() {
         let mut state = PrefetchState::default();
         let now = Instant::now();
@@ -1216,7 +1309,7 @@ mod tests {
             (&fallback, "/new", "/b"),
             (&other, "/new", "/c"),
         ] {
-            state.insert_or_replace_instance(key.clone(), path.into(), now);
+            state.touch_instance(key, path, now);
             state.instances.get_mut(key).unwrap().cloud_path = Some(cloud.into());
         }
 
@@ -1244,7 +1337,7 @@ mod tests {
         {
             let mut guard = svc.state.lock().unwrap();
             for (key, path) in [(&live, "/live"), (&gone, "/gone")] {
-                guard.insert_or_replace_instance(key.clone(), path.into(), old);
+                guard.touch_instance(key, path, old);
                 guard.instances.get_mut(key).unwrap().cloud_path = Some(path.into());
             }
         }

@@ -252,13 +252,15 @@ impl PlaybackInfo {
             token: &auth.token,
             query: &q,
             enable_subtitle_extraction,
-            allow_direct_play,
-            allow_direct_stream,
-            allow_transcoding,
-            video_transcoding_allowed,
-            audio_transcoding_allowed,
-            remuxing_allowed,
-            effective_max_bitrate,
+            policy: profile::SourcePlanPolicy {
+                allow_direct_play,
+                allow_direct_stream,
+                allow_transcoding,
+                video_transcoding_allowed,
+                audio_transcoding_allowed,
+                remuxing_allowed,
+                effective_max_bitrate,
+            },
         };
         let target = if q.is_playback == Some(true)
             && ((q.audio_stream_index.is_some() && effective_prefs.remember_audio_selections)
@@ -358,13 +360,7 @@ struct PlaybackSourceConfigContext<'a> {
     token: &'a str,
     query: &'a PlaybackInfoQuery,
     enable_subtitle_extraction: bool,
-    allow_direct_play: bool,
-    allow_direct_stream: bool,
-    allow_transcoding: bool,
-    video_transcoding_allowed: bool,
-    audio_transcoding_allowed: bool,
-    remuxing_allowed: bool,
-    effective_max_bitrate: Option<i64>,
+    policy: profile::SourcePlanPolicy,
 }
 
 #[cfg(test)]

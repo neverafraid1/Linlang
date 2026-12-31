@@ -199,6 +199,12 @@ fn authorize_local_probe_target_sync(
             "File path is outside authorized storage roots".into(),
         ));
     }
+    crate::strm::validate_local_media(path, &[])
+        .and_then(|()| super::native::validate_probe_file(&canonical_path, file))
+        .map_err(|error| match error {
+            MediaError::IoError(error) => WorkerAuthError::Io(error),
+            other => WorkerAuthError::Forbidden(other.to_string()),
+        })?;
     Ok(canonical_path)
 }
 
@@ -359,6 +365,19 @@ mod tests {
         assert!(
             matches!(run(&mut forbidden, "/file", MEDIA_PROBE_TIMEOUT).await, Err(MediaError::Forbidden(msg)) if msg == "outside")
         );
+    }
+
+    #[test]
+    fn worker_rejects_disguised_playlists() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let movie = dir.path().join("movie.mkv");
+        std::fs::write(&movie, b"ffconcat version 1.0\n")?;
+        let policy = LocalProbeRootPolicy::direct_only(vec![dir.path().to_path_buf()]);
+        assert!(matches!(
+            authorize_local_probe_target_sync(&movie, &policy),
+            Err(WorkerAuthError::Forbidden(_))
+        ));
+        Ok(())
     }
 
     #[test]

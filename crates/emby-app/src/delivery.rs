@@ -329,9 +329,23 @@ impl Delivery {
         let policy = self
             .resolve_base_library_policy(row.library_id, row.is_local_strm())
             .await?;
-        open_verified_file_in_policy(Path::new(path), &policy)
-            .await
-            .map_err(AppError::from)
+        open_media_in_policy(Path::new(path), &policy).await
+    }
+
+    /// Authorize before consulting any redirect cache. Keep the opened file
+    /// for local fallback and the logical mount path for resolver matching.
+    pub async fn open_media_for_delivery(
+        &self,
+        row: &DeliverySource,
+        path: &str,
+    ) -> AppResult<Option<VerifiedLocalFile>> {
+        if row.remote() {
+            return Ok(None);
+        }
+        if row.is_local_strm() {
+            self.load().await?;
+        }
+        self.open_local_media(row, path).await.map(Some)
     }
 
     /// Verify a local media or local STRM path via opened-FD containment and
@@ -607,6 +621,25 @@ pub async fn open_verified_file_in_policy(
         metadata,
         canonical_path,
     })
+}
+
+async fn open_media_in_policy(
+    path: &Path,
+    policy: &LocalProbeRootPolicy,
+) -> AppResult<VerifiedLocalFile> {
+    use emby_media::strm::{LOCAL_HEADER_BYTES, validate_local_media};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    validate_local_media(path, &[])?;
+    let mut verified = open_verified_file_in_policy(path, policy).await?;
+    let mut header = Vec::new();
+    (&mut verified.file)
+        .take(LOCAL_HEADER_BYTES)
+        .read_to_end(&mut header)
+        .await?;
+    validate_local_media(&verified.canonical_path, &header)?;
+    verified.file.rewind().await?;
+    Ok(verified)
 }
 
 /// Open `path` for read and verify via the opened file descriptor that it lies
@@ -914,10 +947,9 @@ pub async fn authorize_local_media_target(
 ) -> AppResult<PathBuf> {
     let policy =
         load_library_read_policy(db, library_id, is_local_strm, clouddrive, direct_link).await?;
-    open_verified_file_in_policy(Path::new(path), &policy)
-        .await
-        .map(|verified| verified.canonical_path)
-        .map_err(AppError::from)
+    Ok(open_media_in_policy(Path::new(path), &policy)
+        .await?
+        .canonical_path)
 }
 
 #[cfg(test)]
@@ -1182,9 +1214,9 @@ mod file_access_tests {
         });
         assert!(matches!(
             delivery
-                .open_local_media(
+                .open_media_for_delivery(
                     &lib_b_strm_row(&lib_a_secret),
-                    lib_a_secret.to_str().unwrap()
+                    &lib_a_secret.to_string_lossy()
                 )
                 .await,
             Err(AppError::Forbidden(_))
@@ -1202,6 +1234,24 @@ mod file_access_tests {
             opened.canonical_path,
             tokio::fs::canonicalize(&unassigned_movie).await.unwrap()
         );
+
+        let row = lib_b_strm_row(&unassigned_movie);
+        let Some(path) = row.play_path() else {
+            panic!("missing logical target");
+        };
+        assert!(
+            dl.config()
+                .matches_scope(Some(row.library_id), path, false, false)
+        );
+        assert!(matches!(
+            delivery.open_media_for_delivery(&row, path).await,
+            Ok(Some(_))
+        ));
+        assert!(tokio::fs::write(path, b"#EXTM3U\nsecret.ts").await.is_ok());
+        assert!(matches!(
+            delivery.open_media_for_delivery(&row, path).await,
+            Err(AppError::Forbidden(_))
+        ));
 
         // (e) Explicitly listing a root in `direct_roots` (own root / AllowedLocalStrmRoots)
         //     overrides `excluded_roots` when two libraries intentionally share storage.

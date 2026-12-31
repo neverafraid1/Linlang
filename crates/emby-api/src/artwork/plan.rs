@@ -1,12 +1,13 @@
 //! Resolve the representation before opening or decoding the source image.
 
-use super::{ImageQuery, quoted_etag};
+use super::{ApiError, ImageQuery, quoted_etag};
 use crate::middleware::etag::if_none_match_matches;
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
+use emby_app::artwork::validate_render_plan_budget;
 use emby_app::artwork::{DEFAULT_JPEG_QUALITY, RenderImageFormat, RenderPlan, ResizeGeometry};
 use sha2::{Digest, Sha256};
 
@@ -184,6 +185,46 @@ pub(crate) fn not_modified_image_response_with_cache_control(
         .header(header::CACHE_CONTROL, cache_control)
         .body(Body::empty())
         .ok()
+}
+
+pub(super) struct PreparedImageVariant {
+    pub plan: RenderPlan,
+    pub key: Option<String>,
+    pub etag_tag: String,
+    pub cache_control: &'static str,
+}
+
+impl PreparedImageVariant {
+    pub fn prepare(
+        dims: Option<(u32, u32)>,
+        mime: &str,
+        tag: &str,
+        q: &ImageQuery,
+        headers: &HeaderMap,
+    ) -> Result<Self, Box<Response>> {
+        let Some(plan) = plan_render(dims, mime, q) else {
+            return Err(Box::new(
+                ApiError::ValidationError("Missing image dimensions".into()).into_response(),
+            ));
+        };
+        if let Err(reason) = validate_render_plan_budget(plan, dims) {
+            return Err(Box::new(ApiError::ValidationError(reason).into_response()));
+        }
+        let key = canonical_v2_cache_key(tag, plan);
+        let etag_tag = etag_for_key(tag, key.as_deref());
+        let cache_control = image_cache_control_for_query(q, tag);
+        if let Some(response) =
+            not_modified_image_response_with_cache_control(headers, &etag_tag, cache_control)
+        {
+            return Err(Box::new(response));
+        }
+        Ok(Self {
+            plan,
+            key,
+            etag_tag,
+            cache_control,
+        })
+    }
 }
 
 #[cfg(test)]

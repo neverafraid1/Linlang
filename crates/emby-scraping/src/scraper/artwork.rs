@@ -29,10 +29,11 @@ impl ScrapeSession<'_> {
         })
     }
 
-    pub(super) async fn images_only(
-        &mut self,
+    pub(super) async fn image_only_metadata(
+        &self,
+        series: &SeriesLookup<'_>,
         providers: &[&ScrapeSource<'_>],
-    ) -> anyhow::Result<ScrapeOutcome> {
+    ) -> anyhow::Result<Option<MetadataResult>> {
         let mut provider_ids = provider_ids_json_to_map(&self.row.provider_ids);
         if matches!(self.media_type, MediaType::Season | MediaType::Episode) {
             // `images_only` never validates child metadata against TMDB;
@@ -43,13 +44,30 @@ impl ScrapeSession<'_> {
             provider_ids,
             ..Default::default()
         };
+        for source in providers {
+            if source.provider.posterizarr().is_some()
+                || image_external_id(series, self.media_type, source.name, &merged)
+                    .await?
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                return Ok(Some(merged));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn images_only(
+        &mut self,
+        providers: &[&ScrapeSource<'_>],
+        merged: &MetadataResult,
+    ) -> anyhow::Result<ScrapeOutcome> {
         let language = self
             .options
             .preferred_image_language
             .as_deref()
             .unwrap_or(self.lang);
         let row = self.row;
-        let result = refresh_artwork(self, row, providers, language, &merged).await?;
+        let result = refresh_artwork(self, row, providers, language, merged).await?;
         if self.stale_snapshot.load(Ordering::Relaxed) {
             return Ok(self.stale_outcome());
         }
@@ -257,15 +275,15 @@ pub(super) async fn refresh_artwork(
     let pool = session.pool;
     let item_id = existing_row.id;
     let series = SeriesLookup::new(pool, item_id);
-    let media_type = session.media_type;
     let options = session.options;
     // Metadata-only refreshes preserve cached artwork. For `replace_images`,
     // keep the existing DB rows intact until fresh artwork downloads succeed so
     // an upstream failure never leaves the item without posters or backdrops.
-    let local = if options.replace_images {
-        LocalArtwork::default()
+    let (local, before) = if options.replace_images {
+        let slots = emby_db::repo::images::entity_image_slots(pool, existing_row.entity_id).await?;
+        (LocalArtwork::default(), Some(slots))
     } else {
-        session.load_local_artwork().await?
+        (session.load_local_artwork().await?, None)
     };
     // Already committed slots do not enter the download plan again. Complete
     // missing local copies on a retry, without replacing the user's files.
@@ -298,56 +316,22 @@ pub(super) async fn refresh_artwork(
         client: build_http_client_with_policy(session.proxy_url, session.options.outbound_policy)?,
         observed: existing_row,
     };
-    for src in image_providers {
-        if image_requirements_satisfied(&artwork.tags, &artwork.backdrops, options) {
-            break;
-        }
-        if let Some(fetcher) = src.provider.posterizarr() {
-            result.dispatch |= artwork
-                .fill_posterizarr(session, &series, fetcher, artwork_merged)
-                .await?;
-            if session.stale_snapshot.load(Ordering::Relaxed) {
-                return Ok(ArtworkResult {
-                    changed: result.changed,
-                    dispatch: false,
-                });
-            }
-            continue;
-        }
-        if src.name == "TheMovieDb"
-            && media_type == MediaType::Episode
-            && artwork
-                .fill_episode_still(session, artwork_merged, image_lang)
-                .await?
-        {
-            continue;
-        }
-        let ext_id = image_external_id(&series, media_type, src.name, artwork_merged).await?;
-        if !session.sync_series_snapshot(&series) {
-            return Ok(ArtworkResult {
-                changed: result.changed,
-                dispatch: false,
-            });
-        }
-        let Some(ext_id) = ext_id else {
-            continue;
-        };
-        let images = match src.provider.get_images(&ext_id, media_type).await {
-            Ok(images) => images,
-            Err(error) if error.is_cancelled() => return Err(error.into()),
-            Err(MetadataError::NotFound(message)) => {
-                debug!("{} has no images for {ext_id}: {message}", src.name);
-                continue;
-            }
-            Err(error) => {
-                warn!("{} get_images failed for {ext_id}: {error}", src.name);
-                continue;
-            }
-        };
-        artwork.fill(session, &images, image_lang).await?;
+    result.dispatch = artwork
+        .fill_providers(
+            session,
+            &series,
+            image_providers,
+            artwork_merged,
+            image_lang,
+        )
+        .await?;
+    if session.stale_snapshot.load(Ordering::Relaxed) {
+        return Ok(result);
     }
-
-    result.changed |= artwork.commit(session).await?;
+    result.changed |= match before {
+        Some(slots) => artwork.commit(session, &slots).await?,
+        None => artwork.changed,
+    };
     Ok(result)
 }
 
@@ -415,6 +399,63 @@ impl<'a> ArtworkDownload<'a> {
 }
 
 impl ArtworkRefresh<'_> {
+    pub(super) async fn fill_providers(
+        &mut self,
+        session: &mut ScrapeSession<'_>,
+        series: &SeriesLookup<'_>,
+        image_providers: &[&ScrapeSource<'_>],
+        artwork_merged: &MetadataResult,
+        image_lang: &str,
+    ) -> anyhow::Result<bool> {
+        let media_type = session.media_type;
+        let options = session.options;
+        let mut dispatch = false;
+        for src in image_providers {
+            if image_requirements_satisfied(&self.tags, &self.backdrops, options) {
+                break;
+            }
+            if let Some(fetcher) = src.provider.posterizarr() {
+                dispatch |= self
+                    .fill_posterizarr(session, series, fetcher, artwork_merged)
+                    .await?;
+                if session.stale_snapshot.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if src.name == "TheMovieDb"
+                && media_type == MediaType::Episode
+                && self
+                    .fill_episode_still(session, artwork_merged, image_lang)
+                    .await?
+            {
+                continue;
+            }
+            let ext_id = image_external_id(series, media_type, src.name, artwork_merged).await?;
+            if !session.sync_series_snapshot(series) {
+                return Ok(false);
+            }
+            let Some(ext_id) = ext_id else {
+                continue;
+            };
+            let images = match src.provider.get_images(&ext_id, media_type).await {
+                Ok(images) => images,
+                Err(error) if error.is_cancelled() => return Err(error.into()),
+                Err(MetadataError::NotFound(message)) => {
+                    debug!("{} has no images for {ext_id}: {message}", src.name);
+                    continue;
+                }
+                Err(error) => {
+                    warn!("{} get_images failed for {ext_id}: {error}", src.name);
+                    continue;
+                }
+            };
+            self.fill(session, &images, image_lang).await?;
+        }
+
+        Ok(dispatch)
+    }
+
     async fn fill_posterizarr(
         &mut self,
         session: &mut ScrapeSession<'_>,
@@ -494,15 +535,24 @@ impl ArtworkRefresh<'_> {
         self.record(session, kind, stored, None).await
     }
 
-    async fn commit(self, session: &ScrapeSession<'_>) -> anyhow::Result<bool> {
+    async fn commit(
+        self,
+        session: &ScrapeSession<'_>,
+        before: &emby_db::repo::images::ImageSlots,
+    ) -> anyhow::Result<bool> {
         if self.staged.is_empty() {
             return Ok(self.changed);
         }
-        let Some((changed, removed_paths)) = emby_db::repo::images::replace_entity_images(
+        let Some(emby_db::repo::images::ImageReplacement {
+            changed,
+            removed_paths,
+            accepted_types,
+        }) = emby_db::repo::images::replace_unchanged_entity_images(
             session.pool,
             self.observed,
-            Some(&session.observed_identity),
+            &session.observed_identity,
             &self.staged,
+            before,
         )
         .await?
         else {
@@ -520,6 +570,9 @@ impl ArtworkRefresh<'_> {
             warn!(%error, "Cannot remove replaced item artwork after commit");
         }
         for image in &self.staged {
+            if !accepted_types.contains(&image.image_type) {
+                continue;
+            }
             save_published_copy(
                 session,
                 &image.image_type,
@@ -725,20 +778,11 @@ async fn save_published_copy(
     format: &str,
 ) -> anyhow::Result<()> {
     if session.options.save_artwork_into_media_folders {
-        save_local_artwork_copy(
-            session.media_path,
-            session.item_type,
-            kind,
-            index,
-            path,
-            format,
-            session.options.replace_images,
-        )
-        .await
-        .map_err(|error| {
-            anyhow::Error::new(MetadataError::IoError(error))
-                .context(format!("Cannot save {kind} artwork beside the media"))
-        })?;
+        save_local_artwork_copy(session, kind, index, path, format)
+            .await
+            .map_err(|error| {
+                error.context(format!("Cannot save {kind} artwork beside the media"))
+            })?;
     }
     Ok(())
 }

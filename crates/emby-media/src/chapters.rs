@@ -42,7 +42,7 @@ async fn probe_chapters_and_hdr(
     let media_input = media_path.to_string_lossy();
     let mut command = media_command(ffprobe_path);
     command.args(["-protocol_whitelist", protocol_whitelist]);
-    thumbnail::apply_remote_input_timeout(&mut command, &media_input);
+    thumbnail::apply_input_options(&mut command, &media_input);
     command
         .args([
             "-v",
@@ -154,7 +154,7 @@ async fn run_chapter_ffmpeg_once(
         protocol_whitelist,
     ]);
     thumbnail::configure_vulkan(&mut command, use_vulkan);
-    thumbnail::apply_remote_input_timeout(&mut command, &media_input);
+    thumbnail::apply_input_options(&mut command, &media_input);
     command
         .args(["-ss", seek_time, "-i"])
         .arg(media_path)

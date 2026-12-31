@@ -61,6 +61,7 @@ impl MediaSource {
                 url: line.to_string(),
             })
         } else if is_local_path(line) {
+            validate_local_media(Path::new(line), &[])?;
             Ok(Self::Local {
                 path: PathBuf::from(line),
             })
@@ -122,10 +123,90 @@ pub fn is_remote_target(target: &str) -> bool {
 /// Resolve relative files against their wrapper, preserving URLs verbatim.
 pub fn resolve_strm_target(strm_path: &Path, content: &str) -> Option<MediaSource> {
     let target = first_target(content)?;
-    if is_remote_target(target) || is_local_path(target) {
+    if is_remote_target(target) {
+        return Some(MediaSource::from_resolved_strm_target(target));
+    }
+    let bytes = content.as_bytes();
+    validate_local_media(
+        Path::new(target),
+        &bytes[..bytes.len().min(LOCAL_HEADER_BYTES as usize)],
+    )
+    .ok()?;
+    if is_local_path(target) {
         return Some(MediaSource::from_resolved_strm_target(target));
     }
     Some(MediaSource::local(strm_path.parent()?.join(target)))
+}
+
+/// Local inputs authorize a single file. Exclude demuxers that can open
+/// secondary resources even if the input changes after header inspection.
+pub const LOCAL_MEDIA_FORMATS: &str = concat!(
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,mpegts,mpegtsraw,flv,live_flv,",
+    "asf,rm,ogg,mxf,m4v,h264,hevc,av1,vp8,vp9,ivf,vc1,mpegvideo,dv,nut,wv,w64,",
+    "wav,aiff,mp3,aac,flac,ape,ac3,eac3,dts,dtshd,truehd,mlp,tta,dsf,amr,caf,",
+    "au,loas,mpc,mpc8,oma,tak,wavpack,webvtt,srt,ass"
+);
+pub const LOCAL_HEADER_BYTES: u64 = 8192;
+
+pub fn validate_local_media(path: &Path, header: &[u8]) -> MediaResult<()> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let playlist = [
+        "m3u", "m3u8", "pls", "xspf", "asx", "ffconcat", "mpd", "concat",
+    ]
+    .iter()
+    .any(|ext| extension.eq_ignore_ascii_case(ext));
+    if playlist || playlist_header(header) {
+        return Err(MediaError::Forbidden(
+            "Local playlists are unsupported".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn playlist_header(header: &[u8]) -> bool {
+    let header = header
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(header)
+        .trim_ascii_start();
+    if !matches!(header.first(), Some(b'#' | b'f' | b'F' | b'[' | b'<')) {
+        return false;
+    }
+    let lower = header.to_ascii_lowercase();
+    let text = String::from_utf8_lossy(&lower);
+    text.starts_with("#extm3u")
+        || text.starts_with("ffconcat version")
+        || text.starts_with("[playlist]")
+        || (text.starts_with('<')
+            && ["<asx", "<playlist", "<mpd", "<smoothstreamingmedia"]
+                .iter()
+                .any(|tag| text.contains(*tag)))
+}
+
+#[cfg(test)]
+#[test]
+fn local_playlist_checks_preserve_remote_manifests_and_binary_media() {
+    let wrapper = Path::new("/library/input.strm");
+    for name in ["a.M3U", "a.m3u8", "a.pls", "a.asx", "a.xspf", "a.ffconcat"] {
+        assert!(resolve_strm_target(wrapper, name).is_none());
+    }
+    for header in [
+        "\u{feff} #EXTM3U",
+        "ffconcat version 1.0",
+        "[Playlist]",
+        "<ASX>",
+        "<?xml version='1.0'?>\n<playlist>",
+    ] {
+        assert!(validate_local_media(Path::new("/a.mp4"), header.as_bytes()).is_err());
+        assert!(resolve_strm_target(wrapper, header).is_none());
+    }
+    assert!(validate_local_media(Path::new("/a.ts"), b"\x47\x00").is_ok());
+    let url = "https://cdn.example/a.m3u8?key=one";
+    assert!(
+        matches!(resolve_strm_target(wrapper, url), Some(MediaSource::Remote { url: u }) if u == url)
+    );
 }
 
 /// Determine if a string looks like a local filesystem path.
@@ -203,6 +284,7 @@ pub fn input_protocol_whitelist(input: &str) -> Result<&'static str, String> {
     if is_remote_target(input) {
         validate_remote_media_input(input).map(remote_protocol_whitelist)
     } else {
+        validate_local_media(Path::new(input), &[]).map_err(|error| error.to_string())?;
         Ok("file,pipe")
     }
 }

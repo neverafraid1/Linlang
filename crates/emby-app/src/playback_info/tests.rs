@@ -211,23 +211,27 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         )
         .audio_index
     };
+    let identity = UrlIdentity {
+        item_id: "1",
+        device_id: "device",
+        media_source_id: "source",
+        play_session_id: "session",
+        token: "",
+    };
     let url_for = |source: &MediaSourceInfo| {
         build_transcoding_url(
-            "1",
-            "device",
-            "source",
-            "session",
-            "",
+            &identity,
             &query,
             source.run_time_ticks,
             audio_index(source, query.audio_stream_index),
             None,
-            "h264",
-            "aac",
-            query
-                .max_streaming_bitrate
-                .and_then(|v| u64::try_from(v).ok()),
-            None,
+            ("h264", "aac"),
+            (
+                query
+                    .max_streaming_bitrate
+                    .and_then(|v| u64::try_from(v).ok()),
+                None,
+            ),
         )
     };
     let url = url_for(&source);
@@ -240,11 +244,7 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
     assert!(!url_for(&source).contains("AudioStreamIndex="));
 
     let disabled_sub_url = build_transcoding_url(
-        "1",
-        "device",
-        "source",
-        "session",
-        "",
+        &identity,
         &PlaybackInfoQuery {
             subtitle_stream_index: Some(-1),
             ..Default::default()
@@ -252,19 +252,13 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         None,
         Some(2),
         Some(-1),
-        "h264",
-        "aac",
-        None,
-        None,
+        ("h264", "aac"),
+        (None, None),
     );
     assert!(!disabled_sub_url.contains("SubtitleStreamIndex="));
 
     let clamped_start_url = build_transcoding_url(
-        "1",
-        "device",
-        "source",
-        "session",
-        "",
+        &identity,
         &PlaybackInfoQuery {
             start_time_ticks: Some(120_000_000),
             ..Default::default()
@@ -272,19 +266,13 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         Some(100_000_000),
         None,
         None,
-        "h264",
-        "aac",
-        None,
-        None,
+        ("h264", "aac"),
+        (None, None),
     );
     assert!(!clamped_start_url.contains("StartTimeTicks="));
 
     let valid_start_url = build_transcoding_url(
-        "1",
-        "device",
-        "source",
-        "session",
-        "",
+        &identity,
         &PlaybackInfoQuery {
             start_time_ticks: Some(50_000_000),
             ..Default::default()
@@ -292,12 +280,64 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         Some(100_000_000),
         None,
         None,
-        "h264",
-        "aac",
-        None,
-        None,
+        ("h264", "aac"),
+        (None, None),
     );
     assert!(valid_start_url.contains("StartTimeTicks=50000000"));
+}
+
+#[test]
+fn hls_requires_an_executable_explicit_subtitle_rendition() {
+    let query = PlaybackInfoQuery {
+        subtitle_stream_index: Some(3),
+        ..Default::default()
+    };
+    let ctx = PlaybackSourceConfigContext {
+        fallback_item_id: "1",
+        device_id: "tv",
+        play_session_id: "ps",
+        token: "",
+        query: &query,
+        enable_subtitle_extraction: true,
+        policy: profile::SourcePlanPolicy {
+            allow_direct_play: true,
+            allow_direct_stream: true,
+            allow_transcoding: true,
+            video_transcoding_allowed: true,
+            audio_transcoding_allowed: true,
+            remuxing_allowed: true,
+            effective_max_bitrate: None,
+        },
+    };
+    for (codec, extraction, expected) in [
+        ("subrip", true, true),
+        ("subrip", false, false),
+        ("hdmv_pgs_subtitle", true, false),
+    ] {
+        let mut source = MediaSourceInfo {
+            supports_transcoding: true,
+            supports_direct_play: true,
+            media_streams: vec![MediaStream {
+                index: 3,
+                stream_type: Some(MediaStreamType::Subtitle),
+                codec: Some(codec.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        configure_media_source_for_playback(
+            &mut source,
+            &ctx,
+            extraction,
+            emby_playback::track_selection::SelectedTracks {
+                audio_index: None,
+                subtitle_index: Some(3),
+            },
+        );
+        assert_eq!(source.transcoding_url.is_some(), expected);
+        assert_eq!(source.media_streams[0].delivery_url.is_some(), expected);
+        assert!(source.supports_direct_play);
+    }
 }
 
 #[test]
@@ -310,13 +350,15 @@ fn playback_urls_are_derived_from_this_request() {
         token: "new",
         query: &query,
         enable_subtitle_extraction: false,
-        allow_direct_play: true,
-        allow_direct_stream: true,
-        allow_transcoding: true,
-        video_transcoding_allowed: true,
-        audio_transcoding_allowed: true,
-        remuxing_allowed: true,
-        effective_max_bitrate: None,
+        policy: profile::SourcePlanPolicy {
+            allow_direct_play: true,
+            allow_direct_stream: true,
+            allow_transcoding: true,
+            video_transcoding_allowed: true,
+            audio_transcoding_allowed: true,
+            remuxing_allowed: true,
+            effective_max_bitrate: None,
+        },
     };
     let mut source = MediaSourceInfo {
         direct_stream_url: Some("/obsolete".into()),
@@ -396,13 +438,15 @@ fn device_profile_selects_direct_play_audio_only_transcode_or_full_transcode() {
         token: "tok",
         query: &query,
         enable_subtitle_extraction: false,
-        allow_direct_play: true,
-        allow_direct_stream: true,
-        allow_transcoding: true,
-        video_transcoding_allowed: false,
-        audio_transcoding_allowed: true,
-        remuxing_allowed: true,
-        effective_max_bitrate: None,
+        policy: profile::SourcePlanPolicy {
+            allow_direct_play: true,
+            allow_direct_stream: true,
+            allow_transcoding: true,
+            video_transcoding_allowed: false,
+            audio_transcoding_allowed: true,
+            remuxing_allowed: true,
+            effective_max_bitrate: None,
+        },
     };
     let mut h264_dts = make_source("mkv", "h264", "dts", 6_000_000, 4_500_000);
     configure_media_source_for_playback(
@@ -446,8 +490,11 @@ fn device_profile_selects_direct_play_audio_only_transcode_or_full_transcode() {
     // 3. Exceeding max bitrate with EnableVideoPlaybackTranscoding=false MUST disallow
     //    the stream instead of advertising VideoCodec=copy.
     let limited_ctx = PlaybackSourceConfigContext {
-        video_transcoding_allowed: false,
-        effective_max_bitrate: Some(4_000_000),
+        policy: profile::SourcePlanPolicy {
+            video_transcoding_allowed: false,
+            effective_max_bitrate: Some(4_000_000),
+            ..empty_ctx.policy
+        },
         ..empty_ctx
     };
     let mut over_budget = make_source("mp4", "h264", "aac", 12_000_000, 11_000_000);
@@ -549,13 +596,15 @@ fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budg
         token: "tok",
         query: &query,
         enable_subtitle_extraction: false,
-        allow_direct_play: true,
-        allow_direct_stream: true,
-        allow_transcoding: true,
-        video_transcoding_allowed: true,
-        audio_transcoding_allowed: false,
-        remuxing_allowed: true,
-        effective_max_bitrate: None,
+        policy: profile::SourcePlanPolicy {
+            allow_direct_play: true,
+            allow_direct_stream: true,
+            allow_transcoding: true,
+            video_transcoding_allowed: true,
+            audio_transcoding_allowed: false,
+            remuxing_allowed: true,
+            effective_max_bitrate: None,
+        },
     };
     let mut hevc_aac = make_source(
         "mkv",
@@ -589,7 +638,10 @@ fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budg
     assert!(!hevc_opus.supports_transcoding);
 
     let full_tx_ctx = PlaybackSourceConfigContext {
-        audio_transcoding_allowed: true,
+        policy: profile::SourcePlanPolicy {
+            audio_transcoding_allowed: true,
+            ..no_audio_tx_ctx.policy
+        },
         ..no_audio_tx_ctx
     };
     let mut hevc_opus_ok = make_source(
@@ -611,9 +663,12 @@ fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budg
     // I8(a): 5 Mbps total / 3.5 Mbps H.264 video + 1.5 Mbps DTS under 4 Mbps cap
     // with video transcoding disabled -> copies 3.5M video and encodes 128k AAC.
     let cap_no_vtx_ctx = PlaybackSourceConfigContext {
-        video_transcoding_allowed: false,
-        audio_transcoding_allowed: true,
-        effective_max_bitrate: Some(4_000_000),
+        policy: profile::SourcePlanPolicy {
+            video_transcoding_allowed: false,
+            audio_transcoding_allowed: true,
+            effective_max_bitrate: Some(4_000_000),
+            ..no_audio_tx_ctx.policy
+        },
         ..no_audio_tx_ctx
     };
     let mut five_mbps = make_source(
@@ -638,7 +693,10 @@ fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budg
     // I8(c): 4.5 Mbps copied audio under 4 Mbps cap cannot be copied -> encodes audio
     // and deducts 128k AAC from 4M cap (VideoBitRate=3872000).
     let cap_full_ctx = PlaybackSourceConfigContext {
-        effective_max_bitrate: Some(4_000_000),
+        policy: profile::SourcePlanPolicy {
+            effective_max_bitrate: Some(4_000_000),
+            ..full_tx_ctx.policy
+        },
         ..full_tx_ctx
     };
     let mut huge_audio = make_source(
@@ -664,9 +722,12 @@ fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budg
     let empty_query = PlaybackInfoQuery::default();
     let cap_direct_ctx = PlaybackSourceConfigContext {
         query: &empty_query,
-        video_transcoding_allowed: false,
-        audio_transcoding_allowed: false,
-        effective_max_bitrate: Some(4_000_000),
+        policy: profile::SourcePlanPolicy {
+            video_transcoding_allowed: false,
+            audio_transcoding_allowed: false,
+            effective_max_bitrate: Some(4_000_000),
+            ..no_audio_tx_ctx.policy
+        },
         ..no_audio_tx_ctx
     };
     let mut mkv_missing_vbr = make_source(
@@ -697,13 +758,15 @@ fn remux_disabled_never_advertises_copy_only_transcoding_url_even_when_direct_av
         token: "tok",
         query: &query,
         enable_subtitle_extraction: false,
-        allow_direct_play: true,
-        allow_direct_stream: true,
-        allow_transcoding: true,
-        video_transcoding_allowed: true,
-        audio_transcoding_allowed: false,
-        remuxing_allowed: false,
-        effective_max_bitrate: None,
+        policy: profile::SourcePlanPolicy {
+            allow_direct_play: true,
+            allow_direct_stream: true,
+            allow_transcoding: true,
+            video_transcoding_allowed: true,
+            audio_transcoding_allowed: false,
+            remuxing_allowed: false,
+            effective_max_bitrate: None,
+        },
     };
     let selected = emby_playback::track_selection::SelectedTracks {
         audio_index: Some(0),
@@ -736,7 +799,10 @@ fn remux_disabled_never_advertises_copy_only_transcoding_url_even_when_direct_av
 
     // Enabling remuxing restores the copy-only fallback URL cleanly.
     let remux_ctx = PlaybackSourceConfigContext {
-        remuxing_allowed: true,
+        policy: profile::SourcePlanPolicy {
+            remuxing_allowed: true,
+            ..ctx.policy
+        },
         ..ctx
     };
     let mut audio_only_remux = MediaSourceInfo {

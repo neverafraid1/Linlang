@@ -111,6 +111,23 @@ pub(super) fn hls_subtitle_playlist(request: SubtitlePlaylist<'_>) -> String {
         .unwrap_or_else(|error| panic!("unexpected subtitle playlist validation failure: {error}"))
 }
 
+pub(super) fn validate_subtitle_identity(
+    media_source_id: &str,
+    play_session_id: &str,
+) -> ApiResult<()> {
+    if play_session_id.len() > MAX_SUBTITLE_PLAY_SESSION_ID_BYTES {
+        return Err(ApiError::ValidationError(format!(
+            "PlaySessionId exceeds {MAX_SUBTITLE_PLAY_SESSION_ID_BYTES} bytes"
+        )));
+    }
+    if media_source_id.len() > MAX_SUBTITLE_MEDIA_SOURCE_ID_BYTES {
+        return Err(ApiError::ValidationError(format!(
+            "MediaSourceId exceeds {MAX_SUBTITLE_MEDIA_SOURCE_ID_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn build_hls_subtitle_playlist(request: SubtitlePlaylist<'_>) -> ApiResult<String> {
     const TICKS_PER_SECOND: i64 = 10_000_000;
     let SubtitlePlaylist {
@@ -123,16 +140,7 @@ pub(super) fn build_hls_subtitle_playlist(request: SubtitlePlaylist<'_>) -> ApiR
         encoded_token,
         clock,
     } = request;
-    if play_session_id.len() > MAX_SUBTITLE_PLAY_SESSION_ID_BYTES {
-        return Err(ApiError::ValidationError(format!(
-            "PlaySessionId exceeds {MAX_SUBTITLE_PLAY_SESSION_ID_BYTES} bytes"
-        )));
-    }
-    if media_source_id.len() > MAX_SUBTITLE_MEDIA_SOURCE_ID_BYTES {
-        return Err(ApiError::ValidationError(format!(
-            "MediaSourceId exceeds {MAX_SUBTITLE_MEDIA_SOURCE_ID_BYTES} bytes"
-        )));
-    }
+    validate_subtitle_identity(media_source_id, play_session_id)?;
     let manifest_format = normalize_manifest_subtitles(manifest_subtitles)?;
     let start_ticks = (clock.local_ms as i64).saturating_mul(10_000);
     let runtime_ticks = runtime_ticks

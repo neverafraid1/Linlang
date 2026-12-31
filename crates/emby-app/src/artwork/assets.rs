@@ -834,6 +834,99 @@ impl Artwork {
             .await
     }
 }
+impl Artwork {
+    /// Global taxonomy and person images can be stored beside media. Only
+    /// consider libraries visible to the caller and containing this path.
+    async fn global_image_roots(
+        &self,
+        principal: AccessPrincipal,
+        path: &std::path::Path,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        use std::io::{Error, ErrorKind};
+        let visible = match principal {
+            AccessPrincipal::User(user) => Some(
+                emby_catalog::access::visible_library_ids(self.catalog_access(), user)
+                    .await
+                    .map_err(Error::other)?,
+            ),
+            AccessPrincipal::UnboundAdminApiKey => None,
+            AccessPrincipal::AnonymousImage => return Err(ErrorKind::PermissionDenied.into()),
+        };
+        let libraries =
+            crate::library_helpers::physical_library_paths(&self.db, visible.as_deref())
+                .await
+                .map_err(Error::other)?;
+        Ok(libraries
+            .into_iter()
+            .flat_map(|(_, paths)| paths)
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .collect())
+    }
+
+    /// Managed paths need no catalog lookup. For library sidecars resolve only
+    /// the authorized owner's library, never every mount visible to the server.
+    pub async fn image_roots(
+        &self,
+        path: &std::path::Path,
+        row: Option<&StoredImage>,
+        principal: AccessPrincipal,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        use std::io::{Error, ErrorKind};
+        if path.starts_with(&self.cache_dir) {
+            return Ok(vec![self.cache_dir.clone()]);
+        }
+        let originals = self.store.data_dir().join("images");
+        if path.starts_with(&originals) {
+            return Ok(vec![originals]);
+        }
+        let meta = tokio::fs::symlink_metadata(path).await?;
+        if meta.is_symlink() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if !meta.is_file() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let library_id = match row {
+            Some(row) if row.owner_type.as_deref() == Some("Entity") => {
+                images::artwork_library_id(&self.db, row.item_id)
+                    .await
+                    .map_err(Error::other)?
+                    .ok_or(ErrorKind::PermissionDenied)?
+            }
+            Some(row) if row.owner_type.as_deref() == Some("Library") => row.item_id,
+            Some(row) if matches!(row.owner_type.as_deref(), Some("Genre" | "Collection")) => {
+                return self.global_image_roots(principal, path).await;
+            }
+            None => return self.global_image_roots(principal, path).await,
+            _ => return Err(ErrorKind::PermissionDenied.into()),
+        };
+        let library = emby_db::repo::libraries::get_by_id(&self.db, library_id)
+            .await
+            .map_err(Error::other)?
+            .ok_or(ErrorKind::PermissionDenied)?;
+        let paths = crate::library_helpers::library_paths(&library).map_err(Error::other)?;
+        Ok(paths
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .collect())
+    }
+}
+
+// The API header limiter accepts a path and supplies a permit. Scope roots
+// to that one future, then move them into the worker with the permit.
+tokio::task_local! { static HEADER_ROOTS: Vec<PathBuf>; }
+
+pub async fn with_header_roots<T>(
+    roots: Vec<PathBuf>,
+    probe: impl std::future::Future<Output = T>,
+) -> T {
+    HEADER_ROOTS.scope(roots, probe).await
+}
+
+pub use emby_metadata::images::open_artwork;
+
 /// Read image dimensions on a blocking worker while moving the admission permit
 /// into the blocking task so cancelling the async future cannot release the
 /// permit before the blocking reader actually exits.
@@ -841,8 +934,12 @@ pub async fn read_dimensions(
     path: PathBuf,
     permit: impl Send + 'static,
 ) -> Result<(u32, u32), image::ImageError> {
+    let roots = HEADER_ROOTS
+        .try_with(Clone::clone)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
     read_dimensions_with_reader(permit, move || {
-        emby_metadata::images::read_image_dimensions_from_file_with_limits(&path)
+        let (file, _) = open_artwork(&path, &roots)?;
+        emby_metadata::images::read_open_image_dimensions(file)
     })
     .await
 }

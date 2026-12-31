@@ -17,6 +17,7 @@ impl ShutdownReport {
 pub(super) struct StopFilter<'a> {
     pub(super) play_session_id: Option<&'a str>,
     pub(super) auth_session_id: Option<&'a str>,
+    pub(super) item_id: Option<&'a str>,
     pub(super) exclude_auth_session_id: Option<&'a str>,
     pub(super) user_id: Option<Uuid>,
     pub(super) device_id: Option<&'a str>,
@@ -76,7 +77,8 @@ impl TranscodeManager {
                 &task.auth_session_id,
                 task.user_id,
                 &task.device_id,
-            ) {
+            ) && filter.item_id.is_none_or(|id| id == task.item_id)
+            {
                 let targets = snapshot.entry(task.key().clone()).or_default();
                 targets.active_generation = Some(task.generation);
             }
@@ -88,7 +90,8 @@ impl TranscodeManager {
                 &reservation.auth_session_id,
                 reservation.user_id,
                 &reservation.device_id,
-            ) {
+            ) && filter.item_id.is_none()
+            {
                 let targets = snapshot.entry(reservation.key().clone()).or_default();
                 targets.fallback_generation = Some(reservation.generation);
                 if revoke_fallbacks {
@@ -107,8 +110,21 @@ impl TranscodeManager {
                 &output.access.auth_session_id,
                 owner_uid,
                 &output.access.device_id,
-            ) {
+            ) && filter.item_id.is_none_or(|id| {
+                id == output.access.item_id || id == output.access.requested_item_id
+            }) {
                 let targets = snapshot.entry(output.session_id.clone()).or_default();
+                // A Stop can name the logical item, while the active task
+                // records the physical version. Match the exact output owner.
+                if filter.item_id.is_some()
+                    && targets.active_generation.is_none()
+                    && self
+                        .process_controls
+                        .get(&output.session_id)
+                        .is_some_and(|control| control.generation == output.generation)
+                {
+                    targets.active_generation = Some(output.generation);
+                }
                 targets.outputs.push(HlsOutputTarget {
                     storage_id: output.key().clone(),
                     output_dir: output.output_dir.clone(),
@@ -393,6 +409,27 @@ impl TranscodeManager {
                 }
             });
         }
+    }
+
+    /// Capture and signal only generations owned by this login. A client
+    /// without a play ID can still stop its implicit HLS output.
+    pub fn cancel_reported_playback(
+        &self,
+        auth_session: &str,
+        user: Uuid,
+        device: &str,
+        play_id: Option<&str>,
+        item: Option<i64>,
+    ) {
+        let item = item.filter(|_| play_id.is_none()).map(|id| id.to_string());
+        self.cancel_matching(StopFilter {
+            auth_session_id: Some(auth_session),
+            user_id: Some(user),
+            device_id: Some(device),
+            play_session_id: play_id,
+            item_id: item.as_deref(),
+            ..Default::default()
+        });
     }
 
     /// Cancel all active transcodes and remove tracked HLS sessions and output

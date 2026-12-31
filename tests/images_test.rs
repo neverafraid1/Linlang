@@ -171,6 +171,11 @@ async fn verify_local_backdrop_edits(
 
     let pool = &app.state.db;
     let dir = tempfile::tempdir()?;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(library)
+        .bind(json!(["/media", dir.path().to_string_lossy()]))
+        .execute(pool)
+        .await?;
     let media = dir.path().join("Local.mkv");
     let first = dir.path().join("fanart.png");
     let second = dir.path().join("fanart1.png");

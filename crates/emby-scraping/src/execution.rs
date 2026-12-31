@@ -1,5 +1,5 @@
 //! Per-version serialization and intake policy for all scrape entry points.
-use crate::scraper::{ScrapeAttempt, ScrapeOutcome, ScrapeRequest, scrape_tracked};
+use crate::scraper::{ScrapeAdmission, ScrapeOutcome, ScrapeRequest, scrape_tracked};
 use emby_core::concurrency::{DynamicGate, KeyedAsyncLocks, until_cancelled};
 use emby_db::{PgPool, repo::scrape_tracking};
 use std::{
@@ -91,6 +91,23 @@ async fn until_cancelled_any<T>(
             result = work => Some(result),
         },
         None => until_cancelled(Some(shutdown), work).await,
+    }
+}
+
+pub(crate) fn metadata_only(job: &scrape_tracking::QueueRowSnapshot) -> bool {
+    job.nfo_path.is_none() && job.image_paths.is_empty() && job.replace_local_image_paths.is_empty()
+}
+
+fn execution_error(error: anyhow::Error) -> ScrapeError {
+    let error = match error.downcast::<emby_db::DbError>() {
+        Ok(db) => return db.into(),
+        Err(other) => other,
+    };
+    match error.downcast::<emby_metadata::MetadataError>() {
+        Ok(provider) => provider.into(),
+        Err(other) => {
+            ScrapeError::Failed(scrape_tracking::sanitize_scrape_error(&other.to_string()))
+        }
     }
 }
 
@@ -271,7 +288,9 @@ impl ScrapeService {
                     scrape_tracking::QueueSettlement::Manual(None)
                 } else {
                     scrape_tracking::QueueSettlement::Manual(
-                        scrape_tracking::queue_row_snapshot(&self.db, item_id).await?,
+                        scrape_tracking::queue_row_snapshot(&self.db, item_id)
+                            .await?
+                            .filter(metadata_only),
                     )
                 };
                 request
@@ -283,7 +302,7 @@ impl ScrapeService {
         if is_cancelled_any(cancel, &self.shutdown) {
             return Ok(None);
         }
-        let mut attempt = ScrapeAttempt::new(queue_settlement, observed_version_path);
+        let catalog_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = scrape_tracked(
             &self.db,
             &self.cache_dir,
@@ -293,10 +312,16 @@ impl ScrapeService {
                 ..request
             },
             Some(&self.actor_enrichment),
-            &mut attempt,
+            ScrapeAdmission {
+                queue: queue_settlement,
+                observed_version_path,
+                cancel,
+                shutdown: Some(&self.shutdown),
+                catalog_written: catalog_written.clone(),
+            },
         )
         .await;
-        if result.is_err() && attempt.catalog_written {
+        if result.is_err() && catalog_written.load(std::sync::atomic::Ordering::Relaxed) {
             self.hooks.invalidate().await;
         }
         if result
@@ -309,9 +334,7 @@ impl ScrapeService {
                 Err(ScrapeError::Cancelled)
             };
         }
-        let outcome = result.map_err(|error| {
-            ScrapeError::Failed(scrape_tracking::sanitize_scrape_error(&error.to_string()))
-        })?;
+        let outcome = result.map_err(execution_error)?;
         self.emit_for_outcome(item_id, &outcome, options.replace_images)
             .await;
         Ok(Some(outcome))
@@ -321,6 +344,43 @@ impl ScrapeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_refresh_cannot_acknowledge_pending_sidecars() {
+        let mut job = scrape_tracking::QueueRowSnapshot {
+            version_id: 42,
+            observed_type: "Movie".into(),
+            name: "Movie".into(),
+            production_year: None,
+            media_path: None,
+            nfo_path: None,
+            image_paths: vec![],
+            replace_local_image_paths: vec![],
+            force_title_search: false,
+            is_new: false,
+            attempts: 0,
+            updated_at: chrono::Utc::now(),
+        };
+        assert!(metadata_only(&job));
+        job.replace_local_image_paths
+            .push("/media/poster.jpg".into());
+        assert!(Some(job.clone()).filter(metadata_only).is_none());
+        job.image_paths = std::mem::take(&mut job.replace_local_image_paths);
+        assert!(!metadata_only(&job));
+        job.image_paths.clear();
+        job.nfo_path = Some("/media/movie.nfo".into());
+        assert!(!metadata_only(&job));
+    }
+
+    #[test]
+    fn settlement_database_error_survives_context() {
+        let error =
+            anyhow::Error::new(emby_db::DbError::Conflict("settlement".into())).context("scrape");
+        assert!(matches!(
+            execution_error(error),
+            ScrapeError::Database(emby_db::DbError::Conflict(_))
+        ));
+    }
+
     #[tokio::test]
     async fn lock_version_scrape_serializes_same_version_without_blocking_distinct_versions() {
         let guard = lock_version_scrape(-1).await;

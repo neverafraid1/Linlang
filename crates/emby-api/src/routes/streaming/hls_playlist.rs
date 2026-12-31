@@ -43,6 +43,9 @@ pub(super) async fn hls_master(
     if let Err(error) = validate_source_stream_indices(&row, &q) {
         return ApiError::from(error).into_response();
     }
+    if let Err(error) = validate_master_subtitle(&state, &row, &q).await {
+        return error.into_response();
+    }
     let (plan, budget) = match plan_stream_query_bitrates(
         &mut q,
         &row,
@@ -302,28 +305,11 @@ async fn start_or_preview_hls_playlist(
         .authorization
         .visible_library_ids_epoch();
     let catalog_epoch = state.media_cache.media_read_cache_epoch();
-    let (item_id, row, permissions) = match resolve_streaming_item(
-        state.catalog_access(),
-        auth,
-        id,
-        q.media_source_id.as_deref(),
-        MediaSourceProjection::Tracks,
-    )
-    .await
-    {
-        Ok(item) => item,
-        Err(response) => return response,
+    let source = match prepare_transcode_source(state, auth, id, &q, headers, peer).await {
+        Ok(source) => source,
+        Err(response) => return *response,
     };
-    let (logical_path, execution_path) = match resolve_transcode_paths(state, &row).await {
-        Ok(paths) => paths,
-        Err(response) => return response,
-    };
-    let remote_cap =
-        match resolve_streaming_remote_bitrate_cap(state, &permissions, headers, peer).await {
-            Ok(cap) => cap,
-            Err(error) => return error.into_response(),
-        };
-
+    let item_id = source.row.id;
     let HlsPlayback {
         mut session_id,
         device_id,
@@ -333,38 +319,24 @@ async fn start_or_preview_hls_playlist(
         Ok(playback) => playback,
         Err(error) => return error.into_response(),
     };
-    let mut params = match build_transcode_params(
-        state,
-        &row,
-        logical_path,
-        execution_path,
-        &q,
-        video_codec.clone(),
-        audio_codec.clone(),
-        "hls".into(),
-        Some(3),
-        Some(session_id.clone()),
-    )
-    .await
+    let mut prepared = match source
+        .prepare(
+            state,
+            auth,
+            &q,
+            (video_codec.clone(), audio_codec.clone()),
+            "hls".into(),
+            Some(session_id.clone()),
+        )
+        .await
     {
-        Ok(params) => params,
-        Err(error) => return ApiError::from(error).into_response(),
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
     };
-    let plan = PlaybackPlan::new(&params, PlaybackOutput::Hls);
-    if let Some(response) =
-        transcode_plan_policy_denial(&permissions, state.catalog_access(), auth, &plan).await
-    {
-        return response;
-    }
-    let budget =
-        match apply_remote_bitrate_budget(&mut params, &row, &q, PlaybackOutput::Hls, remote_cap) {
-            Ok(budget) => budget,
-            Err(_) => return remote_bitrate_forbidden_response(),
-        };
     apply_hls_budget_to_session(
-        &budget,
+        &prepared.budget,
         &mut q,
-        &mut params,
+        &mut prepared.params,
         &mut session_id,
         auth,
         item_id,
@@ -388,7 +360,7 @@ async fn start_or_preview_hls_playlist(
         {
             return ApiError::from(emby_app::AppError::from(error)).into_response();
         }
-        let existing_playlist = state.execution.preview(&target, &params);
+        let existing_playlist = state.execution.preview(&target, &prepared.params);
         return hls_playlist_head_ok_response(
             existing_playlist.as_deref(),
             auth,
@@ -397,14 +369,9 @@ async fn start_or_preview_hls_playlist(
         .await;
     }
 
-    let permit = match state.delivery.reserve_stream(
-        auth,
-        &permissions,
-        item_id,
-        q.play_session_id.as_deref(),
-    ) {
+    let permit = match prepared.reserve(state, auth, &q) {
         Ok(permit) => permit,
-        Err(error) => return ApiError::from(error).into_response(),
+        Err(error) => return error.into_response(),
     };
     let request_meta = emby_core::hls::HlsRequestMetadata {
         requested_item_id: parse_media_id(id).unwrap_or(item_id).to_string(),
@@ -415,7 +382,7 @@ async fn start_or_preview_hls_playlist(
 
     let result = state
         .execution
-        .playlist(target, params, request_meta, fallback_target)
+        .playlist(target, prepared.params, request_meta, fallback_target)
         .await;
     playback_response(
         permit,

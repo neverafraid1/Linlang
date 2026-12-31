@@ -196,7 +196,7 @@ impl StreamSlots {
         })
     }
 
-    /// Only accepted reports may renew or release an already issued stream.
+    /// Stop affects playback quota only. Login eviction separately releases downloads.
     pub(crate) fn report(
         &self,
         user: Uuid,
@@ -206,13 +206,12 @@ impl StreamSlots {
         stopped: bool,
     ) {
         let now = Instant::now();
-        let logout = items.is_none() && play_id.is_none();
         self.0.remove_if_mut(&user, |_, slots| {
             slots.retain_mut(|slot| {
                 if !slot.live(now) {
                     return false;
                 }
-                if !logout && slot.mode != SlotMode::QuotaPlayback {
+                if slot.mode != SlotMode::QuotaPlayback {
                     return true;
                 }
                 let target = match (items, play_id) {
@@ -225,7 +224,7 @@ impl StreamSlots {
                                 .is_none_or(|(a, b)| a == b)
                     }
                     (None, Some(id)) => slot.play_id.as_deref() == Some(id),
-                    (None, None) => true, // logout
+                    (None, None) => true, // itemless Stop without an active binding
                 };
                 if &*slot.session != session || !target {
                     return true;

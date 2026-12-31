@@ -52,7 +52,7 @@ pub async fn search(
     let media_type = media_type_from_item_type(item_type);
 
     let provider_cfg = metadata_provider_config(service, lib_opts).await?;
-    let scrape_opts = ScrapeOptions::from_library_options(lib_opts, item_type);
+    let scrape_opts = ScrapeOptions::try_from_library_options(lib_opts, item_type)?;
 
     let query = emby_metadata::provider::MetadataSearchQuery {
         name,
@@ -245,9 +245,12 @@ pub async fn item_library_options(
 ) -> emby_db::DbResult<Option<Value>> {
     let library = emby_db::repo::libraries::get_options_and_type_for_version(pool, item_id).await?;
 
-    Ok(library.map(|(options, collection_type)| {
-        emby_core::library_options::effective_library_options(&options, &collection_type)
-    }))
+    library
+        .map(|(options, collection_type)| {
+            crate::scraper::persisted_options(&options, &collection_type)
+                .map_err(|error| emby_db::DbError::ValidationError(error.to_string()))
+        })
+        .transpose()
 }
 
 use emby_metadata::MetadataError;

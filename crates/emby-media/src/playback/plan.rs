@@ -182,6 +182,133 @@ fn resolve_allowed_codec(
     Err(format!("Unsupported {field}: {raw:?}"))
 }
 
+struct MuxerCodecs {
+    video: &'static [&'static str],
+    audio: &'static [&'static str],
+}
+
+impl MuxerCodecs {
+    fn for_container(container: &str) -> Result<Self, String> {
+        let (video, audio): (&[&str], &[&str]) = match container {
+            "webm" => (&["vp9", "vp8", "av1"], &["libopus", "libvorbis"]),
+            "mov" => (
+                &["h264", "hevc", "mpeg4"],
+                &["aac", "mp3", "ac3", "eac3", "pcm_s16le"],
+            ),
+            "mp4" | "m4v" => (
+                &["h264", "hevc", "av1", "vp9", "mpeg4"],
+                &["aac", "mp3", "ac3", "eac3", "libopus", "flac"],
+            ),
+            "ts" | "m2ts" | "mts" | "mpegts" => (
+                &["h264", "hevc", "mpeg2video"],
+                &["aac", "ac3", "eac3", "mp3", "mp2"],
+            ),
+            "mkv" | "matroska" => (
+                &[
+                    "h264",
+                    "hevc",
+                    "av1",
+                    "vp9",
+                    "vp8",
+                    "mpeg4",
+                    "msmpeg4v3",
+                    "mpeg2video",
+                    "theora",
+                ],
+                &[
+                    "aac",
+                    "mp3",
+                    "libopus",
+                    "ac3",
+                    "eac3",
+                    "flac",
+                    "libvorbis",
+                    "mp2",
+                    "pcm_s16le",
+                ],
+            ),
+            "flv" => (&["h264"], &["aac", "mp3"]),
+            "ogv" => (&["theora", "vp8"], &["libvorbis", "libopus"]),
+            "ogg" | "oga" => (&[], &["libvorbis", "libopus"]),
+            "mp3" => (&[], &["mp3"]),
+            "aac" | "adts" | "m4a" => (&[], &["aac"]),
+            "flac" => (&[], &["flac"]),
+            "wav" => (&[], &["pcm_s16le"]),
+            "opus" => (&[], &["libopus"]),
+            _ => return Err(format!("Unsupported progressive container: {container}")),
+        };
+        Ok(Self { video, audio })
+    }
+}
+
+fn muxer_codec(
+    requested: Option<&str>,
+    source: Option<&str>,
+    allowed: &[&str],
+    field: &str,
+) -> Result<String, String> {
+    let Some(default) = allowed.first() else {
+        return Ok("copy".into()); // Absent track, never passed to FFmpeg.
+    };
+    let source = source.unwrap_or_default().trim().to_ascii_lowercase();
+    let source = match source.as_str() {
+        "mp4a" => "aac",
+        "avc1" => "h264",
+        "hvc1" | "hev1" => "hevc",
+        other => canonicalize_codec_alias(other),
+    };
+    let copyable = allowed.contains(&source);
+    let mut fallback = false;
+    let mut explicit = false;
+    for candidate in requested
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        explicit = true;
+        let lower = candidate.to_ascii_lowercase();
+        let codec = canonicalize_codec_alias(&lower);
+        if codec == "copy" && !copyable {
+            fallback = true;
+        } else if codec == "copy" || allowed.contains(&codec) {
+            return Ok(codec.to_owned());
+        }
+    }
+    if !explicit || fallback {
+        return Ok(if copyable { "copy" } else { *default }.to_owned());
+    }
+    Err(format!("No compatible {field} for the requested container"))
+}
+
+/// Choose only codecs executable by the progressive muxer. A copy candidate
+/// needs positive evidence for the actual selected input track.
+pub fn progressive_codecs(
+    container: &str,
+    tracks: TrackInventory,
+    requested: (Option<&str>, Option<&str>),
+    source: (Option<&str>, Option<&str>),
+) -> Result<(String, String), String> {
+    let codecs = MuxerCodecs::for_container(container)?;
+    if codecs.video.is_empty() && tracks == TrackInventory::VideoOnly {
+        return Err("Audio output requested for a video-only source".into());
+    }
+    let video = if tracks == TrackInventory::AudioOnly {
+        &[][..]
+    } else {
+        codecs.video
+    };
+    let audio = if tracks == TrackInventory::VideoOnly {
+        &[][..]
+    } else {
+        codecs.audio
+    };
+    Ok((
+        muxer_codec(requested.0, source.0, video, "VideoCodec")?,
+        muxer_codec(requested.1, source.1, audio, "AudioCodec")?,
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackPlan {
     pub video: TrackPlan,
@@ -192,8 +319,12 @@ pub struct PlaybackPlan {
 
 impl PlaybackPlan {
     pub fn new(params: &TranscodeParams, output: Output) -> Self {
+        let audio_output = output == Output::Progressive
+            && MuxerCodecs::for_container(params.container.trim_start_matches('.'))
+                .is_ok_and(|codecs| codecs.video.is_empty());
         let video = match (params.tracks, params.video_codec.as_deref()) {
             (TrackInventory::AudioOnly, _) => TrackPlan::Absent,
+            _ if audio_output => TrackPlan::Absent,
             (_, None | Some("copy")) => TrackPlan::Copy,
             (_, Some(codec)) => TrackPlan::Encode(resolve_video_encoder(codec, params.hw_accel)),
         };
@@ -536,6 +667,8 @@ fn resolve_video_encoder(codec: &str, hw_accel: Option<HardwareAcceleration>) ->
         "vp9" => "libvpx-vp9".into(),
         "av1" => "libaom-av1".into(),
         "mpeg4" => "mpeg4".into(),
+        "theora" => "libtheora".into(),
+        "mpeg2video" => "mpeg2video".into(),
         "msmpeg4v3" => "msmpeg4".into(),
         _ => "libx264".into(),
     }
@@ -551,6 +684,8 @@ fn resolve_audio_encoder(codec: Option<&str>) -> String {
     match normalized.as_str() {
         "aac" => "aac".into(),
         "mp3" => "mp3".into(),
+        "mp2" => "mp2".into(),
+        "pcm_s16le" => "pcm_s16le".into(),
         "libopus" => "libopus".into(),
         "ac3" => "ac3".into(),
         "eac3" => "eac3".into(),
@@ -583,6 +718,52 @@ mod tests {
         assert_eq!(resolve_video_encoder("msmpeg4v3", None), "msmpeg4");
         assert_eq!(resolve_video_encoder("h264_nvenc", None), "libx264");
         assert_eq!(resolve_audio_encoder(Some("bogus")), "aac");
+    }
+
+    #[test]
+    fn progressive_selection_matches_muxer_and_selected_source() -> Result<(), String> {
+        let choose = |container, video, audio| {
+            progressive_codecs(
+                container,
+                TrackInventory::AudioVideo,
+                (Some(video), Some(audio)),
+                (Some("h264"), Some("aac")),
+            )
+        };
+        assert_eq!(
+            choose("webm", "h264,vp9", "aac,opus")?,
+            ("vp9".into(), "libopus".into())
+        );
+        assert_eq!(
+            choose("webm", "copy,vp8", "copy")?,
+            ("vp8".into(), "libopus".into())
+        );
+        assert_eq!(
+            choose("ts", "copy", "copy")?,
+            ("copy".into(), "copy".into())
+        );
+        assert!(choose("webm", "h264", "aac").is_err());
+        assert!(choose("flv", "vp9", "mp3").is_err());
+        assert!(choose("mov", "vp9", "opus").is_err());
+        assert!(choose("ogv", "theora", "vorbis").is_ok());
+        assert!(choose("mp3", "copy", "aac").is_err());
+        for &container in SUPPORTED_PROGRESSIVE_CONTAINERS {
+            let (video, audio) = choose(container, "copy", "copy")?;
+            let params = TranscodeParams {
+                container: container.into(),
+                video_codec: Some(video),
+                audio_codec: Some(audio),
+                ..Default::default()
+            };
+            let (_, plan) = build_stream_output_args(&params);
+            if matches!(
+                container,
+                "mp3" | "wav" | "flac" | "opus" | "aac" | "adts" | "ogg" | "oga" | "m4a"
+            ) {
+                assert_eq!(plan.video, TrackPlan::Absent);
+            }
+        }
+        Ok(())
     }
 
     #[test]

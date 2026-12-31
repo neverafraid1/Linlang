@@ -363,6 +363,86 @@ fn omitted_is_paused_preserves_the_instance_until_explicit_resume() {
     }
 }
 
+#[tokio::test]
+async fn itemless_stop_releases_transport_without_overwriting_new_history() -> AppResult<()> {
+    let state = crate::runtime::tests::test_state();
+    state.db.close().await;
+    let manager = Arc::new(emby_media::transcode::TranscodeManager::new(
+        &state.config.ffmpeg_path,
+        &state.config.transcode_dir,
+    ));
+    let service = crate::assembly::ServiceWiring::new(&state, manager)
+        .finish()
+        .playback;
+    let user_id = Uuid::new_v4();
+    let auth = crate::authentication::AuthenticatedUser {
+        user_id,
+        user_name: None,
+        is_admin: false,
+        is_api_key: false,
+        device_id: "tv".into(),
+        client_name: None,
+        token: "token".into(),
+        session_id: "login".into(),
+    };
+    let stop = |id: Option<&str>| {
+        service.clone().report(
+            PlaybackCaller {
+                user_id,
+                session_id: auth.session_id.clone(),
+                device_id: auth.device_id.clone(),
+                client_name: None,
+                is_api_key: false,
+            },
+            PlaybackReport {
+                kind: PlaybackReportKind::Stop,
+                item_id: None,
+                report: PlaybackProgressInfo {
+                    play_session_id: id.map(str::to_owned),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                received_at: tokio::time::Instant::now(),
+                occurred_at: Utc::now(),
+                playback_user: Some(user_id),
+                inherit: false,
+            },
+        )
+    };
+    let Some(mut orphan) = service.streams.reserve(&auth, 1, 42, None)? else {
+        panic!("missing quota permit");
+    };
+    assert!(orphan.deliver());
+    stop(None).await?;
+    assert!(!orphan.deliver());
+    for id in ["old", "new"] {
+        service.playback.activate(
+            "login",
+            PlaybackRuntimeSnapshot {
+                user_id,
+                item_id: 42,
+                resolved_item_id: 42,
+                play_session_id: Some(id.into()),
+                ..Default::default()
+            },
+        );
+    }
+    let Some(mut current) = service.streams.reserve(&auth, 1, 42, Some("new"))? else {
+        panic!("missing replacement quota permit");
+    };
+    assert!(current.deliver());
+    stop(Some("old")).await?;
+    assert!(current.deliver());
+    assert!(
+        service
+            .playback
+            .target("login", PlaybackReportKind::Progress, None, Some("new"))
+            .is_some_and(|target| target.cached.is_some())
+    );
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
     let state = crate::runtime::tests::test_state();
@@ -438,29 +518,27 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
         store: true,
         completed: true,
     };
-    service
-        .publish(
-            &caller,
-            PlaybackReport {
-                kind: PlaybackReportKind::Progress,
-                item_id: Some(100),
-                report: PlaybackProgressInfo {
-                    play_session_id: Some("ps-1".into()),
-                    position_ticks: Some(9_100_000_000),
-                    ..Default::default()
-                },
-                legacy: false,
-                client: PlaybackClient::default(),
-                received_at: tokio::time::Instant::now(),
-                occurred_at: at_91,
-                playback_user: Some(user_id),
-                inherit: false,
+    service.publish(
+        &caller,
+        PlaybackReport {
+            kind: PlaybackReportKind::Progress,
+            item_id: Some(100),
+            report: PlaybackProgressInfo {
+                play_session_id: Some("ps-1".into()),
+                position_ticks: Some(9_100_000_000),
+                ..Default::default()
             },
-            runtime,
-            complete_action,
-            PublishFlags::default(),
-        )
-        .await;
+            legacy: false,
+            client: PlaybackClient::default(),
+            received_at: tokio::time::Instant::now(),
+            occurred_at: at_91,
+            playback_user: Some(user_id),
+            inherit: false,
+        },
+        runtime,
+        complete_action,
+        PublishFlags::default(),
+    );
     assert!(
         permit.deliver(),
         "90% watch completion must not sever the live stream permit"
@@ -482,41 +560,39 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
     assert!(cached.clock.completed());
     tokio::time::advance(emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL / 2).await;
     let at_95 = at_91 + chrono::Duration::seconds(90);
-    service
-        .publish(
-            &caller,
-            PlaybackReport {
-                kind: PlaybackReportKind::Progress,
-                item_id: Some(100),
-                report: PlaybackProgressInfo {
-                    play_session_id: Some("ps-1".into()),
-                    position_ticks: Some(9_500_000_000),
-                    played_to_completion: Some(true),
-                    ..Default::default()
-                },
-                legacy: false,
-                client: PlaybackClient::default(),
-                received_at: tokio::time::Instant::now(),
-                occurred_at: at_95,
-                playback_user: Some(user_id),
-                inherit: false,
+    service.publish(
+        &caller,
+        PlaybackReport {
+            kind: PlaybackReportKind::Progress,
+            item_id: Some(100),
+            report: PlaybackProgressInfo {
+                play_session_id: Some("ps-1".into()),
+                position_ticks: Some(9_500_000_000),
+                played_to_completion: Some(true),
+                ..Default::default()
             },
-            cached,
-            Action::Progress {
-                positions: HeartbeatPositions {
-                    reported: Some(9_500_000_000),
-                    effective: Some(9_500_000_000),
-                },
-                active: false,
-                fresh_start: false,
-                starting: false,
-                replace: false,
-                store: false,
-                completed: false,
+            legacy: false,
+            client: PlaybackClient::default(),
+            received_at: tokio::time::Instant::now(),
+            occurred_at: at_95,
+            playback_user: Some(user_id),
+            inherit: false,
+        },
+        cached,
+        Action::Progress {
+            positions: HeartbeatPositions {
+                reported: Some(9_500_000_000),
+                effective: Some(9_500_000_000),
             },
-            PublishFlags::default(),
-        )
-        .await;
+            active: false,
+            fresh_start: false,
+            starting: false,
+            replace: false,
+            store: false,
+            completed: false,
+        },
+        PublishFlags::default(),
+    );
     tokio::time::advance(emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL * 3 / 4).await;
     assert!(
         services
@@ -538,34 +614,33 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
         .unwrap()
         .cached
         .unwrap();
-    service
-        .publish(
-            &caller,
-            PlaybackReport {
-                kind: PlaybackReportKind::Stop,
-                item_id: Some(100),
-                report: PlaybackProgressInfo {
-                    play_session_id: Some("ps-1".into()),
-                    position_ticks: Some(9_900_000_000),
-                    ..Default::default()
-                },
-                legacy: false,
-                client: PlaybackClient::default(),
-                received_at: tokio::time::Instant::now(),
-                occurred_at: at_95 + chrono::Duration::seconds(30),
-                playback_user: Some(user_id),
-                inherit: false,
+    service.stop_transport(&caller, Some("ps-1"), Some(100), Some(&cached));
+    service.publish(
+        &caller,
+        PlaybackReport {
+            kind: PlaybackReportKind::Stop,
+            item_id: Some(100),
+            report: PlaybackProgressInfo {
+                play_session_id: Some("ps-1".into()),
+                position_ticks: Some(9_900_000_000),
+                ..Default::default()
             },
-            cached,
-            Action::Stop {
-                position: Some(9_900_000_000),
-                reported_at: at_95 + chrono::Duration::seconds(30),
-                completed: true,
-                store: false,
-            },
-            PublishFlags::default(),
-        )
-        .await;
+            legacy: false,
+            client: PlaybackClient::default(),
+            received_at: tokio::time::Instant::now(),
+            occurred_at: at_95 + chrono::Duration::seconds(30),
+            playback_user: Some(user_id),
+            inherit: false,
+        },
+        cached,
+        Action::Stop {
+            position: Some(9_900_000_000),
+            reported_at: at_95 + chrono::Duration::seconds(30),
+            completed: true,
+            store: false,
+        },
+        PublishFlags::default(),
+    );
     assert!(
         services
             .delivery

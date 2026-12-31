@@ -275,6 +275,26 @@ pub async fn probe_with_permits(
     .map_err(|e| MediaError::InternalError(format!("Probe task panicked: {e}")))?
 }
 
+pub(super) fn validate_probe_file(
+    path: &std::path::Path,
+    file: impl std::io::Read,
+) -> MediaResult<()> {
+    use std::io::Read;
+    let mut header = Vec::new();
+    file.take(crate::strm::LOCAL_HEADER_BYTES)
+        .read_to_end(&mut header)?;
+    crate::strm::validate_local_media(path, &header)
+}
+
+// runtime-guard: allow-blocking(native-probe-already-on-blocking-thread-or-isolated-worker)
+fn validate_local_probe_input(input: &str) -> MediaResult<()> {
+    let file = std::fs::File::open(input).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => MediaError::NotFound(input.to_owned()),
+        _ => MediaError::IoError(error),
+    })?;
+    validate_probe_file(std::path::Path::new(input), file)
+}
+
 pub(super) fn probe_sync_with_timeout(
     input: &str,
     force_direct_http: bool,
@@ -320,8 +340,10 @@ pub(super) fn probe_sync_with_timeout(
                 "Unsupported remote media protocol".into(),
             ));
         }
+        validate_local_probe_input(input)?;
         let mut dict = AvDictionary::new();
         dict.set("protocol_whitelist", "file");
+        dict.set("format_whitelist", crate::strm::LOCAL_MEDIA_FORMATS);
         Some(dict)
     };
 

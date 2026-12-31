@@ -165,7 +165,7 @@ pub(crate) const MEDIA_STREAM_BUFFER_BYTES: usize = 256 * 1024;
 #[derive(Debug)]
 pub(crate) enum LocalFileProbe {
     /// Regular file exists and is accessible.
-    File(std::fs::Metadata),
+    File,
     /// Definitively absent (`NotFound`) or replaced by a non-file entry.
     /// ONLY this variant may trigger `404` or database reference cleanup.
     Missing,
@@ -177,7 +177,7 @@ pub(crate) enum LocalFileProbe {
 /// "missing".
 pub(crate) async fn probe_local_file(path: &Path) -> LocalFileProbe {
     match tokio::fs::metadata(path).await {
-        Ok(metadata) if metadata.is_file() => LocalFileProbe::File(metadata),
+        Ok(metadata) if metadata.is_file() => LocalFileProbe::File,
         Ok(_) => LocalFileProbe::Missing,
         Err(error) if error.kind() == ErrorKind::NotFound => LocalFileProbe::Missing,
         Err(error) => LocalFileProbe::Unavailable(error),
@@ -415,7 +415,7 @@ mod tests {
 
         assert!(matches!(
             probe_local_file(&file).await,
-            LocalFileProbe::File(_)
+            LocalFileProbe::File
         ));
         assert!(matches!(
             probe_local_file(&missing).await,

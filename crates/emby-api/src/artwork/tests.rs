@@ -244,6 +244,7 @@ async fn cancelled_render_publishes_to_memory_lru_and_disk_for_returning_scroll(
     let request_state = state.clone();
     let request_key = key.clone();
     let poster = source.clone();
+    let roots = [root.path().to_owned()];
     let request = tokio::spawn(async move {
         render_or_fetch_cached_variant(
             &request_state,
@@ -255,7 +256,7 @@ async fn cancelled_render_publishes_to_memory_lru_and_disk_for_returning_scroll(
             move || {
                 started.send(()).unwrap();
                 paused.blocking_recv().unwrap();
-                let bytes = read_image_source_for_render_blocking(&poster)?;
+                let bytes = read_image_source_for_render_blocking(&poster, &roots)?;
                 render_bytes_with_plan(bytes, "image/jpeg", plan)
             },
         )
@@ -305,7 +306,11 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
             "image/jpeg",
             true,
             None,
-            || Ok((vec![42; 600 * 1024], "image/jpeg")),
+            || {
+                let mut image = test_jpeg(32, 32);
+                image.resize(600 * 1024, 42);
+                Ok((image, "image/jpeg"))
+            },
         ),
     )
     .await
@@ -613,7 +618,7 @@ async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn non_regular_sources_are_missing_even_with_a_stored_size() {
+async fn non_regular_sources_are_missing_even_with_a_stored_size() -> std::io::Result<()> {
     let root = tempfile::tempdir().unwrap();
     let state = render_test_state(root.path());
     let socket = root.path().join("image.sock");
@@ -633,9 +638,16 @@ async fn non_regular_sources_are_missing_even_with_a_stored_size() {
         )
         .await;
         assert!(matches!(outcome, StoredImageOutcome::Missing));
-        let error = read_image_source_for_render_blocking(path).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let path = path.to_owned();
+        let roots = [root.path().to_owned()];
+        let error = tokio::task::spawn_blocking(move || {
+            read_image_source_for_render_blocking(&path, &roots)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        assert!(error.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
     }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1551,7 +1563,7 @@ async fn inflight_render_owner_cap_rejects_excess_unique_keys_with_503() {
 }
 
 #[tokio::test]
-async fn local_original_uses_live_fd_length_and_bounds_concurrent_growth() {
+async fn local_original_uses_live_fd_length_and_bounds_concurrent_growth() -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let root = tempfile::tempdir().unwrap();
@@ -1598,7 +1610,7 @@ async fn local_original_uses_live_fd_length_and_bounds_concurrent_growth() {
 
     // Appending bytes to the file after opening the stream must not exceed
     // the reported live FD length (bounded by AsyncReadExt::take).
-    let (body, length) = stream_original(&path).await.unwrap();
+    let (body, length) = stream_original(&path, vec![root.path().to_owned()], true).await?;
     assert_eq!(length, actual_len as u64);
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
@@ -1610,6 +1622,46 @@ async fn local_original_uses_live_fd_length_and_bounds_concurrent_growth() {
     let streamed = axum::body::to_bytes(body, actual_len + 1024).await.unwrap();
     assert_eq!(streamed.len(), actual_len);
     assert_eq!(streamed.as_ref(), bytes.as_slice());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn originals_and_resizes_reject_links_and_disguised_text() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let state = render_test_state(root.path());
+    let secret = other.path().join("poster.jpg");
+    tokio::fs::write(&secret, test_jpeg(24, 24)).await?;
+    let leaf = root.path().join("leaf.jpg");
+    let directory = root.path().join("outside");
+    tokio::fs::symlink(&secret, &leaf).await?;
+    tokio::fs::symlink(other.path(), &directory).await?;
+    let fake = root.path().join("fake.jpg");
+    tokio::fs::write(&fake, b"private text").await?;
+    for path in [leaf, directory.join("poster.jpg"), fake] {
+        for max_width in [None, Some(10)] {
+            let query = ImageQuery {
+                max_width,
+                ..Default::default()
+            };
+            for include_body in [false, true] {
+                let result = serve_stored_image_row(
+                    &state,
+                    AccessPrincipal::AnonymousImage,
+                    &stored_poster(&path),
+                    &query,
+                    &HeaderMap::new(),
+                    include_body,
+                )
+                .await;
+                assert!(
+                    !matches!(result, StoredImageOutcome::Served(resp) if resp.status().is_success())
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1715,11 +1767,17 @@ async fn image_info_dimensions_uses_bounded_header_reader_and_dimension_cache() 
         ..stored_poster(&path)
     };
 
-    assert_eq!(image_info_dimensions(&state, &row).await, Some((120, 80)));
+    assert_eq!(
+        image_info_dimensions(&state, &row, AccessPrincipal::UnboundAdminApiKey).await,
+        Some((120, 80))
+    );
     assert_eq!(state.cached_image_dimensions("listed-tag"), Some((120, 80)));
     // Once cached, dimensions resolve without re-opening the file.
     tokio::fs::remove_file(&path).await.unwrap();
-    assert_eq!(image_info_dimensions(&state, &row).await, Some((120, 80)));
+    assert_eq!(
+        image_info_dimensions(&state, &row, AccessPrincipal::UnboundAdminApiKey).await,
+        Some((120, 80))
+    );
 
     // Oversized PNG header (> MAX_RENDER_DIMENSION) returns None without failing or deleting.
     let oversized_path = root.path().join("oversized.png");
@@ -1735,7 +1793,10 @@ async fn image_info_dimensions_uses_bounded_header_reader_and_dimension_cache() 
         height: None,
         ..stored_poster(&oversized_path)
     };
-    assert_eq!(image_info_dimensions(&state, &bad_row).await, None);
+    assert_eq!(
+        image_info_dimensions(&state, &bad_row, AccessPrincipal::UnboundAdminApiKey).await,
+        None
+    );
     assert!(tokio::fs::try_exists(&oversized_path).await.unwrap());
 }
 
@@ -1830,7 +1891,11 @@ fn cancelled_header_probe_keeps_permit_until_blocking_reader_finishes_for_listin
                 assert!(futures_util::poll!(req.as_mut()).is_pending());
                 drop(req);
             } else {
-                let mut req = Box::pin(image_info_dimensions(&state, &row));
+                let mut req = Box::pin(image_info_dimensions(
+                    &state,
+                    &row,
+                    AccessPrincipal::UnboundAdminApiKey,
+                ));
                 assert!(futures_util::poll!(req.as_mut()).is_pending());
                 drop(req);
             }

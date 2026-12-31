@@ -866,8 +866,9 @@ impl RemoteImages {
             .cold_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut bytes = Vec::with_capacity(size as usize);
-        std::fs::File::open(&path)
+        emby_metadata::images::open_artwork(&path, &[cache_dir.to_owned()])
             .ok()?
+            .0
             .take(size + 1)
             .read_to_end(&mut bytes)
             .ok()?;

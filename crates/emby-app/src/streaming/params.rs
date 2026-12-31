@@ -102,6 +102,8 @@ pub fn validate_transcode_source_path(
                 ))
             })?;
         }
+    } else {
+        emby_media::strm::validate_local_media(std::path::Path::new(path), &[])?;
     }
     Ok(())
 }
@@ -212,6 +214,57 @@ pub fn validate_source_stream_indices(
         q.video_stream_index,
         q.audio_stream_index,
     )
+}
+
+impl StreamQuery {
+    pub fn progressive_codecs(
+        &self,
+        row: &crate::delivery::DeliverySource,
+        container: &str,
+    ) -> crate::AppResult<(String, String)> {
+        let tracks = TrackInventory::from_probe(
+            row.play_path().unwrap_or_default(),
+            &row.media_sources,
+            &row.media_streams,
+            row.video_codec.as_deref(),
+            row.audio_codec.as_deref(),
+        );
+        // A stale STRM probe can describe a different file at this wrapper.
+        // Treat its codecs as unknown even if a summary column is populated.
+        let stale = row.media_sources.as_array().is_some_and(|sources| {
+            matches!(sources.as_slice(), [source] if
+                source["Path"].as_str().is_some_and(|path| Some(path) != row.play_path())
+                || source.get("MediaStreams").is_some_and(|streams| streams != &row.media_streams))
+        });
+        let codec = |kind: &str, index: Option<i32>| {
+            row.media_streams.as_array()?.iter().find(|stream| {
+                stream["Type"]
+                    .as_str()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(kind))
+                    && index.is_none_or(|i| stream["Index"].as_i64() == Some(i64::from(i)))
+            })?["Codec"]
+                .as_str()
+        };
+        let video = codec("Video", self.video_stream_index).or_else(|| {
+            self.video_stream_index
+                .is_none()
+                .then_some(row.video_codec.as_deref())
+                .flatten()
+        });
+        let audio = codec("Audio", self.audio_stream_index).or_else(|| {
+            self.audio_stream_index
+                .is_none()
+                .then_some(row.audio_codec.as_deref())
+                .flatten()
+        });
+        emby_media::playback::plan::progressive_codecs(
+            container,
+            tracks,
+            (self.video_codec.as_deref(), self.audio_codec.as_deref()),
+            if stale { (None, None) } else { (video, audio) },
+        )
+        .map_err(crate::AppError::ValidationError)
+    }
 }
 
 pub fn source_bitrate_bps(row: &crate::delivery::DeliverySource) -> Option<u64> {
@@ -381,6 +434,44 @@ impl crate::runtime::ServiceFactory {
     }
 }
 impl StreamState {
+    pub async fn validate_hls_subtitle(
+        &self,
+        row: &crate::delivery::DeliverySource,
+        stream: &serde_json::Value,
+    ) -> crate::AppResult<()> {
+        let external = emby_core::media_info::subtitle_is_external(stream)
+            .ok_or_else(|| crate::AppError::ValidationError("Invalid subtitle track".into()))?;
+        let extraction = !external
+            && !row.remote()
+            && self
+                .execution
+                .runtime_config
+                .read()
+                .await
+                .enable_subtitle_extraction;
+        if stream["IsExternalUrl"].as_bool() == Some(true)
+            || !emby_media::subtitle::supports_hls_subtitle(
+                stream["Codec"].as_str(),
+                stream["Path"].as_str(),
+                external,
+                extraction,
+            )
+        {
+            return Err(crate::AppError::ValidationError(
+                "Selected subtitle cannot be delivered as HLS WebVTT".into(),
+            ));
+        }
+        if !external {
+            let path = row
+                .play_path()
+                .ok_or_else(|| crate::AppError::NotFound("Missing media path".into()))?;
+            self.delivery
+                .check_subtitle_extraction(row.library_id, path)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         self.access.service()
     }

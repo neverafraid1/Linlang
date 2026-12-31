@@ -345,7 +345,7 @@ async fn probe_duration_and_hdr(
     }
     let mut command = media_command(ffprobe_path);
     command.args(["-protocol_whitelist", protocol_whitelist]);
-    thumbnail::apply_remote_input_timeout(&mut command, input);
+    thumbnail::apply_input_options(&mut command, input);
     if known.is_none() {
         command.arg("-show_format");
     }
@@ -424,7 +424,7 @@ async fn run_ffmpeg_thumbnail_extract_once(
         protocol_whitelist,
     ]);
     thumbnail::configure_vulkan(&mut command, use_vulkan);
-    thumbnail::apply_remote_input_timeout(&mut command, input);
+    thumbnail::apply_input_options(&mut command, input);
     command
         .args([
             "-y",

@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{MetadataError, ProviderResult};
-use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
 use emby_core::concurrency::lock_unpoisoned;
 use reqwest::{Method, StatusCode};
@@ -17,8 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::provider::{
     EpisodeCatalogEntry, MAX_TVDB_LOGIN_JSON_BYTES, MediaType, MetadataProvider, MetadataResult,
-    MetadataSearchQuery, MetadataSearchResult, PersonInfo, ProviderHttp, ProviderResponse,
-    RemoteImageResult, TvdbTokenCache, provider_year, validate_numeric_external_id,
+    MetadataSearchQuery, MetadataSearchResult, PersonInfo, ProviderHttp, ProviderRateLimiter,
+    ProviderResponse, RemoteImageResult, TvdbTokenCache, direct_search_result, provider_id_ci,
+    provider_year, validate_numeric_external_id,
 };
 
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
@@ -33,12 +33,6 @@ fn non_empty_str(value: Option<&str>) -> Option<&str> {
 
 fn non_empty_owned(value: Option<String>) -> Option<String> {
     non_empty_str(value.as_deref()).map(str::to_owned)
-}
-
-fn provider_id_ci<'a>(ids: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
-    ids.iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(key))
-        .and_then(|(_, v)| non_empty_str(Some(v.as_str())))
 }
 
 #[derive(Clone)]
@@ -752,25 +746,12 @@ impl TvdbProvider {
             .get_metadata(tvdb_id, media_type, query.language.as_deref())
             .await
         {
-            Ok(meta) => {
-                let external_id = meta
-                    .provider_ids
-                    .get("Tvdb")
-                    .cloned()
-                    .unwrap_or_else(|| tvdb_id.to_owned());
-                Ok(Some(vec![MetadataSearchResult {
-                    provider_name: self.name().into(),
-                    external_id,
-                    name: meta.title.unwrap_or_default(),
-                    original_name: meta.original_title,
-                    alternate_names: Vec::new(),
-                    year: meta.year,
-                    premiere_date: meta.premiere_date,
-                    overview: meta.overview,
-                    image_url: meta.primary_image_url,
-                    provider_ids: meta.provider_ids,
-                }]))
-            }
+            Ok(meta) => Ok(Some(vec![direct_search_result(
+                self.name(),
+                "Tvdb",
+                tvdb_id,
+                meta,
+            )])),
             Err(MetadataError::NotFound(_)) if has_fallback => Ok(None),
             Err(error) => Err(error),
         }

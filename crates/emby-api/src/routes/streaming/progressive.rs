@@ -293,6 +293,10 @@ async fn serve_direct_stream(
     if method == Method::HEAD {
         return direct_stream_head(state, &row, &path, &direct_content_type).await;
     }
+    let local = match state.delivery.open_media_for_delivery(&row, &path).await {
+        Ok(file) => file,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     let permit = match state.delivery.reserve_stream(
         auth,
         &permissions,
@@ -318,7 +322,18 @@ async fn serve_direct_stream(
     {
         return playback_response(permit, response);
     }
-    let response = if row.remote() {
+    let response = if let Some(verified) = local {
+        crate::media_io::serve_verified_local_media(verified, &direct_content_type, headers, None)
+            .await
+            .unwrap_or_else(|(op, error)| {
+                if op == "seek" {
+                    tracing::warn!(path = %path, %error, "Media file seek failed");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                } else {
+                    media_io_error_response(&path, op, error)
+                }
+            })
+    } else {
         crate::media_io::relay_remote_media(
             &state.delivery,
             &path,
@@ -328,25 +343,6 @@ async fn serve_direct_stream(
             false,
         )
         .await
-    } else {
-        match state.delivery.open_local_media(&row, &path).await {
-            Ok(verified) => crate::media_io::serve_verified_local_media(
-                verified,
-                &direct_content_type,
-                headers,
-                None,
-            )
-            .await
-            .unwrap_or_else(|(op, error)| {
-                if op == "seek" {
-                    tracing::warn!(path = %path, %error, "Media file seek failed");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                } else {
-                    media_io_error_response(&path, op, error)
-                }
-            }),
-            Err(error) => ApiError::from(error).into_response(),
-        }
     };
     playback_response(permit, response)
 }
@@ -370,77 +366,23 @@ async fn serve_transcoded_stream(
     if let Err(error) = validate_and_normalize_stream_query(&mut q) {
         return ApiError::from(error).into_response();
     }
-    let video_codec = match normalize_requested_video_codec(q.video_codec.as_deref(), "copy") {
-        Ok(codec) => codec,
-        Err(error) => return error.into_response(),
+    let peer = connect_info.as_ref().map(|Extension(info)| info);
+    let source = match prepare_transcode_source(state, auth, id, &q, &headers, peer).await {
+        Ok(source) => source,
+        Err(response) => return *response,
     };
-    let audio_codec = match normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy") {
-        Ok(codec) => codec,
-        Err(error) => return error.into_response(),
-    };
-
-    let (item_id, row, permissions) = match resolve_streaming_item(
-        state.catalog_access(),
-        auth,
-        id,
-        q.media_source_id.as_deref(),
-        MediaSourceProjection::Tracks,
-    )
-    .await
-    {
-        Ok(item) => item,
-        Err(response) => return response,
-    };
-    let (logical_path, execution_path) = match resolve_transcode_paths(state, &row).await {
-        Ok(paths) => paths,
-        Err(response) => return response,
-    };
-    let remote_cap = match resolve_streaming_remote_bitrate_cap(
-        state,
-        &permissions,
-        &headers,
-        connect_info.as_ref().map(|Extension(info)| info),
-    )
-    .await
-    {
-        Ok(cap) => cap,
-        Err(error) => return error.into_response(),
-    };
-
-    let mut params = match build_transcode_params(
-        state,
-        &row,
-        logical_path,
-        execution_path,
-        &q,
-        video_codec,
-        audio_codec,
-        container,
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(params) => params,
+    let item_id = source.row.id;
+    let codecs = match q.progressive_codecs(&source.row, &container) {
+        Ok(codecs) => codecs,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let plan = PlaybackPlan::new(&params, PlaybackOutput::Progressive);
-    if let Some(response) =
-        transcode_plan_policy_denial(&permissions, state.catalog_access(), auth, &plan).await
+    let prepared = match source
+        .prepare(state, auth, &q, codecs, container, None)
+        .await
     {
-        return response;
-    }
-    if apply_remote_bitrate_budget(
-        &mut params,
-        &row,
-        &q,
-        PlaybackOutput::Progressive,
-        remote_cap,
-    )
-    .is_err()
-    {
-        return remote_bitrate_forbidden_response();
-    }
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
+    };
 
     let session = q
         .play_session_id
@@ -460,14 +402,9 @@ async fn serve_transcoded_stream(
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    let permit = match state.delivery.reserve_stream(
-        auth,
-        &permissions,
-        item_id,
-        q.play_session_id.as_deref(),
-    ) {
+    let permit = match prepared.reserve(state, auth, &q) {
         Ok(permit) => permit,
-        Err(error) => return ApiError::from(error).into_response(),
+        Err(error) => return error.into_response(),
     };
     let session_id = session
         .map(str::to_owned)
@@ -479,7 +416,7 @@ async fn serve_transcoded_stream(
         item_id,
         user_id: auth.user_id,
     };
-    let response = match state.execution.progressive(target, params).await {
+    let response = match state.execution.progressive(target, prepared.params).await {
         Ok(stream) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)

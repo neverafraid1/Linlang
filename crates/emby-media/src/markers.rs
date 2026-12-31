@@ -162,6 +162,8 @@ fn ffmpeg_input_whitelist(args: &[String]) -> Result<(bool, &'static str), Strin
             }
             remote_whitelist = Some(whitelist);
         } else {
+            crate::strm::validate_local_media(std::path::Path::new(input), &[])
+                .map_err(|error| error.to_string())?;
             saw_local = true;
         }
     }
@@ -205,6 +207,8 @@ impl MediaRunner for LinlangMediaRunner {
             .args(["-protocol_whitelist", protocol_whitelist]);
         if is_remote {
             command.args(["-rw_timeout", "30000000"]);
+        } else {
+            command.args(["-format_whitelist", crate::strm::LOCAL_MEDIA_FORMATS]);
         }
         command
             .args(args)

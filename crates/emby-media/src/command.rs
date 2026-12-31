@@ -127,6 +127,7 @@ pub fn ffmpeg_container_name(container: &str) -> String {
         "ts" | "m2ts" | "mts" => "mpegts".to_string(),
         "mkv" => "matroska".to_string(),
         "aac" => "adts".to_string(),
+        "ogv" | "oga" => "ogg".to_string(),
         "m4a" | "m4v" => "mp4".to_string(),
         _ => normalized,
     }
@@ -204,6 +205,12 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> (Vec<String>, P
         ffmpeg_protocol_whitelist(&params.input).into(),
     ]);
 
+    if !crate::strm::is_remote_target(&params.input) {
+        args.extend([
+            "-format_whitelist".into(),
+            crate::strm::LOCAL_MEDIA_FORMATS.into(),
+        ]);
+    }
     if supports_rw_timeout(&params.input) {
         args.extend(["-rw_timeout".into(), REMOTE_IO_TIMEOUT_MICROS.into()]);
     }
@@ -236,10 +243,13 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> (Vec<String>, P
     let fragmented = matches!(muxer.as_str(), "mp4" | "mov");
     args.extend(["-f".into(), muxer]);
     if fragmented {
-        args.extend([
-            "-movflags".into(),
-            "frag_keyframe+empty_moov+default_base_moof".into(),
-        ]);
+        // AC-3/E-AC-3 require the first packet to build the sample entry.
+        // A copied track may also be Dolby audio.
+        let flags = match params.audio_codec.as_deref() {
+            Some("copy" | "ac3" | "eac3") => "frag_keyframe+delay_moov+default_base_moof",
+            _ => "frag_keyframe+empty_moov+default_base_moof",
+        };
+        args.extend(["-movflags".into(), flags.into()]);
     }
 
     // Misc flags
@@ -305,17 +315,21 @@ fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &Pl
     // versa). The trailing `?` keeps audio-only/video-only sources valid.
     let video_index = params.video_stream_index.filter(|&i| i >= 0);
     let audio_index = params.audio_stream_index.filter(|&i| i >= 0);
+    // Progressive copy negotiation inspected the first track of each type.
+    // FFmpeg automatic selection can otherwise choose a different codec.
+    let map_defaults = params.enforce_video_bitrate_ceiling
+        || (plan.output == Output::Progressive && (plan.video.is_copy() || plan.audio.is_copy()));
     if plan.video != TrackPlan::Absent {
         if let Some(vi) = video_index {
             args.extend(["-map".into(), format!("0:{vi}")]);
-        } else if audio_index.is_some() || params.enforce_video_bitrate_ceiling {
+        } else if audio_index.is_some() || map_defaults {
             args.extend(["-map".into(), "0:v:0?".into()]);
         }
     }
     if plan.audio != TrackPlan::Absent {
         if let Some(ai) = audio_index {
             args.extend(["-map".into(), format!("0:{ai}")]);
-        } else if video_index.is_some() || params.enforce_video_bitrate_ceiling {
+        } else if video_index.is_some() || map_defaults {
             args.extend(["-map".into(), "0:a:0?".into()]);
         }
     }
@@ -657,7 +671,15 @@ mod tests {
                 build_stream_args(&params),
                 build_hls_args(&params, Path::new(".")),
             ] {
-                let input_index = args.iter().position(|arg| arg == "-i").unwrap();
+                let Some(input_index) = args.iter().position(|arg| arg == "-i") else {
+                    panic!("missing input");
+                };
+                assert_eq!(
+                    args[..input_index]
+                        .iter()
+                        .any(|arg| arg == "-format_whitelist"),
+                    !crate::strm::is_remote_target(input)
+                );
                 assert_eq!(
                     args[..input_index]
                         .windows(2)
@@ -1298,4 +1320,6 @@ fn filename_extensions_resolve_to_muxer_names() {
     assert_eq!(ffmpeg_container_name("m4v"), "mp4");
     assert_eq!(ffmpeg_container_name("aac"), "adts");
     assert_eq!(ffmpeg_container_name("m4a"), "mp4");
+    assert_eq!(ffmpeg_container_name("ogv"), "ogg");
+    assert_eq!(ffmpeg_container_name("oga"), "ogg");
 }

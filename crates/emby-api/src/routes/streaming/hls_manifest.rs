@@ -22,12 +22,70 @@ pub(super) fn build_hls_master_playlist(
     let direct_stream_attributes = hls_direct_stream_attributes(plan, video, audio);
 
     let media_url = hls_media_playlist_url(q, auth, row.id)?;
+    let (rendition, group) = match q.subtitle_stream_index.filter(|&i| i >= 0) {
+        Some(index) => (
+            subtitle_rendition(q, auth, row.id, index)?,
+            ",SUBTITLES=\"subs\"",
+        ),
+        None => (String::new(), ""),
+    };
     Ok(format!(
         "#EXTM3U\n\
          #EXT-X-VERSION:3\n\
          #EXT-X-INDEPENDENT-SEGMENTS\n\
-         #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={average_bandwidth}{direct_stream_attributes},RESOLUTION={width}x{height},FRAME-RATE={frame_rate:.3}\n\
+         {rendition}#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={average_bandwidth}{direct_stream_attributes}{group},RESOLUTION={width}x{height},FRAME-RATE={frame_rate:.3}\n\
          {media_url}\n"
+    ))
+}
+
+fn subtitle_source_id(q: &StreamQuery, item_id: i64) -> String {
+    normalized_media_source_id(q).unwrap_or_else(|| format!("mediasource_{item_id}"))
+}
+
+pub(super) async fn validate_master_subtitle(
+    state: &StreamState,
+    row: &emby_app::delivery::DeliverySource,
+    q: &StreamQuery,
+) -> ApiResult<()> {
+    let Some(index) = q.subtitle_stream_index.filter(|&i| i >= 0) else {
+        return Ok(());
+    };
+    let source_id = subtitle_source_id(q, row.id);
+    validate_subtitle_identity(
+        &source_id,
+        q.play_session_id.as_deref().unwrap_or_default().trim(),
+    )?;
+    let source = subtitles::match_media_source(&row.media_sources, row.id, &source_id)
+        .ok_or_else(|| ApiError::ValidationError("Invalid subtitle media source".into()))?;
+    let streams = source
+        .and_then(|s| s.get("MediaStreams"))
+        .filter(|s| s.as_array().is_some_and(|tracks| !tracks.is_empty()))
+        .unwrap_or(&row.media_streams);
+    let stream = selected_stream(streams, "Subtitle", Some(index))
+        .ok_or_else(|| ApiError::ValidationError("Invalid SubtitleStreamIndex".into()))?;
+    state.validate_hls_subtitle(row, stream).await?;
+    Ok(())
+}
+
+fn subtitle_rendition(
+    q: &StreamQuery,
+    auth: &AuthenticatedUser,
+    item_id: i64,
+    index: i32,
+) -> ApiResult<String> {
+    let source = subtitle_source_id(q, item_id);
+    let session = hls_playback(q, auth, item_id)?.session_id;
+    let clock = q.timing.hls_clock();
+    let uri = format!(
+        "subtitles.m3u8?MediaSourceId={}&CurrentSubtitleStreamIndex={index}&ManifestSubtitles=vtt&PlaySessionId={}&VttTimestampMap={}&StartTimeTicks={}&api_key={}",
+        urlencoding::encode(&source),
+        urlencoding::encode(&session),
+        clock.mpegts,
+        clock.local_ms.saturating_mul(10_000),
+        query_token(auth)
+    );
+    Ok(format!(
+        "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Subtitle {index}\",DEFAULT=YES,AUTOSELECT=YES,URI=\"{uri}\"\n"
     ))
 }
 
@@ -74,9 +132,6 @@ pub(super) fn hls_media_playlist_url(
     }
     if let Some(v) = q.audio_stream_index {
         query_parts.push(format!("AudioStreamIndex={v}"));
-    }
-    if let Some(v) = q.subtitle_stream_index {
-        query_parts.push(format!("SubtitleStreamIndex={v}"));
     }
     if let Some(v) = q.max_width {
         query_parts.push(format!("MaxWidth={v}"));

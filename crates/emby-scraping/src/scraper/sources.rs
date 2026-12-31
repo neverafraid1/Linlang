@@ -1,6 +1,9 @@
 use super::*;
 use emby_metadata::provider::ProviderBundle;
 
+mod persisted;
+pub(crate) use persisted::{persisted_options, validate_options};
+
 /// Per-image-type download constraint from `TypeOptions[].ImageOptions`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageOptionConfig {
@@ -80,6 +83,27 @@ impl ScrapeOptions {
     /// Build canonical scrape options from a library's `LibraryOptions` JSON
     /// for the given Emby item type (`"Movie"`, `"Series"`, `"Season"`, `"Episode"`).
     pub fn from_library_options(lib_opts: &serde_json::Value, item_type: &str) -> Self {
+        // Legacy callers cannot return a configuration error. Disable all sources
+        // on invalid input. Persisted entry points validate before hydration.
+        Self::try_from_library_options(lib_opts, item_type).unwrap_or_else(|error| {
+            tracing::error!(%error, "Disabling invalid scrape configuration");
+            Self {
+                metadata_fetchers_configured: true,
+                image_fetchers_configured: true,
+                ..Self::default()
+            }
+        })
+    }
+
+    pub fn try_from_library_options(
+        lib_opts: &serde_json::Value,
+        item_type: &str,
+    ) -> Result<Self, crate::execution::ScrapeError> {
+        validate_options(lib_opts)?;
+        Ok(Self::from_validated_options(lib_opts, item_type))
+    }
+
+    pub(crate) fn from_validated_options(lib_opts: &serde_json::Value, item_type: &str) -> Self {
         let type_options = matching_type_options(lib_opts, item_type);
         let (metadata_fetcher_order, metadata_fetchers_configured) = type_options
             .map(|opts| configured_fetcher_order(opts, "MetadataFetcherOrder", "MetadataFetchers"))

@@ -65,6 +65,40 @@ fn hls_auth() -> AuthenticatedUser {
 }
 
 #[test]
+fn master_routes_selected_subtitle_to_webvtt_only() -> ApiResult<()> {
+    let auth = hls_auth();
+    let row = emby_app::delivery::DeliverySource {
+        id: 42,
+        ..Default::default()
+    };
+    let mut q = StreamQuery {
+        subtitle_stream_index: Some(3),
+        play_session_id: Some("id&part".into()),
+        ..Default::default()
+    };
+    let plan = PlaybackPlan::new(&TranscodeParams::default(), PlaybackOutput::Hls);
+    let manifest =
+        build_hls_master_playlist(&row, &auth, &q, &plan, &BitrateBudget::default(), None)?;
+    assert!(manifest.contains("#EXT-X-MEDIA:TYPE=SUBTITLES"));
+    assert!(manifest.contains("SUBTITLES=\"subs\""));
+    assert!(
+        manifest
+            .contains("subtitles.m3u8?MediaSourceId=mediasource_42&CurrentSubtitleStreamIndex=3")
+    );
+    assert!(manifest.contains("PlaySessionId=id%26part"));
+    assert!(
+        manifest
+            .lines()
+            .any(|line| line.starts_with("main.m3u8?") && !line.contains("SubtitleStreamIndex"))
+    );
+    q.subtitle_stream_index = Some(-1);
+    let disabled =
+        build_hls_master_playlist(&row, &auth, &q, &plan, &BitrateBudget::default(), None)?;
+    assert!(!disabled.contains("SUBTITLES"));
+    Ok(())
+}
+
+#[test]
 fn master_refreshes_and_direct_media_requests_share_the_same_session() {
     let auth = hls_auth();
     let master: StreamQuery = serde_urlencoded::from_str(
@@ -632,6 +666,46 @@ fn explicit_stream_index_validation_checks_probed_inventory_and_preserves_none()
         )
         .is_ok()
     );
+}
+
+#[test]
+fn progressive_copy_checks_the_selected_audio_codec() -> ApiResult<()> {
+    let tracks = json!([
+        {"Type": "Video", "Index": 0, "Codec": "vp9"},
+        {"Type": "Audio", "Index": 1, "Codec": "aac"},
+        {"Type": "Audio", "Index": 2, "Codec": "opus"}
+    ]);
+    let row = emby_app::delivery::DeliverySource {
+        path: Some("/movie.mkv".into()),
+        video_codec: Some("vp9".into()),
+        audio_codec: Some("aac".into()),
+        media_sources: json!([{"Path":"/movie.mkv","Size":1000,"MediaStreams":tracks}]),
+        media_streams: tracks,
+        ..Default::default()
+    };
+    let mut q = StreamQuery {
+        video_codec: Some("copy".into()),
+        audio_codec: Some("copy".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        q.progressive_codecs(&row, "webm")?,
+        ("copy".into(), "libopus".into())
+    );
+    q.audio_stream_index = Some(2);
+    assert_eq!(
+        q.progressive_codecs(&row, "webm")?,
+        ("copy".into(), "copy".into())
+    );
+    let changed = emby_app::delivery::DeliverySource {
+        target: Some("/replacement.mkv".into()),
+        ..row
+    };
+    assert_eq!(
+        q.progressive_codecs(&changed, "webm")?,
+        ("vp9".into(), "libopus".into())
+    );
+    Ok(())
 }
 
 #[test]

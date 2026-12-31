@@ -168,9 +168,22 @@ struct QueueInner {
     dropped_critical: AtomicU64,
 }
 
+/// Keep producer state alongside the transition deltas without changing the
+/// public Progress constructor used by independent reporting producers.
+#[derive(Debug, PartialEq)]
+pub(super) struct ProgressSnapshot {
+    pub(super) paused: bool,
+    pub(super) method: Option<String>,
+}
+
+pub(super) struct QueuedReport {
+    pub(super) event: PlaybackReportingEvent,
+    pub(super) snapshot: Option<ProgressSnapshot>,
+}
+
 #[derive(Default)]
 struct QueueState {
-    events: VecDeque<PlaybackReportingEvent>,
+    events: VecDeque<QueuedReport>,
     closed: bool,
 }
 
@@ -205,6 +218,19 @@ impl PlaybackReportingQueue {
     /// Enqueues an event without blocking. Returns `false` if the queue is
     /// closed or an incoming event had to be dropped under saturation.
     pub fn enqueue(&self, event: PlaybackReportingEvent) -> bool {
+        self.push(event, None)
+    }
+
+    pub(crate) fn enqueue_progress(
+        &self,
+        event: PlaybackReportingEvent,
+        paused: bool,
+        method: Option<String>,
+    ) -> bool {
+        self.push(event, Some(ProgressSnapshot { paused, method }))
+    }
+
+    fn push(&self, event: PlaybackReportingEvent, snapshot: Option<ProgressSnapshot>) -> bool {
         let mut guard = lock_unpoisoned(&self.inner.state);
         if guard.closed {
             return false;
@@ -213,7 +239,7 @@ impl PlaybackReportingQueue {
         // Coalesce trailing plain heartbeats for the same session/user without
         // ever reordering across a critical lifecycle transition.
         if event.is_plain_heartbeat()
-            && Self::try_coalesce_trailing_heartbeat(&mut guard.events, &event)
+            && Self::try_coalesce_trailing_heartbeat(&mut guard.events, &event, snapshot.as_ref())
         {
             return true;
         }
@@ -229,7 +255,11 @@ impl PlaybackReportingQueue {
             if event.is_control() {
                 return false;
             }
-            if let Some(pos) = guard.events.iter().position(|e| e.is_plain_heartbeat()) {
+            if let Some(pos) = guard
+                .events
+                .iter()
+                .position(|e| e.event.is_plain_heartbeat())
+            {
                 guard.events.remove(pos);
                 self.inner
                     .dropped_heartbeats
@@ -240,14 +270,14 @@ impl PlaybackReportingQueue {
                     capacity = self.inner.capacity,
                     "Playback reporting queue saturated with critical events"
                 );
-                let Some(pos) = guard.events.iter().position(|e| !e.is_control()) else {
+                let Some(pos) = guard.events.iter().position(|e| !e.event.is_control()) else {
                     return false;
                 };
                 guard.events.remove(pos);
             }
         }
 
-        guard.events.push_back(event);
+        guard.events.push_back(QueuedReport { event, snapshot });
         drop(guard);
         self.inner.notify.notify_one();
         true
@@ -265,21 +295,32 @@ impl PlaybackReportingQueue {
     }
 
     fn try_coalesce_trailing_heartbeat(
-        events: &mut VecDeque<PlaybackReportingEvent>,
+        events: &mut VecDeque<QueuedReport>,
         incoming: &PlaybackReportingEvent,
+        snapshot: Option<&ProgressSnapshot>,
     ) -> bool {
         // Only the most recent event for this session is eligible. Even a
         // plain heartbeat for another instance is an ordering barrier.
         events
             .iter_mut()
             .rev()
-            .take_while(|event| !event.is_control())
-            .find(|event| event.session_id() == incoming.session_id())
-            .is_some_and(|event| event.extend_heartbeat(incoming))
+            .take_while(|entry| !entry.event.is_control())
+            .find(|entry| entry.event.session_id() == incoming.session_id())
+            .is_some_and(|entry| {
+                entry.snapshot.as_ref() == snapshot && entry.event.extend_heartbeat(incoming)
+            })
     }
 
     /// Pops up to `max` queued events. Returns `(events, closed_and_empty)`.
     pub fn pop_batch(&self, max: usize) -> (Vec<PlaybackReportingEvent>, bool) {
+        let (reports, closed) = self.pop_reports(max);
+        (
+            reports.into_iter().map(|entry| entry.event).collect(),
+            closed,
+        )
+    }
+
+    pub(super) fn pop_reports(&self, max: usize) -> (Vec<QueuedReport>, bool) {
         let mut guard = lock_unpoisoned(&self.inner.state);
         let take = guard.events.len().min(max.max(1));
         let mut out = Vec::with_capacity(take);
@@ -346,6 +387,33 @@ mod tests {
             first_occurred_at: occurred_at,
             occurred_at,
         }
+    }
+
+    #[test]
+    fn steady_progress_keeps_tracker_seed_when_coalesced() {
+        let queue = PlaybackReportingQueue::with_capacity(2);
+        let now = Utc::now();
+        let user = Uuid::new_v4();
+        for offset in 0..3 {
+            let event = progress_event(
+                "session",
+                user,
+                42,
+                None,
+                now + ChronoDuration::seconds(offset),
+            );
+            assert!(queue.enqueue_progress(event, true, Some("Transcode".into())));
+        }
+        let (batch, _) = queue.pop_reports(2);
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].event.is_plain_heartbeat());
+        assert_eq!(
+            batch[0].snapshot,
+            Some(ProgressSnapshot {
+                paused: true,
+                method: Some("Transcode".into())
+            })
+        );
     }
 
     #[tokio::test]

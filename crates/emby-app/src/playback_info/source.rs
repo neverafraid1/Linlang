@@ -27,9 +27,9 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
         .path
         .as_deref()
         .map(str::trim)
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty() && !emby_media::strm::is_remote_target(path))
     else {
-        return true;
+        return false;
     };
     // A policy failure suppresses only the optional extraction URL. Direct
     // playback and external subtitle delivery remain independently available.
@@ -74,20 +74,27 @@ pub(super) fn configure_media_source_for_playback(
         .device_profile
         .as_ref()
         .map_or(&[][..], |profile| profile.direct_play_profiles.as_slice());
-    let plan = profile::plan_source_playback(
-        source,
-        selected.audio_index,
-        profiles,
-        profile::SourcePlanPolicy {
-            allow_direct_play: ctx.allow_direct_play,
-            allow_direct_stream: ctx.allow_direct_stream,
-            allow_transcoding: ctx.allow_transcoding,
-            video_transcoding_allowed: ctx.video_transcoding_allowed,
-            audio_transcoding_allowed: ctx.audio_transcoding_allowed,
-            remuxing_allowed: ctx.remuxing_allowed,
-            effective_max_bitrate: ctx.effective_max_bitrate,
-        },
-    );
+    let mut policy = ctx.policy;
+    // The HLS audio/video variant never carries embedded subtitles. Only
+    // advertise it for explicit selections that can be served as WebVTT.
+    if let Some(index) = ctx.query.subtitle_stream_index.filter(|&i| i >= 0)
+        && (selected.subtitle_index != Some(index)
+            || !source.media_streams.iter().any(|s| {
+                s.index == index
+                    && s.stream_type == Some(MediaStreamType::Subtitle)
+                    && s.delivery_url.is_some()
+                    && s.is_external_url != Some(true)
+                    && emby_media::subtitle::supports_hls_subtitle(
+                        s.codec.as_deref(),
+                        s.path.as_deref(),
+                        s.is_external,
+                        allow_embedded_extraction,
+                    )
+            }))
+    {
+        policy.allow_transcoding = false;
+    }
+    let plan = profile::plan_source_playback(source, selected.audio_index, profiles, policy);
     source.supports_transcoding = plan.supports_transcoding;
     source.supports_direct_play = plan.supports_direct_play;
     source.supports_direct_stream = plan.supports_direct_stream;
@@ -95,33 +102,27 @@ pub(super) fn configure_media_source_for_playback(
     source.video_type = None;
     source.add_api_key_to_direct_stream_url = Some(false);
     source.read_at_native_framerate = false;
-    source.direct_stream_url = source.supports_direct_stream.then(|| {
-        build_direct_stream_url(
-            &source_item_id,
-            direct_stream_container(source),
-            ctx.device_id,
-            &source_id,
-            ctx.play_session_id,
-            ctx.token,
-        )
-    });
+    let identity = UrlIdentity {
+        item_id: &source_item_id,
+        device_id: ctx.device_id,
+        media_source_id: &source_id,
+        play_session_id: ctx.play_session_id,
+        token: ctx.token,
+    };
+    source.direct_stream_url = source
+        .supports_direct_stream
+        .then(|| build_direct_stream_url(&identity, direct_stream_container(source)));
     source.transcoding_url = source.supports_transcoding.then(|| {
         build_transcoding_url(
-            &source_item_id,
-            ctx.device_id,
-            &source_id,
-            ctx.play_session_id,
-            ctx.token,
+            &identity,
             ctx.query,
             source.run_time_ticks,
             source.default_audio_stream_index,
             ctx.query
                 .subtitle_stream_index
                 .and(source.default_subtitle_stream_index),
-            plan.transcode_video_codec,
-            plan.transcode_audio_codec,
-            plan.transcode_video_bitrate,
-            plan.transcode_audio_bitrate,
+            (plan.transcode_video_codec, plan.transcode_audio_codec),
+            (plan.transcode_video_bitrate, plan.transcode_audio_bitrate),
         )
     });
     source.transcoding_sub_protocol = source.supports_transcoding.then(|| "hls".into());
@@ -162,9 +163,7 @@ pub(super) fn configure_subtitle_delivery(
     };
     stream.supports_external_stream = true;
     stream.is_external_url = Some(false);
-    stream
-        .delivery_method
-        .get_or_insert(SubtitleDeliveryMethod::External);
+    stream.delivery_method = Some(SubtitleDeliveryMethod::External);
     stream.delivery_url = Some(build_subtitle_delivery_url(
         item_id,
         source_id,

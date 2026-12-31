@@ -768,14 +768,134 @@ async fn pin_resolved(
     Ok(live)
 }
 
+#[derive(Hash, Eq, PartialEq)]
+struct LocalCredit {
+    kind: String,
+    name: String,
+    role: String,
+    image_url: String,
+}
+
+impl LocalCredit {
+    fn new(kind: &str, name: &str, role: &str, image_url: Option<&str>) -> Self {
+        let normalized = |s: &str| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        Self {
+            name: normalized(name),
+            kind: normalized(kind),
+            role: normalized(role),
+            image_url: image_url.unwrap_or_default().trim().to_owned(),
+        }
+    }
+
+    fn incoming(credit: &Credit) -> Option<Self> {
+        // Explicit identities from edits and migration must remain authoritative.
+        if credit.id.as_deref().is_some_and(|id| !id.trim().is_empty())
+            || credit
+                .provider_ids
+                .as_ref()
+                .is_some_and(|ids| ids.as_object().is_none_or(|map| !map.is_empty()))
+            || credit.name.trim().is_empty()
+        {
+            return None;
+        }
+        Some(Self::new(
+            credit.kind.as_deref().unwrap_or("Actor"),
+            &credit.name,
+            credit.role.as_deref().unwrap_or_default(),
+            credit.image_url.as_deref(),
+        ))
+    }
+}
+
+/// Neither position nor sort order is an identity. Require one candidate on
+/// each side, so two indistinguishable credits cannot inherit each other's ID.
+fn unique_credits<T>(
+    entries: impl IntoIterator<Item = (LocalCredit, T)>,
+) -> HashMap<LocalCredit, T> {
+    let mut unique = HashMap::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for (key, value) in entries {
+        if ambiguous.contains(&key) {
+            continue;
+        }
+        if unique.remove(&key).is_some() {
+            ambiguous.insert(key);
+        } else {
+            unique.insert(key, value);
+        }
+    }
+    unique
+}
+
+async fn reuse_local_credits(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    incoming: &mut [Credit],
+) -> DbResult<()> {
+    let candidates = unique_credits(
+        incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(index, credit)| LocalCredit::incoming(credit).map(|key| (key, index))),
+    );
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let query = Query::select()
+        .column((credits::Entity, credits::Column::PersonType))
+        .column((credits::Entity, credits::Column::CreditedName))
+        .column((credits::Entity, credits::Column::Role))
+        .column((people::Entity, people::Column::ImageUrl))
+        .column((people::Entity, people::Column::IdentityKey))
+        .from(credits::Entity)
+        .inner_join(
+            people::Entity,
+            Expr::col((people::Entity, people::Column::Id))
+                .equals((credits::Entity, credits::Column::PersonId)),
+        )
+        .left_join(
+            bindings::Entity,
+            Expr::col((bindings::Entity, bindings::Column::PersonId))
+                .equals((people::Entity, people::Column::Id)),
+        )
+        .and_where(credits::Column::EntityId.eq(entity_id))
+        .and_where(bindings::Column::PersonId.is_null())
+        .take();
+    let existing =
+        fetch_values::<(String, String, String, Option<String>, String)>(tx, &query).await?;
+    let previous = existing.into_iter().map(|(kind, name, role, url, key)| {
+        (LocalCredit::new(&kind, &name, &role, url.as_deref()), key)
+    });
+    assign_local_identities(incoming, &candidates, previous);
+    Ok(())
+}
+
+fn assign_local_identities(
+    incoming: &mut [Credit],
+    candidates: &HashMap<LocalCredit, usize>,
+    previous: impl IntoIterator<Item = (LocalCredit, String)>,
+) {
+    for (key, identity) in unique_credits(previous) {
+        if let Some(&index) = candidates.get(&key) {
+            incoming[index].id = Some(identity);
+        }
+    }
+}
+
 pub(crate) async fn replace_credits(
     tx: &DatabaseTransaction,
     entity_id: i64,
     value: &Value,
     known: &[ResolvedCredit],
 ) -> DbResult<bool> {
-    let credits: Vec<Credit> = serde_json::from_value(value.clone())
+    let mut credits: Vec<Credit> = serde_json::from_value(value.clone())
         .map_err(|err| DbError::ValidationError(format!("Invalid credits: {err}")))?;
+    reuse_local_credits(tx, entity_id, &mut credits).await?;
     let trusted: BTreeSet<_> = known.iter().map(|p| p.identity_key.as_str()).collect();
     let keys: Vec<_> = credits
         .iter()
@@ -874,6 +994,39 @@ pub(crate) async fn replace_credits(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_credit_reuse_requires_one_match_on_each_side() -> serde_json::Result<()> {
+        let actor = |role| LocalCredit::new("Actor", "Alice Smith", role, None);
+        let original = unique_credits([(actor("A"), 1), (actor("B"), 2)]);
+        let incoming: Credit =
+            serde_json::from_value(json!({"Name":"  ALICE  smith ","Role":"a","ProviderIds":{}}))?;
+        assert_eq!(
+            LocalCredit::incoming(&incoming).and_then(|key| original.get(&key)),
+            Some(&1)
+        );
+        let mut incoming = [incoming];
+        let candidates = unique_credits([(actor("A"), 0)]);
+        assign_local_identities(
+            &mut incoming,
+            &candidates,
+            [(actor("A"), "first".into()), (actor("A"), "second".into())],
+        );
+        assert!(incoming[0].id.is_none());
+        assign_local_identities(
+            &mut incoming,
+            &candidates,
+            [(actor("A"), "first".into()), (actor("B"), "second".into())],
+        );
+        assert_eq!(incoming[0].id.as_deref(), Some("first"));
+        assert!(!original.contains_key(&LocalCredit::new("Writer", "Alice Smith", "A", None)));
+        assert!(unique_credits([(actor("A"), 1), (actor("A"), 2), (actor("A"), 3)]).is_empty());
+        let identified: Credit = serde_json::from_value(
+            json!({"Name":"Alice Smith","Role":"a","ProviderIds":{"Imdb":"nm123"}}),
+        )?;
+        assert!(LocalCredit::incoming(&identified).is_none());
+        Ok(())
+    }
 
     #[test]
     fn person_provider_ids_excludes_official_website_case_insensitively() -> DbResult<()> {

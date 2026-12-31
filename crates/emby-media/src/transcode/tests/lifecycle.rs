@@ -170,6 +170,36 @@ async fn device_stop_preserves_a_replaced_registration_while_waiting_for_the_loc
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 
+#[test]
+fn itemless_stop_is_scoped_to_login_and_optional_play_id() {
+    let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
+    let owner = Uuid::new_v4();
+    let register = |id: &str, login: &str| {
+        let mut task = test_task(id);
+        task.user_id = Some(owner);
+        task.auth_session_id = login.into();
+        task.device_id = "tv".into();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        manager.process_controls.insert(
+            id.into(),
+            ProcessControl {
+                generation: task.generation,
+                cancel_tx,
+                outcome_rx: watch::channel(ProcessOutcome::Succeeded).1,
+            },
+        );
+        manager.active_tasks.insert(id.into(), task);
+        cancel_rx
+    };
+    let old = register("old", "login");
+    let current = register("new", "login");
+    let other = register("other", "second-login");
+    manager.cancel_reported_playback("login", owner, "tv", Some("old"), None);
+    assert!(*old.borrow() && !*current.borrow() && !*other.borrow());
+    manager.cancel_reported_playback("login", owner, "tv", None, None);
+    assert!(*current.borrow() && !*other.borrow());
+}
+
 #[tokio::test]
 async fn caller_stop_requires_both_the_stream_owner_and_device() {
     let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());

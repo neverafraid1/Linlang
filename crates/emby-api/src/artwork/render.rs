@@ -3,8 +3,6 @@ use crate::media_io::{image_unavailable_response, is_image_data_error};
 use crate::state::{CachedRenderedImage, InflightRenderJob, InflightRenderJoin, SharedRenderError};
 use bytes::Bytes;
 use std::io::{self, ErrorKind};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) fn quoted_etag(tag: &str) -> String {
     format!("\"{tag}\"")
@@ -45,40 +43,18 @@ pub(super) fn image_bytes_response(
 }
 
 // runtime-guard: allow-blocking(spawn_blocking-image-reader)
-pub(super) fn read_image_source_for_render_blocking(path: &FsPath) -> io::Result<Vec<u8>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-    #[cfg(not(unix))]
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(ErrorKind::NotFound.into());
-    }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        // Unix sockets can reject open before we can inspect a descriptor.
-        Err(error)
-            if error.kind() != ErrorKind::NotFound
-                && std::fs::metadata(path).is_ok_and(|meta| !meta.is_file()) =>
-        {
-            return Err(ErrorKind::NotFound.into());
-        }
-        Err(error) => return Err(error),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::NotFound,
-            "image path is not a regular file",
-        ));
-    }
-    if metadata.len() > MAX_STORED_IMAGE_BYTES {
+pub(super) fn read_image_source_for_render_blocking(
+    path: &FsPath,
+    roots: &[PathBuf],
+) -> io::Result<Vec<u8>> {
+    let (mut file, length) = open_artwork(path, roots)?;
+    if length > MAX_STORED_IMAGE_BYTES {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "image source exceeds the 64 MiB render limit",
         ));
     }
-    let capacity = usize::try_from(metadata.len()).unwrap_or(MAX_STORED_IMAGE_BYTES as usize);
+    let capacity = usize::try_from(length).unwrap_or(MAX_STORED_IMAGE_BYTES as usize);
     let mut data = Vec::with_capacity(capacity);
     // The file may grow between metadata and the read.
     (&mut file)
@@ -191,10 +167,17 @@ pub(super) fn shared_render_error_response(path: &str, error: SharedRenderError)
 }
 
 async fn read_disk_cache_for_get(
+    state: &ArtworkRoutes,
     disk_path: &FsPath,
     expected_mime: &'static str,
 ) -> Result<Option<CachedRenderedImage>, SharedRenderError> {
-    match tokio::fs::read(disk_path).await {
+    let root = state.assets.cache_dir.clone();
+    let path = disk_path.to_owned();
+    let read =
+        tokio::task::spawn_blocking(move || read_image_source_for_render_blocking(&path, &[root]))
+            .await
+            .map_err(|error| render_unavailable(io::Error::other(error)))?;
+    match read {
         Ok(data) => Ok(Some(CachedRenderedImage {
             bytes: Bytes::from(data),
             mime: expected_mime,
@@ -220,18 +203,23 @@ pub(super) async fn render_or_fetch_cached_variant(
     }
     let disk_path = rendered_image_cache_path(state, &canonical_key);
     if !include_body {
-        match tokio::fs::metadata(&disk_path).await {
-            Ok(meta) if meta.is_file() => {
+        let path = disk_path.clone();
+        let root = state.assets.cache_dir.clone();
+        let opened =
+            tokio::task::spawn_blocking(move || open_artwork(&path, &[root]).map(|(_, len)| len))
+                .await
+                .map_err(|error| render_unavailable(io::Error::other(error)))?;
+        match opened {
+            Ok(content_length) => {
                 return Ok(CachedVariantHit::HeadOnly {
-                    content_length: meta.len(),
+                    content_length,
                     mime: expected_mime,
                 });
             }
-            Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(render_unavailable(error)),
         }
-    } else if let Some(cached) = read_disk_cache_for_get(&disk_path, expected_mime).await? {
+    } else if let Some(cached) = read_disk_cache_for_get(state, &disk_path, expected_mime).await? {
         state.insert_cached_rendered_image(canonical_key, cached.clone());
         return Ok(CachedVariantHit::Bytes(cached));
     }
@@ -287,7 +275,7 @@ async fn run_inflight_render(
         job.finish(Ok(cached));
         return;
     }
-    match read_disk_cache_for_get(disk_path, expected_mime).await {
+    match read_disk_cache_for_get(state, disk_path, expected_mime).await {
         Ok(Some(cached)) => {
             state.insert_cached_rendered_image(canonical_key, cached.clone());
             job.finish(Ok(cached));
@@ -379,42 +367,6 @@ async fn persist_variant_to_disk(state: &ArtworkRoutes, disk_path: &FsPath, byte
 pub(super) enum PlaceholderImage {
     Library(i64),
     Person(String),
-}
-
-pub(super) struct PreparedImageVariant {
-    pub plan: RenderPlan,
-    pub key: Option<String>,
-    pub etag_tag: String,
-    pub cache_control: &'static str,
-}
-
-impl PreparedImageVariant {
-    pub fn prepare(
-        dims: Option<(u32, u32)>,
-        mime: &str,
-        tag: &str,
-        q: &ImageQuery,
-        headers: &HeaderMap,
-    ) -> Result<Self, Box<Response>> {
-        let plan = plan_render(dims, mime, q).unwrap_or(RenderPlan::Original);
-        if let Err(reason) = validate_render_plan_budget(plan, dims) {
-            return Err(Box::new(ApiError::ValidationError(reason).into_response()));
-        }
-        let key = canonical_v2_cache_key(tag, plan);
-        let etag_tag = etag_for_key(tag, key.as_deref());
-        let cache_control = image_cache_control_for_query(q, tag);
-        if let Some(response) =
-            not_modified_image_response_with_cache_control(headers, &etag_tag, cache_control)
-        {
-            return Err(Box::new(response));
-        }
-        Ok(Self {
-            plan,
-            key,
-            etag_tag,
-            cache_control,
-        })
-    }
 }
 
 pub(super) async fn render_cached_placeholder_image(

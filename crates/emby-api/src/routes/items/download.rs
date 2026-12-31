@@ -102,6 +102,16 @@ pub(super) async fn serve_item_file(
         .play_path()
         .ok_or_else(|| ApiError::NotFound("Item has no file path".into()))?;
 
+    let local = state
+        .delivery
+        .open_media_for_delivery(&row, path)
+        .await
+        .map_err(|error| match error {
+            emby_app::AppError::NotFound(_) => {
+                ApiError::NotFound("Item has no downloadable file".into())
+            }
+            other => ApiError::from(other),
+        })?;
     let permit = if method == Method::GET {
         if enforce_download_policy {
             state.delivery.reserve_download_transfer(&auth, row.id)?
@@ -131,7 +141,9 @@ pub(super) async fn serve_item_file(
         return Ok(playback_response(permit, response));
     }
 
-    let response = if row.remote() {
+    let response = if let Some(verified) = local {
+        serve_local_download(verified, path, headers).await?
+    } else {
         let download_name = safe_remote_download_filename(&row);
         crate::media_io::relay_remote_media(
             &state.delivery,
@@ -142,27 +154,15 @@ pub(super) async fn serve_item_file(
             method == Method::HEAD,
         )
         .await
-    } else {
-        serve_local_download(&state.delivery, &row, path, headers).await?
     };
     Ok(playback_response(permit, response))
 }
 
-pub(super) async fn serve_local_download(
-    delivery: &emby_app::delivery::Delivery,
-    row: &emby_app::delivery::DeliverySource,
+async fn serve_local_download(
+    verified: emby_app::delivery::VerifiedLocalFile,
     path: &str,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let verified = delivery
-        .open_local_media(row, path)
-        .await
-        .map_err(|error| match error {
-            emby_app::AppError::NotFound(_) => {
-                ApiError::NotFound("Item has no downloadable file".into())
-            }
-            other => ApiError::from(other),
-        })?;
     let content_type = match std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())

@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{MetadataError, ProviderResult};
-use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Method, RequestBuilder};
@@ -18,8 +17,9 @@ use serde::de::DeserializeOwned;
 
 use crate::provider::{
     EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, ProviderHttp, RemoteImageResult, provider_year,
-    score_search_result, validate_numeric_external_id,
+    MetadataSearchResult, PersonInfo, ProviderHttp, ProviderRateLimiter, RemoteImageResult,
+    direct_search_result, provider_id_ci, provider_year, score_search_result,
+    validate_numeric_external_id,
 };
 
 const BANGUMI_BASE: &str = "https://api.bgm.tv";
@@ -535,13 +535,7 @@ impl BangumiProvider {
         &self,
         query: &MetadataSearchQuery,
     ) -> ProviderResult<Option<Vec<MetadataSearchResult>>> {
-        let Some(bangumi_id) = query
-            .provider_ids
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("bangumi"))
-            .map(|(_, v)| v.trim())
-            .filter(|v| !v.is_empty())
-        else {
+        let Some(bangumi_id) = provider_id_ci(&query.provider_ids, "Bangumi") else {
             return Ok(None);
         };
         let media_type = query.media_type.unwrap_or(MediaType::Series);
@@ -552,25 +546,12 @@ impl BangumiProvider {
             .get_metadata(bangumi_id, media_type, query.language.as_deref())
             .await
         {
-            Ok(meta) => {
-                let external_id = meta
-                    .provider_ids
-                    .get("Bangumi")
-                    .cloned()
-                    .unwrap_or_else(|| bangumi_id.to_string());
-                Ok(Some(vec![MetadataSearchResult {
-                    provider_name: self.name().into(),
-                    external_id,
-                    name: meta.title.unwrap_or_default(),
-                    original_name: meta.original_title,
-                    alternate_names: Vec::new(),
-                    year: meta.year,
-                    premiere_date: meta.premiere_date,
-                    overview: meta.overview,
-                    image_url: meta.primary_image_url,
-                    provider_ids: meta.provider_ids,
-                }]))
-            }
+            Ok(meta) => Ok(Some(vec![direct_search_result(
+                self.name(),
+                "Bangumi",
+                bangumi_id,
+                meta,
+            )])),
             Err(MetadataError::NotFound(_)) if !query.name.trim().is_empty() => Ok(None),
             Err(error) => Err(error),
         }

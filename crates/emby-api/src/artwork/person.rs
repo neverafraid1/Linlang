@@ -18,7 +18,7 @@ pub(super) async fn list_person_images(
     let mut path = record.image_url.as_deref();
     if let (Some(local), Some(_)) = (&record.image_path, &record.person.primary_image_tag) {
         match probe_local_file(FsPath::new(local)).await {
-            LocalFileProbe::File(_) => path = None,
+            LocalFileProbe::File => path = None,
             LocalFileProbe::Missing if path.is_none() => {
                 clear_missing_portrait(&state.assets, &record).await;
             }
@@ -192,7 +192,7 @@ async fn serve_remote_portrait(
         if let Some(path) = remote.image_path.as_deref()
             && matches!(
                 probe_local_file(FsPath::new(path)).await,
-                LocalFileProbe::File(_)
+                LocalFileProbe::File
             )
         {
             return Ok(None);

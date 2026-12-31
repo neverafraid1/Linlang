@@ -1481,6 +1481,57 @@ impl StagedImage {
     }
 }
 
+/// Compare all slots of a kind as a unit, including additions, removals and
+/// backdrop reordering. Dimension backfills do not change artwork ownership.
+#[derive(Default)]
+pub struct ImageSlots(BTreeMap<String, BTreeMap<i32, (String, String)>>);
+
+impl ImageSlots {
+    fn from_slots(rows: impl IntoIterator<Item = (String, i32, String, String)>) -> Self {
+        let mut snapshot = Self::default();
+        for (kind, index, path, tag) in rows {
+            snapshot
+                .0
+                .entry(kind)
+                .or_default()
+                .insert(index, (path, tag));
+        }
+        snapshot
+    }
+
+    fn unchanged(&self, current: &Self, kind: &str) -> bool {
+        self.0.get(kind) == current.0.get(kind)
+    }
+}
+
+pub async fn artwork_library_id(pool: &PgPool, entity_id: i64) -> DbResult<Option<i64>> {
+    MediaEntities::find_by_id(entity_id)
+        .select_only()
+        .column(EntCol::LibraryId)
+        .into_tuple::<i64>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn entity_image_slots(pool: &PgPool, entity_id: i64) -> DbResult<ImageSlots> {
+    let rows = Images::find()
+        .select_only()
+        .columns([Col::ImageType, Col::ImageIndex, Col::Path, Col::Tag])
+        .filter(Col::EntityId.eq(entity_id))
+        .into_tuple::<(String, i32, String, String)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(ImageSlots::from_slots(rows))
+}
+
+pub struct ImageReplacement {
+    pub changed: bool,
+    pub removed_paths: Vec<String>,
+    pub accepted_types: HashSet<String>,
+}
+
 /// Replace only types with successful downloads and publish their tags atomically.
 /// Return None for a stale/locked owner, otherwise (catalog changed, old paths).
 pub async fn replace_entity_images(
@@ -1489,6 +1540,37 @@ pub async fn replace_entity_images(
     expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
     images: &[StagedImage],
 ) -> DbResult<Option<(bool, Vec<String>)>> {
+    Ok(
+        replace_images_inner(pool, observed, expected_identity, images, None)
+            .await?
+            .map(|result| (result.changed, result.removed_paths)),
+    )
+}
+
+pub async fn replace_unchanged_entity_images(
+    pool: &PgPool,
+    observed: &crate::models::MediaItemRow,
+    expected_identity: &super::scrape_tracking::ObservedScrapeIdentity,
+    images: &[StagedImage],
+    before: &ImageSlots,
+) -> DbResult<Option<ImageReplacement>> {
+    replace_images_inner(
+        pool,
+        observed,
+        Some(expected_identity),
+        images,
+        Some(before),
+    )
+    .await
+}
+
+async fn replace_images_inner(
+    pool: &PgPool,
+    observed: &crate::models::MediaItemRow,
+    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
+    images: &[StagedImage],
+    before: Option<&ImageSlots>,
+) -> DbResult<Option<ImageReplacement>> {
     let entity_id = observed.entity_id;
     // Sequential upserts kept the last download for each slot.
     let mut slots = BTreeMap::new();
@@ -1518,43 +1600,42 @@ pub async fn replace_entity_images(
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);
     }
-    if images.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(Some((false, Vec::new())));
-    }
-    // Compare only the image kinds successfully downloaded. Rows for failed
-    // kinds, and unchanged slots within a successful kind, stay untouched.
     let existing = Images::find()
-        .select_only()
-        .columns([
-            Col::Id,
-            Col::ImageType,
-            Col::ImageIndex,
-            Col::Path,
-            Col::Tag,
-            Col::Width,
-            Col::Height,
-            Col::Size,
-            Col::Format,
-        ])
         .filter(Col::EntityId.eq(entity_id))
-        .filter(col_in_scope(Col::ImageType, types))
-        .into_tuple::<(
-            i64,
-            String,
-            i32,
-            String,
-            String,
-            Option<i32>,
-            Option<i32>,
-            Option<i64>,
-            Option<String>,
-        )>()
+        .filter(col_in_scope(Col::ImageType, types.iter().cloned()))
         .all(&tx)
         .await
         .map_err(orm_err)?;
+    if let Some(before) = before {
+        let current = ImageSlots::from_slots(existing.iter().map(|row| {
+            (
+                row.image_type.clone(),
+                row.image_index,
+                row.path.clone(),
+                row.tag.clone(),
+            )
+        }));
+        types.retain(|kind| before.unchanged(&current, kind));
+    }
+    let accepted_types: HashSet<_> = types.into_iter().collect();
+    slots.retain(|(kind, _), _| accepted_types.contains(kind));
     let mut remove = Vec::new();
-    for (id, kind, index, path, tag, width, height, size, format) in existing {
+    for row in existing {
+        let ImageModel {
+            id,
+            image_type: kind,
+            image_index: index,
+            path,
+            tag,
+            width,
+            height,
+            size,
+            format,
+            ..
+        } = row;
+        if !accepted_types.contains(&kind) {
+            continue;
+        }
         let key = (kind, index);
         if slots.get(&key).is_some_and(|image| {
             image.reused_blob
@@ -1591,7 +1672,11 @@ pub async fn replace_entity_images(
             .map_err(orm_err)?;
     }
     tx.commit().await.map_err(orm_err)?;
-    Ok(Some((changed, paths)))
+    Ok(Some(ImageReplacement {
+        changed,
+        removed_paths: paths,
+        accepted_types,
+    }))
 }
 
 // ============================================================
@@ -2019,4 +2104,29 @@ pub async fn list_all_version_ids(pool: &PgPool) -> DbResult<HashSet<i64>> {
         .await
         .map_err(orm_err)?;
     Ok(ids.into_iter().collect())
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::ImageSlots;
+
+    #[test]
+    fn intervening_upload_or_reorder_only_blocks_its_own_kind() {
+        let snapshot = |poster: &str, first: &str, second: &str| {
+            ImageSlots::from_slots([
+                ("Primary".into(), 0, "poster.jpg".into(), poster.into()),
+                ("Backdrop".into(), 0, first.into(), "a".into()),
+                ("Backdrop".into(), 1, second.into(), "b".into()),
+            ])
+        };
+        let before = snapshot("old", "one", "two");
+        let uploaded = snapshot("manual", "one", "two");
+        assert!(!before.unchanged(&uploaded, "Primary"));
+        assert!(before.unchanged(&uploaded, "Backdrop"));
+        let reordered = snapshot("old", "two", "one");
+        assert!(before.unchanged(&reordered, "Primary"));
+        assert!(!before.unchanged(&reordered, "Backdrop"));
+        assert!(!ImageSlots::default().unchanged(&uploaded, "Primary"));
+        assert!(before.unchanged(&uploaded, "Logo"));
+    }
 }

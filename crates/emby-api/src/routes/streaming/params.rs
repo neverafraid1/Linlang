@@ -86,6 +86,120 @@ pub(super) async fn resolve_transcode_paths(
     Ok((logical_path, execution_path))
 }
 
+pub(super) struct TranscodeSource {
+    pub(super) row: emby_app::delivery::DeliverySource,
+    permissions: MediaPermissions,
+    logical_path: String,
+    execution_path: String,
+    remote_cap: Option<u64>,
+}
+
+pub(super) struct PreparedTranscode {
+    pub(super) params: TranscodeParams,
+    pub(super) budget: BitrateBudget,
+    permissions: MediaPermissions,
+    item_id: i64,
+}
+
+pub(super) async fn prepare_transcode_source(
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    q: &StreamQuery,
+    headers: &HeaderMap,
+    peer: Option<&ConnectInfo<SocketAddr>>,
+) -> Result<TranscodeSource, Box<Response>> {
+    let (_, row, permissions) = resolve_streaming_item(
+        state.catalog_access(),
+        auth,
+        id,
+        q.media_source_id.as_deref(),
+        MediaSourceProjection::Tracks,
+    )
+    .await
+    .map_err(Box::new)?;
+    let (logical_path, execution_path) = resolve_transcode_paths(state, &row)
+        .await
+        .map_err(Box::new)?;
+    let remote_cap = resolve_streaming_remote_bitrate_cap(state, &permissions, headers, peer)
+        .await
+        .map_err(|error| Box::new(error.into_response()))?;
+    Ok(TranscodeSource {
+        row,
+        permissions,
+        logical_path,
+        execution_path,
+        remote_cap,
+    })
+}
+
+impl TranscodeSource {
+    pub(super) async fn prepare(
+        self,
+        state: &StreamState,
+        auth: &AuthenticatedUser,
+        q: &StreamQuery,
+        codecs: (String, String),
+        container: String,
+        hls_session: Option<String>,
+    ) -> Result<PreparedTranscode, Box<Response>> {
+        let output = if hls_session.is_some() {
+            PlaybackOutput::Hls
+        } else {
+            PlaybackOutput::Progressive
+        };
+        let mut params = build_transcode_params(
+            state,
+            &self.row,
+            self.logical_path,
+            self.execution_path,
+            q,
+            codecs.0,
+            codecs.1,
+            container,
+            hls_session.as_ref().map(|_| 3),
+            hls_session,
+        )
+        .await
+        .map_err(|error| Box::new(ApiError::from(error).into_response()))?;
+        let plan = PlaybackPlan::new(&params, output);
+        if let Some(response) =
+            transcode_plan_policy_denial(&self.permissions, state.catalog_access(), auth, &plan)
+                .await
+        {
+            return Err(Box::new(response));
+        }
+        let budget =
+            apply_remote_bitrate_budget(&mut params, &self.row, q, output, self.remote_cap)
+                .map_err(|_| Box::new(remote_bitrate_forbidden_response()))?;
+        Ok(PreparedTranscode {
+            params,
+            budget,
+            permissions: self.permissions,
+            item_id: self.row.id,
+        })
+    }
+}
+
+impl PreparedTranscode {
+    pub(super) fn reserve(
+        &self,
+        state: &StreamState,
+        auth: &AuthenticatedUser,
+        q: &StreamQuery,
+    ) -> ApiResult<Option<emby_app::streaming::StreamPermit>> {
+        state
+            .delivery
+            .reserve_stream(
+                auth,
+                &self.permissions,
+                self.item_id,
+                q.play_session_id.as_deref(),
+            )
+            .map_err(ApiError::from)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_prepare_reusable_hls(
     state: &StreamState,

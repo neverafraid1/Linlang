@@ -1,5 +1,75 @@
 use super::*;
+use emby_core::concurrency::until_cancelled;
+use emby_metadata::images::{MAX_STORED_IMAGE_BYTES, authorized_artwork_path, open_artwork};
 use emby_scanner::scanner::named_image_type;
+use std::{
+    io::{self, Read},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{Semaphore, watch};
+
+static LOCAL_READS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(8)));
+const READ_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Admission and OS reads share one deadline. On cancellation the blocking
+/// worker retains its permit, even when the mount never returns.
+async fn bounded_read<T: Send + 'static>(
+    gate: Arc<Semaphore>,
+    deadline: Duration,
+    cancel: Option<&watch::Receiver<bool>>,
+    shutdown: Option<&watch::Receiver<bool>>,
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> ProviderResult<T> {
+    let work = async move {
+        let permit = gate.acquire_owned().await.map_err(io::Error::other)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read()
+        })
+        .await
+        .map_err(io::Error::other)?
+    };
+    until_cancelled(
+        shutdown,
+        until_cancelled(cancel, tokio::time::timeout(deadline, work)),
+    )
+    .await
+    .flatten()
+    .ok_or_else(|| MetadataError::Cancelled("Local artwork read cancelled".into()))?
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Local artwork read timed out"))?
+    .map_err(MetadataError::IoError)
+}
+
+impl ScrapeSession<'_> {
+    async fn read_artwork<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> ProviderResult<T> {
+        bounded_read(
+            LOCAL_READS.clone(),
+            READ_DEADLINE,
+            self.local_cancel_rx,
+            self.shutdown_rx,
+            read,
+        )
+        .await
+    }
+
+    async fn library_roots(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let library = emby_db::repo::libraries::get_by_id(self.pool, self.row.library_id)
+            .await?
+            .ok_or_else(|| emby_db::DbError::NotFound("Artwork library".into()))?;
+        let paths: Vec<PathBuf> = serde_json::from_value(library.paths)?;
+        if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
+            anyhow::bail!(
+                "Invalid artwork library roots for library {}",
+                self.row.library_id
+            );
+        }
+        Ok(paths)
+    }
+}
 
 /// Scans fill missing artwork. A watcher can also request an update to a
 /// specific existing file. Only backdrops have multiple local slots.
@@ -81,11 +151,17 @@ pub(super) async fn apply_local_images(
     if candidates.is_empty() {
         return Ok(false);
     }
+    let roots = session.library_roots().await?;
     let mut staged = Vec::with_capacity(candidates.len());
     for (image_type, path) in candidates {
-        let (tag, size) = match compute_tag(path).await {
+        let source = path.clone();
+        let allowed = roots.clone();
+        let (tag, size) = match session
+            .read_artwork(move || compute_tag_blocking(&source, &allowed))
+            .await
+        {
             Ok(pair) => pair,
-            Err(error) => match classify_local_image_error(path, error) {
+            Err(MetadataError::IoError(error)) => match classify_local_image_error(path, error) {
                 LocalImageErrorDisposition::Skip(reason) => {
                     warn!(
                         item_id,
@@ -98,6 +174,7 @@ pub(super) async fn apply_local_images(
                 }
                 LocalImageErrorDisposition::Fail(err) => return Err(err.into()),
             },
+            Err(error) => return Err(error.into()),
         };
         if image_type != "Backdrop" && image_tags.get(image_type) == Some(&tag) {
             continue;
@@ -229,16 +306,16 @@ pub(super) fn local_artwork_destination(
     Some(target_dir.join(file_name))
 }
 
-async fn parent_has_multiple_videos(media_path: &Path) -> std::io::Result<bool> {
+// runtime-guard: allow-blocking(spawn_blocking-artwork-directory)
+fn parent_has_multiple_videos(media_path: &Path) -> io::Result<bool> {
     let Some(parent) = media_path.parent() else {
         return Ok(false);
     };
-    let mut entries = tokio::fs::read_dir(parent).await?;
-    let mut video_count = 0usize;
-    while let Some(entry) = entries.next_entry().await? {
-        if emby_scanner::formats::is_media_file(&entry.path()) {
-            video_count += 1;
-            if video_count >= 2 {
+    let mut videos = 0;
+    for entry in std::fs::read_dir(parent)? {
+        if emby_scanner::formats::is_media_file(&entry?.path()) {
+            videos += 1;
+            if videos == 2 {
                 return Ok(true);
             }
         }
@@ -246,44 +323,100 @@ async fn parent_has_multiple_videos(media_path: &Path) -> std::io::Result<bool> 
     Ok(false)
 }
 
+struct CopyRequest {
+    media: PathBuf,
+    item_type: String,
+    image_type: String,
+    index: i32,
+    format: String,
+    overwrite: bool,
+    blob: PathBuf,
+    cache: PathBuf,
+    roots: Vec<PathBuf>,
+}
+
+impl CopyRequest {
+    // runtime-guard: allow-blocking(spawn_blocking-artwork-copy-preparation)
+    fn prepare(self) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
+        if !self.format.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let media = authorized_artwork_path(&self.media, &self.roots)?;
+        let directory = std::fs::metadata(&media)?.is_dir();
+        let shared = !directory
+            && !["Series", "Season", "Episode"]
+                .iter()
+                .any(|kind| self.item_type.eq_ignore_ascii_case(kind))
+            && parent_has_multiple_videos(&media)?;
+        let Some(dest) = local_artwork_destination(
+            &self.media,
+            &self.item_type,
+            &self.image_type,
+            self.index,
+            &self.format,
+            directory,
+            shared,
+        ) else {
+            return Ok(None);
+        };
+        let parent = authorized_artwork_path(
+            dest.parent().ok_or(io::ErrorKind::InvalidInput)?,
+            &self.roots,
+        )?;
+        let dest = parent.join(dest.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        match std::fs::symlink_metadata(&dest) {
+            Ok(meta) if !meta.is_file() => return Err(io::ErrorKind::PermissionDenied.into()),
+            Ok(_) if !self.overwrite => return Ok(None),
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let (file, length) = open_artwork(&self.blob, &[self.cache])?;
+        if length > MAX_STORED_IMAGE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.take(length + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != length {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                ARTWORK_SIZE_CHANGED_MSG,
+            ));
+        }
+        Ok(Some((dest, bytes)))
+    }
+}
+
 pub(super) async fn save_local_artwork_copy(
-    media_path: Option<&Path>,
-    item_type: &str,
+    session: &ScrapeSession<'_>,
     image_type: &str,
     image_index: i32,
     blob_path: &Path,
     format: &str,
-    overwrite: bool,
-) -> std::io::Result<()> {
-    let Some(media_path) = media_path else {
+) -> anyhow::Result<()> {
+    let Some(media) = session.media_path else {
         return Ok(());
     };
-    let is_directory = tokio::fs::metadata(media_path).await?.is_dir();
-    let shared_movie_folder = if !is_directory
-        && !item_type.eq_ignore_ascii_case("Series")
-        && !item_type.eq_ignore_ascii_case("Season")
-        && !item_type.eq_ignore_ascii_case("Episode")
-    {
-        parent_has_multiple_videos(media_path).await?
-    } else {
-        false
+    let overwrite = session.options.replace_images;
+    let request = CopyRequest {
+        media: media.to_owned(),
+        item_type: session.item_type.to_owned(),
+        image_type: image_type.to_owned(),
+        index: image_index,
+        format: format.to_owned(),
+        overwrite,
+        blob: blob_path.to_owned(),
+        cache: session.cache_dir.to_owned(),
+        roots: session.library_roots().await?,
     };
-    let Some(dest) = local_artwork_destination(
-        media_path,
-        item_type,
-        image_type,
-        image_index,
-        format,
-        is_directory,
-        shared_movie_folder,
-    ) else {
-        return Ok(());
-    };
-    if !overwrite && emby_scanner::sidecar_file_exists(&dest).await? {
-        return Ok(());
+    if let Some((dest, bytes)) = session.read_artwork(move || request.prepare()).await? {
+        // Atomic publication retains the scanner's path lock and temp guard
+        // until the OS completes. It is never part of the read deadline.
+        write_artwork_copy(&dest, &bytes, overwrite)
+            .await
+            .map_err(MetadataError::IoError)?;
     }
-    let bytes = tokio::fs::read(blob_path).await?;
-    write_artwork_copy(&dest, &bytes, overwrite).await
+    Ok(())
 }
 
 pub(super) async fn write_artwork_copy(
@@ -301,16 +434,30 @@ pub(super) async fn write_artwork_copy(
 /// 计算图片文件的 tag
 const MAX_LOCAL_IMAGE_HASH_BYTES: u64 = 32 * 1024 * 1024;
 
-pub(super) async fn compute_tag(path: &Path) -> std::io::Result<(String, u64)> {
+#[cfg(test)]
+pub(super) async fn compute_tag(path: &Path) -> io::Result<(String, u64)> {
+    let path = path.to_owned();
+    let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+    bounded_read(LOCAL_READS.clone(), READ_DEADLINE, None, None, move || {
+        compute_tag_blocking(&path, &[root])
+    })
+    .await
+    .map_err(|err| match err {
+        MetadataError::IoError(error) => error,
+        other => io::Error::other(other),
+    })
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-artwork-hashing)
+fn compute_tag_blocking(path: &Path, roots: &[PathBuf]) -> io::Result<(String, u64)> {
     use sha2::{Digest, Sha256};
     use std::hash::{DefaultHasher, Hash, Hasher};
-    use tokio::io::AsyncReadExt;
-
-    let meta = tokio::fs::metadata(path).await?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Expected a non-empty artwork file",
+    let (file, length) = open_artwork(path, roots)?;
+    let meta = file.metadata()?;
+    if meta.len() != length {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            ARTWORK_SIZE_CHANGED_MSG,
         ));
     }
     if meta.len() > MAX_LOCAL_IMAGE_HASH_BYTES {
@@ -323,12 +470,12 @@ pub(super) async fn compute_tag(path: &Path) -> std::io::Result<(String, u64)> {
         }
         return Ok((format!("{:016x}", hash.finish()), meta.len()));
     }
-    let mut file = tokio::fs::File::open(path).await?.take(meta.len() + 1);
+    let mut file = file.take(length + 1);
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 16 * 1024];
     let mut total = 0;
     loop {
-        let n = file.read(&mut buf).await?;
+        let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -347,6 +494,69 @@ pub(super) async fn compute_tag(path: &Path) -> std::io::Result<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_rejects_both_source_and_destination_links_before_publication()
+    -> anyhow::Result<()> {
+        let library = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let media = library.path().join("Film.mkv");
+        let poster = library.path().join("poster.jpg");
+        let blob = cache.path().join("original.jpg");
+        let linked_blob = cache.path().join("link.jpg");
+        tokio::fs::write(&media, b"movie").await?;
+        tokio::fs::write(&blob, b"\xff\xd8\xfftest").await?;
+        tokio::fs::symlink(&blob, &linked_blob).await?;
+        let prepare = |source: &Path| {
+            let request = CopyRequest {
+                media: media.clone(),
+                item_type: "Movie".into(),
+                image_type: "Primary".into(),
+                index: 0,
+                format: "jpg".into(),
+                overwrite: true,
+                blob: source.to_owned(),
+                cache: cache.path().to_owned(),
+                roots: vec![library.path().to_owned()],
+            };
+            bounded_read(LOCAL_READS.clone(), READ_DEADLINE, None, None, move || {
+                request.prepare()
+            })
+        };
+        assert!(prepare(&linked_blob).await.is_err());
+        let Some((_, bytes)) = prepare(&blob).await? else {
+            anyhow::bail!("authorized original was skipped");
+        };
+        assert_eq!(bytes, b"\xff\xd8\xfftest");
+        tokio::fs::symlink(&media, &poster).await?;
+        assert!(prepare(&blob).await.is_err());
+        assert_eq!(tokio::fs::read(&media).await?, b"movie");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeout_is_transient_and_cancelled_worker_keeps_admission() -> anyhow::Result<()> {
+        let gate = Arc::new(Semaphore::new(1));
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, paused) = tokio::sync::oneshot::channel();
+        let (cancel, rx) = watch::channel(false);
+        let worker = bounded_read(gate.clone(), READ_DEADLINE, Some(&rx), None, move || {
+            let _ = started.send(());
+            paused.blocking_recv().map_err(io::Error::other)
+        });
+        tokio::pin!(worker);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        entered.await?;
+        cancel.send_replace(true);
+        assert!(matches!(worker.await, Err(MetadataError::Cancelled(_))));
+        assert_eq!(gate.available_permits(), 0);
+        let timed = bounded_read(gate.clone(), Duration::ZERO, None, None, || Ok(())).await;
+        let _ = release.send(());
+        assert!(timed.is_err_and(|error| error.is_retryable()));
+        let _permit = gate.acquire().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn local_image_error_classification_skips_missing_and_empty_but_keeps_midwrite_and_permission_errors()
@@ -377,9 +587,9 @@ mod tests {
         ));
 
         let Err(dir_err) = compute_tag(&subdir).await else {
-            anyhow::bail!("directory sidecar must return InvalidData from compute_tag");
+            anyhow::bail!("directory sidecar must return NotFound from compute_tag");
         };
-        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::NotFound);
         assert!(matches!(
             classify_local_image_error(&subdir, dir_err),
             LocalImageErrorDisposition::Skip(_)

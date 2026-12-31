@@ -307,10 +307,11 @@ where
     Ok(success)
 }
 
-/// Apply `-rw_timeout` before a remote HTTP(S)/TCP/TLS input so stalled network
-/// reads fail cleanly instead of hanging FFmpeg/FFprobe until the outer limit.
-pub(crate) fn apply_remote_input_timeout(command: &mut tokio::process::Command, input: &str) {
-    if crate::command::supports_rw_timeout(input) {
+/// Apply input restrictions before both FFmpeg and FFprobe open the source.
+pub(crate) fn apply_input_options(command: &mut tokio::process::Command, input: &str) {
+    if !crate::strm::is_remote_target(input) {
+        command.args(["-format_whitelist", crate::strm::LOCAL_MEDIA_FORMATS]);
+    } else if crate::command::supports_rw_timeout(input) {
         command.args(["-rw_timeout", crate::command::REMOTE_IO_TIMEOUT_MICROS]);
     }
 }

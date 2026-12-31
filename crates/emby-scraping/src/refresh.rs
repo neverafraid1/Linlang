@@ -66,6 +66,7 @@ pub struct RefreshPlan {
 }
 
 pub async fn refresh(service: &ScrapeService, plan: RefreshPlan) -> ScrapeResult<()> {
+    crate::scraper::validate_options(&plan.lib_opts)?;
     let RefreshPlan {
         item_id,
         item_type,
@@ -169,7 +170,7 @@ async fn refresh_one_item_metadata(
         return Ok(());
     }
 
-    let mut scrape_opts = ScrapeOptions::from_library_options(lib_opts, &item_type);
+    let mut scrape_opts = ScrapeOptions::from_validated_options(lib_opts, &item_type);
     if replace_metadata {
         scrape_opts.read_local_metadata = false;
     }
@@ -249,8 +250,7 @@ pub async fn refresh_library_config(
     let library = emby_db::repo::libraries::get_by_id(&service.db, library_id)
         .await?
         .ok_or_else(|| ScrapeError::NotFound("Library unavailable".into()))?;
-    let options =
-        emby_core::library_options::effective_library_options(&library.options, &library.r#type);
+    let options = crate::scraper::persisted_options(&library.options, &library.r#type)?;
     let mut cfg = metadata_provider_config(service, &options).await?;
     cfg.library_name = Some(library.name);
     Ok((options, cfg))
@@ -260,6 +260,15 @@ pub async fn metadata_provider_config(
     service: &ScrapeService,
     lib_opts: &Value,
 ) -> ScrapeResult<MetadataProviderConfig> {
+    // Legacy collection and person callers pass Null when there is no
+    // library. Stored documents go through persisted_options before this API.
+    let empty;
+    let lib_opts = if lib_opts.is_null() {
+        empty = serde_json::json!({});
+        &empty
+    } else {
+        lib_opts
+    };
     let rt = service.hooks.settings().await;
     let (language, providers) =
         crate::resume::scan_providers(&rt, lib_opts, service.shutdown.clone())?;

@@ -2,9 +2,10 @@
 //! refresh across unary & streaming calls, and short-TTL mount-point caching.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::warn;
 
 use crate::{
@@ -32,6 +33,30 @@ pub const MOUNT_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 pub const JWT_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_JWT_REFRESHES_PER_CALL: u8 = 1;
 
+#[derive(Clone, Copy)]
+pub(crate) enum MountReadMode {
+    Fresh,
+    Cached,
+}
+
+// reqwest errors are not Clone. Preserve explicit gRPC statuses and the
+// transport retry classification when sharing a failure across waiters.
+fn shared_failure(error: GrpcWebError) -> (GrpcStatus, String) {
+    match error {
+        GrpcWebError::Grpc { status, message } => (status, message),
+        error if error.is_transient() => (GrpcStatus::Unavailable, error.to_string()),
+        error => (GrpcStatus::Unknown, error.to_string()),
+    }
+}
+
+type TokenResult = Result<String, (GrpcStatus, String)>;
+
+#[derive(Default)]
+struct JwtState {
+    cached: Option<CachedJwt>,
+    refresh: Option<watch::Receiver<Option<TokenResult>>>,
+}
+
 struct CachedJwt {
     token: String,
     expires_at: Instant,
@@ -56,7 +81,7 @@ pub struct CloudDriveClient {
     config: CloudDriveConfig,
     overrides: Vec<PrefixOverride>,
     channel: GrpcWebChannel,
-    jwt_cache: Mutex<Option<CachedJwt>>,
+    jwt_cache: Arc<Mutex<JwtState>>,
     mount_cache: RwLock<MountCacheState>,
     mount_refresh_lock: Mutex<()>,
     mount_cache_ttl: Duration,
@@ -74,7 +99,7 @@ impl CloudDriveClient {
             config,
             overrides,
             channel,
-            jwt_cache: Mutex::new(None),
+            jwt_cache: Arc::default(),
             mount_cache: RwLock::new(MountCacheState::default()),
             mount_refresh_lock: Mutex::new(()),
             mount_cache_ttl: DEFAULT_MOUNT_CACHE_TTL,
@@ -170,10 +195,11 @@ impl CloudDriveClient {
         }
         let mut guard = self.jwt_cache.lock().await;
         if guard
+            .cached
             .as_ref()
             .is_some_and(|cached| cached.token == rejected_token)
         {
-            *guard = None;
+            guard.cached = None;
         }
     }
 
@@ -185,14 +211,6 @@ impl CloudDriveClient {
             return Ok(self.config.api_token.clone());
         }
 
-        let mut guard = self.jwt_cache.lock().await;
-        if let Some(cached) = guard.as_ref()
-            && Instant::now() < cached.expires_at
-            && rejected_token.is_none_or(|rejected| rejected != cached.token)
-        {
-            return Ok(cached.token.clone());
-        }
-
         if self.config.username.is_empty() {
             return Err(GrpcWebError::Grpc {
                 status: GrpcStatus::Unauthenticated,
@@ -200,21 +218,63 @@ impl CloudDriveClient {
             });
         }
 
-        let reply: JwtToken = self
-            .channel
-            .unary(
-                CLOUDDRIVE_SERVICE,
-                "GetToken",
-                &GetTokenRequest {
-                    user_name: self.config.username.clone(),
-                    password: self.config.password.clone(),
-                },
-                None,
-            )
-            .await?;
+        let mut receiver = {
+            let mut state = self.jwt_cache.lock().await;
+            if let Some(cached) = &state.cached
+                && Instant::now() < cached.expires_at
+                && rejected_token.is_none_or(|rejected| rejected != cached.token)
+            {
+                return Ok(cached.token.clone());
+            }
+            state.cached = None;
+            state
+                .refresh
+                .get_or_insert_with(|| self.start_token_refresh())
+                .clone()
+        };
+        receiver
+            .changed()
+            .await
+            .map_err(|_| GrpcWebError::Framing("Token refresh interrupted".into()))?;
+        let result = receiver
+            .borrow_and_update()
+            .clone()
+            .ok_or_else(|| GrpcWebError::Framing("Missing token refresh result".into()))?;
+        result.map_err(|(status, message)| GrpcWebError::Grpc { status, message })
+    }
 
+    // The refresh owns its RPC even if the first waiting request disconnects.
+    fn start_token_refresh(&self) -> watch::Receiver<Option<TokenResult>> {
+        let (tx, rx) = watch::channel(None);
+        let cache = Arc::clone(&self.jwt_cache);
+        let channel = self.channel.clone();
+        let request = GetTokenRequest {
+            user_name: self.config.username.clone(),
+            password: self.config.password.clone(),
+        };
+        tokio::spawn(async move {
+            let result = Self::mint_token(&channel, &request)
+                .await
+                .map_err(shared_failure);
+            let mut state = cache.lock().await;
+            state.cached = result.as_ref().ok().map(|token| CachedJwt {
+                token: token.clone(),
+                expires_at: Instant::now() + JWT_CACHE_TTL,
+            });
+            state.refresh = None;
+            let _ = tx.send_replace(Some(result));
+        });
+        rx
+    }
+
+    async fn mint_token(
+        channel: &GrpcWebChannel,
+        request: &GetTokenRequest,
+    ) -> Result<String, GrpcWebError> {
+        let reply: JwtToken = channel
+            .unary(CLOUDDRIVE_SERVICE, "GetToken", request, None)
+            .await?;
         if !reply.success || reply.token.is_empty() {
-            *guard = None;
             return Err(GrpcWebError::Grpc {
                 status: GrpcStatus::Unauthenticated,
                 message: if reply.error_message.is_empty() {
@@ -224,13 +284,7 @@ impl CloudDriveClient {
                 },
             });
         }
-
-        let token = reply.token;
-        *guard = Some(CachedJwt {
-            token: token.clone(),
-            expires_at: Instant::now() + JWT_CACHE_TTL,
-        });
-        Ok(token)
+        Ok(reply.token)
     }
 
     async fn refresh_token_for_retry(
@@ -644,24 +698,23 @@ impl CloudDriveClient {
             .collect()
     }
 
-    pub async fn get_path_mappings(&self) -> PathMappingsDto {
-        match self.get_mount_points_fresh().await {
-            Ok(mounts) => PathMappingsDto {
-                mappings: self.map_mounts(mounts),
-                error: None,
-            },
-            Err(err) => {
-                let fallback = self.last_known_good_mounts().await.unwrap_or_default();
-                PathMappingsDto {
-                    mappings: self.map_mounts(fallback),
-                    error: Some(err.to_string()),
-                }
-            }
+    async fn read_mounts(&self, mode: MountReadMode) -> Result<Vec<MountPoint>, GrpcWebError> {
+        match mode {
+            MountReadMode::Fresh => self.get_mount_points_fresh().await,
+            MountReadMode::Cached => self.get_mount_points_cached().await,
         }
     }
 
+    pub async fn get_path_mappings(&self) -> PathMappingsDto {
+        self.path_mappings(MountReadMode::Fresh).await
+    }
+
     pub async fn get_path_mappings_cached(&self) -> PathMappingsDto {
-        match self.get_mount_points_cached().await {
+        self.path_mappings(MountReadMode::Cached).await
+    }
+
+    pub(crate) async fn path_mappings(&self, mode: MountReadMode) -> PathMappingsDto {
+        match self.read_mounts(mode).await {
             Ok(mounts) => PathMappingsDto {
                 mappings: self.map_mounts(mounts),
                 error: None,
@@ -677,20 +730,15 @@ impl CloudDriveClient {
     }
 
     pub async fn get_cloud_accounts(&self) -> CloudAccountsDto {
-        let mounts = match self.get_mount_points_fresh().await {
-            Ok(mounts) => mounts,
-            Err(err) => {
-                return CloudAccountsDto {
-                    clouds: Vec::new(),
-                    error: Some(err.to_string()),
-                };
-            }
-        };
-        self.collect_cloud_accounts(mounts).await
+        self.cloud_accounts(MountReadMode::Fresh).await
     }
 
     pub async fn get_cloud_accounts_cached(&self) -> CloudAccountsDto {
-        let mounts = match self.get_mount_points_cached().await {
+        self.cloud_accounts(MountReadMode::Cached).await
+    }
+
+    pub(crate) async fn cloud_accounts(&self, mode: MountReadMode) -> CloudAccountsDto {
+        let mounts = match self.read_mounts(mode).await {
             Ok(mounts) => mounts,
             Err(err) => {
                 return CloudAccountsDto {
@@ -792,26 +840,28 @@ impl CloudDriveClient {
     }
 
     pub async fn resolve_path(&self, server_path: &str) -> ResolveResultDto {
-        let mounts = match self.get_mount_points_cached().await {
-            Ok(mounts) => mounts,
-            Err(err) => return ResolveResultDto::failed(err.to_string()),
-        };
-
-        let Some(cloud_path) =
-            PathResolver::server_path_to_cloud_path(server_path, &mounts, &self.overrides)
-        else {
-            return ResolveResultDto::failed("No CloudDrive mount covers this path.");
-        };
-
-        match self.find_file_by_path(&cloud_path).await {
-            Ok(file) => ResolveResultDto {
+        match self.resolve_file(server_path).await {
+            Ok((cloud_path, size)) => ResolveResultDto {
                 found: true,
                 cloud_path: Some(cloud_path),
-                size: file.size,
+                size,
                 error: None,
             },
             Err(err) => ResolveResultDto::failed(err.to_string()),
         }
+    }
+
+    pub(crate) async fn resolve_file(
+        &self,
+        server_path: &str,
+    ) -> Result<(String, i64), GrpcWebError> {
+        let mounts = self.get_mount_points_cached().await?;
+        let path = PathResolver::server_path_to_cloud_path(server_path, &mounts, &self.overrides)
+            .ok_or_else(|| {
+            GrpcWebError::InvalidMapping("No CloudDrive mount covers this path.".into())
+        })?;
+        let file = self.find_file_by_path(&path).await?;
+        Ok((path, file.size))
     }
 
     pub async fn notify_folder_changed(&self, path: &str) -> NotifyFolderResultDto {
@@ -967,6 +1017,56 @@ mod tests {
         assert!(client.open_push_stream().await.is_err());
         assert_eq!(state.push_stream_calls.load(Ordering::SeqCst), 1);
         assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn mappings_and_accounts_share_cached_mounts_and_force_fresh_reads()
+    -> Result<(), GrpcWebError> {
+        let state = MockState::new();
+        let server = MockServer::start(state.clone()).await;
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            ..Default::default()
+        })?;
+        assert!(client.get_path_mappings_cached().await.error.is_none());
+        assert!(client.get_cloud_accounts_cached().await.error.is_none());
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
+        assert!(client.get_path_mappings().await.error.is_none());
+        assert!(client.get_cloud_accounts().await.error.is_none());
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_token_refresh_is_shared_and_does_not_lock_credentials()
+    -> Result<(), GrpcWebError> {
+        let state = MockState::new();
+        let server = MockServer::start(state.clone()).await;
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            username: "alice".into(),
+            password: "incorrect".into(),
+            ..Default::default()
+        })?;
+        let (first, second, ()) = tokio::join!(
+            biased;
+            client.resolve_bearer_token(None),
+            client.resolve_bearer_token(None),
+            async {
+                assert!(
+                    client
+                        .jwt_cache
+                        .try_lock()
+                        .is_ok_and(|state| state.refresh.is_some())
+                );
+                client.invalidate_jwt_if_matches("previous").await;
+            },
+        );
+        assert!(first.is_err_and(|err| err.is_auth_failure()));
+        assert!(second.is_err_and(|err| err.is_auth_failure()));
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[tokio::test]

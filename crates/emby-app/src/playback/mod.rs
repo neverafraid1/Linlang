@@ -47,6 +47,7 @@ pub struct PlaybackService {
     runtime_config: Arc<RuntimeConfigStore>,
     jobs: JobRuntime,
     events: PlaybackEvents,
+    reporting_queue: Option<crate::playback_reporting::PlaybackReportingQueue>,
     playback_progress_tx: tokio::sync::mpsc::Sender<PlaybackProgressUpdate>,
     playback: Arc<PlaybackRuntime>,
     streams: crate::streaming::StreamSlots,
@@ -146,6 +147,7 @@ impl ServiceFactory {
             runtime_config: self.runtime_config.clone(),
             jobs: self.jobs.clone(),
             events: self.playback_events(),
+            reporting_queue: self.playback_reporting_queue.clone(),
             playback_progress_tx: self.playback_progress_tx.clone(),
             streams: self.session_cache.streams.clone(),
             playback,
@@ -176,32 +178,94 @@ impl PlaybackService {
             });
     }
 
+    /// Transport ownership is independent of watch-history eligibility. Detach
+    /// under the lifecycle guard before a fallible lookup or durable write.
+    fn stop_transport(
+        &self,
+        auth: &PlaybackCaller,
+        requested: Option<&str>,
+        item: Option<i64>,
+        cached: Option<&PlaybackRuntimeSnapshot>,
+    ) {
+        let play_id = requested.or_else(|| cached.and_then(|r| r.play_session_id.as_deref()));
+        let items = cached
+            .map(|r| (r.item_id, r.resolved_item_id))
+            .or_else(|| item.map(|id| (id, id)));
+        // A mismatched item cannot stop the active instance. A superseded
+        // explicit ID can still retire its own transport.
+        if cached.is_none()
+            && item.is_some()
+            && let Some(active) = self
+                .playback
+                .target(&auth.session_id, PlaybackReportKind::Progress, None, None)
+                .and_then(|target| target.cached)
+            && (requested.is_none() || requested == active.play_session_id.as_deref())
+        {
+            return;
+        }
+        self.transcode_manager.cancel_reported_playback(
+            &auth.session_id,
+            auth.user_id,
+            auth.stream_owner_device_id(),
+            play_id,
+            items.map(|(_, resolved)| resolved),
+        );
+        let path = cached.and_then(|r| r.item_path.clone());
+        if play_id.is_some() || path.is_some() || items.is_none() {
+            self.clouddrive.spawn_playback_stopped(
+                auth.session_id.clone(),
+                play_id.map(str::to_owned),
+                path,
+            );
+        }
+        let quota_items = if cached.is_none() && play_id.is_some() {
+            None
+        } else {
+            items
+        };
+        self.streams
+            .report(auth.user_id, &auth.session_id, quota_items, play_id, true);
+    }
+
     pub async fn report(self, auth: PlaybackCaller, mut input: PlaybackReport) -> AppResult<()> {
         let kind = match (input.kind, input.report.played_to_completion) {
             (PlaybackReportKind::Progress, Some(true)) => PlaybackReportKind::Completion,
             (kind, _) => kind,
         };
         input.kind = kind;
+        if let Some(id) = &input.report.play_session_id
+            && (id.trim().is_empty() || id.trim() != id)
+        {
+            input.report.play_session_id = (!id.trim().is_empty()).then(|| id.trim().to_owned());
+        }
         let guard = self
             .playback
             .lifecycle_lock(&auth.session_id)
             .lock_owned()
             .await;
-        let Some(mut target) = self.playback.target(
+        let target = self.playback.target(
             &auth.session_id,
             kind,
             input.item_id,
             input.report.play_session_id.as_deref(),
-        ) else {
-            // Direct clients may send only a Stop after the GET/302. Require
-            // the exact issued PlaySessionId when no item was reported.
-            if kind == PlaybackReportKind::Stop
-                && input.item_id.is_none()
-                && let Some(id) = input.report.play_session_id.as_deref()
+        );
+        if kind == PlaybackReportKind::Stop {
+            let play_id = input.report.play_session_id.as_deref();
+            if play_id.is_none()
+                && target
+                    .as_ref()
+                    .is_some_and(|t| t.is_stale_report(input.received_at))
             {
-                self.streams
-                    .report(auth.user_id, &auth.session_id, None, Some(id), true);
+                return Ok(());
             }
+            self.stop_transport(
+                &auth,
+                play_id,
+                input.item_id,
+                target.as_ref().and_then(|t| t.cached.as_ref()),
+            );
+        }
+        let Some(mut target) = target else {
             return Ok(());
         };
         let session_last_received_at = target.session_last_received_at;
@@ -245,8 +309,7 @@ impl PlaybackService {
         // A time update only publishes in memory. Once a durable change can
         // begin, keep its session guard even if the HTTP future is cancelled.
         if !action.writes() && capabilities.is_none() && tracks.is_none() {
-            self.publish(&auth, input, runtime, action, PublishFlags::default())
-                .await;
+            self.publish(&auth, input, runtime, action, PublishFlags::default());
             return Ok(());
         }
         let pending = PendingReport {
@@ -348,8 +411,7 @@ impl PlaybackService {
                 changed,
                 rebound_db,
             },
-        )
-        .await;
+        );
         Ok(())
     }
 

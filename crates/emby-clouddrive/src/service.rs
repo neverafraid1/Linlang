@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::{
-    client::CloudDriveClient,
+    client::{CloudDriveClient, MountReadMode},
     config::CloudDriveConfig,
     models::{
         ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveInfoDto, DirectPlaybackResultDto,
@@ -158,6 +158,8 @@ impl CloudDriveService {
             self.snapshot_tx.send_modify(|snapshot| {
                 if retire_readers {
                     released = old.prefetch.drain_all_cloud_paths();
+                } else if old.config != next_snapshot.config {
+                    old.prefetch.reset_failed_lookups();
                 }
                 *snapshot = next_snapshot;
             });
@@ -278,20 +280,17 @@ impl CloudDriveService {
     }
 
     pub async fn get_path_mappings(&self) -> PathMappingsDto {
-        let snap = self.snapshot();
-        match &snap.client {
-            Ok(client) => client.get_path_mappings().await,
-            Err(error) => PathMappingsDto {
-                mappings: Vec::new(),
-                error: Some(error.clone()),
-            },
-        }
+        self.path_mappings(MountReadMode::Fresh).await
     }
 
     pub async fn get_path_mappings_cached(&self) -> PathMappingsDto {
+        self.path_mappings(MountReadMode::Cached).await
+    }
+
+    async fn path_mappings(&self, mode: MountReadMode) -> PathMappingsDto {
         let snap = self.snapshot();
         match &snap.client {
-            Ok(client) => client.get_path_mappings_cached().await,
+            Ok(client) => client.path_mappings(mode).await,
             Err(error) => PathMappingsDto {
                 mappings: Vec::new(),
                 error: Some(error.clone()),
@@ -300,20 +299,17 @@ impl CloudDriveService {
     }
 
     pub async fn get_cloud_accounts(&self) -> CloudAccountsDto {
-        let snap = self.snapshot();
-        match &snap.client {
-            Ok(client) => client.get_cloud_accounts().await,
-            Err(error) => CloudAccountsDto {
-                clouds: Vec::new(),
-                error: Some(error.clone()),
-            },
-        }
+        self.cloud_accounts(MountReadMode::Fresh).await
     }
 
     pub async fn get_cloud_accounts_cached(&self) -> CloudAccountsDto {
+        self.cloud_accounts(MountReadMode::Cached).await
+    }
+
+    async fn cloud_accounts(&self, mode: MountReadMode) -> CloudAccountsDto {
         let snap = self.snapshot();
         match &snap.client {
-            Ok(client) => client.get_cloud_accounts_cached().await,
+            Ok(client) => client.cloud_accounts(mode).await,
             Err(error) => CloudAccountsDto {
                 clouds: Vec::new(),
                 error: Some(error.clone()),

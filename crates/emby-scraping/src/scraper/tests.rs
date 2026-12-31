@@ -1030,6 +1030,18 @@ mod decoupling_unit_tests {
     }
 
     #[test]
+    fn repeated_local_nfo_credits_defer_identity_allocation_to_the_entity() -> anyhow::Result<()> {
+        let xml = "<movie><actor><name>Alex</name><role>Host</role></actor><director>Alex</director></movie>";
+        let parse = || emby_scanner::nfo::parse_str(xml).map(nfo_to_metadata_result);
+        let credits = people_json(&parse()?);
+        assert_eq!(credits, people_json(&parse()?));
+        assert!(credits[0]["Id"].is_null());
+        assert_eq!(credits[0]["Role"], "Host");
+        assert_eq!(credits[1]["Type"], "Director");
+        Ok(())
+    }
+
+    #[test]
     fn nfo_person_and_collection_survive_scrape_and_export() -> anyhow::Result<()> {
         let nfo = emby_scanner::nfo::parse_str(
             r#"<movie>
@@ -1213,18 +1225,85 @@ mod decoupling_unit_tests {
             proxy_url: None,
             options,
             cancel_rx: None,
+            local_cancel_rx: None,
+            shutdown_rx: None,
             actor_enrichment: None,
             collection_provider: None,
             has_image_providers: true,
             tvdb_available: false,
             allow_dedup_reuse: false,
             retrying: false,
-            catalog_written: AtomicBool::new(false),
+            catalog_written: Default::default(),
             stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
             preserved_field_lock: false,
             queue_settlement: QueueSettlement::Manual(None),
         }
+    }
+
+    #[test]
+    fn settlement_distinguishes_cancellation_locks_and_retry_budgets() {
+        let cancelled = Err(MetadataError::Cancelled("cancelled".into()).into());
+        assert!(settlement_result(&cancelled, false, "").is_none());
+        let locked = Ok(ScrapeOutcome::SkippedLocked);
+        assert!(matches!(
+            settlement_result(&locked, true, ""),
+            Some(ScrapeResult::FieldLocked)
+        ));
+        assert!(matches!(
+            settlement_result(&locked, false, ""),
+            Some(ScrapeResult::Locked)
+        ));
+        let timeout = Err(MetadataError::IoError(std::io::ErrorKind::TimedOut.into()).into());
+        assert!(matches!(
+            settlement_result(&timeout, false, "timeout"),
+            Some(ScrapeResult::RetryableFailure("timeout"))
+        ));
+        let invalid = Err(emby_db::DbError::ValidationError("invalid".into()).into());
+        assert!(matches!(
+            settlement_result(&invalid, false, "bad"),
+            Some(ScrapeResult::PermanentFailure("bad"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_respects_persisted_nfo_aliases() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let options = ScrapeOptions {
+            replace_metadata: true,
+            ..Default::default()
+        };
+        for (overview, rating) in [
+            ("outline", "certification"),
+            ("description", "contentrating"),
+        ] {
+            let xml = format!(
+                "<movie><lockedfields>{overview}|{rating}|releasedate|writer</lockedfields></movie>"
+            );
+            let imported = nfo_to_metadata_result(emby_scanner::nfo::parse_str(&xml)?);
+            let mut row = sample_row("Movie");
+            row.locked_fields = json!(imported.locked_fields);
+            let session = artwork_session(&pool, &row, &options, Path::new("."));
+            let update = metadata_update(
+                &session,
+                &row,
+                &MetadataResult {
+                    overview: Some("remote".into()),
+                    actors: vec![PersonInfo {
+                        name: "Remote".into(),
+                        ..Default::default()
+                    }],
+                    official_rating: Some("R".into()),
+                    premiere_date: Some("2025-01-01".into()),
+                    ..Default::default()
+                },
+            );
+            assert!(update.overview.is_none());
+            assert!(update.official_rating.is_none());
+            assert!(update.premiere_date.is_none());
+            assert!(update.people.is_none());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1531,6 +1610,89 @@ mod decoupling_unit_tests {
         Ok(())
     }
 
+    struct ImageOnlyProvider(&'static str, std::net::SocketAddr);
+
+    #[async_trait::async_trait]
+    impl MetadataProvider for ImageOnlyProvider {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn priority(&self) -> u32 {
+            1
+        }
+        fn supports(&self, _: MediaType) -> bool {
+            true
+        }
+        async fn search(
+            &self,
+            _: &MetadataSearchQuery,
+        ) -> ProviderResult<Vec<MetadataSearchResult>> {
+            panic!("image-only configuration must not search by title")
+        }
+        async fn get_metadata(
+            &self,
+            _: &str,
+            _: MediaType,
+            _: Option<&str>,
+        ) -> ProviderResult<MetadataResult> {
+            panic!("metadata disabled")
+        }
+        async fn get_images(
+            &self,
+            id: &str,
+            _: MediaType,
+        ) -> ProviderResult<Vec<RemoteImageResult>> {
+            assert_eq!(id, "111");
+            Ok(vec![remote_artwork(self.1, "Primary", "poster")])
+        }
+    }
+
+    #[tokio::test]
+    async fn image_only_sources_use_the_stored_movie_id_and_download_artwork() -> anyhow::Result<()>
+    {
+        let pool = closed_pool().await?;
+        let mut row = sample_row("Movie");
+        row.provider_ids = json!({"TMDB":"111"});
+        let dir = tempfile::tempdir()?;
+        for name in ["TheMovieDb", "FanArt"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let provider = ImageOnlyProvider(name, listener.local_addr()?);
+            let sources = [ScrapeSource {
+                name,
+                priority: 1,
+                provider: &provider,
+            }];
+            let mut options = ScrapeOptions::from_library_options(
+                &json!({"TypeOptions":[{
+                    "Type":"Movie","MetadataFetchers":[],"ImageFetchers":[name]
+                }]}),
+                "Movie",
+            );
+            options.replace_images = true;
+            options.outbound_policy =
+                emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests;
+            assert!(ordered_metadata_sources(&sources, &options, false).is_empty());
+            let providers = ordered_images(&sources, &options);
+            let mut session = artwork_session(&pool, &row, &options, dir.path());
+            let series = SeriesLookup::new(&pool, row.id);
+            let Some(stored) = session.image_only_metadata(&series, &providers).await? else {
+                anyhow::bail!("no image source for {name}");
+            };
+            let mut artwork = staged_artwork(&row)?;
+            let (seen, result) = tokio::join!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    serve_artwork(listener, &[1])
+                ),
+                artwork.fill_providers(&mut session, &series, &providers, &stored, "en")
+            );
+            result?;
+            assert_eq!(seen??, ["/poster"]);
+            assert_eq!(artwork.staged.len(), 1);
+        }
+        Ok(())
+    }
+
     struct FixtureProvider(&'static str);
 
     #[async_trait::async_trait]
@@ -1633,13 +1795,15 @@ mod decoupling_unit_tests {
             proxy_url: None,
             options: &options,
             cancel_rx: None,
+            local_cancel_rx: None,
+            shutdown_rx: None,
             actor_enrichment: None,
             collection_provider: None,
             has_image_providers: false,
             tvdb_available: true,
             allow_dedup_reuse: true,
             retrying: false,
-            catalog_written: AtomicBool::new(false),
+            catalog_written: Default::default(),
             stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
             preserved_field_lock: false,
@@ -2067,29 +2231,22 @@ mod decoupling_unit_tests {
     }
 
     #[tokio::test]
-    async fn compute_tag_uses_content_hash_and_detects_byte_changes() {
-        let dir = std::env::temp_dir().join(format!("linlang-tag-test-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let file = dir.join("poster.jpg");
-        tokio::fs::write(&file, b"poster-bytes-v1").await.unwrap();
-        let tag_v1 = compute_tag(&file).await.unwrap().0;
-
-        // Rewriting identical bytes produces the same tag without a clock dependency.
-        tokio::fs::write(&file, b"poster-bytes-v1").await.unwrap();
-        let tag_v1_rewritten = compute_tag(&file).await.unwrap().0;
-        assert_eq!(tag_v1, tag_v1_rewritten);
-
-        // Changing image bytes produces a new content hash tag.
-        tokio::fs::write(&file, b"poster-bytes-v2").await.unwrap();
-        let tag_v2 = compute_tag(&file).await.unwrap().0;
-        assert_ne!(tag_v1, tag_v2);
-        tokio::fs::remove_file(&file).await.unwrap();
-        assert_eq!(
-            compute_tag(&file).await.unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
+    async fn compute_tag_uses_content_hash_and_detects_byte_changes() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("poster.jpg");
+        tokio::fs::write(&file, b"not a picture").await?;
+        assert!(
+            compute_tag(&file)
+                .await
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
         );
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::write(&file, b"\xff\xd8\xffposter-bytes-v1").await?;
+        let tag = compute_tag(&file).await?.0;
+        tokio::fs::write(&file, b"\xff\xd8\xffposter-bytes-v1").await?;
+        assert_eq!(tag, compute_tag(&file).await?.0);
+        tokio::fs::write(&file, b"\xff\xd8\xffposter-bytes-v2").await?;
+        assert_ne!(tag, compute_tag(&file).await?.0);
+        Ok(())
     }
 
     #[tokio::test]

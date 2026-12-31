@@ -934,6 +934,16 @@ query_result! {
     struct PortraitSnapshotQueryRow;
 }
 
+impl PortraitSnapshot {
+    /// Local ownership lasts until an explicit removal or a confirmed missing
+    /// file clears the path. A remote URL alone is still eligible for download.
+    pub fn has_local_portrait(&self) -> bool {
+        self.image_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+    }
+}
+
 /// Atomically reserve missing or stale remote lookups in one batch. Concurrent
 /// title scrapes see no row returned and reuse the metadata written by the
 /// winner. Failed lookups are retried after one hour; complete profiles refresh
@@ -1146,7 +1156,9 @@ async fn complete_profile(
         (Col::ImagePath, refresh.image_path),
         (Col::PrimaryImageTag, refresh.primary_image_tag),
     ] {
-        if let Some(value) = value {
+        if !observed.has_local_portrait()
+            && let Some(value) = value
+        {
             update = update.col_expr(
                 column,
                 Expr::case(unchanged.clone(), Expr::val(value))
@@ -1400,6 +1412,21 @@ pub async fn clear_local_image_by_id(pool: &PgPool, person_id: i64) -> DbResult<
 #[cfg(test)]
 mod scope_tests {
     use sea_orm::{DbBackend, sea_query::Expr};
+
+    #[test]
+    fn routine_refresh_only_fills_missing_portraits() {
+        let mut snapshot = super::PortraitSnapshot {
+            image_url: Some("remote".into()),
+            ..Default::default()
+        };
+        assert!(!snapshot.has_local_portrait());
+        snapshot.image_path = Some("/cache/upload.png".into());
+        assert!(snapshot.has_local_portrait());
+        snapshot.primary_image_tag = Some("upload".into());
+        assert!(snapshot.has_local_portrait());
+        snapshot.image_path = None;
+        assert!(!snapshot.has_local_portrait());
+    }
 
     #[test]
     fn person_facet_filter_embeds_scoped_entity_ids_when_present() {

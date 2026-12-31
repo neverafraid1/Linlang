@@ -164,6 +164,8 @@ struct ScrapeSession<'a> {
     proxy_url: Option<&'a str>,
     options: &'a ScrapeOptions,
     cancel_rx: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    local_cancel_rx: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    shutdown_rx: Option<&'a tokio::sync::watch::Receiver<bool>>,
     actor_enrichment: Option<&'a ActorEnrichmentRuntime>,
     collection_provider: Option<&'a emby_metadata::tmdb::TmdbProvider>,
     has_image_providers: bool,
@@ -172,7 +174,7 @@ struct ScrapeSession<'a> {
     retrying: bool,
     // Artwork helpers share &self across awaits. A later failure must not
     // hide catalog writes that already committed.
-    catalog_written: AtomicBool,
+    catalog_written: std::sync::Arc<AtomicBool>,
     // Set when a concurrent manual edit/identify/lock superseded this scrape's
     // pre-remote-I/O or post-bind snapshot so we neither overwrite nor settle
     // scrape history.
@@ -253,26 +255,14 @@ fn retryable_scrape_error(error: &anyhow::Error) -> bool {
     })
 }
 
-/// The queue payload and the version path were read together at admission.
-/// Keep both across canonical rebinding, including a synthetic NULL path.
-pub(crate) struct ScrapeAttempt<'a> {
-    queue: QueueSettlement,
-    observed_version_path: Option<&'a str>,
-    pub(crate) catalog_written: bool,
-    stale_snapshot: bool,
-    preserved_field_lock: bool,
-}
-
-impl<'a> ScrapeAttempt<'a> {
-    pub(crate) fn new(queue: QueueSettlement, observed_version_path: Option<&'a str>) -> Self {
-        Self {
-            queue,
-            observed_version_path,
-            catalog_written: false,
-            stale_snapshot: false,
-            preserved_field_lock: false,
-        }
-    }
+/// Immutable admission data. The live queue and observed identity belong to
+/// the session from its construction through the last settlement await.
+pub(crate) struct ScrapeAdmission<'a> {
+    pub(crate) queue: QueueSettlement,
+    pub(crate) observed_version_path: Option<&'a str>,
+    pub(crate) cancel: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    pub(crate) shutdown: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    pub(crate) catalog_written: std::sync::Arc<AtomicBool>,
 }
 
 /// Scrape one version, recording the result against the surviving version.
@@ -285,7 +275,11 @@ pub async fn scrape_item_full(
     let queue = if request.options.local_sidecar_only {
         QueueSettlement::Manual(None)
     } else {
-        QueueSettlement::Manual(queue_row_snapshot(pool, request.item_id).await?)
+        QueueSettlement::Manual(
+            queue_row_snapshot(pool, request.item_id)
+                .await?
+                .filter(crate::execution::metadata_only),
+        )
     };
     scrape_tracked(
         pool,
@@ -293,7 +287,13 @@ pub async fn scrape_item_full(
         artwork,
         request,
         None,
-        &mut ScrapeAttempt::new(queue, None),
+        ScrapeAdmission {
+            queue,
+            observed_version_path: None,
+            cancel: None,
+            shutdown: None,
+            catalog_written: Default::default(),
+        },
     )
     .await
 }
@@ -304,7 +304,7 @@ pub(crate) async fn scrape_tracked(
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
     actor_enrichment: Option<&ActorEnrichmentRuntime>,
-    attempt: &mut ScrapeAttempt<'_>,
+    admission: ScrapeAdmission<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
     let item_id = request.item_id;
     let Some(initial) = scrape_target(pool, item_id).await? else {
@@ -325,77 +325,134 @@ pub(crate) async fn scrape_tracked(
         || current_target.entity_id != current_row.entity_id
         || current_target.is_locked != current_row.is_locked()
         || (initial.is_locked && !current_row.is_locked())
-        || (matches!(attempt.queue, QueueSettlement::Queued(_))
-            && current_row.path.as_deref() != attempt.observed_version_path)
+        || (matches!(admission.queue, QueueSettlement::Queued(_))
+            && current_row.path.as_deref() != admission.observed_version_path)
     {
         return Ok(ScrapeOutcome::SkippedLocked);
     }
     let retrying = current_target.scrape_status.as_deref() == Some("failed");
     let pending_confirmation =
         current_target.scrape_status.as_deref() == Some("needs_confirmation");
-    let mut observed = ObservedScrapeIdentity::from_row(&current_row)?
+    let observed_identity = ObservedScrapeIdentity::from_row(&current_row)?
         .with_scrape_state(current_target.into_scrape_state());
-    let options = request.options;
-    let mut result = if current_row.is_locked() || pending_confirmation {
+    let mut session = ScrapeSession {
+        pool,
+        item_id,
+        row: &current_row,
+        name: request.name,
+        item_type: request.item_type,
+        media_type: match request.item_type {
+            "Series" => MediaType::Series,
+            "Season" => MediaType::Season,
+            "Episode" => MediaType::Episode,
+            _ => MediaType::Movie,
+        },
+        media_path: request.media_path,
+        expected_version_path: if matches!(admission.queue, QueueSettlement::Queued(_)) {
+            admission.observed_version_path
+        } else {
+            current_row.path.as_deref()
+        },
+        local_image_paths: request.image_paths,
+        cache_dir,
+        artwork,
+        lang: request.language,
+        proxy_url: request.proxy_url,
+        options: request.options,
+        shutdown_rx: admission.shutdown,
+        cancel_rx: request
+            .sources
+            .iter()
+            .find_map(|source| source.provider.cancel_rx()),
+        local_cancel_rx: admission.cancel.or_else(|| {
+            request
+                .sources
+                .iter()
+                .find_map(|source| source.provider.cancel_rx())
+        }),
+        actor_enrichment,
+        collection_provider: request
+            .sources
+            .iter()
+            .find_map(|source| source.provider.tmdb_collection_provider()),
+        has_image_providers: false,
+        tvdb_available: false,
+        allow_dedup_reuse: false,
+        retrying,
+        catalog_written: admission.catalog_written,
+        stale_snapshot: AtomicBool::new(false),
+        observed_identity,
+        preserved_field_lock: false,
+        queue_settlement: admission.queue,
+        provider_guard: None,
+    };
+    let result = if current_row.is_locked() || pending_confirmation {
         Ok(ScrapeOutcome::SkippedLocked)
     } else {
-        scrape_version(
-            pool,
-            &current_row,
-            cache_dir,
-            artwork,
-            request,
-            actor_enrichment,
-            retrying,
-            &mut observed,
-            attempt,
-        )
-        .await
+        scrape_version(&mut session, request).await
     };
-    if !options.local_sidecar_only && !attempt.stale_snapshot {
-        let version_id = observed.version_id;
-        let error;
-        let status = match &result {
-            Ok(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting) => ScrapeResult::Ok,
-            Ok(ScrapeOutcome::NoMatch) => ScrapeResult::NoMatch,
-            Ok(ScrapeOutcome::SkippedLocked | ScrapeOutcome::LockedAfterChange) => {
-                if attempt.preserved_field_lock {
-                    ScrapeResult::FieldLocked
-                } else {
-                    ScrapeResult::Locked
-                }
+    session.settle(result).await
+}
+
+fn settlement_result<'a>(
+    result: &anyhow::Result<ScrapeOutcome>,
+    preserved_field_lock: bool,
+    message: &'a str,
+) -> Option<ScrapeResult<'a>> {
+    Some(match result {
+        Ok(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting) => ScrapeResult::Ok,
+        Ok(ScrapeOutcome::NoMatch) => ScrapeResult::NoMatch,
+        Ok(ScrapeOutcome::SkippedLocked | ScrapeOutcome::LockedAfterChange) => {
+            if preserved_field_lock {
+                ScrapeResult::FieldLocked
+            } else {
+                ScrapeResult::Locked
             }
-            Err(err) => {
-                // A cancelled request leaves the durable job and its budget intact.
-                if is_cancelled_anyhow(err) {
-                    return result;
-                }
-                error = err.to_string();
-                if err.is::<AmbiguousMatch>() {
-                    ScrapeResult::NeedsConfirmation(&error)
-                } else if retryable_scrape_error(err) {
-                    ScrapeResult::RetryableFailure(&error)
-                } else {
-                    ScrapeResult::PermanentFailure(&error)
-                }
-            }
+        }
+        Err(error) if is_cancelled_anyhow(error) => return None,
+        Err(error) if error.is::<AmbiguousMatch>() => ScrapeResult::NeedsConfirmation(message),
+        Err(error) if retryable_scrape_error(error) => ScrapeResult::RetryableFailure(message),
+        Err(_) => ScrapeResult::PermanentFailure(message),
+    })
+}
+
+impl ScrapeSession<'_> {
+    async fn settle(&self, result: anyhow::Result<ScrapeOutcome>) -> anyhow::Result<ScrapeOutcome> {
+        if self.options.local_sidecar_only || self.stale_snapshot.load(Ordering::Relaxed) {
+            return result;
+        }
+        let message = result
+            .as_ref()
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        let Some(status) = settlement_result(&result, self.preserved_field_lock, &message) else {
+            return result;
         };
-        attempt.catalog_written |= result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed);
-        let settled =
-            settle_scrape_attempt(pool, version_id, status, Some(&observed), &attempt.queue)
-                .await?;
+        if result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed) {
+            self.catalog_written.store(true, Ordering::Relaxed);
+        }
+        let version_id = self.observed_identity.version_id;
+        let settled = settle_scrape_attempt(
+            self.pool,
+            version_id,
+            status,
+            Some(&self.observed_identity),
+            &self.queue_settlement,
+        )
+        .await?;
         if settled == SettlementOutcome::SkippedStaleOrSuperseded
-            && !attempt.catalog_written
-            && (matches!(result, Ok(ScrapeOutcome::NoMatch)) || result.is_err())
+            && !self.catalog_written.load(Ordering::Relaxed)
+            && matches!(result, Ok(ScrapeOutcome::NoMatch) | Err(_))
         {
             info!(
-                item_id = %version_id,
-                "Skipping stale or superseded scrape settlement because entity identity, locks, or queue ownership changed concurrently"
+                item_id = version_id,
+                "Skipping stale or superseded scrape settlement"
             );
-            result = Ok(ScrapeOutcome::SkippedLocked);
+            return Ok(ScrapeOutcome::SkippedLocked);
         }
+        result
     }
-    result
 }
 
 fn drop_conflicting_locked_nfo(
@@ -426,40 +483,22 @@ fn drop_conflicting_locked_nfo(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn scrape_version(
-    pool: &PgPool,
-    current_row: &MediaItemRow,
-    cache_dir: &Path,
-    artwork: &dyn crate::artwork::ArtworkPort,
+    session: &mut ScrapeSession<'_>,
     request: ScrapeRequest<'_>,
-    actor_enrichment: Option<&ActorEnrichmentRuntime>,
-    retrying: bool,
-    observed: &mut ObservedScrapeIdentity,
-    attempt: &mut ScrapeAttempt<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
     let ScrapeRequest {
-        name,
         year,
         item_type,
         sources: providers,
         media_path,
         nfo_path,
-        image_paths: local_image_paths,
-        language: lang,
-        proxy_url,
         options,
         ..
     } = request;
-    let item_id = current_row.id;
-    let media_type = match item_type {
-        "Movie" => MediaType::Movie,
-        "Series" => MediaType::Series,
-        "Season" => MediaType::Season,
-        "Episode" => MediaType::Episode,
-        _ => MediaType::Movie,
-    };
-
+    let current_row = session.row;
+    let media_type = session.media_type;
+    let retrying = session.retrying;
     // A failed attempt may have committed the catalog but not its sidecars.
     // Reusing that same row would incorrectly acknowledge the unfinished work.
     let allow_dedup_reuse = options.reuse_existing_canonical
@@ -495,43 +534,9 @@ async fn scrape_version(
         .iter()
         .any(|src| src.name == "TheTvDb" && src.provider.supports(media_type));
 
-    let mut session = ScrapeSession {
-        pool,
-        item_id,
-        row: current_row,
-        name,
-        item_type,
-        media_type,
-        media_path,
-        expected_version_path: if matches!(attempt.queue, QueueSettlement::Queued(_)) {
-            attempt.observed_version_path
-        } else {
-            current_row.path.as_deref()
-        },
-        local_image_paths,
-        cache_dir,
-        artwork,
-        lang,
-        proxy_url,
-        options,
-        cancel_rx: providers
-            .iter()
-            .find_map(|source| source.provider.cancel_rx()),
-        actor_enrichment,
-        collection_provider: providers
-            .iter()
-            .find_map(|source| source.provider.tmdb_collection_provider()),
-        has_image_providers,
-        tvdb_available,
-        allow_dedup_reuse,
-        retrying,
-        catalog_written: AtomicBool::new(false),
-        stale_snapshot: AtomicBool::new(false),
-        observed_identity: observed.clone(),
-        preserved_field_lock: false,
-        queue_settlement: std::mem::replace(&mut attempt.queue, QueueSettlement::Queued(None)),
-        provider_guard: None,
-    };
+    session.has_image_providers = has_image_providers;
+    session.tvdb_available = tvdb_available;
+    session.allow_dedup_reuse = allow_dedup_reuse;
     let mut identity = IdentityResolution::new_with_lock(
         &current_row.provider_ids,
         all_results.first().map(|(_, result)| result),
@@ -540,56 +545,47 @@ async fn scrape_version(
         options,
         provider_ids_locked,
     );
-    let result = async {
-        if let Some(outcome) = session.reuse_local(&identity).await? {
-            return Ok(outcome);
-        }
-        if !lock_data
-            && let Some(outcome) = session
-                .resolve_providers(
-                    &ordered_providers,
-                    year,
-                    &mut identity,
-                    &mut all_results,
-                    &image_providers,
-                )
-                .await?
-        {
-            return Ok(outcome);
-        }
-
-        // ── Step 3: 合并所有结果 ──────────────────────────────────────────
-        let mut merged = merge(&all_results);
-        // A local title without an ID is not evidence for replacing a binding.
-        if options.force_title_search && !identity.is_anchored() {
-            return Ok(ScrapeOutcome::NoMatch);
-        }
-        // A path tag can guide lookup, but only a verified provider or local
-        // metadata may persist it. Preserve aliases from the accepted DB identity.
-        if provider_ids_locked {
-            merged.provider_ids = provider_ids_json_to_map(&current_row.provider_ids);
-        } else if !identity.replace_stored {
-            let stored = provider_ids_json_to_map(&current_row.provider_ids);
-            merge_provider_ids(&mut merged.provider_ids, &stored);
-        }
-
-        persist_scrape(
-            &mut session,
-            &merged,
-            identity.replaces_bindings(),
-            &ordered_providers,
-            &image_providers,
-            local_nfo.write_path.as_deref(),
-        )
-        .await
+    if let Some(outcome) = session.reuse_local(&identity).await? {
+        return Ok(outcome);
     }
-    .await;
-    attempt.catalog_written = session.catalog_written.into_inner();
-    attempt.stale_snapshot = session.stale_snapshot.into_inner();
-    *observed = session.observed_identity;
-    attempt.preserved_field_lock = session.preserved_field_lock;
-    attempt.queue = session.queue_settlement;
-    result
+    if !lock_data
+        && let Some(outcome) = session
+            .resolve_providers(
+                &ordered_providers,
+                year,
+                &mut identity,
+                &mut all_results,
+                &image_providers,
+            )
+            .await?
+    {
+        return Ok(outcome);
+    }
+
+    // ── Step 3: 合并所有结果 ──────────────────────────────────────────
+    let mut merged = merge(&all_results);
+    // A local title without an ID is not evidence for replacing a binding.
+    if options.force_title_search && !identity.is_anchored() {
+        return Ok(ScrapeOutcome::NoMatch);
+    }
+    // A path tag can guide lookup, but only a verified provider or local
+    // metadata may persist it. Preserve aliases from the accepted DB identity.
+    if provider_ids_locked {
+        merged.provider_ids = provider_ids_json_to_map(&current_row.provider_ids);
+    } else if !identity.replace_stored {
+        let stored = provider_ids_json_to_map(&current_row.provider_ids);
+        merge_provider_ids(&mut merged.provider_ids, &stored);
+    }
+
+    persist_scrape(
+        session,
+        &merged,
+        identity.replaces_bindings(),
+        &ordered_providers,
+        &image_providers,
+        local_nfo.write_path.as_deref(),
+    )
+    .await
 }
 
 enum BoundScrapeTarget {

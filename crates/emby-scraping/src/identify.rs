@@ -80,11 +80,7 @@ impl ScrapeService {
         // neither reads watcher NFOs nor imports the watcher's image paths.
         let mut owned_queue = queue_row_snapshot(&self.db, requested_item_id)
             .await?
-            .filter(|job| {
-                job.nfo_path.is_none()
-                    && job.image_paths.is_empty()
-                    && job.replace_local_image_paths.is_empty()
-            });
+            .filter(crate::execution::metadata_only);
         let Some(outcome) =
             items::apply_manual_identification_with_transfer(&self.db, item_id, &provider_ids)
                 .await?
@@ -192,7 +188,7 @@ async fn scrape_identified_row(
     guard: OwnedMutexGuard<()>,
     owned_queue: Option<QueueRowSnapshot>,
 ) -> ScrapeResult<()> {
-    let mut options = ScrapeOptions::from_library_options(ctx.lib_opts, &row.r#type);
+    let mut options = ScrapeOptions::from_validated_options(ctx.lib_opts, &row.r#type);
     options.library_name.clone_from(&ctx.providers.library_name);
     options.read_local_metadata = false;
     options.replace_metadata = true;

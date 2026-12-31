@@ -1104,27 +1104,55 @@ pub async fn list_due_scrapes_excluding_libraries(
     limit: i64,
     busy: &[i64],
 ) -> DbResult<Vec<ScrapeQueueItem>> {
-    let clamped = u64::try_from(limit.clamp(0, 1000)).unwrap_or(0);
-    if clamped == 0 {
-        return Ok(Vec::new());
-    }
-    let db = orm_db(pool);
-    let mut query = due_scrapes();
-    if !busy.is_empty() {
-        query = query.filter(col_ne_all(VerCol::LibraryId, busy.to_vec()));
-    }
+    let rows = ordered_due_scrapes(limit, busy, &[])
+        .into_model::<PendingVersion>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    rows.into_iter().map(queue_model_to_item).collect()
+}
 
-    let rows = query
+/// Admission only needs the version, type and library. Decode paths and other
+/// mutable payload under the version guard, where an invalid document fails
+/// just that item instead of poisoning the entire page.
+pub async fn list_resume_candidates(
+    pool: &PgPool,
+    limit: i64,
+    busy: &[i64],
+    stopped_items: &[i64],
+) -> DbResult<Vec<ScrapeQueueItem>> {
+    let rows = ordered_due_scrapes(limit, busy, stopped_items)
+        .select_only()
+        .column(QueueCol::VersionId)
+        .column(QueueCol::ObservedType)
+        .column(VerCol::LibraryId)
+        .into_tuple::<(i64, String, i64)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(item_id, item_type, library_id)| ScrapeQueueItem {
+            item_id,
+            item_type,
+            library_id,
+            ..Default::default()
+        })
+        .collect())
+}
+
+fn ordered_due_scrapes(
+    limit: i64,
+    busy: &[i64],
+    stopped_items: &[i64],
+) -> sea_orm::Select<MetadataScrapeQueue> {
+    due_scrapes()
+        .filter(resume_scope(busy, stopped_items))
         .order_by_asc(Expr::cust(SCRAPE_TYPE_PRIORITY_SQL))
         .order_by_asc(QueueCol::NextRetryAt)
         .order_by_asc(VerCol::LibraryId)
         .order_by_asc(QueueCol::VersionId)
-        .limit(clamped)
-        .into_model::<PendingVersion>()
-        .all(&db)
-        .await
-        .map_err(orm_err)?;
-    rows.into_iter().map(queue_model_to_item).collect()
+        .limit(limit.clamp(0, 1000) as u64)
 }
 
 fn due_scrapes() -> sea_orm::Select<MetadataScrapeQueue> {
@@ -1188,7 +1216,11 @@ pub async fn queue_row_snapshot(pool: &PgPool, item_id: i64) -> DbResult<Option<
 }
 
 pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> DbResult<bool> {
-    Ok(due_scrape_queue_item(pool, item_id).await?.is_some())
+    due_scrapes()
+        .filter(QueueCol::VersionId.eq(item_id))
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 pub(crate) async fn complete_scrape_queue_item_on<C: ConnectionTrait>(
@@ -1219,6 +1251,25 @@ pub async fn count_pending_scrape_queue(pool: &PgPool) -> DbResult<i64> {
 /// Returns seconds until the earliest queued scrape item becomes due according
 /// to PostgreSQL's own clock, or `None` when the queue is empty.
 pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
+    next_due_delay_excluding(pool, &[], &[]).await
+}
+
+fn resume_scope(libraries: &[i64], items: &[i64]) -> Condition {
+    let mut scope = Condition::all();
+    if !libraries.is_empty() {
+        scope = scope.add(col_ne_all(VerCol::LibraryId, libraries.to_vec()));
+    }
+    if !items.is_empty() {
+        scope = scope.add(col_ne_all(QueueCol::VersionId, items.to_vec()));
+    }
+    scope
+}
+
+pub async fn next_due_delay_excluding(
+    pool: &PgPool,
+    libraries: &[i64],
+    items: &[i64],
+) -> DbResult<Option<f64>> {
     // PostgreSQL GREATEST ignores a NULL entity deadline.
     let select = Query::select()
         .expr(Expr::cust(
@@ -1240,6 +1291,7 @@ pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
             Expr::col((MediaEntities, EntCol::Type))
                 .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
         )
+        .cond_where(resume_scope(libraries, items))
         .cond_where(automatic_retry_allowed())
         .and_where(Expr::cust(PARENT_SERIES_DEPENDENCY_SQL))
         .take();
@@ -1337,52 +1389,57 @@ async fn load_scrape_target_lock(
     fetch_optional::<ScrapeTargetLock>(tx, stmt).await
 }
 
+enum QueueSettlementOutcome {
+    Superseded,
+    Applied(Option<DateTime<Utc>>),
+}
+
 async fn apply_owned_queue_settlement(
     tx: &sea_orm::DatabaseTransaction,
     target: &ScrapeTargetLock,
     result: &ScrapeResult<'_>,
-    expected_q: &QueueRowSnapshot,
-) -> DbResult<Option<Option<DateTime<Utc>>>> {
-    let Some(model) = MetadataScrapeQueue::find_by_id(expected_q.version_id)
+    expected: &QueueRowSnapshot,
+) -> DbResult<QueueSettlementOutcome> {
+    let Some(model) = MetadataScrapeQueue::find_by_id(expected.version_id)
         .lock_exclusive()
         .one(tx)
         .await
         .map_err(orm_err)?
     else {
-        return Ok(None);
+        return Ok(QueueSettlementOutcome::Superseded);
     };
-    // Ownership governs both acknowledgement and entity history. A newer
-    // worker's failure or confirmation must survive even an older success.
-    if queue_model_to_snapshot(&model)? != *expected_q {
-        return Ok(None);
+    if queue_model_to_snapshot(&model)? != *expected {
+        return Ok(QueueSettlementOutcome::Superseded);
     }
-    let retry = match result {
-        ScrapeResult::RetryableFailure(error) => {
-            let retry = retry_delay(Some(model.attempts), target.previous_minutes)
-                .map(|delay| target.now + delay);
-            if let Some(at) = retry {
-                MetadataScrapeQueue::update_many()
-                    .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
-                    .col_expr(QueueCol::NextRetryAt, Expr::val(at))
-                    .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
-                    .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-                    .filter(QueueCol::VersionId.eq(expected_q.version_id))
-                    .exec(tx)
-                    .await
-                    .map_err(orm_err)?;
-                return Ok(Some(retry));
-            }
-            None
-        }
-        ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
-        ScrapeResult::Locked
-        | ScrapeResult::FieldLocked
-        | ScrapeResult::Ok
-        | ScrapeResult::NeedsConfirmation(_)
-        | ScrapeResult::PermanentFailure(_) => None,
-    };
-    complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
-    Ok(Some(retry))
+    let retry =
+        persist_queue_result(tx, target, result, expected.version_id, model.attempts).await?;
+    Ok(QueueSettlementOutcome::Applied(retry))
+}
+
+/// Both callers have locked the queue row. Only a retry with remaining
+/// budget keeps it alive, including when the entity has a later retry floor.
+async fn persist_queue_result(
+    tx: &sea_orm::DatabaseTransaction,
+    target: &ScrapeTargetLock,
+    result: &ScrapeResult<'_>,
+    version_id: i64,
+    attempts: i32,
+) -> DbResult<Option<DateTime<Utc>>> {
+    let retry = entity_retry(target, result, Some(attempts));
+    if let (ScrapeResult::RetryableFailure(error), Some(at)) = (result, retry) {
+        MetadataScrapeQueue::update_many()
+            .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
+            .col_expr(QueueCol::NextRetryAt, Expr::val(at))
+            .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
+            .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+            .filter(QueueCol::VersionId.eq(version_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    } else {
+        complete_scrape_queue_item_on(tx, version_id).await?;
+    }
+    Ok(retry)
 }
 
 fn scrape_result_status<'a>(result: &ScrapeResult<'a>) -> Option<(&'static str, Option<&'a str>)> {
@@ -1397,13 +1454,14 @@ fn scrape_result_status<'a>(result: &ScrapeResult<'a>) -> Option<(&'static str, 
     }
 }
 
-fn default_entity_retry(
+fn entity_retry(
     target: &ScrapeTargetLock,
     result: &ScrapeResult<'_>,
+    attempts: Option<i32>,
 ) -> Option<DateTime<Utc>> {
     match result {
         ScrapeResult::RetryableFailure(_) => {
-            retry_delay(None, target.previous_minutes).map(|delay| target.now + delay)
+            retry_delay(attempts, target.previous_minutes).map(|delay| target.now + delay)
         }
         ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
         ScrapeResult::Locked
@@ -1429,9 +1487,10 @@ async fn settle_locked_attempt_tx(
     }
     match queue {
         QueueSettlement::Queued(Some(expected_q)) | QueueSettlement::Manual(Some(expected_q)) => {
-            Ok(apply_owned_queue_settlement(tx, target, result, expected_q)
-                .await?
-                .is_some())
+            Ok(matches!(
+                apply_owned_queue_settlement(tx, target, result, expected_q).await?,
+                QueueSettlementOutcome::Applied(_)
+            ))
         }
         QueueSettlement::Queued(None) => Ok(false),
         QueueSettlement::Manual(None) | QueueSettlement::CatchUp => Ok(true),
@@ -1443,17 +1502,19 @@ async fn resolve_settlement_retry_tx(
     target: &ScrapeTargetLock,
     result: &ScrapeResult<'_>,
     queue: &QueueSettlement,
-) -> DbResult<Option<Option<DateTime<Utc>>>> {
+) -> DbResult<QueueSettlementOutcome> {
     match queue {
         QueueSettlement::Queued(Some(expected_q)) | QueueSettlement::Manual(Some(expected_q)) => {
             apply_owned_queue_settlement(tx, target, result, expected_q).await
         }
-        QueueSettlement::Queued(None) => Ok(None),
+        QueueSettlement::Queued(None) => Ok(QueueSettlementOutcome::Superseded),
         QueueSettlement::Manual(None) | QueueSettlement::CatchUp => {
             if entity_has_competing_queue_row(tx, target.entity_id, &target.item_type).await? {
-                return Ok(None);
+                return Ok(QueueSettlementOutcome::Superseded);
             }
-            Ok(Some(default_entity_retry(target, result)))
+            Ok(QueueSettlementOutcome::Applied(entity_retry(
+                target, result, None,
+            )))
         }
     }
 }
@@ -1505,48 +1566,26 @@ pub async fn settle_scrape_attempt(
         tx.commit().await.map_err(orm_err)?;
         return Ok(SettlementOutcome::Settled);
     };
-    let Some(retry) = resolve_settlement_retry_tx(&tx, &target, &result, queue).await? else {
+    let QueueSettlementOutcome::Applied(retry) =
+        resolve_settlement_retry_tx(&tx, &target, &result, queue).await?
+    else {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
     };
 
-    record_scrape_outcome_on(&tx, target.entity_id, status, error, retry).await?;
-    tx.commit().await.map_err(orm_err)?;
+    commit_history(tx, target.entity_id, status, error, retry).await?;
     Ok(SettlementOutcome::Settled)
 }
 
-async fn settle_retryable_failure_queue(
-    tx: &sea_orm::DatabaseTransaction,
-    item_id: i64,
-    now: DateTime<Utc>,
-    previous_minutes: Option<i64>,
-    error: &str,
-) -> DbResult<Option<DateTime<Utc>>> {
-    let attempts = MetadataScrapeQueue::find_by_id(item_id)
-        .lock_exclusive()
-        .select_only()
-        .column(QueueCol::Attempts)
-        .into_tuple::<i32>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?;
-    let retry = retry_delay(attempts, previous_minutes).map(|delay| now + delay);
-    if attempts.is_some() {
-        if let Some(at) = retry {
-            MetadataScrapeQueue::update_many()
-                .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
-                .col_expr(QueueCol::NextRetryAt, Expr::val(at))
-                .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
-                .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-                .filter(QueueCol::VersionId.eq(item_id))
-                .exec(tx)
-                .await
-                .map_err(orm_err)?;
-        } else {
-            complete_scrape_queue_item_on(tx, item_id).await?;
-        }
-    }
-    Ok(retry)
+async fn commit_history(
+    tx: sea_orm::DatabaseTransaction,
+    entity_id: i64,
+    status: &str,
+    error: Option<&str>,
+    retry: Option<DateTime<Utc>>,
+) -> DbResult<()> {
+    record_scrape_outcome_on(&tx, entity_id, status, error, retry).await?;
+    tx.commit().await.map_err(orm_err)
 }
 
 async fn finish_scrape_attempt_inner(
@@ -1571,15 +1610,19 @@ async fn finish_scrape_attempt_inner(
     let Some(target) = load_scrape_target_lock(&tx, entity_id).await? else {
         return Ok(());
     };
-    let now = target.now;
-    let retry = if let ScrapeResult::RetryableFailure(error) = result {
-        settle_retryable_failure_queue(&tx, item_id, now, target.previous_minutes, error).await?
-    } else {
-        complete_scrape_queue_item_on(&tx, item_id).await?;
-        matches!(result, ScrapeResult::NoMatch).then(|| now + Duration::hours(24))
+    let attempts = MetadataScrapeQueue::find_by_id(item_id)
+        .lock_exclusive()
+        .select_only()
+        .column(QueueCol::Attempts)
+        .into_tuple::<i32>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?;
+    let retry = match attempts {
+        Some(count) => persist_queue_result(&tx, &target, &result, item_id, count).await?,
+        None => entity_retry(&target, &result, None),
     };
-    record_scrape_outcome_on(&tx, target.entity_id, status, error, retry).await?;
-    tx.commit().await.map_err(orm_err)?;
+    commit_history(tx, target.entity_id, status, error, retry).await?;
     Ok(())
 }
 
@@ -1776,6 +1819,49 @@ mod tests {
     }
 
     #[test]
+    fn settlement_schedules_only_transient_database_failures_with_budget() {
+        let target = ScrapeTargetLock {
+            entity_id: 1,
+            item_type: "Movie".into(),
+            is_locked: false,
+            locked_fields: JsonValue::Array(Vec::new()),
+            scrape_status: None,
+            now: Utc::now(),
+            previous_minutes: None,
+        };
+        for (code, transient) in [
+            ("42501", false),
+            ("42P01", false),
+            ("22P02", false),
+            ("23514", false),
+            ("08P01", false),
+            ("57P04", false),
+            ("53400", false),
+            ("40001", true),
+            ("08006", true),
+            ("55P03", true),
+        ] {
+            let error = DbError::from(crate::test_driver::sqlstate(code));
+            let result = if error.is_retryable_db_error() {
+                ScrapeResult::RetryableFailure(code)
+            } else {
+                ScrapeResult::PermanentFailure(code)
+            };
+            assert_eq!(
+                entity_retry(&target, &result, Some(0)).is_some(),
+                transient,
+                "{code}"
+            );
+            assert_eq!(
+                entity_retry(&target, &result, None).is_some(),
+                transient,
+                "{code}"
+            );
+            assert_eq!(entity_retry(&target, &result, Some(5)), None, "{code}");
+        }
+    }
+
+    #[test]
     fn unmatched_issue_predicate_recognizes_bangumi_provider_id() {
         assert!(MetadataIssue::Unmatched.predicate().contains("'bangumi'"));
     }
@@ -1784,14 +1870,17 @@ mod tests {
     fn due_scrapes_query_orders_series_season_episode_before_limit_and_guards_parent() {
         use sea_orm::QueryTrait;
 
-        let sql = due_scrapes()
-            .order_by_asc(Expr::cust(SCRAPE_TYPE_PRIORITY_SQL))
-            .order_by_asc(QueueCol::NextRetryAt)
-            .order_by_asc(VerCol::LibraryId)
-            .order_by_asc(QueueCol::VersionId)
-            .limit(64)
+        let sql = ordered_due_scrapes(64, &[21], &[42])
             .build(DbBackend::Postgres)
             .sql;
+        assert!(
+            sql.contains(r#""media_versions"."library_id" <> ALL"#),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(r#""metadata_scrape_queue"."version_id" <> ALL"#),
+            "{sql}"
+        );
         let order_pos = sql.find("ORDER BY");
         let case_pos = sql.find("WHEN 'Series' THEN 0");
         let limit_pos = sql.find("LIMIT");

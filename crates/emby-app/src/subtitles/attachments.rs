@@ -158,6 +158,12 @@ async fn extract_attachment_to_cache(
                     parent.join(format!(".attempt-{}.{ext}", Uuid::new_v4().simple()));
                 let mut attempt_guard = TempFileGuard::new(attempt_path.clone());
                 let mut command = emby_media::process::extraction_command(&ffmpeg_path);
+                command.args([
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    emby_media::strm::LOCAL_MEDIA_FORMATS,
+                ]);
                 if dump {
                     command
                         .arg(format!("-dump_attachment:{index}"))

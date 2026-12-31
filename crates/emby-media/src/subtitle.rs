@@ -68,6 +68,18 @@ pub fn delivery_extension(
     embedded_delivery_extension(codec?)
 }
 
+pub fn supports_hls_subtitle(
+    codec: Option<&str>,
+    path: Option<&str>,
+    external: bool,
+    allow_extraction: bool,
+) -> bool {
+    (external || allow_extraction)
+        && delivery_extension(codec, path, external)
+            .and_then(SubtitleFormat::from_extension)
+            .is_some()
+}
+
 fn file_extension(path: &str) -> Option<&'static str> {
     original_extension(std::path::Path::new(path).extension()?.to_str()?)
 }

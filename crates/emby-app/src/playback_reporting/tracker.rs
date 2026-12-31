@@ -473,6 +473,19 @@ enum ProgressAction {
     Begin { logical: i64, physical: i64 },
 }
 
+impl ProgressAction {
+    fn progress_values(
+        &self,
+        snapshot: Option<super::queue::ProgressSnapshot>,
+        deltas: (Option<bool>, Option<String>),
+    ) -> (Option<bool>, Option<String>) {
+        match (self, snapshot) {
+            (Self::Begin { .. }, Some(snapshot)) => (Some(snapshot.paused), snapshot.method),
+            _ => deltas,
+        }
+    }
+}
+
 /// Spawns the dedicated single-writer Playback Reporting background worker.
 /// Deliberately does NOT hold an `ServiceFactory` clone so `queue.close()` on
 /// shutdown cleanly terminates the loop without self-retention deadlocks.
@@ -499,7 +512,7 @@ pub fn start_playback_reporting_worker(
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
                 queue.close();
             }
-            let (batch, closed_and_empty) = queue.pop_batch(64);
+            let (batch, closed_and_empty) = queue.pop_reports(64);
             if !batch.is_empty() {
                 for event in batch {
                     handle_event(&pool, &mut ws, event).await;
@@ -873,8 +886,8 @@ async fn handle_ping(
     flush_tracker_if_due(pool, ws, &key, false).await;
 }
 
-async fn handle_event(pool: &PgPool, ws: &mut WorkerState, event: PlaybackReportingEvent) {
-    match event {
+async fn handle_event(pool: &PgPool, ws: &mut WorkerState, report: super::queue::QueuedReport) {
+    match report.event {
         PlaybackReportingEvent::SetPolicy(policy) => {
             if !policy.enabled {
                 finalize_all_trackers(pool, ws).await;
@@ -980,6 +993,8 @@ async fn handle_event(pool: &PgPool, ws: &mut WorkerState, event: PlaybackReport
                 play_session_id.as_deref(),
                 first_occurred_at,
             );
+            let (is_paused, play_method) =
+                action.progress_values(report.snapshot, (is_paused, play_method));
             let input = TrackerInput {
                 play_session_id,
                 play_method,
@@ -1033,6 +1048,32 @@ async fn handle_event(pool: &PgPool, ws: &mut WorkerState, event: PlaybackReport
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn resumed_reporting_seeds_pause_and_method_only_for_new_tracker() {
+        let snapshot = || {
+            Some(super::super::queue::ProgressSnapshot {
+                paused: true,
+                method: Some("Transcode".into()),
+            })
+        };
+        let begin = ProgressAction::Begin {
+            logical: 42,
+            physical: 42,
+        };
+        assert_eq!(
+            begin.progress_values(snapshot(), (None, None)),
+            (Some(true), Some("Transcode".into()))
+        );
+        assert_eq!(
+            ProgressAction::Continue.progress_values(snapshot(), (None, None)),
+            (None, None)
+        );
+        assert_eq!(
+            begin.progress_values(None, (Some(false), None)),
+            (Some(false), None)
+        );
+    }
 
     #[test]
     fn settlement_backlog_only_retains_transient_rows_and_reports_overflow() {

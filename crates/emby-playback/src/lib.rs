@@ -207,6 +207,7 @@ impl PlaybackSessionRuntime {
         now: Instant,
     ) -> Option<PlaybackTarget> {
         let active = self.active.as_ref();
+        let expired = now.saturating_duration_since(self.cached_at) >= PLAYBACK_SESSION_STALE_TTL;
         let current = active.filter(|entry| entry.matches(item_id, play_session_id));
         // An explicit Start is authoritative. Otherwise reject an old instance
         // before binding a late ID or interpreting an omitted ItemId.
@@ -224,9 +225,7 @@ impl PlaybackSessionRuntime {
             return None;
         }
         if let Some(entry) = current {
-            let binding = if self.db_binding_cleared
-                || now.saturating_duration_since(self.cached_at) >= PLAYBACK_SESSION_STALE_TTL
-            {
+            let binding = if self.db_binding_cleared || expired {
                 SessionBinding::Stale
             } else {
                 SessionBinding::Fresh
@@ -244,8 +243,8 @@ impl PlaybackSessionRuntime {
         if let Some(entry) = active
             && kind != PlaybackReportKind::Start
             && (kind != PlaybackReportKind::Progress
-                || entry.item_id == item_id
-                || play_session_id.is_none()
+                || (entry.item_id == item_id && !expired)
+                || play_session_id.is_none_or(|id| id.trim().is_empty())
                 || entry.play_session_id.as_deref() == play_session_id)
         {
             return None;
@@ -619,6 +618,34 @@ mod tests {
             assert_eq!(snapshot.clock.stop_observation(None, false, later), None);
             session.activate(snapshot, now);
         }
+    }
+
+    #[test]
+    fn expired_same_item_can_rebind_only_to_fresh_explicit_progress() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let mut session = PlaybackSessionRuntime::default();
+        let received = tokio::time::Instant::now();
+        session.activate_report(playback_snapshot(1, Some("old")), now, received, true);
+        assert!(
+            session
+                .target(Progress, Some(1), Some("new"), now)
+                .is_none()
+        );
+        let later = now + PLAYBACK_SESSION_STALE_TTL;
+        assert!(session.target(Stop, Some(1), Some("new"), later).is_none());
+        let Some(target) = session.target(Progress, Some(1), Some("new"), later) else {
+            panic!("expired ownership blocked restart");
+        };
+        assert_eq!(target.binding, SessionBinding::Unbound);
+        assert!(target.cached.is_none());
+        assert!(target.is_stale_report(received - Duration::from_secs(1)));
+        session.activate(playback_snapshot(1, Some("new")), later);
+        assert!(
+            session
+                .target(Progress, Some(1), Some("old"), later)
+                .is_none()
+        );
     }
 
     #[test]

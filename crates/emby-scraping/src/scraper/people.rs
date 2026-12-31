@@ -109,10 +109,11 @@ pub(super) async fn refresh_person(
         release_cancelled_person_claim(pool, &observed).await;
         return;
     }
-    let image_url = detail
-        .primary_image_url
-        .clone()
-        .or(credit.image_url.clone());
+    let image_url = if observed.has_local_portrait() {
+        None
+    } else {
+        detail.primary_image_url.or(credit.image_url)
+    };
     let image = match image_url.as_deref() {
         Some(url) => match emby_metadata::images::download_image_with_policy_cancelable(
             client,
@@ -215,9 +216,16 @@ pub(super) fn people_json(metadata: &MetadataResult) -> serde_json::Value {
             } else {
                 person.role.as_deref()
             };
+            let provider_ids = person_provider_ids_json(&person.provider_ids);
+            // Leave local-only identity allocation to the entity-scoped credit writer.
+            let id = provider_ids
+                .as_object()
+                .filter(|map| !map.is_empty())
+                .map(|_| person_id(person));
             let mut credit = serde_json::json!({
                 "Name": person.name,
-                "Id": person_id(person),
+                "Id": id,
+                "ProviderIds": provider_ids,
                 "Role": role,
                 "Type": kind,
             });
@@ -225,7 +233,6 @@ pub(super) fn people_json(metadata: &MetadataResult) -> serde_json::Value {
                 credit["SortOrder"] = serde_json::json!(person.order);
             }
             credit["ImageUrl"] = serde_json::json!(person.image_url);
-            credit["ProviderIds"] = person_provider_ids_json(&person.provider_ids);
             credits.push(credit);
         }
     }

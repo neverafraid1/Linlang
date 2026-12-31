@@ -1002,11 +1002,12 @@ impl ScrapeSession<'_> {
                 && last_error.is_none()
                 && !identity.replace_stored
                 && !self.options.force_title_search
-                && image_providers
-                    .iter()
-                    .any(|s| s.provider.posterizarr().is_some())
+                && let Some(stored) = self.image_only_metadata(&series, image_providers).await?
             {
-                return self.images_only(image_providers).await.map(Some);
+                if !self.sync_series_snapshot(&series) {
+                    return Ok(Some(self.stale_outcome()));
+                }
+                return self.images_only(image_providers, &stored).await.map(Some);
             }
             return self.no_metadata(last_error).await.map(Some);
         }

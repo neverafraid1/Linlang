@@ -44,63 +44,59 @@ pub(super) fn direct_stream_container(source: &MediaSourceInfo) -> &str {
     "mkv"
 }
 
-pub(super) fn build_direct_stream_url(
-    item_id: &str,
-    container: &str,
-    device_id: &str,
-    media_source_id: &str,
-    play_session_id: &str,
-    token: &str,
-) -> String {
-    let mut params = Vec::with_capacity(4);
-    if !device_id.is_empty() && device_id != "unknown" {
-        params.push(format!("DeviceId={}", urlencoding::encode(device_id)));
+pub(super) struct UrlIdentity<'a> {
+    pub(super) item_id: &'a str,
+    pub(super) device_id: &'a str,
+    pub(super) media_source_id: &'a str,
+    pub(super) play_session_id: &'a str,
+    pub(super) token: &'a str,
+}
+
+impl UrlIdentity<'_> {
+    fn params(&self) -> Vec<String> {
+        let mut params = Vec::with_capacity(11);
+        if !self.device_id.is_empty() && self.device_id != "unknown" {
+            params.push(format!("DeviceId={}", urlencoding::encode(self.device_id)));
+        }
+        params.push(format!(
+            "MediaSourceId={}",
+            urlencoding::encode(self.media_source_id)
+        ));
+        params.push(format!(
+            "PlaySessionId={}",
+            urlencoding::encode(self.play_session_id)
+        ));
+        params
     }
-    params.push(format!(
-        "MediaSourceId={}",
-        urlencoding::encode(media_source_id)
-    ));
-    params.push(format!(
-        "PlaySessionId={}",
-        urlencoding::encode(play_session_id)
-    ));
-    if !token.is_empty() {
-        params.push(format!("api_key={}", urlencoding::encode(token)));
-    }
-    format!(
-        "/videos/{item_id}/original.{container}?{}",
+
+    fn query(&self, mut params: Vec<String>) -> String {
+        if !self.token.is_empty() {
+            params.push(format!("api_key={}", urlencoding::encode(self.token)));
+        }
         params.join("&")
+    }
+}
+
+pub(super) fn build_direct_stream_url(identity: &UrlIdentity<'_>, container: &str) -> String {
+    format!(
+        "/videos/{}/original.{container}?{}",
+        identity.item_id,
+        identity.query(identity.params())
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_transcoding_url(
-    item_id: &str,
-    device_id: &str,
-    media_source_id: &str,
-    play_session_id: &str,
-    token: &str,
+    identity: &UrlIdentity<'_>,
     q: &PlaybackInfoQuery,
     source_run_time_ticks: Option<i64>,
     resolved_audio_index: Option<i32>,
     resolved_subtitle_index: Option<i32>,
-    video_codec: &str,
-    audio_codec: &str,
-    video_bitrate: Option<u64>,
-    audio_bitrate: Option<u64>,
+    codecs: (&str, &str),
+    bitrates: (Option<u64>, Option<u64>),
 ) -> String {
-    let mut params = Vec::with_capacity(11);
-    if !device_id.is_empty() && device_id != "unknown" {
-        params.push(format!("DeviceId={}", urlencoding::encode(device_id)));
-    }
-    params.push(format!(
-        "MediaSourceId={}",
-        urlencoding::encode(media_source_id)
-    ));
-    params.push(format!(
-        "PlaySessionId={}",
-        urlencoding::encode(play_session_id)
-    ));
+    let (video_codec, audio_codec) = codecs;
+    let (video_bitrate, audio_bitrate) = bitrates;
+    let mut params = identity.params();
     params.push(format!("VideoCodec={video_codec}"));
     params.push(format!("AudioCodec={audio_codec}"));
     if let Some(audio_index) = resolved_audio_index {
@@ -125,8 +121,9 @@ pub(super) fn build_transcoding_url(
     {
         params.push(format!("AudioBitRate={br}"));
     }
-    if !token.is_empty() {
-        params.push(format!("api_key={}", urlencoding::encode(token)));
-    }
-    format!("/Videos/{item_id}/master.m3u8?{}", params.join("&"))
+    format!(
+        "/Videos/{}/master.m3u8?{}",
+        identity.item_id,
+        identity.query(params)
+    )
 }

@@ -121,8 +121,7 @@ pub async fn refresh_recent_episodes(
         if lib.is_virtual() || !lib.r#type.eq_ignore_ascii_case("tvshows") {
             continue;
         }
-        let effective =
-            emby_core::library_options::effective_library_options(&lib.options, &lib.r#type);
+        let effective = crate::scraper::persisted_options(&lib.options, &lib.r#type)?;
         let options = &effective;
         if !library_option_bool(options, "LinlangRefreshMetadataDuringLibraryScan", true) {
             continue;
@@ -130,7 +129,7 @@ pub async fn refresh_recent_episodes(
 
         let (lang, providers) = crate::resume::scan_providers(&rt, options, cancel_rx.clone())?;
         let providers = providers.with_task_scoped_refresh();
-        let mut scrape_opts = ScrapeOptions::from_library_options(options, "Episode");
+        let mut scrape_opts = ScrapeOptions::from_validated_options(options, "Episode");
         scrape_opts.library_name = Some(lib.name.clone());
         // Ignore stale local placeholder NFOs so newly published remote translations
         // and stills can fill missing day-1 metadata, while fill_missing_only

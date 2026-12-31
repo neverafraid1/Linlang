@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, watch};
 use tracing::debug;
 
+mod verified;
+pub use verified::{authorized_artwork_path, open_artwork};
+
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 // Each seek past a JPEG segment discards the reader's prefetched bytes.
@@ -166,6 +169,12 @@ pub fn read_image_dimensions_from_file_with_limits(
     // Opening a FIFO can block before we get a descriptor to check.
     validate_image_file(&std::fs::metadata(path)?)?;
     let file = std::fs::File::open(path)?;
+    read_open_image_dimensions(file)
+}
+
+/// Read the verified descriptor without reopening its logical pathname.
+// runtime-guard: allow-blocking(spawn_blocking-image-header-reader)
+pub fn read_open_image_dimensions(file: std::fs::File) -> Result<(u32, u32), image::ImageError> {
     validate_image_file(&file.metadata()?)?;
     read_image_dimensions(io::BufReader::with_capacity(
         IMAGE_HEADER_BUFFER_BYTES,
@@ -351,6 +360,12 @@ pub async fn store_image_blob(
 static BLOB_WRITES: LazyLock<KeyedAsyncLocks<std::ffi::OsString>> =
     LazyLock::new(KeyedAsyncLocks::default);
 
+/// Share the publication lock with immediate cleanup of legacy originals.
+pub async fn lock_image_path(path: &Path) -> io::Result<tokio::sync::OwnedMutexGuard<()>> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(BLOB_WRITES.lock_for(name.to_owned()).lock_owned().await)
+}
+
 // runtime-guard: allow-blocking(spawn_blocking-blob-publication)
 fn publish_blob(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -457,7 +472,7 @@ impl<B: AsRef<[u8]> + Send + 'static> TaggedImage<B> {
         let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
         let name = format!("{tag}.{format}");
         let path = directory.join(&name);
-        let guard = BLOB_WRITES.lock_for(name.into()).lock_owned().await;
+        let guard = lock_image_path(&path).await?;
         let target = path.clone();
         // A cancelled caller only drops the join handle. The worker owns
         // both the path guard and the temporary file through publication.

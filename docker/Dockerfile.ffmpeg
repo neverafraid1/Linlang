@@ -9,7 +9,7 @@ FROM debian:trixie-slim AS ffmpeg-builder
 # hardware paths (NVENC, VAAPI and Vulkan) remain usable on ARM64.
 ARG TARGETARCH
 
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     clang \
     curl \

@@ -44,6 +44,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for key in writers:
             self.assertIn("verify", JOBS[key]["needs"])
             self.assertEqual(JOBS[key]["if"], "github.event_name != 'push'")
+        # Read-only preparation runs in parallel with CI verification after source resolution.
+        for key in ("resolve_ffmpeg", "web_ui", "fonts"):
+            self.assertEqual(JOBS[key]["needs"], "resolve_source")
+            self.assertNotIn("packages", JOBS[key].get("permissions", {}))
         candidate = step("verify", id="candidate")
         self.assertEqual(candidate["if"], "github.event_name == 'release'")
         for condition in ("event=push", "branch=main", "head_sha=$SOURCE_SHA"):
@@ -68,19 +72,25 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(outputs, {"run": run} if result == "success" else {})
 
     def test_main_and_tag_agree_on_release_identity_and_reject_moved_tag(self):
-        script = 'git() { echo "$HEAD_SHA"; }\n' + step("verify", id="source")["run"]
+        script = 'git() { echo "$HEAD_SHA"; }\n' + step("resolve_source", id="source")["run"]
         (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.0.1"\n')
+        (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.101.0"\n')
+        (self.root / "docker").mkdir()
+        (self.root / "docker/Dockerfile.builder").write_text("FROM rust:1.101.0-slim-trixie\n")
         env = dict(HEAD_SHA="a" * 40, GITHUB_SHA="a" * 40, RELEASE_TAG="v1.0.1")
         candidate = self.shell(script, GITHUB_EVENT_NAME="push", **{**env, "RELEASE_TAG": ""})
-        self.assertEqual(candidate, {"sha": env["HEAD_SHA"], "version": env["RELEASE_TAG"]})
+        self.assertEqual(candidate["sha"], env["HEAD_SHA"])
+        self.assertEqual(candidate["version"], env["RELEASE_TAG"])
+        self.assertEqual(candidate["rust_version"], "1.101.0")
+        self.assertRegex(candidate["builder_recipe"], r"^[0-9a-f]{16}$")
         self.assertEqual(candidate, self.shell(script, GITHUB_EVENT_NAME="release", **env))
         self.shell(script, success=False, GITHUB_EVENT_NAME="release", **{**env, "HEAD_SHA": "b" * 40})
 
     def test_each_required_ci_job_can_block_the_release(self):
         ci = yaml.load((WORKFLOWS / "ci.yml").read_text(), Loader=yaml.BaseLoader)
         required = ["verify", "verify_no_ffmpeg", "admin_ui", "pg19-integration", "container_graph"]
+        self.assertEqual(JOBS["verify"]["if"], "github.event_name != 'push'")
         gate = step("verify", name="Require successful CI verification for the release commit")
-        self.assertEqual(gate["if"], "github.event_name != 'push'")
         script = 'gh() { jq -r "${!#}" <<< "$CHECKS"; }\nsleep() { exit 1; }\n' + gate["run"]
         for failed in [None, *required]:
             with self.subTest(failed=failed):
@@ -93,19 +103,30 @@ class ReleaseWorkflowTests(unittest.TestCase):
         inputs = step("prepare", id="inputs")
         self.assertEqual(inputs, step("build", id="inputs"))
         sdk = "ghcr.io/example/linlang@sha256:"
-        base = dict(ARCH="amd64", SOURCE_SHA="a" * 40, VERSION="v1.0.0", TRAKT="client-a",
-                    DUCKLOG="client-b", FFMPEG_PAYLOAD_IMAGE=sdk + "1" * 64)
+        base = dict(ARCH="amd64", SOURCE_SHA="a" * 40, VERSION="v1.0.0", RUST_VERSION="1.101.0",
+                    TRAKT="client-a", DUCKLOG="client-b", FFMPEG_PAYLOAD_IMAGE=sdk + "1" * 64)
         lock = self.root / "Cargo.lock"
         lock.write_text('[[package]]\nname="linlang-server"\nversion="1.0.0"\n'
                         '[[package]]\nname="tokio"\nversion="1.2.3"\nsource="registry+example"\n')
         original = self.shell(inputs["run"], **base)
         self.assertEqual(original["workspace"], "linlang-server")
-        for key, value in dict(ARCH="arm64", SOURCE_SHA="b" * 40, VERSION="v1.0.1", TRAKT="",
-                               DUCKLOG="client-c", FFMPEG_PAYLOAD_IMAGE=sdk + "2" * 64).items():
+        self.assertEqual(original["fallback_prefix"], "release-rust-1.101.0-trixie-amd64-")
+        for key, value in dict(ARCH="arm64", SOURCE_SHA="b" * 40, VERSION="v1.0.1", RUST_VERSION="1.102.0",
+                               TRAKT="", DUCKLOG="client-c", FFMPEG_PAYLOAD_IMAGE=sdk + "2" * 64).items():
             with self.subTest(key=key):
                 changed = self.shell(inputs["run"], **{**base, key: value})
                 self.assertNotEqual(original["artifact"], changed["artifact"])
-                self.assertEqual(original["prefix"] != changed["prefix"], key in ("ARCH", "FFMPEG_PAYLOAD_IMAGE"))
+                self.assertEqual(
+                    original["prefix"] != changed["prefix"],
+                    key in ("ARCH", "RUST_VERSION", "FFMPEG_PAYLOAD_IMAGE"),
+                )
+                self.assertEqual(
+                    original["fallback_prefix"] != changed["fallback_prefix"],
+                    key in ("ARCH", "RUST_VERSION"),
+                )
+        restore = step("build", id="rust")
+        self.assertIn("steps.inputs.outputs.prefix", restore["with"]["restore-keys"])
+        self.assertIn("steps.inputs.outputs.fallback_prefix", restore["with"]["restore-keys"])
         lock.write_text(lock.read_text().replace("1.0.0", "1.0.1"))
         self.assertEqual(original["deps"], self.shell(inputs["run"], **base)["deps"])
         lock.write_text(lock.read_text().replace("1.2.3", "1.2.4"))
@@ -131,6 +152,36 @@ class ReleaseWorkflowTests(unittest.TestCase):
                    RUN_ID="123", NAME=target["name"])
         compile_step = step("build", name="Build linlang-server in Debian Trixie toolchain")
         self.assertIn("env.PREBUILT_SERVER != 'true'", compile_step["if"])
+
+    def test_reusable_rust_builder_selection_and_fallback(self):
+        selector = step("prepare", id="builder")
+        self.assertEqual(selector, step("build", id="builder"))
+        script = r"""
+        docker() {
+          case "$1 $2" in
+            "pull --platform") [[ "$PULL_OK" == true ]] ;;
+            "image inspect")
+              if [[ "$4" == *"RepoDigests"* ]]; then
+                echo "ghcr.io/example/linlang@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+              else
+                echo "$LABELS"
+              fi ;;
+            *) return 1 ;;
+          esac
+        }
+        """ + selector["run"]
+        base = dict(REGISTRY="ghcr.io", IMAGE_NAME="example/linlang", ARCH="amd64",
+                    PLATFORM="linux/amd64", RUST_VERSION="1.101.0", BUILDER_RECIPE="0123456789abcdef")
+        hit = self.shell(script, PULL_OK="true", LABELS="1.101.0:0123456789abcdef", **base)
+        self.assertEqual(hit["needs_build"], "false")
+        self.assertEqual(hit["RUST_BUILDER_PREBUILT"], "true")
+        miss = self.shell(script, PULL_OK="false", LABELS="", **base)
+        self.assertEqual(miss["needs_build"], "true")
+        self.assertEqual(miss["RUST_BUILDER_PREBUILT"], "false")
+        self.assertEqual(miss["RUST_BUILDER_IMAGE"], "rust:1.101.0-slim-trixie")
+        stale = self.shell(script, PULL_OK="true", LABELS="1.100.0:0123456789abcdef", **base)
+        self.assertEqual(stale["needs_build"], "true")
+        self.assertEqual(stale["RUST_BUILDER_PREBUILT"], "false")
 
     def test_image_gate_rejects_wrong_binary_version_and_broken_linkage(self):
         verify = step("build", name="Verify published release artifacts")["run"]

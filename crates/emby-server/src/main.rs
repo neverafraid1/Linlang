@@ -443,6 +443,10 @@ async fn initialize_identity(config: AppConfig) -> Result<AppConfig, String> {
 
 #[tokio::main]
 async fn main() {
+    emby_core::register_build_identity(
+        option_env!("LINLANG_VERSION").unwrap_or("dev"),
+        option_env!("LINLANG_GIT_REVISION").unwrap_or("local"),
+    );
     disable_transparent_huge_pages();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--probe-local")) {
         run_local_probe();

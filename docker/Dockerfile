@@ -3,6 +3,7 @@
 # `release` is the publishing default. Use `debug` for fast local container
 # iterations: docker build --build-arg BUILD_MODE=debug ...
 ARG BUILD_MODE=release
+ARG RUST_VERSION=1.101.0
 ARG FFMPEG_RUNTIME_IMAGE=ghcr.io/neverafraid1/linlang:latest
 
 # ============================================================
@@ -27,9 +28,10 @@ FROM ${FFMPEG_RUNTIME_IMAGE} AS ffmpeg-runtime
 # ============================================================
 # Stage 2: Build the server
 # ============================================================
-FROM rust:1.101.0-slim-trixie AS builder
+FROM rust:${RUST_VERSION}-slim-trixie AS builder
 
 ARG BUILD_MODE
+ARG RUST_VERSION
 
 # Install build dependencies (links directly against /opt/ffmpeg rather than Debian libav*-dev)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -39,7 +41,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libclang-dev \
     clang \
     mold \
-    nasm \
     cmake \
     make \
     && rm -rf /var/lib/apt/lists/*
@@ -136,8 +137,12 @@ RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
     elif [ "$BUILD_MODE" = "release" ]; then cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe; \
     else echo "Unsupported BUILD_MODE: $BUILD_MODE" >&2; exit 1; fi
 
-# Copy actual source code
-COPY . .
+# Copy only Rust build inputs so doc, script, or Admin UI edits never
+# invalidate the server compilation layer.
+COPY Cargo.toml Cargo.lock openapi.json ./
+COPY crates ./crates
+COPY tests ./tests
+COPY migrations ./migrations
 
 # Only the final binary depends on the release tag. Keeping this below the
 # dependency cache stages avoids rebuilding Debian packages for each release.
@@ -148,7 +153,7 @@ ENV LINLANG_GIT_REVISION=${LINLANG_GIT_REVISION}
 
 # Pin the compiler used for the server build. Formatting belongs to local/CI
 # validation and is intentionally not installed into the image build stage.
-ENV RUSTUP_TOOLCHAIN=1.101.0
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
 
 # Link the server against the same /opt/ffmpeg libraries copied into the runtime.
 # Optional BuildKit secrets inject compile-time OAuth client IDs without ever

@@ -10,6 +10,7 @@ on:
       - Cargo.lock
       - crates/*/Cargo.toml
       - rust-toolchain.toml
+      - docker/Dockerfile.builder
       - docker/Dockerfile.ffmpeg
       - .github/workflows/release.yml
   release:
@@ -42,18 +43,17 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Resolve source and require CI before publishing
+  resolve_source:
+    name: Resolve release source and toolchain
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
-      checks: read
       contents: read
 
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
-      candidate_run: ${{ steps.candidate.outputs.run }}
+      rust_version: ${{ steps.source.outputs.rust_version }}
+      builder_recipe: ${{ steps.source.outputs.builder_recipe }}
       publish_floating: ${{ env.PUBLISH_FLOATING }}
 
     steps:
@@ -79,11 +79,34 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          rust_version="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          [[ "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "rust_version=$rust_version" >> "$GITHUB_OUTPUT"
+          builder_hash="$(
+            {
+              cat docker/Dockerfile.builder
+              printf '\nRUST_VERSION=%s\n' "$rust_version"
+            } | sha256sum
+          )"
+          echo "builder_recipe=${builder_hash:0:16}" >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Require CI verification before publishing
+    if: github.event_name != 'push'
+    needs: resolve_source
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+
+    outputs:
+      candidate_run: ${{ steps.candidate.outputs.run }}
+
+    steps:
       - name: Require successful CI verification for the release commit
-        if: github.event_name != 'push'
         env:
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_SHA: ${{ needs.resolve_source.outputs.source_sha }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -140,7 +163,7 @@ jobs:
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_SHA: ${{ needs.resolve_source.outputs.source_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -159,7 +182,7 @@ jobs:
 
   resolve_ffmpeg:
     name: Resolve latest upstream FFmpeg release
-    needs: verify
+    needs: resolve_source
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -170,7 +193,7 @@ jobs:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.source_sha }}
+          ref: ${{ needs.resolve_source.outputs.source_sha }}
           persist-credentials: false
 
       - name: Select latest stable FFmpeg tag
@@ -223,7 +246,7 @@ jobs:
 
   web_ui:
     if: github.event_name != 'push'
-    needs: verify
+    needs: resolve_source
     name: Build bundled admin UI
     runs-on: ubuntu-24.04
 
@@ -231,7 +254,7 @@ jobs:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.source_sha }}
+          ref: ${{ needs.resolve_source.outputs.source_sha }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -258,7 +281,7 @@ jobs:
   fonts:
     if: github.event_name != 'push'
     name: Prepare bundled fonts
-    needs: verify
+    needs: resolve_source
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -266,7 +289,7 @@ jobs:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.source_sha }}
+          ref: ${{ needs.resolve_source.outputs.source_sha }}
           persist-credentials: false
 
       - name: Cache bundled fonts and licenses
@@ -289,7 +312,7 @@ jobs:
   prepare:
     name: Prepare ${{ matrix.platform }} release binary
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [verify, resolve_ffmpeg]
+    needs: [resolve_source, resolve_ffmpeg]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -308,7 +331,7 @@ jobs:
       - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.source_sha }}
+          ref: ${{ needs.resolve_source.outputs.source_sha }}
           persist-credentials: false
 
       - &registry_login
@@ -351,8 +374,9 @@ jobs:
         id: inputs
         env:
           ARCH: ${{ matrix.arch }}
-          SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
-          VERSION: ${{ needs.verify.outputs.version }}
+          SOURCE_SHA: ${{ needs.resolve_source.outputs.source_sha }}
+          VERSION: ${{ needs.resolve_source.outputs.version }}
+          RUST_VERSION: ${{ needs.resolve_source.outputs.rust_version }}
           TRAKT: ${{ secrets.LINLANG_TRAKT_CLIENT_ID }}
           DUCKLOG: ${{ secrets.LINLANG_DUCKLOG_CLIENT_ID }}
         shell: bash
@@ -365,7 +389,7 @@ jobs:
           fi
           sdk_digest="${FFMPEG_PAYLOAD_IMAGE##*@sha256:}"
           [[ "$sdk_digest" =~ ^[a-f0-9]{64}$ ]]
-          fingerprint="$(printf '%s\0' "$SOURCE_SHA" "$VERSION" "$ARCH" "$sdk_digest" "$TRAKT" "$DUCKLOG" | sha256sum)"
+          fingerprint="$(printf '%s\0' "$SOURCE_SHA" "$VERSION" "$RUST_VERSION" "$ARCH" "$sdk_digest" "$TRAKT" "$DUCKLOG" | sha256sum)"
           echo "artifact=server-${ARCH}-${fingerprint%% *}" >> "$GITHUB_OUTPUT"
           # Workspace versions change at every release. Only third-party
           # packages are retained in the shared Cargo cache.
@@ -377,7 +401,38 @@ jobs:
           print('deps=' + hashlib.sha256(repr(deps).encode()).hexdigest())
           print('workspace=' + ' '.join(p['name'] for p in packages if 'source' not in p))
           PYTHON
-          echo "prefix=release-rust-1.101.0-trixie-${ARCH}-${sdk_digest}-" >> "$GITHUB_OUTPUT"
+          echo "prefix=release-rust-${RUST_VERSION}-trixie-${ARCH}-${sdk_digest}-" >> "$GITHUB_OUTPUT"
+          echo "fallback_prefix=release-rust-${RUST_VERSION}-trixie-${ARCH}-" >> "$GITHUB_OUTPUT"
+
+      - &select_builder
+        name: Select reusable Rust builder image
+        id: builder
+        if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          RUST_VERSION: ${{ needs.resolve_source.outputs.rust_version }}
+          BUILDER_RECIPE: ${{ needs.resolve_source.outputs.builder_recipe }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="${REGISTRY}/${IMAGE_NAME}"
+          cache_image="${image}:rust-builder-${RUST_VERSION}-${BUILDER_RECIPE}-${ARCH}"
+          echo "cache_image=$cache_image" >> "$GITHUB_OUTPUT"
+          if docker pull --platform "$PLATFORM" "$cache_image" >/dev/null 2>&1; then
+            source="$(docker image inspect --format '{{index .RepoDigests 0}}' "$cache_image")"
+            labels="$(docker image inspect --format '{{index .Config.Labels "io.linlang.rust.version"}}:{{index .Config.Labels "org.linlang.builder.recipe"}}' "$source")"
+            if [[ "$labels" == "$RUST_VERSION:$BUILDER_RECIPE" ]]; then
+              echo "Reusing Rust builder image from $cache_image ($source)"
+              echo "RUST_BUILDER_IMAGE=$source" >> "$GITHUB_ENV"
+              echo "RUST_BUILDER_PREBUILT=true" >> "$GITHUB_ENV"
+              echo "needs_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "RUST_BUILDER_IMAGE=rust:${RUST_VERSION}-slim-trixie" >> "$GITHUB_ENV"
+          echo "RUST_BUILDER_PREBUILT=false" >> "$GITHUB_ENV"
+          echo "needs_build=true" >> "$GITHUB_OUTPUT"
 
       - &restore_rust
         name: Restore release dependencies
@@ -393,7 +448,9 @@ jobs:
             target/release/build
             target/release/.fingerprint
           key: ${{ steps.inputs.outputs.prefix }}${{ steps.inputs.outputs.deps }}
-          restore-keys: ${{ steps.inputs.outputs.prefix }}
+          restore-keys: |
+            ${{ steps.inputs.outputs.prefix }}
+            ${{ steps.inputs.outputs.fallback_prefix }}
 
       - &extract_sdk
         if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true'
@@ -415,50 +472,68 @@ jobs:
         if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true'
         name: Build linlang-server in Debian Trixie toolchain
         env:
+          RUST_VERSION: ${{ needs.resolve_source.outputs.rust_version }}
           WORKSPACE_PACKAGES: ${{ steps.inputs.outputs.workspace }}
-          LINLANG_VERSION: ${{ needs.verify.outputs.version }}
-          LINLANG_GIT_REVISION: ${{ needs.verify.outputs.source_sha }}
+          LINLANG_VERSION: ${{ needs.resolve_source.outputs.version }}
+          LINLANG_GIT_REVISION: ${{ needs.resolve_source.outputs.source_sha }}
           LINLANG_TRAKT_CLIENT_ID: ${{ secrets.LINLANG_TRAKT_CLIENT_ID }}
           LINLANG_DUCKLOG_CLIENT_ID: ${{ secrets.LINLANG_DUCKLOG_CLIENT_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "${HOME}/.cargo" "${RUNNER_TEMP}/linlang-ctx/bin"
-          docker run --rm \
-            -v "${GITHUB_WORKSPACE}:/app" \
-            -v "${HOME}/.cargo:/cargo" \
-            -v "${RUNNER_TEMP}/linlang-ctx/bin:/out" \
-            -v "${RUNNER_TEMP}/ffmpeg-sdk:/opt/ffmpeg:ro" \
-            -w /app \
-            -e CARGO_HOME=/cargo \
-            -e RUSTUP_TOOLCHAIN=1.101.0 \
-            -e PKG_CONFIG_LIBDIR=/opt/ffmpeg/lib/pkgconfig \
-            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
-            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
-            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
-            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
-            -e PREPARE_CACHE=${{ github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true' }} \
-            -e WORKSPACE_PACKAGES \
-            -e LINLANG_VERSION \
-            -e LINLANG_GIT_REVISION \
-            -e LINLANG_TRAKT_CLIENT_ID \
-            -e LINLANG_DUCKLOG_CLIENT_ID \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            rust:1.101.0-slim-trixie \
-            bash -c '
-              set -euo pipefail
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
-              apt-get update && apt-get install -y --no-install-recommends \
-                pkg-config libclang-dev clang mold nasm cmake make
-              cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe
-              install -m 755 target/release/linlang-server /out/linlang-server
-              if [[ "$PREPARE_CACHE" == true ]]; then
-                # Never retain workspace code or embedded client IDs in the dependency cache.
-                read -r -a members <<< "${WORKSPACE_PACKAGES:?}"
-                cargo clean --release "${members[@]/#/--package=}"
-              fi
-            '
+          mkdir -p "${HOME}/.cargo" "${GITHUB_WORKSPACE}/target" "${RUNNER_TEMP}/linlang-ctx/bin"
+          build_script='
+            set -euo pipefail
+            cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe
+            install -m 755 target/release/linlang-server /out/linlang-server
+            if [[ "$PREPARE_CACHE" == true ]]; then
+              # Never retain workspace code or embedded client IDs in the dependency cache.
+              read -r -a members <<< "${WORKSPACE_PACKAGES:?}"
+              cargo clean --release "${members[@]/#/--package=}"
+            fi
+          '
+          common_args=(
+            -v "${GITHUB_WORKSPACE}:/app"
+            -v "${HOME}/.cargo:/cargo"
+            -v "${RUNNER_TEMP}/linlang-ctx/bin:/out"
+            -v "${RUNNER_TEMP}/ffmpeg-sdk:/opt/ffmpeg:ro"
+            -w /app
+            -e CARGO_HOME=/cargo
+            -e RUSTUP_TOOLCHAIN="${RUST_VERSION}"
+            -e PKG_CONFIG_LIBDIR=/opt/ffmpeg/lib/pkgconfig
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined"
+            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang
+            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined"
+            -e PREPARE_CACHE=${{ github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true' }}
+            -e WORKSPACE_PACKAGES
+            -e LINLANG_VERSION
+            -e LINLANG_GIT_REVISION
+            -e LINLANG_TRAKT_CLIENT_ID
+            -e LINLANG_DUCKLOG_CLIENT_ID
+          )
+          if [[ "${RUST_BUILDER_PREBUILT:-false}" == true ]]; then
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -e HOME=/cargo \
+              -e USER=builder \
+              "${common_args[@]}" \
+              "$RUST_BUILDER_IMAGE" \
+              bash -c "$build_script"
+          else
+            docker run --rm \
+              -e HOST_UID="$(id -u)" \
+              -e HOST_GID="$(id -g)" \
+              "${common_args[@]}" \
+              "${RUST_BUILDER_IMAGE:-rust:${RUST_VERSION}-slim-trixie}" \
+              bash -c '
+                set -euo pipefail
+                trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
+                apt-get update && apt-get install -y --no-install-recommends \
+                  pkg-config libclang-dev clang mold cmake make
+                bash -c "$1"
+              ' -- "$build_script"
+          fi
           test -x "${RUNNER_TEMP}/linlang-ctx/bin/linlang-server"
 
       - name: Upload candidate for this commit
@@ -481,7 +556,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     if: github.event_name != 'push'
-    needs: [verify, resolve_ffmpeg, web_ui, fonts]
+    needs: [resolve_source, verify, resolve_ffmpeg, web_ui, fonts]
     runs-on: ${{ matrix.runner }}
     strategy: *platforms
     permissions:
@@ -493,7 +568,7 @@ jobs:
       - name: Check out release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.source_sha }}
+          ref: ${{ needs.resolve_source.outputs.source_sha }}
           persist-credentials: false
 
       - name: Download verified fonts
@@ -617,6 +692,35 @@ jobs:
         if: env.PREBUILT_SERVER == 'true'
         run: chmod 755 "$RUNNER_TEMP/linlang-ctx/bin/linlang-server"
 
+      - *select_builder
+
+      - name: Build and publish reusable Rust builder image
+        id: builder_push
+        if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true' && steps.builder.outputs.needs_build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.builder
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ steps.builder.outputs.cache_image }}
+          labels: |
+            io.linlang.rust.version=${{ needs.resolve_source.outputs.rust_version }}
+            org.linlang.builder.recipe=${{ needs.resolve_source.outputs.builder_recipe }}
+          build-args: |
+            RUST_VERSION=${{ needs.resolve_source.outputs.rust_version }}
+
+      - name: Pin the new Rust builder image
+        if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true' && steps.builder.outputs.needs_build == 'true'
+        env:
+          DIGEST: ${{ steps.builder_push.outputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "RUST_BUILDER_IMAGE=${REGISTRY}/${IMAGE_NAME}@${DIGEST}" >> "$GITHUB_ENV"
+          echo "RUST_BUILDER_PREBUILT=true" >> "$GITHUB_ENV"
+
       - *restore_rust
       - *extract_sdk
       - *compile_server
@@ -628,6 +732,8 @@ jobs:
           context: .
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
+          build-args: |
+            RUST_VERSION=${{ needs.resolve_source.outputs.rust_version }}
           build-contexts: |
             ffmpeg-runtime=docker-image://${{ env.FFMPEG_PAYLOAD_IMAGE }}
             server-bin=${{ runner.temp }}/linlang-ctx/bin
@@ -640,7 +746,7 @@ jobs:
             org.opencontainers.image.description=${{ env.PACKAGE_DESCRIPTION }}
             org.opencontainers.image.licenses=SSPL-1.0
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ needs.verify.outputs.source_sha }}
+            org.opencontainers.image.revision=${{ needs.resolve_source.outputs.source_sha }}
             org.linlang.ffmpeg.recipe=${{ needs.resolve_ffmpeg.outputs.recipe }}
             io.linlang.ffmpeg.version=${{ needs.resolve_ffmpeg.outputs.version }}
           # Only Stage 4 (runtime) runs here, so the GHA cache stays small
@@ -759,9 +865,9 @@ jobs:
   manifest:
     if: github.event_name != 'push'
     name: Assemble multi-platform image
-    needs: [verify, build]
+    needs: [resolve_source, verify, build]
     concurrency:
-      group: release-manifest-${{ needs.verify.outputs.publish_floating == 'true' && 'floating' || github.run_id }}
+      group: release-manifest-${{ needs.resolve_source.outputs.publish_floating == 'true' && 'floating' || github.run_id }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:

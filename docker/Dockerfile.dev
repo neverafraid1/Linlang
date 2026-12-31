@@ -1,9 +1,11 @@
 # syntax=docker/dockerfile:1
 
 # Isolated Rust development and evaluation toolchain image.
-# Installs latest stable Rust via rustup on debian:trixie-slim to avoid large
-# monolithic image-layer pulls and keep host NAS untouched.
+# Pins the repository Rust toolchain on debian:trixie-slim to avoid drift
+# and keep the host NAS untouched.
+ARG RUST_VERSION=1.101.0
 FROM debian:trixie-slim
+ARG RUST_VERSION
 
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
@@ -17,7 +19,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libclang-dev \
     clang \
     mold \
-    nasm \
     cmake \
     make \
     libavcodec-dev \
@@ -34,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain stable --component rustfmt,clippy \
+    | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" --component rustfmt,clippy \
     && cargo install sea-orm-cli --version 2.0.4 --locked --no-default-features --features codegen,sqlx-postgres,runtime-tokio \
     && rustc --version && cargo --version && sea-orm-cli --version
 

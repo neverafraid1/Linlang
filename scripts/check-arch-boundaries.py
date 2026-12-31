@@ -499,7 +499,7 @@ def server_build_violations(path: Path, *, docker=False, selections=None):
         line, logical = logical + line, ""
         if docker and source_build.search(line):
             yield path, number, rule, "ordinary Docker builds must use the FFmpeg runtime payload"
-        if docker and line.strip() == "COPY . .":
+        if docker and line.strip() in {"COPY . .", "COPY crates ./crates"}:
             stage = "final"
         for match in command.finditer(line):
             try:

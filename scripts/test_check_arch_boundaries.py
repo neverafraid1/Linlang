@@ -978,9 +978,10 @@ jobs:
             stubs = [line for line in original.splitlines(keepends=True) if f"> {target}" in line]
             self.assertEqual(len(stubs), 1, target)
             without = original.replace(stubs[0], "")
+            anchor = "COPY crates ./crates" if "COPY crates ./crates" in original else "COPY . ."
             for case, source in (
                 ("missing", without),
-                ("late", without.replace("COPY . .", f'RUN echo "" > {target}\nCOPY . .')),
+                ("late", without.replace(anchor, f'RUN echo "" > {target}\n{anchor}')),
             ):
                 with self.subTest(target=target, case=case):
                     self.write(DOCKERFILE, source)
@@ -1006,9 +1007,11 @@ jobs:
                 for line in builds for replacement in ("", " --no-default-features")
             ))
 
+        docker_src = (self.root / DOCKERFILE).read_text(encoding="utf-8")
+        anchor = "COPY crates ./crates" if "COPY crates ./crates" in docker_src else "COPY . ."
         self.assert_rejected_edits(DOCKERFILE, (
-            ("COPY . .", "COPY . .\nRUN cd /tmp/ffmpeg && ./configure --prefix=/opt/ffmpeg && make -j4"),
-            ("COPY . .", "COPY . .\nRUN make -C /tmp/FFmpeg install"),
+            (anchor, f"{anchor}\nRUN cd /tmp/ffmpeg && ./configure --prefix=/opt/ffmpeg && make -j4"),
+            (anchor, f"{anchor}\nRUN make -C /tmp/FFmpeg install"),
         ))
         cover = "cargo test -p emby-cover-render --locked"
         media = "cargo test -p emby-media --no-default-features --locked"

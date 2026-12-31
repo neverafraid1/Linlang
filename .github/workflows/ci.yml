@@ -14,9 +14,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  RUSTUP_TOOLCHAIN: 1.101.0
-
 jobs:
   # Caches produced on a release tag are scoped to that tag. Seed the
   # default-branch cache so subsequent tags can restore the same files.
@@ -64,9 +61,16 @@ jobs:
       - name: Test bundled font preparation offline
         run: python3 -m unittest discover -s scripts -p 'test_prepare_fonts.py'
 
+      - name: Verify .dockerignore preserves source media directories
+        run: |
+          set -euo pipefail
+          grep -Fqx '!crates/*/src/**/media/**/*.rs' .dockerignore
+          grep -Fqx '!admin-ui/src/**/media/**' .dockerignore
+
       - name: Validate Dockerfiles
         run: |
           docker buildx build --call=check --build-arg FFMPEG_RUNTIME_IMAGE=debian:trixie-slim --file docker/Dockerfile .
+          docker buildx build --call=check --file docker/Dockerfile.builder .
           docker buildx build --call=check --file docker/Dockerfile.ffmpeg .
 
   verify_no_ffmpeg:
@@ -80,7 +84,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the repository Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+        run: rustup show active-toolchain
+
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: standalone-no-ffmpeg-ubuntu-24.04
+          add-job-id-key: "false"
+          cache-bin: "false"
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install Rust linker dependencies
         run: |
@@ -131,7 +143,7 @@ jobs:
           python3 scripts/check-arch-boundaries.py
 
       - name: Install the repository Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+        run: rustup show active-toolchain
 
       - name: Restore Rust dependency cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -175,32 +187,20 @@ jobs:
             echo "Unexpected native FFmpeg dependency" >&2
             exit 1
           fi
-          cargo check -p emby-media --no-default-features --locked
-          cargo test -p emby-media --no-default-features --locked
           cargo clippy -p emby-media --all-targets --no-default-features --locked -- -D warnings
-          cargo test -p emby-playback --locked
-          cargo test -p emby-catalog --locked
-          cargo test -p emby-scraping --locked
-          cargo test -p emby-library --locked
-          cargo check -p emby-app --locked
-          cargo check -p emby-api --locked
           cargo check -p linlang-server --no-default-features --locked
 
-      - name: Verify native FFmpeg probing
-        env:
-          LINLANG_REQUIRE_NATIVE_PROBE_FIXTURES: "1"
+      - name: Verify native FFmpeg dependency wiring
         run: |
           set -euo pipefail
           cargo tree -p linlang-server --locked --features native-probe | grep -F 'ffmpeg-sys-next'
-          cargo clippy -p emby-media --all-targets --features native-probe --locked -- -D warnings
-          cargo test -p emby-media --features native-probe --locked
-          cargo test -p linlang-server --features native-probe --locked \
-            jemalloc_process_probes_real_media_clip_via_libavformat_without_crash
 
       - name: Run Rust lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run Rust unit tests
+        env:
+          LINLANG_REQUIRE_NATIVE_PROBE_FIXTURES: "1"
         run: cargo test --workspace --exclude emby-integration-tests --locked
 
       - name: Check admin API TypeScript bindings drift
@@ -236,7 +236,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the repository Rust toolchain
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+        run: rustup show active-toolchain
 
       - name: Restore Rust dependency cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -266,7 +266,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/sea-orm-cli
-          key: sea-orm-cli-v2.0.4-${{ env.RUSTUP_TOOLCHAIN }}
+          key: sea-orm-cli-v2.0.4-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: Install pinned sea-orm-cli
         if: steps.sea_orm_cli_cache.outputs.cache-hit != 'true'
@@ -287,9 +287,19 @@ jobs:
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          for db in linlang_db_unit_test linlang_ci_app_test linlang_ci_server_test linlang_ci_integration_test; do
+          for db in linlang_verify_test linlang_db_unit_test linlang_ci_app_test linlang_ci_server_test linlang_ci_integration_test; do
             docker exec "$POSTGRES_CONTAINER" createdb -U linlang -T linlang_ci_test "$db"
           done
+
+      - name: Verify PostgreSQL 19 schema constraints
+        env:
+          VERIFY_DATABASE_URL: postgres://linlang:password@127.0.0.1:5432/linlang_verify_test
+        run: |
+          set -euo pipefail
+          for migration in migrations/pg19/[0-9]*.sql; do
+            psql -X "$VERIFY_DATABASE_URL" -q -v ON_ERROR_STOP=1 -1 -f "$migration" >/dev/null
+          done
+          psql -X "$VERIFY_DATABASE_URL" -v ON_ERROR_STOP=1 -f docs/database/verify.sql
 
       - name: Test database repositories against PostgreSQL 19
         env:
@@ -331,9 +341,27 @@ jobs:
           cache: npm
           cache-dependency-path: admin-ui/package-lock.json
 
-      - name: Build admin UI
+      - name: Cache Playwright Chromium browser
+        id: playwright_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-ubuntu-24.04-${{ hashFiles('admin-ui/package-lock.json') }}
+
+      - name: Build and test admin UI
         working-directory: admin-ui
         run: |
+          set -euo pipefail
           npm ci
           npm test
+          if [[ -x /usr/bin/google-chrome ]]; then
+            CHROMIUM_PATH=/usr/bin/google-chrome npm run test:browser
+          else
+            if [[ "${{ steps.playwright_cache.outputs.cache-hit }}" != "true" ]]; then
+              npx playwright-core install --with-deps chromium
+            else
+              npx playwright-core install-deps chromium
+            fi
+            npm run test:browser
+          fi
           npm run build

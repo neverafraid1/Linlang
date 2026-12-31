@@ -330,7 +330,7 @@ fn probe_preserves_external_subtitles_and_syncs_source_streams() {
 }
 
 #[test]
-fn virtual_rule_disables_entity_fast_path() {
+fn entity_fast_path_accepts_proven_movie_virtual_rules_and_rejects_all_exclusions() {
     use super::query::{
         VirtualLibraryQuery, can_use_entity_primary_version_fast_path, hdr_stream_predicate_sql,
         virtual_pool_order_sql, virtual_rule_has_predicates,
@@ -346,8 +346,110 @@ fn virtual_rule_disables_entity_fast_path() {
     };
     assert!(can_use_entity_primary_version_fast_path(&query, true));
 
-    query.virtual_rule = Some(VirtualLibraryQuery::default());
-    assert!(!can_use_entity_primary_version_fast_path(&query, true));
+    // Pure entity-only Movie virtual rule is sound on the entity fast path.
+    query.virtual_rule = Some(VirtualLibraryQuery {
+        min_production_year: Some(2020),
+        rule_min_community_rating: Some(7.5),
+        required_genres_any: Some(vec!["Sci-Fi".into()]),
+        required_tags_all: Some(vec!["4k".into()]),
+        rule_is_played: Some(false),
+        ..Default::default()
+    });
+    assert!(can_use_entity_primary_version_fast_path(&query, true));
+    assert!(!can_use_entity_primary_version_fast_path(&query, false));
+
+    // All 9 version/pool/pin/seed/taste/content-group exclusions MUST be rejected.
+    let mut excluded_rules = vec![
+        VirtualLibraryQuery {
+            min_video_width: Some(3840),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            hdr_mode: Some("hdr".into()),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            hdr_mode: Some("any".into()),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            min_runtime_ticks: Some(60_000_000),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            max_runtime_ticks: Some(120_000_000),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            pinned_item_ids: vec![42],
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            max_pool_items: Some(20),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            deterministic_random_seed: Some("vl:1:day:2026-01-02".into()),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            taste_profile: Some(super::taste::UserTasteProfile::default()),
+            ..Default::default()
+        },
+    ];
+    for rule in excluded_rules.drain(..) {
+        let candidate = ItemQuery {
+            virtual_rule: Some(rule),
+            ..query.clone()
+        };
+        assert!(
+            !can_use_entity_primary_version_fast_path(&candidate, true),
+            "excluded virtual rule must reject entity fast path: {candidate:?}"
+        );
+    }
+
+    let content_grouped = ItemQuery {
+        group_virtual_pool_by_content: true,
+        ..query.clone()
+    };
+    assert!(!can_use_entity_primary_version_fast_path(
+        &content_grouped,
+        true
+    ));
+
+    // Hierarchy/user-filter parity guard: Series, Season, Episode, and Mixed types MUST be rejected.
+    for (single, multi) in [
+        (Some("Series"), None),
+        (Some("Season"), None),
+        (Some("Episode"), None),
+        (None, Some(vec!["Movie".into(), "Series".into()])),
+        (None, Some(vec!["Series".into()])),
+        (None, None),
+    ] {
+        let candidate = ItemQuery {
+            item_type: single.map(str::to_owned),
+            item_types: multi,
+            ..query.clone()
+        };
+        assert!(
+            !can_use_entity_primary_version_fast_path(&candidate, true),
+            "non-Movie-only virtual rule must reject entity fast path"
+        );
+    }
+
+    // Client version filters and non-entity sorts also remain strictly rejected.
+    for mutate in [
+        (|q: &mut ItemQuery| q.is_hd = Some(true)) as fn(&mut ItemQuery),
+        |q| q.has_subtitles = Some(true),
+        |q| q.ids = Some(vec![1]),
+        |q| q.exclude_ids = Some(vec![1]),
+        |q| q.sort_by = Some("Runtime".into()),
+        |q| q.sort_by = Some("DatePlayed".into()),
+    ] {
+        let mut candidate = query.clone();
+        mutate(&mut candidate);
+        assert!(!can_use_entity_primary_version_fast_path(&candidate, true));
+    }
 
     let hdr = hdr_stream_predicate_sql("version.media_streams", "hdr").unwrap();
     assert!(hdr.contains("version.media_streams"));
@@ -385,4 +487,115 @@ fn virtual_rule_disables_entity_fast_path() {
         taste_order,
         "page._v_pin_rank ASC, page._v_pin_pos ASC, page._v_taste_score DESC, page._v_rand_hash ASC, page._selected_version_id DESC"
     );
+}
+
+#[test]
+fn name_contains_whitespace_normalization_preserves_interior_spaces_and_wildcards() {
+    let mut query = ItemQuery {
+        name_contains: Some("   \t \n ".into()),
+        ..Default::default()
+    };
+    assert_eq!(query.normalized_name_contains(), None);
+    assert!(!super::query::has_extra_filters(&query));
+
+    query.name_contains = Some("  Iron Man 100%_A\\B  ".into());
+    assert_eq!(query.normalized_name_contains(), Some("Iron Man 100%_A\\B"));
+    assert!(super::query::has_extra_filters(&query));
+    assert_eq!(
+        escaped_substring_pattern(query.normalized_name_contains().unwrap()),
+        r"%iron man 100\%\_a\\b%"
+    );
+}
+
+#[test]
+fn similar_items_sql_short_circuits_empty_source_genres_inside_sql() {
+    let sql = super::lookup::similar_items_sql("Movie", "media_items.id", "TRUE");
+    assert!(
+        sql.contains("jsonb_typeof(entity.genres) = 'array'"),
+        "{sql}"
+    );
+    assert!(sql.contains("entity.genres <> '[]'::jsonb"), "{sql}");
+    assert!(sql.contains("WHERE EXISTS (SELECT 1 FROM source)"), "{sql}");
+    assert!(sql.contains("media_items.library_id = ANY($4)"), "{sql}");
+}
+
+#[test]
+fn unbounded_virtual_rule_pushdown_helpers_and_placeholder_shifting() {
+    use super::query::VirtualLibraryQuery;
+    use sea_orm::sea_query::PostgresQueryBuilder;
+
+    let pure = VirtualLibraryQuery {
+        min_production_year: Some(2020),
+        required_genres_any: Some(vec!["Drama".into()]),
+        ..Default::default()
+    };
+    assert!(pure.is_unbounded_pure_rule());
+    assert!(
+        !VirtualLibraryQuery {
+            max_pool_items: Some(10),
+            ..pure.clone()
+        }
+        .is_unbounded_pure_rule()
+    );
+    assert!(
+        !VirtualLibraryQuery {
+            pinned_item_ids: vec![7],
+            ..pure.clone()
+        }
+        .is_unbounded_pure_rule()
+    );
+    assert!(
+        !VirtualLibraryQuery {
+            deterministic_random_seed: Some("seed".into()),
+            ..pure.clone()
+        }
+        .is_unbounded_pure_rule()
+    );
+    assert!(
+        !VirtualLibraryQuery {
+            taste_profile: Some(super::taste::UserTasteProfile::default()),
+            ..pure.clone()
+        }
+        .is_unbounded_pure_rule()
+    );
+
+    // Placeholder shifting preserves regex literals, single/double quotes, and dollar quotes.
+    let shifted = ItemQuery::shift_pg_placeholders(
+        r#"WHERE a = $1 AND b ~ '^[0-9]{1,4}$' AND c = 'lit''$2' AND "col$3" = $2 AND d = $$raw $4$$ AND e = $10"#,
+        7,
+    );
+    assert_eq!(
+        shifted,
+        r#"WHERE a = $8 AND b ~ '^[0-9]{1,4}$' AND c = 'lit''$2' AND "col$3" = $9 AND d = $$raw $4$$ AND e = $17"#
+    );
+
+    let rule_query = ItemQuery {
+        library_ids: Some(vec![10]),
+        item_types: Some(vec!["Movie".into(), "Series".into()]),
+        collapse_media_versions: true,
+        virtual_rule: Some(pure),
+        ..Default::default()
+    };
+    let (resumable_sql, _) = super::lookup::playable_scope_for_virtual_query_select(
+        &rule_query,
+        Some(Uuid::nil()),
+        &[10],
+        crate::repo::VisibilityPolicy::default(),
+    )
+    .build(PostgresQueryBuilder);
+    assert!(
+        resumable_sql.contains(r#"WITH "matched" AS"#),
+        "{resumable_sql}"
+    );
+    assert!(
+        resumable_sql.contains(r#""resumable_contents" AS"#),
+        "{resumable_sql}"
+    );
+    assert!(resumable_sql.contains("UNION"), "{resumable_sql}");
+
+    let (coll_sql, _) =
+        super::lookup::collection_member_scope_for_virtual_query_select(&rule_query)
+            .build(PostgresQueryBuilder);
+    assert!(coll_sql.contains(r#"WITH "matched" AS"#), "{coll_sql}");
+    assert!(coll_sql.contains("collection_items"), "{coll_sql}");
 }

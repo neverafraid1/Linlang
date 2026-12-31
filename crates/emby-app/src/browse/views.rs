@@ -501,6 +501,258 @@ pub struct SuggestionsQuery {
     enable_total_record_count: Option<bool>,
 }
 
+struct VirtualResumeContext<'a> {
+    user_id: Uuid,
+    access: &'a UserAccessContext,
+    allowed_set: HashSet<i64>,
+    displayed_physical_set: HashSet<i64>,
+    visible_physical: Vec<(i64, String)>,
+    all_physical_displayed: bool,
+}
+
+async fn resolve_single_virtual_resume_scope(
+    pool: &emby_db::PgPool,
+    vlib_id: i64,
+    ctx: &VirtualResumeContext<'_>,
+) -> AppResult<Option<(Vec<i64>, Vec<i64>)>> {
+    use emby_catalog::virtual_libraries::{
+        ResolvedVirtualScope, select_physical_source_ids, virtual_scope_for_library,
+    };
+    use emby_core::virtual_library::VirtualLibraryMode;
+
+    let Some(vlib) = emby_db::repo::libraries::get_by_id(pool, vlib_id).await? else {
+        return Ok(None);
+    };
+    let Some(vcfg) = vlib.virtual_library_config()? else {
+        return Ok(None);
+    };
+    let already_covered = if vcfg.mode == VirtualLibraryMode::ExternalList {
+        ctx.all_physical_displayed
+    } else {
+        select_physical_source_ids(
+            &ctx.visible_physical,
+            &vcfg.source_library_ids,
+            &vlib.r#type,
+        )
+        .iter()
+        .all(|id| ctx.displayed_physical_set.contains(id))
+    };
+    if already_covered {
+        return Ok(None);
+    }
+    let (mut effective_libs, playable_ids) =
+        match virtual_scope_for_library(pool, &vlib, &vcfg, ctx.access, ctx.user_id, None).await? {
+            ResolvedVirtualScope::UnboundedRule {
+                mut effective_library_ids,
+                query,
+                ..
+            } => {
+                effective_library_ids.retain(|id| ctx.allowed_set.contains(id));
+                let playable = query
+                    .expand_resumable_playable_entity_ids(
+                        pool,
+                        ctx.user_id,
+                        &effective_library_ids,
+                        ctx.access.visibility_policy(),
+                    )
+                    .await?;
+                (effective_library_ids, playable)
+            }
+            ResolvedVirtualScope::Materialized(mut scope) => {
+                scope
+                    .effective_library_ids
+                    .retain(|id| ctx.allowed_set.contains(id));
+                let playable = emby_db::repo::items::expand_playable_scope_entity_ids(
+                    pool,
+                    &scope.matched_entity_ids,
+                    &scope.effective_library_ids,
+                    ctx.access.visibility_policy(),
+                )
+                .await?;
+                (scope.effective_library_ids, playable)
+            }
+            ResolvedVirtualScope::Empty | ResolvedVirtualScope::Physical => return Ok(None),
+        };
+    effective_libs.retain(|id| ctx.allowed_set.contains(id));
+    if effective_libs.is_empty() || playable_ids.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((effective_libs, playable_ids)))
+}
+
+async fn collect_virtual_resume_scope(
+    pool: &emby_db::PgPool,
+    user_id: Uuid,
+    access: &UserAccessContext,
+    displayed_physical: &[i64],
+    displayed_virtual: &[i64],
+) -> AppResult<(Vec<i64>, Vec<i64>)> {
+    use emby_catalog::virtual_libraries::visible_physical_library_sources;
+
+    let displayed_physical_set: HashSet<i64> = displayed_physical.iter().copied().collect();
+    let visible_physical = visible_physical_library_sources(pool, access).await?;
+    let all_physical_displayed = visible_physical
+        .iter()
+        .all(|(id, _)| displayed_physical_set.contains(id));
+    let ctx = VirtualResumeContext {
+        user_id,
+        access,
+        allowed_set: access.visible_library_ids.iter().copied().collect(),
+        displayed_physical_set,
+        visible_physical,
+        all_physical_displayed,
+    };
+
+    let mut extra_libs = Vec::new();
+    let mut extra_lib_seen = HashSet::new();
+    let mut virtual_entities = Vec::new();
+    let mut entity_seen = HashSet::new();
+
+    for &vlib_id in displayed_virtual {
+        let Some((effective_libs, playable_ids)) =
+            resolve_single_virtual_resume_scope(pool, vlib_id, &ctx).await?
+        else {
+            continue;
+        };
+        extra_libs.extend(
+            effective_libs
+                .into_iter()
+                .filter(|id| extra_lib_seen.insert(*id)),
+        );
+        virtual_entities.extend(
+            playable_ids
+                .into_iter()
+                .filter(|entity_id| entity_seen.insert(*entity_id)),
+        );
+    }
+    Ok((extra_libs, virtual_entities))
+}
+
+async fn merge_physical_and_virtual_resume_scope(
+    pool: &emby_db::PgPool,
+    user_id: Uuid,
+    access: &UserAccessContext,
+    displayed_physical: Vec<i64>,
+    extra_virtual_libs: Vec<i64>,
+    virtual_playable_ids: Vec<i64>,
+) -> AppResult<Option<(Vec<i64>, Vec<i64>)>> {
+    let mut physical_query = ItemQuery {
+        user_id: Some(user_id),
+        is_resumable: Some(true),
+        collapse_media_versions: true,
+        skip_total_count: true,
+        ..Default::default()
+    };
+    access.apply_to_item_query(&mut physical_query);
+    physical_query.library_ids = Some(displayed_physical.clone());
+    let physical_pairs =
+        emby_db::repo::items::query_matching_targets(pool, &physical_query).await?;
+
+    let mut lib_seen: HashSet<i64> = displayed_physical.iter().copied().collect();
+    let mut combined_libs = displayed_physical;
+    combined_libs.extend(
+        extra_virtual_libs
+            .into_iter()
+            .filter(|id| lib_seen.insert(*id)),
+    );
+
+    let mut entity_seen: HashSet<i64> = virtual_playable_ids.iter().copied().collect();
+    let mut combined_entities = virtual_playable_ids;
+    combined_entities.extend(
+        physical_pairs
+            .into_iter()
+            .map(|(entity_id, _)| entity_id)
+            .filter(|id| entity_seen.insert(*id)),
+    );
+    Ok((!combined_entities.is_empty()).then_some((combined_libs, combined_entities)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn home_resume_rows(
+    pool: &emby_db::PgPool,
+    user_id: Uuid,
+    access: &UserAccessContext,
+    displayed_libs: &[LibraryView],
+    start: i64,
+    limit: i64,
+    enable_total_record_count: Option<bool>,
+    fields: emby_db::repo::items::MediaItemFields,
+) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    let non_boxset_ids: Vec<i64> = displayed_libs
+        .iter()
+        .filter(|lib| !lib.is_boxsets())
+        .map(|lib| lib.id)
+        .collect();
+    if non_boxset_ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let kinds = emby_db::repo::libraries::kinds_by_ids(pool, &non_boxset_ids).await?;
+    let mut displayed_physical = Vec::new();
+    let mut displayed_virtual = Vec::new();
+    for id in non_boxset_ids {
+        match kinds.get(&id).map(String::as_str) {
+            Some("physical") => displayed_physical.push(id),
+            Some(_) => displayed_virtual.push(id),
+            None => {}
+        }
+    }
+    let (library_ids, scoped_entity_ids) = if displayed_virtual.is_empty() {
+        if displayed_physical.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        (displayed_physical, None)
+    } else {
+        let (extra_virtual_libs, virtual_playable_ids) = collect_virtual_resume_scope(
+            pool,
+            user_id,
+            access,
+            &displayed_physical,
+            &displayed_virtual,
+        )
+        .await?;
+        if extra_virtual_libs.is_empty() || virtual_playable_ids.is_empty() {
+            if displayed_physical.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            (displayed_physical, None)
+        } else if displayed_physical.is_empty() {
+            (extra_virtual_libs, Some(virtual_playable_ids))
+        } else {
+            let Some((combined_libs, combined_entities)) = merge_physical_and_virtual_resume_scope(
+                pool,
+                user_id,
+                access,
+                displayed_physical,
+                extra_virtual_libs,
+                virtual_playable_ids,
+            )
+            .await?
+            else {
+                return Ok((Vec::new(), 0));
+            };
+            (combined_libs, Some(combined_entities))
+        }
+    };
+
+    resume_item_page(
+        pool,
+        user_id,
+        access,
+        ResumePage {
+            library_ids: &library_ids,
+            parent_id: None,
+            scoped_entity_ids: scoped_entity_ids.as_deref(),
+            include_types: None,
+            start,
+            limit,
+            enable_total_record_count,
+            fields,
+        },
+    )
+    .await
+    .map_err(Into::into)
+}
+
 pub async fn get_section_items(
     state: Browse,
     auth: AuthenticatedUser,
@@ -513,7 +765,7 @@ pub async fn get_section_items(
 
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(16).max(0);
-    let (mut libs, visible_ids, access) =
+    let (mut libs, _visible_ids, access) =
         ordered_user_view_libraries(&state, user_id, false, false).await?;
     let page = |items, total| {
         paged_items_value(
@@ -563,20 +815,15 @@ pub async fn get_section_items(
         include_tv_counts: false,
     };
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
-        let (rows, total) = resume_item_page(
+        let (rows, total) = home_resume_rows(
             pool,
             user_id,
             &access,
-            ResumePage {
-                library_ids: &visible_ids,
-                parent_id: None,
-                scoped_entity_ids: None,
-                include_types: None,
-                start,
-                limit,
-                enable_total_record_count: q.enable_total_record_count,
-                fields: options.media_fields(None),
-            },
+            &libs,
+            start,
+            limit,
+            q.enable_total_record_count,
+            options.media_fields(None),
         )
         .await?;
         let items = options

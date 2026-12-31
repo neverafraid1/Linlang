@@ -23,6 +23,8 @@ use crate::{
     entities::{
         collection_items::{Column as ItemCol, Entity as CollectionItems},
         collections::{self, Column as Col, Entity as Collections},
+        external_list_sources::{Column as ExtSrcCol, Entity as ExternalListSources},
+        external_lists::{Column as ExtListCol, Entity as ExternalLists},
         images::{Column as ImageCol, Entity as Images},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
@@ -122,6 +124,36 @@ pub async fn exists_any(pool: &PgPool) -> DbResult<bool> {
         .map_err(orm_err)
 }
 
+/// For collections backed by an external list with `source_scope = 'selected'`,
+/// require `media_entities.library_id` to belong to `external_list_sources`.
+/// Preserves `source_scope = 'all_visible'` (unrestricted) and an empty
+/// `selected` source set (matches no library).
+fn external_source_scope_guard() -> Expr {
+    let selected_source = Query::select()
+        .expr(Expr::cust("1"))
+        .from(ExternalListSources)
+        .and_where(
+            Expr::col((ExternalListSources, ExtSrcCol::ListId))
+                .equals((ExternalLists, ExtListCol::Id)),
+        )
+        .and_where(
+            Expr::col((ExternalListSources, ExtSrcCol::LibraryId))
+                .equals((MediaEntities, EntCol::LibraryId)),
+        )
+        .to_owned();
+    let outside_selected_scope = Query::select()
+        .expr(Expr::cust("1"))
+        .from(ExternalLists)
+        .and_where(
+            Expr::col((ExternalLists, ExtListCol::TargetCollectionId))
+                .equals((CollectionItems, ItemCol::CollectionId)),
+        )
+        .and_where(Expr::col((ExternalLists, ExtListCol::SourceScope)).eq("selected"))
+        .and_where(Expr::exists(selected_source).not())
+        .to_owned();
+    Expr::exists(outside_selected_scope).not()
+}
+
 fn member_entity() -> SelectStatement {
     Query::select()
         .column(EntCol::PrimaryVersionId)
@@ -131,6 +163,7 @@ fn member_entity() -> SelectStatement {
                 .equals((CollectionItems, ItemCol::ContentId)),
         )
         .and_where(EntCol::PrimaryVersionId.is_not_null())
+        .and_where(external_source_scope_guard())
         .to_owned()
 }
 
@@ -1422,13 +1455,13 @@ fn visible_members(
         .to_owned()
 }
 
-fn has_requested_member(requested_ids: &[i64]) -> Expr {
+fn has_requested_member(q: &CollectionBrowseQuery<'_>) -> Expr {
     let mut member = Query::select();
     member
         .column(ItemCol::CollectionId)
         .from("visible_members")
         .and_where(Expr::col(ItemCol::CollectionId).equals((Collections, Col::Id)));
-    if !requested_ids.is_empty() {
+    if !q.requested_item_ids.is_empty() {
         let requested = Query::select()
             .column(EntCol::ContentId)
             .from(MediaVersions)
@@ -1436,11 +1469,25 @@ fn has_requested_member(requested_ids: &[i64]) -> Expr {
                 MediaEntities,
                 Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
             )
-            .and_where(col_eq_any(VerCol::Id, requested_ids.to_vec()))
+            .and_where(col_eq_any(VerCol::Id, q.requested_item_ids.to_vec()))
+            .and_where(EntCol::PrimaryVersionId.is_not_null())
+            .and_where(col_in_scope(
+                EntCol::LibraryId,
+                q.visible_library_ids.iter().copied(),
+            ))
+            .cond_where(seaorm_visibility_condition("media_entities", q.policy))
             .to_owned();
         member.and_where(Expr::col(ItemCol::ContentId).in_subquery(requested));
     }
     Expr::exists(member)
+}
+
+fn name_starts_with_predicate(value: &str, enable_pinyin_sort: bool) -> Expr {
+    if enable_pinyin_sort && value == "#" {
+        Expr::cust("LEFT(sort_key, 1) !~ '^[a-z]$'")
+    } else {
+        Expr::cust_with_values("sort_key ^@ $1", [value.to_lowercase()])
+    }
 }
 
 fn browse_matches(
@@ -1506,15 +1553,17 @@ fn browse_matches(
         candidates.cond_where(search_predicate(term, q.enable_chinese_search));
     }
     if require_visible_member {
-        candidates.and_where(has_requested_member(q.requested_item_ids));
+        candidates.and_where(has_requested_member(q));
     }
 
     let mut matches = Query::select();
     matches
         .column(Asterisk)
         .from_subquery(candidates, "candidates");
+    if let Some(value) = q.name_starts_with.map(str::trim).filter(|v| !v.is_empty()) {
+        matches.and_where(name_starts_with_predicate(value, q.enable_pinyin_sort));
+    }
     for (value, predicate) in [
-        (q.name_starts_with, "sort_key ^@ $1"),
         (q.name_starts_with_or_greater, "sort_key >= $1"),
         (q.name_less_than, "sort_key < $1"),
     ] {
@@ -1528,19 +1577,65 @@ fn browse_matches(
         .to_owned()
 }
 
+fn effective_browse_scope(
+    q: &CollectionBrowseQuery<'_>,
+    scope_library_ids: Option<&[i64]>,
+    scoped_entity_ids: Option<&[i64]>,
+) -> Option<(bool, Vec<i64>)> {
+    if scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
+        return None;
+    }
+    let require_visible_member = scope_library_ids.is_some()
+        || scoped_entity_ids.is_some()
+        || !q.is_admin
+        || !q.requested_item_ids.is_empty();
+    let effective_library_ids: Vec<i64> = match scope_library_ids {
+        Some(scope_ids) => scope_ids
+            .iter()
+            .copied()
+            .filter(|id| q.visible_library_ids.contains(id))
+            .collect(),
+        None => q.visible_library_ids.to_vec(),
+    };
+    if require_visible_member && effective_library_ids.is_empty() {
+        return None;
+    }
+    Some((require_visible_member, effective_library_ids))
+}
+
 /// Explicit IDs in a mixed /Items page use the ordinary collection predicates,
 /// without child counts, images or the collection payload.
 pub async fn requested_collection_ids(
     pool: &PgPool,
     q: &CollectionBrowseQuery<'_>,
 ) -> DbResult<Vec<i64>> {
+    requested_collection_ids_in_scope(pool, q, None, None).await
+}
+
+/// Like [`requested_collection_ids`], optionally scoping collections to those
+/// that contain at least one visible member item belonging to
+/// `scope_library_ids` and/or `scoped_entity_ids`.
+pub async fn requested_collection_ids_in_scope(
+    pool: &PgPool,
+    q: &CollectionBrowseQuery<'_>,
+    scope_library_ids: Option<&[i64]>,
+    scoped_entity_ids: Option<&[i64]>,
+) -> DbResult<Vec<i64>> {
     if q.collection_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let require_member = !q.is_admin || !q.requested_item_ids.is_empty();
+    let Some((require_member, effective_library_ids)) =
+        effective_browse_scope(q, scope_library_ids, scoped_entity_ids)
+    else {
+        return Ok(Vec::new());
+    };
     let mut ctes = WithClause::new();
     if require_member {
-        ctes.cte(visible_members(q, q.visible_library_ids, None));
+        ctes.cte(visible_members(
+            q,
+            &effective_library_ids,
+            scoped_entity_ids,
+        ));
     }
     ctes.cte(browse_matches(q, require_member, None));
     let mut ids = Query::select();
@@ -1569,30 +1664,14 @@ pub async fn browse_page_in_scope(
     scoped_entity_ids: Option<&[i64]>,
     include_child_count: bool,
 ) -> DbResult<PagedResult<CollectionBrowseRow>> {
-    if scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
+    let Some((require_visible_member, effective_library_ids)) =
+        effective_browse_scope(q, scope_library_ids, scoped_entity_ids)
+    else {
         return Ok(PagedResult {
             items: Vec::new(),
             total_count: 0,
         });
-    }
-    let require_visible_member = scope_library_ids.is_some()
-        || scoped_entity_ids.is_some()
-        || !q.is_admin
-        || !q.requested_item_ids.is_empty();
-    let effective_library_ids: Vec<i64> = match scope_library_ids {
-        Some(scope_ids) => scope_ids
-            .iter()
-            .copied()
-            .filter(|id| q.visible_library_ids.contains(id))
-            .collect(),
-        None => q.visible_library_ids.to_vec(),
     };
-    if require_visible_member && effective_library_ids.is_empty() {
-        return Ok(PagedResult {
-            items: Vec::new(),
-            total_count: 0,
-        });
-    }
 
     let mut page = Query::select();
     page.column(Asterisk)
@@ -1749,6 +1828,7 @@ pub async fn upsert_tmdb_collection(
 #[cfg(test)]
 mod membership_tests {
     use super::*;
+    use sea_orm::sea_query::PostgresQueryBuilder;
 
     #[test]
     fn replacement_requires_all_versions_but_can_clear_explicitly() {
@@ -1757,5 +1837,110 @@ mod membership_tests {
         assert_eq!(replacement_keys(&[1, 4], &keys), Err(4));
         assert_eq!(replacement_keys(&[3, 2, 1], &keys).unwrap(), [20, 10]);
         assert_eq!(ordered_unique_keys(&[2, 4, 1], &keys), [10]);
+    }
+
+    fn render_expr(expr: Expr) -> String {
+        Query::select().expr(expr).to_string(PostgresQueryBuilder)
+    }
+
+    #[test]
+    fn pinyin_name_starts_with_hash_uses_non_letter_bucket_and_literal_when_disabled() {
+        let pinyin_hash = render_expr(name_starts_with_predicate("#", true));
+        assert!(
+            pinyin_hash.contains("LEFT(sort_key, 1) !~ '^[a-z]$'"),
+            "pinyin '#' must use non-letter bucket predicate: {pinyin_hash}"
+        );
+        let literal_hash = render_expr(name_starts_with_predicate("#", false));
+        assert!(
+            literal_hash.contains("sort_key ^@ '#'"),
+            "non-pinyin '#' must keep literal prefix predicate: {literal_hash}"
+        );
+        let mixed_case = render_expr(name_starts_with_predicate("Ab", true));
+        assert!(
+            mixed_case.contains("sort_key ^@ 'ab'"),
+            "alphabetic prefix must lowercase cleanly: {mixed_case}"
+        );
+
+        // Verify collection pinyin sort keys route numeric/punctuation to '#',
+        // and Chinese/mixed-case ASCII letters out of '#'.
+        let is_non_letter = |name: &str| {
+            let (_, sort_key) = collection_search_and_sort_keys(name);
+            let effective = if sort_key.is_empty() {
+                name.to_lowercase()
+            } else {
+                sort_key
+            };
+            !effective
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_lowercase())
+        };
+        assert!(is_non_letter("2001 Space Odyssey"));
+        assert!(is_non_letter("!Exclamation"));
+        assert!(is_non_letter("#1 Favorites"));
+        assert!(!is_non_letter("中文合集"));
+        assert!(!is_non_letter("Apple"));
+        assert!(!is_non_letter("zebra"));
+    }
+
+    #[test]
+    fn member_entity_enforces_external_selected_source_scope() {
+        let sql = member_entity().to_string(PostgresQueryBuilder);
+        assert!(
+            sql.contains("\"external_lists\""),
+            "missing external_lists check: {sql}"
+        );
+        assert!(
+            sql.contains("'selected'"),
+            "missing selected scope check: {sql}"
+        );
+        assert!(
+            sql.contains("\"external_list_sources\""),
+            "missing external_list_sources check: {sql}"
+        );
+    }
+
+    #[test]
+    fn has_requested_member_enforces_viewer_library_and_policy_acl() {
+        let tags = vec!["Restricted".to_string()];
+        let q = CollectionBrowseQuery {
+            viewer_user_id: Uuid::new_v4(),
+            is_admin: false,
+            visible_library_ids: &[10, 20],
+            policy: VisibilityPolicy {
+                parental_rating_limit: Some(13),
+                blocked_tags: Some(&tags),
+                tag_blocking_mode_inclusive: false,
+                block_unrated: crate::repo::BlockedUnratedItems::MOVIE,
+            },
+            collection_ids: &[],
+            requested_item_ids: &[999],
+            exclude_tokens: &[],
+            include_user_data: false,
+            is_favorite: None,
+            search_term: None,
+            enable_chinese_search: false,
+            enable_pinyin_sort: false,
+            name_starts_with: None,
+            name_starts_with_or_greater: None,
+            name_less_than: None,
+            sort_by: None,
+            sort_order: None,
+            start_index: 0,
+            limit: None,
+        };
+        let sql = render_expr(has_requested_member(&q));
+        assert!(
+            sql.contains("\"library_id\""),
+            "requested member lookup must constrain library_id: {sql}"
+        );
+        assert!(
+            sql.contains("\"primary_version_id\" IS NOT NULL"),
+            "requested member lookup must require active primary version: {sql}"
+        );
+        assert!(
+            sql.contains("Restricted") || sql.contains("restricted"),
+            "requested member lookup must apply viewer visibility policy: {sql}"
+        );
     }
 }

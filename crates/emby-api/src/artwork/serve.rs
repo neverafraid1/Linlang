@@ -473,6 +473,195 @@ impl ItemImageRequest<'_> {
     }
 }
 
+fn attach_nosniff_header(response: &mut Response) {
+    if response.status() == StatusCode::OK {
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_memory_external_artwork(
+    state: &ArtworkRoutes,
+    principal: AccessPrincipal,
+    bytes: bytes::Bytes,
+    mime: &'static str,
+    content_tag: &str,
+    dimensions: Option<(u32, u32)>,
+    q: &ImageQuery,
+    request_headers: &HeaderMap,
+    include_body: bool,
+) -> Response {
+    if let Some(dims) = dimensions {
+        state.cache_image_dimensions(content_tag.to_owned(), dims);
+    }
+    let PreparedImageVariant {
+        plan,
+        key,
+        etag_tag,
+        cache_control,
+    } = match PreparedImageVariant::prepare(dimensions, mime, content_tag, q, request_headers) {
+        Ok(variant) => variant,
+        Err(response) => return *response,
+    };
+    let mut response = match key {
+        None => image_bytes_response(bytes, mime, &etag_tag, cache_control, include_body),
+        Some(key) => {
+            match render_or_fetch_cached_variant(
+                state,
+                principal,
+                key,
+                plan.output_mime(mime),
+                include_body,
+                None,
+                move || render_bytes_with_plan(Vec::from(bytes), mime, plan),
+            )
+            .await
+            {
+                Ok(hit) => hit.into_image_response(&etag_tag, cache_control, include_body),
+                Err(error) => shared_render_error_response("external artwork", error),
+            }
+        }
+    };
+    attach_nosniff_header(&mut response);
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_cached_file_external_artwork(
+    state: &ArtworkRoutes,
+    principal: AccessPrincipal,
+    remote_url: &str,
+    cached: emby_app::artwork::remote::CachedExternalArtwork,
+    q: &ImageQuery,
+    request_headers: &HeaderMap,
+    include_body: bool,
+    allow_retry: bool,
+) -> Option<Response> {
+    if let Some(dims) = cached.dimensions {
+        state.cache_image_dimensions(cached.content_tag.clone(), dims);
+    }
+    match serve_local_image_file(
+        state,
+        principal,
+        &cached.path,
+        &cached.content_tag,
+        cached.mime,
+        include_body,
+        q,
+        request_headers,
+    )
+    .await
+    {
+        LocalImageOutcome::Served(mut response) => {
+            attach_nosniff_header(&mut response);
+            Some(response)
+        }
+        LocalImageOutcome::Missing if allow_retry => {
+            state.images.remote.invalidate_external_artwork(remote_url);
+            None
+        }
+        LocalImageOutcome::Missing => {
+            Some((StatusCode::BAD_GATEWAY, "Cached remote image disappeared").into_response())
+        }
+        LocalImageOutcome::Unavailable(error) => Some(image_unavailable_response(
+            &cached.path.to_string_lossy(),
+            "external_cache_read",
+            &error,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_external_artwork_url(
+    state: &ArtworkRoutes,
+    principal: AccessPrincipal,
+    remote_url: &str,
+    q: &ImageQuery,
+    request_headers: &HeaderMap,
+    include_body: bool,
+    policy: emby_app::artwork::remote::ExternalArtworkCachePolicy,
+    now: std::time::SystemTime,
+) -> Response {
+    use emby_app::artwork::remote::{ExternalArtworkFetchOutcome, ExternalArtworkSource};
+    for attempt in 0..2 {
+        let outcome = match state
+            .images
+            .remote
+            .load_or_fetch_external_artwork_with_policy(
+                &state.assets.cache_dir,
+                remote_url,
+                policy,
+                now,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(
+                error @ (emby_app::AppError::ValidationError(_)
+                | emby_app::AppError::ServiceUnavailable(_)),
+            ) => return ApiError::from(error).into_response(),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to fetch external virtual artwork");
+                return (StatusCode::BAD_GATEWAY, "Failed to fetch remote image").into_response();
+            }
+        };
+        let source = match outcome {
+            ExternalArtworkFetchOutcome::Ready(source) => source,
+            ExternalArtworkFetchOutcome::UpstreamError { status } => {
+                let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return super::remote::map_upstream_remote_image_error_status(code);
+            }
+            ExternalArtworkFetchOutcome::InvalidImage => {
+                return ApiError::ValidationError(
+                    "Remote resource is not a supported raster image".into(),
+                )
+                .into_response();
+            }
+        };
+        match source {
+            ExternalArtworkSource::File(cached) => {
+                if let Some(response) = serve_cached_file_external_artwork(
+                    state,
+                    principal,
+                    remote_url,
+                    cached,
+                    q,
+                    request_headers,
+                    include_body,
+                    attempt == 0,
+                )
+                .await
+                {
+                    return response;
+                }
+            }
+            ExternalArtworkSource::Memory {
+                bytes,
+                mime,
+                content_tag,
+                dimensions,
+            } => {
+                return serve_memory_external_artwork(
+                    state,
+                    principal,
+                    bytes,
+                    mime,
+                    &content_tag,
+                    dimensions,
+                    q,
+                    request_headers,
+                    include_body,
+                )
+                .await;
+            }
+        }
+    }
+    (StatusCode::BAD_GATEWAY, "Failed to serve remote image").into_response()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_external_list_item_image(
     state: &ArtworkRoutes,
@@ -485,7 +674,8 @@ async fn serve_external_list_item_image(
     request_headers: &HeaderMap,
     include_body: bool,
 ) -> Option<Response> {
-    let (remote_url, tag) = match state
+    // Full ACL check MUST complete before reading cache or returning 304.
+    let (remote_url, _item_tag) = match state
         .assets
         .external(principal, is_admin, item_id, image_type, index)
         .await
@@ -501,28 +691,19 @@ async fn serve_external_list_item_image(
         Ok(ExternalArtwork::Remote(url, tag)) => (url, tag),
         Err(e) => return Some(ApiError::from(e).into_response()),
     };
-    let cache_control = image_cache_control_for_query(q, &tag);
-    if let Some(not_modified) =
-        not_modified_image_response_with_cache_control(request_headers, &tag, cache_control)
-    {
-        return Some(not_modified);
-    }
-
-    let mut response = proxy_remote_image_response(&state.images.remote, &remote_url).await;
-    if response.status() == StatusCode::OK {
-        if let Ok(etag_val) = axum::http::HeaderValue::from_str(&quoted_etag(&tag)) {
-            response.headers_mut().insert(header::ETAG, etag_val);
-        }
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            axum::http::HeaderValue::from_static(cache_control),
-        );
-        if !include_body {
-            let (parts, _) = response.into_parts();
-            response = Response::from_parts(parts, Body::empty());
-        }
-    }
-    Some(response)
+    Some(
+        serve_external_artwork_url(
+            state,
+            principal,
+            &remote_url,
+            q,
+            request_headers,
+            include_body,
+            emby_app::artwork::remote::ExternalArtworkCachePolicy::default(),
+            std::time::SystemTime::now(),
+        )
+        .await,
+    )
 }
 
 pub(super) async fn serve_unresolved_item_image(

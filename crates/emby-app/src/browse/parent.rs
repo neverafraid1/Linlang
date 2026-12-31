@@ -89,6 +89,10 @@ impl<'a> ResolvedParent<'a> {
         }
     }
 
+    pub(crate) fn raw(&self) -> Option<&'a str> {
+        self.raw
+    }
+
     fn cached_kind(&self, state: &Browse, id: i64) -> Option<MediaResourceKind> {
         self.kind
             .get()
@@ -309,24 +313,42 @@ pub(crate) async fn resolve_box_set_parent_scope(
         let access =
             emby_catalog::access::UserAccessContext::load(state.catalog_access(), viewer_user_id)
                 .await?;
-        use emby_catalog::virtual_libraries::ResolvedScope;
-        let ResolvedScope::Matched(vscope) =
-            emby_catalog::virtual_libraries::matched_scope_for_library(
-                &state.db,
-                lib,
-                config,
-                &access,
-                viewer_user_id,
-                None,
-            )
-            .await?
-        else {
-            return Ok(BoxSetParentScope::Empty);
+        use emby_catalog::virtual_libraries::ResolvedVirtualScope;
+        return match emby_catalog::virtual_libraries::virtual_scope_for_library(
+            &state.db,
+            lib,
+            config,
+            &access,
+            viewer_user_id,
+            None,
+        )
+        .await?
+        {
+            ResolvedVirtualScope::UnboundedRule {
+                effective_library_ids,
+                query,
+                ..
+            } => {
+                let entity_ids = query
+                    .matching_collection_member_entity_ids(&state.db)
+                    .await?;
+                if entity_ids.is_empty() {
+                    Ok(BoxSetParentScope::Empty)
+                } else {
+                    Ok(BoxSetParentScope::VirtualLibrary {
+                        library_ids: effective_library_ids,
+                        entity_ids,
+                    })
+                }
+            }
+            ResolvedVirtualScope::Materialized(vscope) => Ok(BoxSetParentScope::VirtualLibrary {
+                library_ids: vscope.effective_library_ids,
+                entity_ids: vscope.matched_entity_ids,
+            }),
+            ResolvedVirtualScope::Empty | ResolvedVirtualScope::Physical => {
+                Ok(BoxSetParentScope::Empty)
+            }
         };
-        return Ok(BoxSetParentScope::VirtualLibrary {
-            library_ids: vscope.effective_library_ids,
-            entity_ids: vscope.matched_entity_ids,
-        });
     }
     Ok(BoxSetParentScope::Libraries(vec![lib.id]))
 }

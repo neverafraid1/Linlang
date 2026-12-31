@@ -1387,7 +1387,219 @@ async fn virtual_library_deterministic_daily_random_cap_and_taste_recommend() {
         "cold-start User B should start with highest-rated items, got {ub_ids:?}"
     );
 
-    for lib in [daily_vlib, taste_vlib, movie_lib] {
+    // 3. M5-P2-11: Fixed bounded-pool membership vs client presentation separation.
+    //    Out-of-pool search/Ids MUST NOT refill the cap, client SortBy MUST only
+    //    reorder within the fixed pool, and Limit=0 on taste-ranked bounded pools
+    //    with client filters MUST return the exact in-pool match count.
+    let (top2_vlib, _) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("Top2Fixed_{suffix}"),
+        "movies",
+        json!({
+            "SourceLibraryIds": [movie_lib.to_string()],
+            "DefaultSortBy": "CommunityRating",
+            "DefaultSortOrder": "Descending",
+            "MaxItems": 2
+        }),
+    )
+    .await;
+    let fixed_top2: Value = app
+        .get_auth(
+            &format!("/Users/{user_a_id}/Items?ParentId={top2_vlib}&Recursive=true"),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fixed_ids = item_ids_from_envelope(&fixed_top2);
+    assert_eq!(fixed_top2["TotalRecordCount"], 2);
+    assert_eq!(fixed_ids, vec![comedy_ids[5], comedy_ids[4]]);
+
+    // Searching an out-of-pool movie ("SciFi-1") must return 0 instead of refilling.
+    let out_of_pool_search: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{user_a_id}/Items?ParentId={top2_vlib}&Recursive=true&SearchTerm=SciFi-1-{suffix}"
+            ),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(out_of_pool_search["TotalRecordCount"], 0);
+    assert!(item_ids_from_envelope(&out_of_pool_search).is_empty());
+
+    // Limit=0 count-only for out-of-pool search must also be 0 (not clamped to 2).
+    let out_of_pool_count: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{user_a_id}/Items?ParentId={top2_vlib}&Recursive=true&SearchTerm=SciFi-1-{suffix}&Limit=0"
+            ),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(out_of_pool_count["TotalRecordCount"], 0);
+
+    // Searching an in-pool movie ("Comedy-6") returns exactly 1 (and Limit=0 agrees).
+    for extra in ["", "&Limit=0"] {
+        let in_pool: Value = app
+            .get_auth(
+                &format!(
+                    "/Users/{user_a_id}/Items?ParentId={top2_vlib}&Recursive=true&SearchTerm=Comedy-6-{suffix}{extra}"
+                ),
+                &user_a_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(in_pool["TotalRecordCount"], 1);
+    }
+
+    // Explicit client SortBy reorders ONLY the fixed 2-item pool without changing membership.
+    let resorted: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{user_a_id}/Items?ParentId={top2_vlib}&Recursive=true&SortBy=SortName&SortOrder=Ascending"
+            ),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resorted["TotalRecordCount"], 2);
+    assert_eq!(
+        item_ids_from_envelope(&resorted),
+        vec![comedy_ids[4], comedy_ids[5]]
+    );
+
+    // Requesting an out-of-pool ID via Ids must not leak it into the bounded pool.
+    let out_of_pool_ids: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{user_a_id}/Items?ParentId={top2_vlib}&Recursive=true&Ids={}",
+                scifi_ids[0]
+            ),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(out_of_pool_ids["TotalRecordCount"], 0);
+    assert!(item_ids_from_envelope(&out_of_pool_ids).is_empty());
+
+    // Taste-ranked bounded pool Limit=0 with client filter must match paged total.
+    let taste_filtered_page: Value = app
+        .get_auth(
+            &format!("/Users/{user_a_id}/Items?ParentId={taste_vlib}&Recursive=true&Genres=Sci-Fi"),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let taste_filtered_zero: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{user_a_id}/Items?ParentId={taste_vlib}&Recursive=true&Genres=Sci-Fi&Limit=0"
+            ),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(taste_filtered_page["TotalRecordCount"], 4);
+    assert_eq!(taste_filtered_zero["TotalRecordCount"], 4);
+
+    // 4. M5-P2-4: Home "resume" when physical views are hidden and only a virtual view is displayed.
+    emby_db::repo::playstate::update_from_user_data(
+        &pool,
+        user_a_id,
+        comedy_ids[5],
+        Some(120_000_000_000),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    emby_db::repo::playstate::update_from_user_data(
+        &pool,
+        user_a_id,
+        scifi_ids[2],
+        Some(120_000_000_000),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.post_auth(
+            &format!("/Users/{user_a_id}/Views/DisplayPreferences"),
+            &user_a_token,
+        )
+        .json(&json!({
+            "OrderedViews": [top2_vlib.to_string()],
+            "DisplayOrder": [top2_vlib.to_string(), movie_lib.to_string()],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        204
+    );
+    let sections: Vec<Value> = app
+        .get_auth(&format!("/Users/{user_a_id}/HomeSections"), &user_a_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resume_section_id = sections
+        .iter()
+        .find(|s| s["SectionType"].as_str() == Some("resume"))
+        .and_then(|s| s["Id"].as_str())
+        .unwrap();
+    let home_resume: Value = app
+        .get_auth(
+            &format!("/Users/{user_a_id}/Sections/{resume_section_id}/Items"),
+            &user_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(home_resume["TotalRecordCount"], 1);
+    assert_eq!(item_ids_from_envelope(&home_resume), vec![comedy_ids[5]]);
+
+    for lib in [daily_vlib, taste_vlib, top2_vlib, movie_lib] {
         let _ = emby_db::repo::libraries::delete(&pool, lib).await;
     }
     for uid in [admin_id, user_a_id, user_b_id] {
@@ -1550,6 +1762,113 @@ async fn virtual_library_people_filter_scoped_discovery_and_next_up() {
         .collect();
     assert_eq!(prefix_names, vec!["N"]);
 
+    // 2b. M5-P2-5: Non-pinyin /Items/Prefixes falls back to Name when sort_name is blank.
+    sqlx::query("UPDATE media_entities SET sort_name = '   ' WHERE primary_version_id = $1")
+        .bind(nolan_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let blank_sort_prefixes: Value = app
+        .get_auth(
+            &format!("/Items/Prefixes?ParentId={nolan_vlib}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let blank_sort_prefix_names: Vec<&str> = blank_sort_prefixes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["Name"].as_str().unwrap())
+        .collect();
+    assert_eq!(blank_sort_prefix_names, vec!["N"]);
+
+    // 2c. M5-P2-14: Automatic physical source type filtering excludes tvshows
+    //     libraries for movies virtual libraries (browse & root ChildCount),
+    //     while explicit SourceLibraryIds still overrides.
+    let mut stray_movie = empty_media_insert(format!("StrayTvMovie_{suffix}"), "Movie", tv_lib);
+    stray_movie.path = Some(format!("/media/vl_ppl_{suffix}/stray.mkv"));
+    stray_movie.tags = json!([format!("p214_{suffix}")]);
+    let stray_movie_id = emby_db::repo::items::insert(&pool, &stray_movie)
+        .await
+        .unwrap();
+    let (auto_movies_vlib, _) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("AutoMovies_{suffix}"),
+        "movies",
+        json!({
+            "Tags": [format!("p214_{suffix}")]
+        }),
+    )
+    .await;
+    let (explicit_tv_movies_vlib, _) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("ExplicitTvMovies_{suffix}"),
+        "movies",
+        json!({
+            "SourceLibraryIds": [tv_lib.to_string()],
+            "Tags": [format!("p214_{suffix}")]
+        }),
+    )
+    .await;
+    let auto_items: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={auto_movies_vlib}&Recursive=true"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_items["TotalRecordCount"], 0);
+    let explicit_items: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={explicit_tv_movies_vlib}&Recursive=true"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explicit_items["TotalRecordCount"], 1);
+    assert_eq!(
+        item_ids_from_envelope(&explicit_items),
+        vec![stray_movie_id]
+    );
+
+    let root_views: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?Fields=ChildCount"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_count_of = |lib_id: i64| {
+        let key = lib_id.to_string();
+        root_views["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["Id"].as_str() == Some(key.as_str()))
+            .and_then(|it| it["ChildCount"].as_i64())
+    };
+    assert_eq!(child_count_of(auto_movies_vlib), Some(0));
+    assert_eq!(child_count_of(explicit_tv_movies_vlib), Some(1));
+
     // 3. /Shows/NextUp?ParentId={scifi_tv_vlib} scoped to SciFiShow only
     let (scifi_tv_vlib, _) = create_virtual_library(
         &app,
@@ -1586,7 +1905,14 @@ async fn virtual_library_people_filter_scoped_discovery_and_next_up() {
         .unwrap();
     assert_eq!(item_ids_from_envelope(&next_up), vec![scifi_eps[1]]);
 
-    for lib in [nolan_vlib, scifi_tv_vlib, movie_lib, tv_lib] {
+    for lib in [
+        nolan_vlib,
+        auto_movies_vlib,
+        explicit_tv_movies_vlib,
+        scifi_tv_vlib,
+        movie_lib,
+        tv_lib,
+    ] {
         let _ = emby_db::repo::libraries::delete(&pool, lib).await;
     }
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;

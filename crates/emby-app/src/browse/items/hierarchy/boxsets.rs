@@ -15,7 +15,8 @@ pub(in crate::browse::items) async fn visible_collection_count(
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id,
-            is_admin,
+            actor_is_admin: is_admin,
+            bypass_user_scope: is_admin,
             include_user_data: false,
             is_favorite,
             start_index: 0,
@@ -49,7 +50,8 @@ pub(in crate::browse::items) async fn collection_detail_item(
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id,
-            is_admin,
+            actor_is_admin: is_admin,
+            bypass_user_scope: is_admin,
             include_user_data: true,
             is_favorite: None,
             start_index: 0,
@@ -124,7 +126,7 @@ pub(in crate::browse::items) async fn collection_child_items(
         include_tv_counts: true,
     };
     let collection_id = collection.id;
-    if let Some((ext_list, visible)) = emby_catalog::collections::visible_chart_for_collection(
+    match emby_catalog::collections::resolve_collection_child_scope(
         pool,
         collection,
         access,
@@ -133,23 +135,38 @@ pub(in crate::browse::items) async fn collection_child_items(
     )
     .await?
     {
-        if query.force_empty {
-            return Ok((Vec::new(), 0));
+        emby_catalog::collections::CollectionChildScope::ExternalChart {
+            list,
+            visible_library_ids,
+        } => {
+            if query.force_empty {
+                return Ok((Vec::new(), 0));
+            }
+            let (filters, force_empty) = external_list_filters_from_items_query(q, &query)?;
+            if force_empty {
+                return Ok((Vec::new(), 0));
+            }
+            return crate::browse::charts::evaluate_external_list_page(
+                state,
+                &list,
+                access,
+                viewer_user_id,
+                &filters,
+                options,
+                &visible_library_ids,
+            )
+            .await;
         }
-        let (filters, force_empty) = external_list_filters_from_items_query(q, &query)?;
-        if force_empty {
-            return Ok((Vec::new(), 0));
+        emby_catalog::collections::CollectionChildScope::ExternalScoped(visible_library_ids) => {
+            query.library_ids = Some(match query.library_ids.take() {
+                Some(existing) => existing
+                    .into_iter()
+                    .filter(|id| visible_library_ids.contains(id))
+                    .collect(),
+                None => visible_library_ids,
+            });
         }
-        return crate::browse::charts::evaluate_external_list_page(
-            state,
-            &ext_list,
-            access,
-            viewer_user_id,
-            &filters,
-            options,
-            &visible,
-        )
-        .await;
+        emby_catalog::collections::CollectionChildScope::Standard => {}
     }
     query.collection_id = Some(collection_id);
     query.user_id = Some(viewer_user_id);

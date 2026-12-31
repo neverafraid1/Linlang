@@ -23,7 +23,10 @@ pub(super) use filters::{
     escaped_substring_pattern, hdr_stream_predicate_sql, item_query_can_include_series,
     item_query_is_catalog_only, virtual_rule_has_predicates,
 };
-pub(super) use filters::{has_extra_filters, hierarchy_scope, library_scope, visibility};
+pub(super) use filters::{
+    has_extra_filters, hierarchy_scope, is_filtered_bounded_virtual_pool, library_scope, visibility,
+};
+use pagination::bounded_pool_count_select;
 pub(super) use pagination::ranked_episodes;
 #[cfg(test)]
 pub(super) use pagination::{can_use_entity_primary_version_fast_path, virtual_pool_order_sql};
@@ -68,6 +71,27 @@ pub struct VirtualLibraryQuery {
     pub max_pool_items: Option<i64>,
     pub taste_profile: Option<super::taste::UserTasteProfile>,
     pub has_explicit_client_sort: bool,
+    /// Virtual library's own configured allowed item types for bounded-pool
+    /// Stage 1 membership, independent of client `IncludeItemTypes`/`ExcludeItemTypes`.
+    pub pool_item_types: Option<Vec<String>>,
+    /// Virtual library's own configured membership ranking key for bounded-pool
+    /// Stage 1 selection, never overridden by client presentation `SortBy`.
+    pub pool_sort_by: Option<String>,
+    /// Virtual library's own configured membership ranking direction for
+    /// bounded-pool Stage 1 selection.
+    pub pool_sort_order: Option<String>,
+}
+
+impl VirtualLibraryQuery {
+    /// Returns `true` when membership is a pure, unbounded filter rule (no cap,
+    /// no pins, no taste profile, no deterministic random seed) that can be
+    /// pushed down as a SQL semi-join without materializing a ranked pool.
+    pub fn is_unbounded_pure_rule(&self) -> bool {
+        self.max_pool_items.is_none()
+            && self.pinned_item_ids.is_empty()
+            && self.taste_profile.is_none()
+            && self.deterministic_random_seed.is_none()
+    }
 }
 
 /// Query parameters for filtering and sorting media items.
@@ -193,7 +217,85 @@ pub struct ItemQuery {
 }
 
 impl ItemQuery {
-    fn normalize_types(&mut self) {
+    /// Returns the trimmed non-empty search term so empty or whitespace-only
+    /// searches never act as an extra filter or alter count strategy while
+    /// preserving interior spaces and LIKE wildcard characters.
+    pub fn normalized_name_contains(&self) -> Option<&str> {
+        self.name_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when this query carries any client-stage predicate that
+    /// can narrow a bounded virtual pool after Stage 1 membership is fixed.
+    pub fn has_bounded_pool_client_filters(&self, pool_item_types: Option<&[String]>) -> bool {
+        filters::has_bounded_pool_client_filters(self, pool_item_types)
+    }
+
+    /// Builds a typed `SELECT media_items.id` subquery representing the exact
+    /// canonical entity membership of an unbounded pure virtual-library rule.
+    pub(in crate::repo) fn unbounded_virtual_entity_subquery(
+        &self,
+    ) -> sea_orm::sea_query::SelectStatement {
+        pagination::unbounded_virtual_entity_subquery(self)
+    }
+
+    /// Shifts PostgreSQL positional bind placeholders (`$1`, `$2`, ...) by
+    /// `offset`, skipping single-quoted literals, double-quoted identifiers,
+    /// and dollar-quoted blocks.
+    pub(in crate::repo) fn shift_pg_placeholders(sql: &str, offset: usize) -> String {
+        shift_pg_placeholders_impl(sql, offset)
+    }
+
+    /// Expands an unbounded pure virtual-library query into its visible
+    /// playable entity IDs inside SQL (direct non-folders plus playable
+    /// episodes under matched Series/Seasons) without materializing the outer
+    /// catalog IDs in application memory.
+    pub async fn expand_playable_entity_ids(
+        &self,
+        pool: &PgPool,
+        visible_library_ids: &[i64],
+        policy: crate::repo::VisibilityPolicy<'_>,
+    ) -> DbResult<Vec<i64>> {
+        super::lookup::expand_playable_scope_for_virtual_query(
+            pool,
+            self,
+            visible_library_ids,
+            policy,
+        )
+        .await
+    }
+
+    /// Expands an unbounded pure virtual-library query into only the entity IDs
+    /// that are both playable within the virtual library and currently
+    /// resumable for `user_id`, pushing the virtual rule into PostgreSQL as a
+    /// semi-join.
+    pub async fn expand_resumable_playable_entity_ids(
+        &self,
+        pool: &PgPool,
+        user_id: Uuid,
+        visible_library_ids: &[i64],
+        policy: crate::repo::VisibilityPolicy<'_>,
+    ) -> DbResult<Vec<i64>> {
+        super::lookup::expand_resumable_playable_scope_for_virtual_query(
+            pool,
+            user_id,
+            self,
+            visible_library_ids,
+            policy,
+        )
+        .await
+    }
+
+    /// Returns only the entity IDs matching this unbounded pure virtual-library
+    /// query that participate in at least one collection (`collection_items`),
+    /// avoiding full-library ID materialization for BoxSet library scoping.
+    pub async fn matching_collection_member_entity_ids(&self, pool: &PgPool) -> DbResult<Vec<i64>> {
+        super::lookup::matching_collection_member_entity_ids_for_virtual_query(pool, self).await
+    }
+
+    pub(super) fn normalize_types(&mut self) {
         for t in self
             .item_type
             .iter_mut()
@@ -202,6 +304,17 @@ impl ItemQuery {
         {
             *t = canonical_item_type(t);
         }
+        if let Some(vr) = &mut self.virtual_rule {
+            for t in vr.pool_item_types.iter_mut().flatten() {
+                *t = canonical_item_type(t);
+            }
+        }
+        self.name_contains = self
+            .name_contains
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
     }
 
     /// Match the same include/exclude type restrictions as the SQL predicate.
@@ -450,4 +563,147 @@ async fn execute_item_query(
     };
     let total_count = counts::total_count(db, &plan, items.len(), window_total).await?;
     Ok(ItemQueryExecution::Rows(PagedResult { items, total_count }))
+}
+
+fn dollar_quote_tag(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if j < bytes.len() && bytes[j] == b'$' {
+        return Some(j + 1);
+    }
+    if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'$' {
+            return Some(j + 1);
+        }
+    }
+    None
+}
+
+fn scan_quoted(bytes: &[u8], start: usize, quote: u8, escape_backslash: bool) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if escape_backslash && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            i += 1;
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn try_shift_dollar_token(
+    sql: &str,
+    bytes: &[u8],
+    i: usize,
+    offset: usize,
+) -> Option<(usize, String)> {
+    let left_boundary = i == 0
+        || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$');
+    if left_boundary && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let boundary = j == bytes.len()
+            || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' || bytes[j] == b'$');
+        if boundary
+            && let Ok(index) = sql[i + 1..j].parse::<usize>()
+            && index > 0
+        {
+            return Some((j, format!("${}", index + offset)));
+        }
+        return None;
+    }
+    if !left_boundary {
+        return None;
+    }
+    let tag_end = dollar_quote_tag(bytes, i)?;
+    let tag = &sql[i..tag_end];
+    let rel = sql[tag_end..].find(tag)?;
+    let end = tag_end + rel + tag.len();
+    Some((end, sql[i..end].to_owned()))
+}
+
+fn shift_pg_placeholders_impl(sql: &str, offset: usize) -> String {
+    if offset == 0 {
+        return sql.to_owned();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            let mut end = i + 2;
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let end = scan_block_comment(bytes, i);
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => {
+                let escape_backslash = i > 0
+                    && matches!(bytes[i - 1], b'e' | b'E')
+                    && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+                let end = scan_quoted(bytes, i, b'\'', escape_backslash);
+                out.push_str(&sql[i..end]);
+                i = end;
+            }
+            b'"' => {
+                let end = scan_quoted(bytes, i, b'"', false);
+                out.push_str(&sql[i..end]);
+                i = end;
+            }
+            b'$' => {
+                if let Some((end, replacement)) = try_shift_dollar_token(sql, bytes, i, offset) {
+                    out.push_str(&replacement);
+                    i = end;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch = sql[i..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
 }

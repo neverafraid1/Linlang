@@ -25,18 +25,36 @@ pub async fn get_resume_items(
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let (effective_library_ids, effective_parent_id, scoped_entity_ids) =
-        match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+        match emby_catalog::virtual_libraries::resolve_virtual_library_scope(
             &state.db, parent_id, &access, user_id, None,
         )
         .await?
         {
-            emby_catalog::virtual_libraries::ResolvedScope::Physical => {
+            emby_catalog::virtual_libraries::ResolvedVirtualScope::Physical => {
                 (access.visible_library_ids.clone(), parent_id, None)
             }
-            emby_catalog::virtual_libraries::ResolvedScope::Empty => {
+            emby_catalog::virtual_libraries::ResolvedVirtualScope::Empty => {
                 return Ok(empty_items_value());
             }
-            emby_catalog::virtual_libraries::ResolvedScope::Matched(scope) => {
+            emby_catalog::virtual_libraries::ResolvedVirtualScope::UnboundedRule {
+                effective_library_ids,
+                query,
+                ..
+            } => {
+                let playable_ids = query
+                    .expand_resumable_playable_entity_ids(
+                        &state.db,
+                        user_id,
+                        &effective_library_ids,
+                        access.visibility_policy(),
+                    )
+                    .await?;
+                if playable_ids.is_empty() {
+                    return Ok(empty_items_value());
+                }
+                (effective_library_ids, None, Some(playable_ids))
+            }
+            emby_catalog::virtual_libraries::ResolvedVirtualScope::Materialized(scope) => {
                 let playable_ids = emby_db::repo::items::expand_playable_scope_entity_ids(
                     &state.db,
                     &scope.matched_entity_ids,

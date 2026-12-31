@@ -167,7 +167,11 @@ query_result! {
         pub target_library_id: Option<i64>,
         pub target_collection_id: Option<i64>,
         pub show_missing_items: bool,
+        pub collection_type: String,
+        pub max_items: Option<i32>,
+        pub has_synced: bool,
         pub source_library_ids: Option<Vec<i64>>,
+        pub pinned_item_ids: Vec<i64>,
     }
 
     #[derive(FromQueryResult)]
@@ -740,8 +744,23 @@ pub async fn get_item_by_id(
             Col::TargetLibraryId,
             Col::TargetCollectionId,
             Col::ShowMissingItems,
+            Col::CollectionType,
+            Col::MaxItems,
         ])
+        .column_as(
+            Expr::col((ExternalLists, Col::LastSyncedAt)).is_not_null(),
+            "has_synced",
+        )
         .column_as(scope::source_ids(), "source_library_ids")
+        .column_as(
+            Expr::cust(
+                "ARRAY(SELECT e.primary_version_id FROM external_list_pins p
+                 JOIN media_entities e ON e.id = p.entity_id
+                 WHERE p.list_id = external_lists.id AND e.primary_version_id IS NOT NULL
+                 ORDER BY p.position)",
+            ),
+            "pinned_item_ids",
+        )
         .into_model::<JoinedExternalListItemRow>()
         .one(&orm_db(pool))
         .await

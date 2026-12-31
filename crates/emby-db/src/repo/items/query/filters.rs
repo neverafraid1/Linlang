@@ -233,7 +233,7 @@ pub(in crate::repo::items) fn item_query_is_catalog_only(q: &ItemQuery) -> bool 
 pub(in crate::repo::items) fn has_extra_filters(q: &ItemQuery) -> bool {
     q.parent_id.is_some()
         || q.collection_id.is_some()
-        || q.name_contains.is_some()
+        || q.normalized_name_contains().is_some()
         || q.name_starts_with.is_some()
         || q.name_starts_with_or_greater.is_some()
         || q.name_less_than.is_some()
@@ -272,6 +272,95 @@ pub(in crate::repo::items) fn has_extra_filters(q: &ItemQuery) -> bool {
         || q.ids.is_some()
         || q.exclude_ids.is_some()
         || q.virtual_rule.is_some()
+}
+
+fn type_narrows_pool(q: &ItemQuery, pool_item_types: Option<&[String]>) -> bool {
+    if q.exclude_item_types
+        .as_deref()
+        .is_some_and(|types| !types.is_empty())
+    {
+        return true;
+    }
+    let Some(pool_types) = pool_item_types.filter(|types| !types.is_empty()) else {
+        return false;
+    };
+    let requested = q.item_types.as_deref().unwrap_or(q.item_type.as_slice());
+    if requested.is_empty() {
+        return false;
+    }
+    pool_types.iter().any(|allowed| {
+        !requested
+            .iter()
+            .any(|req| req.trim().eq_ignore_ascii_case(allowed.trim()))
+    })
+}
+
+fn has_client_scope_or_name_filters(q: &ItemQuery) -> bool {
+    q.parent_id.is_some()
+        || q.series_id.is_some()
+        || q.season_id.is_some()
+        || q.parent_index_number.is_some()
+        || q.ids.as_deref().is_some_and(|v| !v.is_empty())
+        || q.exclude_ids.as_deref().is_some_and(|v| !v.is_empty())
+        || q.normalized_name_contains().is_some()
+        || q.name_starts_with.is_some()
+        || q.name_starts_with_or_greater.is_some()
+        || q.name_less_than.is_some()
+}
+
+fn has_client_metadata_or_stream_filters(q: &ItemQuery) -> bool {
+    q.production_year.is_some()
+        || q.production_years.as_deref().is_some_and(|v| !v.is_empty())
+        || q.min_community_rating.is_some()
+        || q.official_ratings.as_deref().is_some_and(|v| !v.is_empty())
+        || q.any_provider_id_equals.is_some()
+        || !q.provider_id_presence.is_empty()
+        || q.has_overview.is_some()
+        || q.issue_filter.is_some()
+        || q.has_official_rating.is_some()
+        || q.has_parental_rating.is_some()
+        || q.is_special_season.is_some()
+        || q.is_unaired.is_some()
+        || q.is_folder.is_some()
+        || q.is_locked.is_some()
+        || q.is_hd.is_some()
+        || q.is_4k.is_some()
+        || has_non_empty_strings(q.video_codecs.as_deref())
+        || has_non_empty_strings(q.audio_codecs.as_deref())
+        || q.subtitle_codecs.as_deref().is_some_and(|v| !v.is_empty())
+        || has_non_empty_strings(q.containers.as_deref())
+        || q.has_subtitles.is_some()
+        || q.min_premiere_date.is_some()
+        || q.max_premiere_date.is_some()
+}
+
+fn has_client_taxonomy_or_user_filters(q: &ItemQuery) -> bool {
+    q.is_played.is_some()
+        || q.is_favorite.is_some()
+        || q.is_resumable.is_some()
+        || q.person_ids.as_deref().is_some_and(|v| !v.is_empty())
+        || q.person_names.as_deref().is_some_and(|v| !v.is_empty())
+        || has_non_empty_strings(q.genres.as_deref())
+        || has_non_empty_strings(q.studios.as_deref())
+        || q.tags.as_deref().is_some_and(|v| !v.is_empty())
+        || q.exclude_tags.as_deref().is_some_and(|v| !v.is_empty())
+}
+
+pub(super) fn has_bounded_pool_client_filters(
+    q: &ItemQuery,
+    pool_item_types: Option<&[String]>,
+) -> bool {
+    type_narrows_pool(q, pool_item_types)
+        || has_client_scope_or_name_filters(q)
+        || has_client_metadata_or_stream_filters(q)
+        || has_client_taxonomy_or_user_filters(q)
+}
+
+pub(in crate::repo::items) fn is_filtered_bounded_virtual_pool(q: &ItemQuery) -> bool {
+    q.virtual_rule.as_ref().is_some_and(|vr| {
+        vr.max_pool_items.is_some()
+            && has_bounded_pool_client_filters(q, vr.pool_item_types.as_deref())
+    })
 }
 
 pub(in crate::repo::items) fn visibility(q: &ItemQuery) -> VisibilityPolicy<'_> {
@@ -327,13 +416,9 @@ pub(in crate::repo::items) fn hierarchy_scope(q: &ItemQuery) -> Condition {
         )
 }
 
-fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
+fn client_scope_condition(plan: &QueryPlan<'_>) -> Condition {
     let q = plan.q;
-    let mut cond = library_scope("media_items", q)
-        .add_option(
-            q.collection_id
-                .map(|id| Expr::col(("member", "collection_id")).eq(id)),
-        )
+    let mut cond = Condition::all()
         .add_option(q.parent_id.map(|id| {
             // The public parent prefers a browse folder, then a season, then a
             // series. Probe the two FKs first, including the rare episode under
@@ -374,6 +459,16 @@ fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
         cond = cond.add(excluded);
     }
     cond
+}
+
+fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
+    let q = plan.q;
+    library_scope("media_items", q)
+        .add_option(
+            q.collection_id
+                .map(|id| Expr::col(("member", "collection_id")).eq(id)),
+        )
+        .add(client_scope_condition(plan))
 }
 
 // Keep a single literal predicate for partial-index types. Redundant IN and
@@ -547,7 +642,7 @@ fn build_search_condition(
 fn name_condition(plan: &QueryPlan<'_>) -> Condition {
     let q = plan.q;
     let mut cond = Condition::all();
-    if let Some(term) = &q.name_contains {
+    if let Some(term) = q.normalized_name_contains() {
         let patterns: Vec<_> =
             search_patterns(term, q.enable_chinese_search, escaped_substring_pattern).collect();
         cond = cond.add(build_search_condition(
@@ -954,10 +1049,12 @@ pub(super) fn build_item_user_condition(
         .add_option(resumable.map(|v| expected(user_exists("media_items", uid, RESUMABLE), v)))
 }
 
-pub(super) fn build_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
+/// Client-stage predicates applied AFTER a bounded virtual pool's Stage 1
+/// membership has already enforced physical sources, viewer ACL, and rules.
+pub(super) fn build_client_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
     let q = plan.q;
     let names = lower(q.person_names.as_deref().unwrap_or_default());
-    scope_condition(plan)
+    client_scope_condition(plan)
         .add(type_condition(q))
         .add(name_condition(plan))
         .add(metadata_condition(q))
@@ -966,6 +1063,27 @@ pub(super) fn build_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
             q,
             q.person_ids.as_deref().unwrap_or_default(),
             &names,
+            q.person_types.as_deref().unwrap_or_default(),
+        ))
+        .add_option(name_array("genres", q.genres.as_deref(), false))
+        .add_option(name_array("studios", q.studios.as_deref(), false))
+        .add(tag_condition(
+            lower(q.tags.as_deref().unwrap_or_default()),
+            lower(q.exclude_tags.as_deref().unwrap_or_default()),
+        ))
+}
+
+pub(super) fn build_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
+    let q = plan.q;
+    scope_condition(plan)
+        .add(type_condition(q))
+        .add(name_condition(plan))
+        .add(metadata_condition(q))
+        .add(stream_condition(q))
+        .add_option(people_condition(
+            q,
+            q.person_ids.as_deref().unwrap_or_default(),
+            &lower(q.person_names.as_deref().unwrap_or_default()),
             q.person_types.as_deref().unwrap_or_default(),
         ))
         .add_option(name_array("genres", q.genres.as_deref(), false))
@@ -1038,11 +1156,7 @@ fn visible_series_versions(policy: VisibilityPolicy<'_>) -> SelectStatement {
 impl QueryPlan<'_> {
     pub(super) fn search_runtime(&self, term: &super::SqlSortTerm) -> bool {
         term.key == Some(super::SortKey::Runtime)
-            && self
-                .q
-                .name_contains
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+            && self.q.normalized_name_contains().is_some()
             && item_query_can_include_tv_folder(self.q)
     }
 

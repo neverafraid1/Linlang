@@ -1914,3 +1914,264 @@ async fn streaming_base64_decode_handles_large_chunked_payloads_and_rejects_mids
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_disk() {
+    use axum::{Router, routing::get};
+    use emby_app::artwork::remote::{ExternalArtworkCachePolicy, external_artwork_cache_dir};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let img_v1 = Arc::new(test_jpeg(120, 80));
+    let img_v2 = Arc::new(test_jpeg(160, 80));
+    let img_other = Arc::new(test_jpeg(100, 100));
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let version = Arc::new(AtomicUsize::new(1));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let gate_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let router = Router::new()
+        .route(
+            "/posters/shared.jpg",
+            get({
+                let img_v1 = Arc::clone(&img_v1);
+                let img_v2 = Arc::clone(&img_v2);
+                let fetch_count = Arc::clone(&fetch_count);
+                let version = Arc::clone(&version);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let gate_first = Arc::clone(&gate_first);
+                move || {
+                    let img_v1 = Arc::clone(&img_v1);
+                    let img_v2 = Arc::clone(&img_v2);
+                    let fetch_count = Arc::clone(&fetch_count);
+                    let version = Arc::clone(&version);
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    let gate_first = Arc::clone(&gate_first);
+                    async move {
+                        fetch_count.fetch_add(1, Ordering::SeqCst);
+                        if gate_first.swap(false, Ordering::SeqCst) {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let body = if version.load(Ordering::SeqCst) == 1 {
+                            (*img_v1).clone()
+                        } else {
+                            (*img_v2).clone()
+                        };
+                        (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], body)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/posters/other.jpg",
+            get({
+                let img_other = Arc::clone(&img_other);
+                move || {
+                    let body = (*img_other).clone();
+                    async move { (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], body) }
+                }
+            }),
+        )
+        .route(
+            "/posters/evil.svg",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    b"<svg onload=alert(1)></svg>".to_vec(),
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let app = crate::test_state(root.path());
+    app.runtime_config.write().await.http_proxy = Some(format!("http://{addr}"));
+    let state = ArtworkRoutes::new(app.artwork(app.remote_images()), app.browse())
+        .with_rendered_image_memory_cache_budget(64 * 1024 * 1024);
+
+    let principal = AccessPrincipal::User(Uuid::new_v4());
+    let shared_url = "http://posters.example.com/posters/shared.jpg";
+    let now = std::time::SystemTime::now();
+    let policy = ExternalArtworkCachePolicy {
+        ttl: Duration::from_secs(3600),
+        max_bytes: 16 * 1024 * 1024,
+    };
+
+    // 1. Concurrent requests coalesce behind remote_image_download_lock (1 upstream fetch).
+    let req1 = {
+        let state = state.clone();
+        let headers = HeaderMap::new();
+        let q = ImageQuery {
+            max_width: Some(60),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            serve_external_artwork_url(
+                &state, principal, shared_url, &q, &headers, true, policy, now,
+            )
+            .await
+        })
+    };
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let req2 = {
+        let state = state.clone();
+        let headers = HeaderMap::new();
+        let q = ImageQuery {
+            max_width: Some(60),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            serve_external_artwork_url(
+                &state, principal, shared_url, &q, &headers, true, policy, now,
+            )
+            .await
+        })
+    };
+    // Yield once so req2 enters the download lock wait before releasing req1.
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    let (resp1, resp2) = tokio::join!(req1, req2);
+    let resp1 = resp1.unwrap();
+    let resp2 = resp2.unwrap();
+    assert_eq!(
+        fetch_count.load(Ordering::SeqCst),
+        1,
+        "single-flight must issue one fetch"
+    );
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(resp1.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let etag_v1 = resp1.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert_eq!(resp2.headers()[header::ETAG].to_str().unwrap(), etag_v1);
+    let body1 = axum::body::to_bytes(resp1.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&body1).unwrap().dimensions(),
+        (60, 40)
+    );
+
+    // 2. Conditional If-None-Match returns 304 from managed cache with 0 extra fetches.
+    let mut cond_headers = HeaderMap::new();
+    cond_headers.insert(header::IF_NONE_MATCH, etag_v1.parse().unwrap());
+    let q_resize = ImageQuery {
+        max_width: Some(60),
+        ..Default::default()
+    };
+    let not_modified = serve_external_artwork_url(
+        &state,
+        principal,
+        shared_url,
+        &q_resize,
+        &cond_headers,
+        true,
+        policy,
+        now,
+    )
+    .await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+    // 3. TTL expiry re-fetches updated bytes and rotates ETag.
+    version.store(2, Ordering::SeqCst);
+    let after_ttl = now + Duration::from_secs(7200);
+    let refreshed = serve_external_artwork_url(
+        &state,
+        principal,
+        shared_url,
+        &q_resize,
+        &cond_headers,
+        true,
+        policy,
+        after_ttl,
+    )
+    .await;
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+    assert_ne!(refreshed.headers()[header::ETAG].to_str().unwrap(), etag_v1);
+    let body2 = axum::body::to_bytes(refreshed.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&body2).unwrap().dimensions(),
+        (60, 30)
+    );
+
+    // 4. SVG/non-raster upstream payload is rejected with 400 and never cached.
+    let svg_resp = serve_external_artwork_url(
+        &state,
+        principal,
+        "http://posters.example.com/posters/evil.svg",
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+        true,
+        policy,
+        after_ttl,
+    )
+    .await;
+    assert_eq!(svg_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. SSRF private URL is rejected with 400 before cache lookup.
+    let ssrf_resp = serve_external_artwork_url(
+        &state,
+        principal,
+        "http://127.0.0.1/posters/secret.jpg",
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+        true,
+        policy,
+        after_ttl,
+    )
+    .await;
+    assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Tight disk budget evicts older fresh cached file and leaves zero .tmp orphans.
+    let tight_policy = ExternalArtworkCachePolicy {
+        ttl: Duration::from_secs(3600),
+        max_bytes: img_other.len() as u64,
+    };
+    let other_resp = serve_external_artwork_url(
+        &state,
+        principal,
+        "http://posters.example.com/posters/other.jpg",
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+        true,
+        tight_policy,
+        now,
+    )
+    .await;
+    assert_eq!(other_resp.status(), StatusCode::OK);
+    let cache_dir = external_artwork_cache_dir(root.path());
+    let mut entries = tokio::fs::read_dir(&cache_dir).await.unwrap();
+    let mut img_files = 0usize;
+    let mut tmp_files = 0usize;
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".tmp") {
+            tmp_files += 1;
+        } else if name.ends_with(".img") {
+            img_files += 1;
+        }
+    }
+    assert_eq!(
+        tmp_files, 0,
+        "TempFileGuard must leave zero orphan temp files"
+    );
+    assert_eq!(img_files, 1, "tight disk budget must evict older entry");
+
+    server.abort();
+}

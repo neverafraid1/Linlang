@@ -2113,9 +2113,26 @@ async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> a
     let name = format!("catalog-{}", uuid::Uuid::new_v4());
     let visible = insert_test_library(&pool, &name, "tvshows").await;
     let hidden = insert_test_library(&pool, &format!("{name}-private"), "tvshows").await;
+    let mut virtual_options = json!({});
+    emby_core::virtual_library::VirtualLibraryConfig::write_into_library_options(
+        &mut virtual_options,
+        &emby_core::virtual_library::VirtualLibraryConfig {
+            source_library_ids: vec![visible],
+            tags: vec![format!("scoped-{name}")],
+            ..Default::default()
+        },
+    )?;
+    let virtual_tv = libraries::insert(
+        &pool,
+        &format!("{name}-vtv"),
+        "tvshows",
+        &json!([]),
+        &virtual_options,
+    )
+    .await?;
     let policy = json!({
         "IsAdministrator": false, "EnableAllDevices": true,
-        "EnableAllFolders": false, "EnabledFolders": [visible.to_string()]
+        "EnableAllFolders": false, "EnabledFolders": [visible.to_string(), virtual_tv.to_string()]
     });
     let user = users::insert(&pool, &name, "", &policy, &json!({})).await?;
     let token = app.authenticate_token(&name, &name).await;
@@ -2128,6 +2145,11 @@ async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> a
         &[(1, 1, "First"), (1, 8, "Eighth")],
     )
     .await;
+    sqlx::query("UPDATE media_entities SET tags = $1::jsonb WHERE primary_version_id = $2")
+        .bind(json!([format!("scoped-{name}")]))
+        .bind(series)
+        .execute(&pool)
+        .await?;
     let mut alternate = empty_media_insert("Eighth".into(), "Episode", visible);
     alternate.parent_id = Some(series);
     alternate.series_id = Some(series);
@@ -2214,8 +2236,26 @@ async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> a
             app.get_auth(&hidden_url, &token).send().await?.status(),
             404
         );
+
+        // M5-P2-1: Physical library ParentId scopes to that library, unauthorized
+        // physical library returns empty, and virtual library ParentId constrains
+        // strictly to matched Series (never expanding to unmatched siblings).
+        let by_phys =
+            item_response(app.get_auth(&format!("{url}&ParentId={visible}"), &token)).await;
+        assert_eq!(by_phys["TotalRecordCount"], 2, "{kind} phys: {by_phys}");
+
+        let by_hidden_lib =
+            item_response(app.get_auth(&format!("{url}&ParentId={hidden}"), &token)).await;
+        assert_eq!(by_hidden_lib, json!({"Items": [], "TotalRecordCount": 0}));
+
+        let by_vlib =
+            item_response(app.get_auth(&format!("{url}&ParentId={virtual_tv}"), &token)).await;
+        assert_eq!(by_vlib["TotalRecordCount"], 1, "{kind} vlib: {by_vlib}");
+        assert_eq!(by_vlib["Items"][0]["SeriesId"], series.to_string());
+        assert_eq!(by_vlib["Items"][0]["IndexNumber"], number);
     }
     users::delete(&pool, user).await?;
+    libraries::delete(&pool, virtual_tv).await?;
     libraries::delete(&pool, visible).await?;
     libraries::delete(&pool, hidden).await?;
     Ok(())

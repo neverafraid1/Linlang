@@ -451,6 +451,94 @@ async fn test_client_compat_yamby_tasks_delete_and_season_routes() {
     let page = json_response(app.get_auth(&path, &token)).await;
     assert_page(&page, &[collection]);
     assert_eq!(page["Items"][0]["Type"], "BoxSet");
+
+    // M5-P2-7: Mixed Ids= BoxSet path respects ParentId scope and Playlist-only
+    // requests project requested fields and respect fail-closed filters.
+    let scoped_out = format!("{lists}&ParentId={tv}&Ids={collection},{second}");
+    assert_page(&json_response(app.get_auth(&scoped_out, &token)).await, &[]);
+    let (playlist_id, _) = emby_db::repo::playlists::insert_with_items(
+        &pool,
+        &format!("{name}-pl"),
+        uid,
+        Some("Video"),
+        &[first],
+    )
+    .await
+    .unwrap();
+    let pl_projected = json_response(app.get_auth(
+        &format!(
+            "{items_url}?Recursive=true&IncludeItemTypes=Playlist&Ids={playlist_id}&Fields=DateCreated,ChildCount,CanDelete,BasicSyncInfo"
+        ),
+        &token,
+    ))
+    .await;
+    assert_page(&pl_projected, &[playlist_id]);
+    assert_eq!(pl_projected["Items"][0]["ChildCount"], 1);
+    assert_eq!(pl_projected["Items"][0]["CanDelete"], true);
+    assert_eq!(pl_projected["Items"][0]["SupportsSync"], true);
+    assert!(pl_projected["Items"][0]["DateCreated"].is_string());
+    assert_page(
+        &json_response(app.get_auth(
+            &format!("{items_url}?Recursive=true&IncludeItemTypes=Playlist&ExcludeItemTypes=Playlist&Ids={playlist_id}"),
+            &token,
+        ))
+        .await,
+        &[],
+    );
+    assert_page(
+        &json_response(app.get_auth(
+            &format!(
+                "{items_url}?Recursive=true&IncludeItemTypes=Playlist&IsHD=true&Ids={playlist_id}"
+            ),
+            &token,
+        ))
+        .await,
+        &[],
+    );
+    emby_db::repo::playlists::delete(&pool, playlist_id)
+        .await
+        .unwrap();
+
+    // M5-D4: ListItemIds must enforce viewer ACL before canonical content matching
+    // so an inaccessible copy with the same content_id cannot disclose membership.
+    let hidden_lib = insert_test_library(&pool, &format!("{name}-hidden"), "movies").await;
+    let shared_tmdb = format!("99{}", Uuid::new_v4().as_u128() % 1_000_000);
+    let mut visible_copy = video(movies, "Movie", &format!("{name}-vis-copy"));
+    visible_copy.path = Some(root.path().join("vis-copy.mkv").to_string_lossy().into());
+    visible_copy.provider_ids = json!({"Tmdb": shared_tmdb});
+    let visible_copy_id = items::insert(&pool, &visible_copy).await.unwrap();
+    let mut hidden_copy = video(hidden_lib, "Movie", &format!("{name}-hid-copy"));
+    hidden_copy.path = Some(root.path().join("hid-copy.mkv").to_string_lossy().into());
+    hidden_copy.provider_ids = json!({"Tmdb": shared_tmdb});
+    let hidden_copy_id = items::insert(&pool, &hidden_copy).await.unwrap();
+    let acl_col = collections::insert_with_items(
+        &pool,
+        &format!("{name}-acl-col"),
+        Some(uid),
+        &[visible_copy_id],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_page(
+        &json_response(app.get_auth(
+            &format!("{lists}&ListItemIds={visible_copy_id}&Ids={acl_col}"),
+            &token,
+        ))
+        .await,
+        &[acl_col],
+    );
+    assert_page(
+        &json_response(app.get_auth(
+            &format!("{lists}&ListItemIds={hidden_copy_id}&Ids={acl_col}"),
+            &token,
+        ))
+        .await,
+        &[],
+    );
+    collections::delete(&pool, acl_col).await.unwrap();
+    libraries::delete(&pool, hidden_lib).await.unwrap();
+
     collections::delete(&pool, collection).await.unwrap();
 
     let remote_images = format!("/Items/{first}/RemoteImages");

@@ -201,7 +201,7 @@ pub(in crate::browse::items) fn requested_is_favorite(q: &ItemsQuery) -> Option<
     favorite_filter(q.is_favorite, q.filters.as_deref())
 }
 
-fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
+pub(in crate::browse::items) fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
     let raw = value.unwrap_or_default();
     let delimiter = if raw.contains('|') { '|' } else { ',' };
     raw.split(delimiter)
@@ -209,6 +209,115 @@ fn csv_or_pipe_values(value: Option<&str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+const STABLE_NUMERIC_ID_MODULUS: i64 = 2_147_483_647;
+
+fn collect_matching_genre_spellings(
+    spellings: Vec<String>,
+    parsed_ids: &[i64],
+    matched_hash_ids: &mut std::collections::HashSet<i64>,
+    resolved_names: &mut Vec<String>,
+) {
+    for name in spellings {
+        let numeric = stable_numeric_id(&format!("genre:{name}"));
+        if parsed_ids.binary_search(&numeric).is_ok() {
+            matched_hash_ids.insert(numeric);
+            if !resolved_names.contains(&name) {
+                resolved_names.push(name);
+            }
+        }
+    }
+}
+
+/// Resolve `GenreIds` via indexed `taxonomy_items` first, then narrow any
+/// unresolved stable-hash fallback to the current request scope before falling
+/// back to the full visible catalog (matching `studio_names_by_ids`).
+async fn resolve_genre_names_by_ids(
+    state: &Browse,
+    access: &UserAccessContext,
+    query: &ItemQuery,
+    parsed_ids: &[i64],
+) -> AppResult<Vec<String>> {
+    if parsed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut resolved_names =
+        emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, parsed_ids).await?;
+    let hash_candidate_ids: Vec<i64> = parsed_ids
+        .iter()
+        .copied()
+        .filter(|&id| (0..STABLE_NUMERIC_ID_MODULUS).contains(&id))
+        .collect();
+    if resolved_names.len() >= parsed_ids.len() || hash_candidate_ids.is_empty() {
+        return Ok(resolved_names);
+    }
+
+    let visible = access.visible_library_ids.as_slice();
+    let scoped_libraries: Vec<i64> = match (&query.library_id, &query.library_ids) {
+        (Some(id), _) if visible.contains(id) => vec![*id],
+        (Some(_), _) => return Ok(resolved_names),
+        (None, Some(ids)) => ids
+            .iter()
+            .copied()
+            .filter(|id| visible.contains(id))
+            .collect(),
+        (None, None) => visible.to_vec(),
+    };
+    let parent = query
+        .series_id
+        .or(query.season_id)
+        .map(|id| (id, true))
+        .or_else(|| query.parent_id.map(|id| (id, false)));
+    let include = query
+        .item_types
+        .as_deref()
+        .unwrap_or(query.item_type.as_slice());
+    let types: Vec<&str> = emby_catalog::taxonomy::VIDEO_ITEM_TYPES
+        .iter()
+        .copied()
+        .filter(|kind| include.is_empty() || include.iter().any(|v| v.as_str() == *kind))
+        .collect();
+
+    let mut matched_hash_ids = std::collections::HashSet::new();
+    if !scoped_libraries.is_empty() && !types.is_empty() {
+        let scoped_spellings = emby_db::repo::taxonomy::visible_facet_spellings(
+            &state.db,
+            emby_db::repo::taxonomy::TaxonomyKind::Genres,
+            &types,
+            &scoped_libraries,
+            parent,
+            access.visibility_policy(),
+        )
+        .await?;
+        collect_matching_genre_spellings(
+            scoped_spellings,
+            &hash_candidate_ids,
+            &mut matched_hash_ids,
+            &mut resolved_names,
+        );
+    }
+    let scoped = scoped_libraries.as_slice() != visible
+        || parent.is_some()
+        || types != emby_catalog::taxonomy::VIDEO_ITEM_TYPES;
+    let has_unresolved_hash = hash_candidate_ids
+        .iter()
+        .any(|id| !matched_hash_ids.contains(id));
+    if scoped && has_unresolved_hash {
+        let all_genres = crate::browse::taxonomy::visible_facet_spellings(
+            state,
+            access,
+            emby_db::repo::taxonomy::TaxonomyKind::Genres,
+        )
+        .await?;
+        collect_matching_genre_spellings(
+            all_genres,
+            &hash_candidate_ids,
+            &mut matched_hash_ids,
+            &mut resolved_names,
+        );
+    }
+    Ok(resolved_names)
 }
 
 /// Shared filter application for both `/Items` and `/Users/{user_id}/Items`.
@@ -255,33 +364,22 @@ pub(super) async fn apply_shared_items_query_filters(
 
     let mut genres = csv_or_pipe_values(q.genres.as_deref());
     let genre_id_tokens = csv_or_pipe_values(q.genre_ids.as_deref());
-    if !genre_id_tokens.is_empty() {
+    if !genre_id_tokens.is_empty() && !query.force_empty {
         let mut parsed_ids: Vec<i64> = genre_id_tokens
             .iter()
             .filter_map(|token| parse_media_id(token))
             .collect();
         parsed_ids.sort_unstable();
         parsed_ids.dedup();
-        let mut resolved_names =
-            emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, &parsed_ids).await?;
-        if resolved_names.len() < parsed_ids.len() {
-            let all_genres = crate::browse::taxonomy::visible_facet_spellings(
-                state,
-                access,
-                emby_db::repo::taxonomy::TaxonomyKind::Genres,
-            )
-            .await?;
-            for name in all_genres {
-                let numeric = stable_numeric_id(&format!("genre:{name}"));
-                if parsed_ids.binary_search(&numeric).is_ok() && !resolved_names.contains(&name) {
-                    resolved_names.push(name);
-                }
-            }
-        }
+        let resolved_names = resolve_genre_names_by_ids(state, access, query, &parsed_ids).await?;
         if resolved_names.is_empty() && genres.is_empty() {
             query.force_empty = true;
         } else {
-            genres.extend(resolved_names);
+            for name in resolved_names {
+                if !genres.contains(&name) {
+                    genres.push(name);
+                }
+            }
         }
     }
     if !genres.is_empty() {
@@ -426,13 +524,35 @@ pub(in crate::browse::items) fn external_list_filters_from_items_query<'a>(
         emby_catalog::charts::ExternalListEvalFilters {
             include_item_types,
             exclude_item_types,
-            search_term: q.search_term.as_deref(),
+            search_term: q.normalized_search_term(),
             years,
             genres: resolved_query.genres.clone().unwrap_or_default(),
             studios: resolved_query.studios.clone().unwrap_or_default(),
             tags: resolved_query.tags.clone().unwrap_or_default(),
             exclude_tags: resolved_query.exclude_tags.clone().unwrap_or_default(),
             min_community_rating: q.min_community_rating,
+            any_provider_id_equals: resolved_query.any_provider_id_equals.clone(),
+            provider_id_presence: resolved_query.provider_id_presence.clone(),
+            has_overview: resolved_query.has_overview,
+            has_official_rating: resolved_query.has_official_rating,
+            has_parental_rating: resolved_query.has_parental_rating,
+            official_ratings: resolved_query.official_ratings.clone(),
+            min_premiere_date: resolved_query.min_premiere_date,
+            max_premiere_date: resolved_query.max_premiere_date,
+            is_hd: resolved_query.is_hd,
+            is_4k: resolved_query.is_4k,
+            is_locked: resolved_query.is_locked,
+            has_subtitles: resolved_query.has_subtitles,
+            video_codecs: resolved_query.video_codecs.clone(),
+            audio_codecs: resolved_query.audio_codecs.clone(),
+            subtitle_codecs: resolved_query.subtitle_codecs.clone(),
+            containers: resolved_query.containers.clone(),
+            is_special_season: resolved_query.is_special_season,
+            is_unaired: resolved_query.is_unaired,
+            parent_index_number: resolved_query.parent_index_number,
+            person_ids: resolved_query.person_ids.clone(),
+            person_names: resolved_query.person_names.clone(),
+            person_types: resolved_query.person_types.clone(),
             ids,
             name_starts_with: q.name_starts_with.as_deref(),
             name_starts_with_or_greater: q.name_starts_with_or_greater.as_deref(),
@@ -448,6 +568,6 @@ pub(in crate::browse::items) fn external_list_filters_from_items_query<'a>(
             start_index: q.start_index.unwrap_or(0),
             limit: q.limit,
         },
-        force_empty,
+        force_empty || resolved_query.force_empty,
     ))
 }

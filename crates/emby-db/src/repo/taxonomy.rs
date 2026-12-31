@@ -23,7 +23,9 @@ use crate::{
     orm::{col_eq_any, orm_db, orm_err},
     projections::person::person_select_list_sql,
     repo::{
-        PagedResult, VisibilityPolicy, normalize_policy_tags, parent_scope_sql,
+        PagedResult, VisibilityPolicy,
+        items::ItemQuery,
+        normalize_policy_tags, parent_scope_sql,
         people::{PersonListFields, PersonRow, filter_person_ids, person_search},
         positional_policy_filter, seaorm_visibility_condition,
     },
@@ -62,13 +64,30 @@ pub struct TaxonomyIds {
     pub exclude: Vec<i64>,
 }
 
+#[derive(Clone, Copy)]
+enum EntityScope<'a> {
+    All,
+    Ids(&'a [i64]),
+    VirtualRule(&'a ItemQuery),
+}
+
+impl<'a> EntityScope<'a> {
+    fn from_ids(ids: Option<&'a [i64]>) -> Self {
+        ids.map_or(Self::All, Self::Ids)
+    }
+
+    fn is_unscoped(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 struct FacetScope<'a> {
     visible_library_ids: &'a [i64],
     include_item_types: Option<&'a [String]>,
     parent_id: Option<i64>,
     recursive: bool,
     policy: VisibilityPolicy<'a>,
-    scoped_entity_ids: Option<&'a [i64]>,
+    entity_scope: EntityScope<'a>,
 }
 
 fn video_types(types: &[&str]) -> Vec<String> {
@@ -77,7 +96,20 @@ fn video_types(types: &[&str]) -> Vec<String> {
 
 impl FacetScope<'_> {
     fn is_empty(&self) -> bool {
-        self.visible_library_ids.is_empty() || self.scoped_entity_ids.is_some_and(<[i64]>::is_empty)
+        self.visible_library_ids.is_empty()
+            || match self.entity_scope {
+                EntityScope::All => false,
+                EntityScope::Ids(ids) => ids.is_empty(),
+                EntityScope::VirtualRule(rule_query) => rule_query.force_empty,
+            }
+    }
+
+    fn source_table(&self) -> &'static str {
+        if self.parent_id.is_some() {
+            "catalog_entries"
+        } else {
+            "media_entities"
+        }
     }
 
     fn entities(&self) -> SelectStatement {
@@ -110,16 +142,31 @@ impl FacetScope<'_> {
                 [Value::from(parent_id), self.recursive.into()],
             ));
         }
-        if let Some(ids) = self.scoped_entity_ids {
-            select.and_where(col_eq_any(EntCol::Id, ids.to_vec()));
+        match self.entity_scope {
+            EntityScope::All => {}
+            EntityScope::Ids(ids) => {
+                select.and_where(col_eq_any(EntCol::Id, ids.to_vec()));
+            }
+            EntityScope::VirtualRule(rule_query) => {
+                select.and_where(
+                    Expr::col((MediaEntities, EntCol::Id))
+                        .in_subquery(rule_query.unbounded_virtual_entity_subquery()),
+                );
+            }
         }
         select
     }
 
     // The PG19 LATERAL and CTE queries share the first nine bind positions.
+    // When `parent_id` is None we query `media_entities` directly (avoiding
+    // `catalog_entries`'s 3-way hierarchy joins) while retaining slots $4/$5.
     fn video_sql(&self, types: &[&str]) -> (String, Vec<Value>) {
         let alias = "media_items";
-        let parent_scope = parent_scope_sql(alias, "$4", "$5");
+        let parent_scope = if self.parent_id.is_some() {
+            parent_scope_sql(alias, "$4", "$5")
+        } else {
+            "($4::bigint IS NULL AND ($5::boolean OR NOT $5::boolean))".to_owned()
+        };
         let (tags, policy_filter) = positional_policy_filter(
             alias,
             6,
@@ -127,7 +174,11 @@ impl FacetScope<'_> {
             self.policy.tag_blocking_mode_inclusive,
             self.policy.block_unrated,
         );
-        let predicate = format!(
+        let scoped_ids = match self.entity_scope {
+            EntityScope::Ids(ids) => Some(ids.to_vec()),
+            EntityScope::All | EntityScope::VirtualRule(_) => None,
+        };
+        let mut predicate = format!(
             "{alias}.primary_version_id IS NOT NULL AND {alias}.type = ANY($1) \
              AND {alias}.library_id = ANY($2) \
              AND ($3::text[] IS NULL OR LOWER({alias}.type) = ANY($3)) \
@@ -135,7 +186,7 @@ impl FacetScope<'_> {
              AND {policy_filter} \
              AND ($9::bigint[] IS NULL OR {alias}.id = ANY($9))"
         );
-        let values = vec![
+        let mut values = vec![
             video_types(types).into(),
             self.visible_library_ids.to_vec().into(),
             self.include_item_types.map(<[_]>::to_vec).into(),
@@ -144,13 +195,21 @@ impl FacetScope<'_> {
             self.policy.parental_rating_limit.into(),
             tags.into(),
             self.policy.tag_blocking_mode_inclusive.into(),
-            self.scoped_entity_ids.map(<[_]>::to_vec).into(),
+            scoped_ids.into(),
         ];
+        if let EntityScope::VirtualRule(rule_query) = self.entity_scope {
+            let (sub_sql, sub_vals) = rule_query
+                .unbounded_virtual_entity_subquery()
+                .build(PostgresQueryBuilder);
+            let shifted = ItemQuery::shift_pg_placeholders(&sub_sql, values.len());
+            values.extend(sub_vals);
+            predicate.push_str(&format!(" AND {alias}.id IN ({shifted})"));
+        }
         (predicate, values)
     }
 }
 
-fn json_facet_source(column: &'static str, scope: &str) -> String {
+fn json_facet_source(column: &'static str, scope: &str, source_table: &'static str) -> String {
     format!(
         r#"SELECT BTRIM(CASE
                       WHEN jsonb_typeof(value) = 'string' THEN value #>> '{{}}'
@@ -159,7 +218,7 @@ fn json_facet_source(column: &'static str, scope: &str) -> String {
                   END) AS taxonomy_name,
                   media_items.date_created, media_items.sort_name, media_items.name,
                   source.ordinality, media_items.id AS source_id
-             FROM catalog_entries media_items
+             FROM {source_table} media_items
              CROSS JOIN LATERAL jsonb_array_elements(
                  CASE WHEN jsonb_typeof(media_items.{column}) = 'array'
                       THEN media_items.{column} ELSE '[]'::jsonb END
@@ -179,18 +238,18 @@ async fn fetch_values<T: TryGetableMany>(pool: &PgPool, stmt: Statement) -> DbRe
         .collect()
 }
 
-fn facet_source(kind: TaxonomyKind, scope: &str) -> String {
+fn facet_source(kind: TaxonomyKind, scope: &str, source_table: &'static str) -> String {
     match kind {
         TaxonomyKind::People => format!(
             r#"SELECT BTRIM(credit.credited_name) AS taxonomy_name,
                       media_items.sort_name, media_items.name, credit.sort_order AS ordinality,
                       media_items.id AS source_id
                  FROM person_credits credit
-                 JOIN catalog_entries media_items ON media_items.id = credit.entity_id
+                 JOIN {source_table} media_items ON media_items.id = credit.entity_id
                 WHERE {scope}"#
         ),
-        TaxonomyKind::Genres => json_facet_source("genres", scope),
-        TaxonomyKind::Studios => json_facet_source("studios", scope),
+        TaxonomyKind::Genres => json_facet_source("genres", scope, source_table),
+        TaxonomyKind::Studios => json_facet_source("studios", scope, source_table),
     }
 }
 
@@ -207,16 +266,16 @@ pub async fn visible_facet_spellings(
     if libraries.is_empty() || types.is_empty() {
         return Ok(Vec::new());
     }
-    let (scope, values) = FacetScope {
+    let facets = FacetScope {
         visible_library_ids: libraries,
         include_item_types: None,
         parent_id: parent.map(|(id, _)| id),
         recursive: parent.is_some_and(|(_, recursive)| recursive),
         policy,
-        scoped_entity_ids: None,
-    }
-    .video_sql(types);
-    let source = facet_source(kind, &scope);
+        entity_scope: EntityScope::All,
+    };
+    let (scope, values) = facets.video_sql(types);
+    let source = facet_source(kind, &scope, facets.source_table());
     // arch-guard: allow-raw-sql(DISTINCT over scoped LATERAL JSONB spellings preserves existing case-sensitive Emby chip IDs)
     let sql =
         format!("SELECT DISTINCT taxonomy_name FROM ({source}) facet WHERE taxonomy_name <> ''");
@@ -302,19 +361,65 @@ pub async fn list_values_scoped_with_policy(
     scoped_entity_ids: Option<&[i64]>,
     genre_ids: TaxonomyIds,
 ) -> DbResult<Vec<String>> {
-    let facets = FacetScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy,
-        scoped_entity_ids,
-    };
+    list_values_with_scope(
+        pool,
+        kind,
+        video_item_types,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id,
+            recursive,
+            policy,
+            entity_scope: EntityScope::from_ids(scoped_entity_ids),
+        },
+        genre_ids,
+    )
+    .await
+}
+
+/// Pushes an unbounded pure virtual-library rule directly into SQL as a
+/// semi-join instead of materializing matching entity IDs in application memory.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_values_for_virtual_rule(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    video_item_types: &[&str],
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    policy: VisibilityPolicy<'_>,
+    rule_query: &ItemQuery,
+    genre_ids: TaxonomyIds,
+) -> DbResult<Vec<String>> {
+    list_values_with_scope(
+        pool,
+        kind,
+        video_item_types,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id: None,
+            recursive: true,
+            policy,
+            entity_scope: EntityScope::VirtualRule(rule_query),
+        },
+        genre_ids,
+    )
+    .await
+}
+
+async fn list_values_with_scope(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    video_item_types: &[&str],
+    facets: FacetScope<'_>,
+    genre_ids: TaxonomyIds,
+) -> DbResult<Vec<String>> {
     if facets.is_empty() || genre_ids.include.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
     let (scope, mut values) = facets.video_sql(video_item_types);
-    let values_source = facet_source(kind, &scope);
+    let values_source = facet_source(kind, &scope, facets.source_table());
     let labels = format!(
         r#"WITH values_with_source AS (
                {values_source}
@@ -414,19 +519,65 @@ pub async fn find_visible_value_scoped_with_policy(
     policy: VisibilityPolicy<'_>,
     scoped_entity_ids: Option<&[i64]>,
 ) -> DbResult<Option<VisibleTaxonomyValue>> {
-    let facets = FacetScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy,
-        scoped_entity_ids,
-    };
+    find_visible_value_with_scope(
+        pool,
+        kind,
+        video_item_types,
+        requested_name,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id,
+            recursive,
+            policy,
+            entity_scope: EntityScope::from_ids(scoped_entity_ids),
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn find_visible_value_for_virtual_rule(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    visible_library_ids: &[i64],
+    video_item_types: &[&str],
+    include_item_types: Option<&[String]>,
+    requested_name: &str,
+    policy: VisibilityPolicy<'_>,
+    rule_query: &ItemQuery,
+) -> DbResult<Option<VisibleTaxonomyValue>> {
+    find_visible_value_with_scope(
+        pool,
+        kind,
+        video_item_types,
+        requested_name,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id: None,
+            recursive: true,
+            policy,
+            entity_scope: EntityScope::VirtualRule(rule_query),
+        },
+    )
+    .await
+}
+
+async fn find_visible_value_with_scope(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    video_item_types: &[&str],
+    requested_name: &str,
+    facets: FacetScope<'_>,
+) -> DbResult<Option<VisibleTaxonomyValue>> {
     if facets.is_empty() {
         return Ok(None);
     }
+    let source_table = facets.source_table();
     let (scope, mut values) = facets.video_sql(video_item_types);
     values.push(requested_name.into());
+    let name_param = format!("${}", values.len());
     let source_sql = match kind {
         TaxonomyKind::People => {
             // A canonical profile name wins over another person's credit alias.
@@ -439,8 +590,8 @@ pub async fn find_visible_value_scoped_with_policy(
                              media_items.date_created AS source_created, false AS is_alias
                         FROM people p
                         JOIN person_credits credit ON credit.person_id = p.id
-                        JOIN catalog_entries media_items ON media_items.id = credit.entity_id
-                       WHERE LOWER(BTRIM(p.name)) = LOWER(BTRIM($10)) AND {scope}
+                        JOIN {source_table} media_items ON media_items.id = credit.entity_id
+                       WHERE LOWER(BTRIM(p.name)) = LOWER(BTRIM({name_param})) AND {scope}
                        ORDER BY p.identity_key, media_items.date_created
                        LIMIT 1)
                      UNION ALL
@@ -448,8 +599,8 @@ pub async fn find_visible_value_scoped_with_policy(
                              media_items.date_created AS source_created, true AS is_alias
                         FROM person_credits credit
                         JOIN people p ON p.id = credit.person_id
-                        JOIN catalog_entries media_items ON media_items.id = credit.entity_id
-                       WHERE LOWER(credit.credited_name) = LOWER(BTRIM($10)) AND {scope}
+                        JOIN {source_table} media_items ON media_items.id = credit.entity_id
+                       WHERE LOWER(credit.credited_name) = LOWER(BTRIM({name_param})) AND {scope}
                        ORDER BY p.identity_key, media_items.date_created
                        LIMIT 1)
                      ORDER BY is_alias LIMIT 1
@@ -459,12 +610,12 @@ pub async fn find_visible_value_scoped_with_policy(
             )
         }
         TaxonomyKind::Genres | TaxonomyKind::Studios => {
-            let source = facet_source(kind, &scope);
+            let source = facet_source(kind, &scope, source_table);
             // Pick the list spelling even when another title was created first.
             format!(
                 r#"SELECT taxonomy_name, MIN(date_created) OVER () AS source_created
                      FROM ({source}) AS matches
-                    WHERE taxonomy_name <> '' AND LOWER(taxonomy_name) = LOWER(BTRIM($10))
+                    WHERE taxonomy_name <> '' AND LOWER(taxonomy_name) = LOWER(BTRIM({name_param}))
                     ORDER BY sort_name, name, ordinality, source_id, taxonomy_name
                     LIMIT 1"#
             )
@@ -546,16 +697,16 @@ pub async fn visible_genre_by_id(
     if libraries.is_empty() {
         return Ok(None);
     }
-    let (scope, mut values) = FacetScope {
+    let facets = FacetScope {
         visible_library_ids: libraries,
         include_item_types: None,
         parent_id: None,
         recursive: true,
         policy,
-        scoped_entity_ids: None,
-    }
-    .video_sql(types);
-    let source = json_facet_source("genres", &scope);
+        entity_scope: EntityScope::All,
+    };
+    let (scope, mut values) = facets.video_sql(types);
+    let source = json_facet_source("genres", &scope, facets.source_table());
     values.push(id.into());
     // arch-guard: allow-raw-sql(Correlated EXISTS reuses the scoped JSONB facet expansion for a single public genre ID)
     let select = Statement::from_sql_and_values(DbBackend::Postgres,
@@ -758,14 +909,91 @@ pub async fn list_person_page_scoped_with_policy(
     fields: PersonListFields,
     ids: TaxonomyIds,
 ) -> DbResult<PagedResult<PersonRow>> {
-    let unfiltered = policy.block_unrated.is_empty()
+    list_person_page_with_scope(
+        pool,
+        video_item_types,
+        include_item_types,
+        FacetScope {
+            visible_library_ids,
+            include_item_types: None,
+            parent_id,
+            recursive,
+            policy,
+            entity_scope: EntityScope::from_ids(scoped_entity_ids),
+        },
+        search,
+        enable_chinese_search,
+        descending,
+        start,
+        limit,
+        fields,
+        ids,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_person_page_for_virtual_rule(
+    pool: &PgPool,
+    video_item_types: &[&str],
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    policy: VisibilityPolicy<'_>,
+    rule_query: &ItemQuery,
+    search: Option<&str>,
+    enable_chinese_search: bool,
+    descending: bool,
+    start: i64,
+    limit: i64,
+    fields: PersonListFields,
+    ids: TaxonomyIds,
+) -> DbResult<PagedResult<PersonRow>> {
+    list_person_page_with_scope(
+        pool,
+        video_item_types,
+        include_item_types,
+        FacetScope {
+            visible_library_ids,
+            include_item_types: None,
+            parent_id: None,
+            recursive: true,
+            policy,
+            entity_scope: EntityScope::VirtualRule(rule_query),
+        },
+        search,
+        enable_chinese_search,
+        descending,
+        start,
+        limit,
+        fields,
+        ids,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_person_page_with_scope(
+    pool: &PgPool,
+    video_item_types: &[&str],
+    include_item_types: Option<&[String]>,
+    facets: FacetScope<'_>,
+    search: Option<&str>,
+    enable_chinese_search: bool,
+    descending: bool,
+    start: i64,
+    limit: i64,
+    fields: PersonListFields,
+    ids: TaxonomyIds,
+) -> DbResult<PagedResult<PersonRow>> {
+    let unfiltered = facets.policy.block_unrated.is_empty()
+        && facets.entity_scope.is_unscoped()
         && can_use_fast_person_taxonomy(
             video_item_types,
             include_item_types,
-            parent_id,
-            policy.parental_rating_limit,
-            policy.blocked_tags,
-            scoped_entity_ids,
+            facets.parent_id,
+            facets.policy.parental_rating_limit,
+            facets.policy.blocked_tags,
+            None,
             search,
         );
     // Resolve client spelling against the stored video kinds once so the
@@ -778,14 +1006,6 @@ pub async fn list_person_page_scoped_with_policy(
                 .is_none_or(|types| types.iter().any(|t| t.eq_ignore_ascii_case(kind)))
         })
         .collect();
-    let facets = FacetScope {
-        visible_library_ids,
-        include_item_types: None,
-        parent_id,
-        recursive,
-        policy,
-        scoped_entity_ids,
-    };
     if facets.is_empty()
         || selected.is_empty()
         || ids.include.as_ref().is_some_and(Vec::is_empty)
@@ -802,8 +1022,8 @@ pub async fn list_person_page_scoped_with_policy(
     // read the narrow credits index instead of every credit document.
     let full_directory = ids.include.is_none()
         && term.is_none()
-        && parent_id.is_none()
-        && scoped_entity_ids.is_none()
+        && facets.parent_id.is_none()
+        && facets.entity_scope.is_unscoped()
         && (!fields.skip_total_count || limit == i64::MAX);
     let mut credit = facets.entities();
     let join = Expr::col((Credits, CreditCol::EntityId)).equals((MediaEntities, EntCol::Id));
@@ -932,14 +1152,45 @@ pub async fn list_official_ratings_scoped_with_policy(
     policy: VisibilityPolicy<'_>,
     scoped_entity_ids: Option<&[i64]>,
 ) -> DbResult<Vec<String>> {
-    let facets = FacetScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy,
-        scoped_entity_ids,
-    };
+    list_official_ratings_with_scope(
+        pool,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id,
+            recursive,
+            policy,
+            entity_scope: EntityScope::from_ids(scoped_entity_ids),
+        },
+    )
+    .await
+}
+
+pub async fn list_official_ratings_for_virtual_rule(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    policy: VisibilityPolicy<'_>,
+    rule_query: &ItemQuery,
+) -> DbResult<Vec<String>> {
+    list_official_ratings_with_scope(
+        pool,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id: None,
+            recursive: true,
+            policy,
+            entity_scope: EntityScope::VirtualRule(rule_query),
+        },
+    )
+    .await
+}
+
+async fn list_official_ratings_with_scope(
+    pool: &PgPool,
+    facets: FacetScope<'_>,
+) -> DbResult<Vec<String>> {
     if facets.is_empty() {
         return Ok(Vec::new());
     }
@@ -1010,6 +1261,14 @@ pub async fn list_name_prefixes_scoped(
     .await
 }
 
+fn prefix_sort_key_sql(use_pinyin_sort: bool) -> &'static str {
+    if use_pinyin_sort {
+        "trim(coalesce(nullif(pinyin_sort_name, ''), nullif(btrim(sort_name), ''), name))"
+    } else {
+        "coalesce(nullif(btrim(sort_name), ''), btrim(name))"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn list_name_prefixes_scoped_with_policy(
     pool: &PgPool,
@@ -1021,22 +1280,53 @@ pub async fn list_name_prefixes_scoped_with_policy(
     policy: VisibilityPolicy<'_>,
     scoped_entity_ids: Option<&[i64]>,
 ) -> DbResult<Vec<String>> {
-    let facets = FacetScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy,
-        scoped_entity_ids,
-    };
+    list_name_prefixes_with_scope(
+        pool,
+        use_pinyin_sort,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id,
+            recursive,
+            policy,
+            entity_scope: EntityScope::from_ids(scoped_entity_ids),
+        },
+    )
+    .await
+}
+
+pub async fn list_name_prefixes_for_virtual_rule(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    use_pinyin_sort: bool,
+    policy: VisibilityPolicy<'_>,
+    rule_query: &ItemQuery,
+) -> DbResult<Vec<String>> {
+    list_name_prefixes_with_scope(
+        pool,
+        use_pinyin_sort,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id: None,
+            recursive: true,
+            policy,
+            entity_scope: EntityScope::VirtualRule(rule_query),
+        },
+    )
+    .await
+}
+
+async fn list_name_prefixes_with_scope(
+    pool: &PgPool,
+    use_pinyin_sort: bool,
+    facets: FacetScope<'_>,
+) -> DbResult<Vec<String>> {
     if facets.is_empty() {
         return Ok(Vec::new());
     }
-    let sort_key = if use_pinyin_sort {
-        "trim(coalesce(nullif(pinyin_sort_name, ''), nullif(btrim(sort_name), ''), name))"
-    } else {
-        "trim(coalesce(sort_name, name))"
-    };
+    let sort_key = prefix_sort_key_sql(use_pinyin_sort);
     let initial = format!("upper(left({sort_key}, 1))");
     let prefix = if use_pinyin_sort {
         format!("CASE WHEN {initial} ~ '^[A-Z]$' THEN {initial} ELSE '#' END")
@@ -1140,14 +1430,54 @@ pub async fn list_dictionary_values_scoped_with_policy(
     policy: VisibilityPolicy<'_>,
     scoped_entity_ids: Option<&[i64]>,
 ) -> DbResult<Vec<String>> {
-    let facets = FacetScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy,
-        scoped_entity_ids,
-    };
+    list_dictionary_values_with_scope(
+        pool,
+        kind,
+        video_item_types,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id,
+            recursive,
+            policy,
+            entity_scope: EntityScope::from_ids(scoped_entity_ids),
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_dictionary_values_for_virtual_rule(
+    pool: &PgPool,
+    kind: DictionaryKind,
+    video_item_types: &[&str],
+    visible_library_ids: &[i64],
+    include_item_types: Option<&[String]>,
+    policy: VisibilityPolicy<'_>,
+    rule_query: &ItemQuery,
+) -> DbResult<Vec<String>> {
+    list_dictionary_values_with_scope(
+        pool,
+        kind,
+        video_item_types,
+        FacetScope {
+            visible_library_ids,
+            include_item_types,
+            parent_id: None,
+            recursive: true,
+            policy,
+            entity_scope: EntityScope::VirtualRule(rule_query),
+        },
+    )
+    .await
+}
+
+async fn list_dictionary_values_with_scope(
+    pool: &PgPool,
+    kind: DictionaryKind,
+    video_item_types: &[&str],
+    facets: FacetScope<'_>,
+) -> DbResult<Vec<String>> {
     if facets.is_empty() {
         return Ok(Vec::new());
     }
@@ -1258,9 +1588,11 @@ pub async fn list_dictionary_values_scoped_with_policy(
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL_VIDEO_ITEM_TYPES, EntCol, FacetScope, PostgresQueryBuilder,
-        can_use_fast_person_taxonomy,
+        ALL_VIDEO_ITEM_TYPES, EntCol, EntityScope, FacetScope, ItemQuery, PostgresQueryBuilder,
+        TaxonomyKind, can_use_fast_person_taxonomy, facet_source, json_facet_source,
+        prefix_sort_key_sql,
     };
+    use crate::repo::items::VirtualLibraryQuery;
 
     #[test]
     fn inclusive_tag_predicates_stay_literal_for_generic_plans() {
@@ -1275,7 +1607,7 @@ mod tests {
                 tag_blocking_mode_inclusive: true,
                 ..Default::default()
             },
-            scoped_entity_ids: None,
+            entity_scope: EntityScope::All,
         };
         let (select, _) = scope
             .entities()
@@ -1301,6 +1633,89 @@ mod tests {
             assert!(sql.contains(&format!("linlang_normalized_text_array({alias}.tags) ?| $")));
             assert!(!sql.to_lowercase().contains("family"));
         }
+    }
+
+    #[test]
+    fn parentless_json_facets_query_media_entities_directly_and_preserve_binds() {
+        let scope = FacetScope {
+            visible_library_ids: &[1, 2],
+            include_item_types: None,
+            parent_id: None,
+            recursive: true,
+            policy: Default::default(),
+            entity_scope: EntityScope::All,
+        };
+        let (predicate, values) = scope.video_sql(ALL_VIDEO_ITEM_TYPES);
+        assert_eq!(values.len(), 9);
+        assert!(!predicate.contains("media_items.parent_id"));
+        assert!(!predicate.contains("media_items.series_id"));
+        assert!(!predicate.contains("media_items.season_id"));
+        assert!(predicate.contains("$4::bigint IS NULL"));
+        let sql = json_facet_source("genres", &predicate, scope.source_table());
+        assert!(sql.contains("FROM media_entities media_items"), "{sql}");
+        assert!(!sql.contains("catalog_entries"), "{sql}");
+
+        let with_parent = FacetScope {
+            parent_id: Some(42),
+            ..scope
+        };
+        let (parent_pred, parent_vals) = with_parent.video_sql(ALL_VIDEO_ITEM_TYPES);
+        assert_eq!(parent_vals.len(), 9);
+        assert!(parent_pred.contains("media_items.parent_id"));
+        let parent_sql = facet_source(
+            TaxonomyKind::Studios,
+            &parent_pred,
+            with_parent.source_table(),
+        );
+        assert!(
+            parent_sql.contains("FROM catalog_entries media_items"),
+            "{parent_sql}"
+        );
+    }
+
+    #[test]
+    fn non_pinyin_prefix_sort_key_falls_back_when_sort_name_is_blank() {
+        let non_pinyin = prefix_sort_key_sql(false);
+        assert_eq!(
+            non_pinyin,
+            "coalesce(nullif(btrim(sort_name), ''), btrim(name))"
+        );
+        let pinyin = prefix_sort_key_sql(true);
+        assert!(pinyin.contains("nullif(btrim(sort_name), '')"));
+    }
+
+    #[test]
+    fn virtual_rule_entity_scope_pushes_down_sql_semijoin() {
+        let rule_query = ItemQuery {
+            library_ids: Some(vec![10]),
+            item_type: Some("Movie".into()),
+            collapse_media_versions: true,
+            virtual_rule: Some(VirtualLibraryQuery {
+                min_production_year: Some(2020),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let scope = FacetScope {
+            visible_library_ids: &[10],
+            include_item_types: None,
+            parent_id: None,
+            recursive: true,
+            policy: Default::default(),
+            entity_scope: EntityScope::VirtualRule(&rule_query),
+        };
+        let (entities_sql, _) = scope
+            .entities()
+            .column(EntCol::Id)
+            .build(PostgresQueryBuilder);
+        assert!(entities_sql.contains(r#""media_entities"."id" IN (SELECT"#));
+        assert!(entities_sql.contains("production_year"));
+
+        let (video_pred, video_vals) = scope.video_sql(ALL_VIDEO_ITEM_TYPES);
+        assert!(video_vals.len() > 9);
+        assert!(video_pred.contains("media_items.id IN (SELECT"));
+        assert!(video_pred.contains("$10"), "{video_pred}");
+        assert!(video_pred.contains("$11"), "{video_pred}");
     }
 
     #[test]

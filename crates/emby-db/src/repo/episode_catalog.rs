@@ -4,11 +4,12 @@ use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait, sea_query::NullOrdering,
+    QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
+    sea_query::{NullOrdering, PostgresQueryBuilder},
 };
 use sqlx::PgPool;
 
-use super::{VisibilityPolicy, positional_policy_filter};
+use super::{VisibilityPolicy, items::ItemQuery, positional_policy_filter};
 use crate::repo::pagination::{PagedResult, SortDirection};
 use crate::{
     entities::{
@@ -239,22 +240,19 @@ pub async fn get_for_series_ids(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-/// Count and page narrow catalogue keys in one snapshot. The left join keeps
-/// the count available even when the requested page is empty.
-pub async fn virtual_episode_page(
-    pool: &PgPool,
+#[derive(Clone, Copy)]
+enum SeriesScope<'a> {
+    All,
+    Ids(&'a [i64]),
+    VirtualRule(&'a ItemQuery),
+}
+
+fn build_virtual_episode_page_statement(
     visible_library_ids: &[i64],
+    scope: SeriesScope<'_>,
     policy: VisibilityPolicy<'_>,
-    query: VirtualEpisodeQuery,
-) -> DbResult<PagedResult<VirtualEpisode>> {
-    if visible_library_ids.is_empty()
-        || (!query.include_total && query.limit.is_some_and(|n| n <= 0))
-    {
-        return Ok(PagedResult {
-            items: Vec::new(),
-            total_count: 0,
-        });
-    }
+    query: &VirtualEpisodeQuery,
+) -> Statement {
     let (tags, visibility) = positional_policy_filter(
         "series",
         3,
@@ -283,6 +281,33 @@ pub async fn virtual_episode_page(
     } else {
         "NULL::text"
     };
+    let mut values: Vec<sea_orm::Value> = vec![
+        visible_library_ids.to_vec().into(),
+        query.series_id.into(),
+        policy.parental_rating_limit.into(),
+        tags.into(),
+        policy.tag_blocking_mode_inclusive.into(),
+        query
+            .limit
+            .map(|n| n.clamp(0, MAX_VIRTUAL_EPISODE_LIMIT))
+            .into(),
+        Ord::max(query.start_index, 0).into(),
+    ];
+    let series_scope_sql = match scope {
+        SeriesScope::All => String::new(),
+        SeriesScope::Ids(ids) => {
+            values.push(ids.to_vec().into());
+            format!("AND series.id = ANY(${})", values.len())
+        }
+        SeriesScope::VirtualRule(rule_query) => {
+            let (sub_sql, sub_vals) = rule_query
+                .unbounded_virtual_entity_subquery()
+                .build(PostgresQueryBuilder);
+            let shifted = ItemQuery::shift_pg_placeholders(&sub_sql, values.len());
+            values.extend(sub_vals);
+            format!("AND series.id IN ({shifted})")
+        }
+    };
     let sql = format!(
         r#"WITH candidates AS (
                SELECT series.primary_version_id AS series_id, remote.season_number, remote.episode_number,
@@ -291,6 +316,7 @@ pub async fn virtual_episode_page(
                JOIN media_entities series ON series.id = remote.series_entity_id
                WHERE series.type = 'Series' AND series.library_id = ANY($1)
                  AND series.primary_version_id IS NOT NULL AND ($2::bigint IS NULL OR series.primary_version_id = $2)
+                 {series_scope_sql}
                  AND ({visibility})
                  AND remote.premiere_date {comparison} NOW()
                  AND NOT EXISTS (
@@ -322,22 +348,31 @@ pub async fn virtual_episode_page(
            ORDER BY page.premiere_date, page.series_id, page.season_number, page.episode_number"#
     );
     // arch-guard: allow-raw-sql(single-snapshot CTE count-plus-page LEFT JOIN ON TRUE virtual episode query)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [
-            visible_library_ids.to_vec().into(),
-            query.series_id.into(),
-            policy.parental_rating_limit.into(),
-            tags.into(),
-            policy.tag_blocking_mode_inclusive.into(),
-            query
-                .limit
-                .map(|n| n.clamp(0, MAX_VIRTUAL_EPISODE_LIMIT))
-                .into(),
-            Ord::max(query.start_index, 0).into(),
-        ],
-    );
+    Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
+}
+
+async fn virtual_episode_page_with_scope(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    scope: SeriesScope<'_>,
+    policy: VisibilityPolicy<'_>,
+    query: VirtualEpisodeQuery,
+) -> DbResult<PagedResult<VirtualEpisode>> {
+    let empty_scope = match scope {
+        SeriesScope::All => false,
+        SeriesScope::Ids(ids) => ids.is_empty(),
+        SeriesScope::VirtualRule(rule_query) => rule_query.force_empty,
+    };
+    if visible_library_ids.is_empty()
+        || empty_scope
+        || (!query.include_total && query.limit.is_some_and(|n| n <= 0))
+    {
+        return Ok(PagedResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
+    }
+    let stmt = build_virtual_episode_page_statement(visible_library_ids, scope, policy, &query);
     let rows = orm_db(pool).query_all_raw(stmt).await.map_err(orm_err)?;
     let total_count = rows
         .first()
@@ -359,4 +394,107 @@ pub async fn virtual_episode_page(
         }
     }
     Ok(PagedResult { items, total_count })
+}
+
+/// Count and page narrow catalogue keys in one snapshot. The left join keeps
+/// the count available even when the requested page is empty.
+pub async fn virtual_episode_page(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    query: VirtualEpisodeQuery,
+) -> DbResult<PagedResult<VirtualEpisode>> {
+    virtual_episode_page_with_scope(pool, visible_library_ids, SeriesScope::All, policy, query)
+        .await
+}
+
+/// Scoped variant constraining results to a materialized set of canonical
+/// Series entity IDs (e.g. a bounded virtual library or external chart).
+pub async fn virtual_episode_page_scoped(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    allowed_series_entity_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    query: VirtualEpisodeQuery,
+) -> DbResult<PagedResult<VirtualEpisode>> {
+    let scope = allowed_series_entity_ids.map_or(SeriesScope::All, SeriesScope::Ids);
+    virtual_episode_page_with_scope(pool, visible_library_ids, scope, policy, query).await
+}
+
+/// Unbounded pure virtual-library variant that pushes Series membership into
+/// PostgreSQL as a SQL semi-join instead of materializing Series IDs.
+pub async fn virtual_episode_page_for_virtual_rule(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    rule_query: &ItemQuery,
+    policy: VisibilityPolicy<'_>,
+    query: VirtualEpisodeQuery,
+) -> DbResult<PagedResult<VirtualEpisode>> {
+    virtual_episode_page_with_scope(
+        pool,
+        visible_library_ids,
+        SeriesScope::VirtualRule(rule_query),
+        policy,
+        query,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::items::VirtualLibraryQuery;
+
+    #[test]
+    fn virtual_episode_page_supports_all_ids_and_virtual_rule_semijoin_scopes() {
+        let query = VirtualEpisodeQuery {
+            series_id: None,
+            kind: VirtualEpisodeKind::Upcoming,
+            start_index: 0,
+            limit: Some(25),
+            include_total: true,
+            primary_image: false,
+            thumb_image: false,
+        };
+        let all = build_virtual_episode_page_statement(
+            &[10],
+            SeriesScope::All,
+            VisibilityPolicy::default(),
+            &query,
+        );
+        assert!(!all.sql.contains("series.id = ANY("));
+        assert!(!all.sql.contains("AND series.id IN (SELECT"));
+
+        let ids = build_virtual_episode_page_statement(
+            &[10],
+            SeriesScope::Ids(&[101, 102]),
+            VisibilityPolicy::default(),
+            &query,
+        );
+        assert!(ids.sql.contains("AND series.id = ANY($8)"), "{}", ids.sql);
+
+        let rule_query = ItemQuery {
+            library_ids: Some(vec![10]),
+            item_type: Some("Series".into()),
+            collapse_media_versions: true,
+            virtual_rule: Some(VirtualLibraryQuery {
+                min_production_year: Some(2024),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pushed = build_virtual_episode_page_statement(
+            &[10],
+            SeriesScope::VirtualRule(&rule_query),
+            VisibilityPolicy::default(),
+            &query,
+        );
+        assert!(
+            pushed.sql.contains("AND series.id IN (SELECT"),
+            "{}",
+            pushed.sql
+        );
+        assert!(pushed.sql.contains("$8"), "{}", pushed.sql);
+        assert!(pushed.sql.contains("$9"), "{}", pushed.sql);
+    }
 }

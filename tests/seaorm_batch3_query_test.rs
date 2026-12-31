@@ -185,6 +185,13 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
         let selected = if q.virtual_rule.is_some() { b } else { a };
         assert_projections(&pool, &search, &[selected]).await?;
         for (is_played, is_favorite) in [(Some(false), None), (None, Some(false))] {
+            let expected_filtered = if q.virtual_rule.is_some() {
+                // Under fixed-pool virtual library semantics (M5-P2-11), `b` fills the
+                // 1-slot Stage 1 pool, so Stage 2 client filters must not refill `fresh`.
+                &[][..]
+            } else {
+                &[fresh][..]
+            };
             assert_projections(
                 &pool,
                 &ItemQuery {
@@ -192,7 +199,7 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
                     is_favorite,
                     ..q.clone()
                 },
-                &[fresh],
+                expected_filtered,
             )
             .await?;
         }

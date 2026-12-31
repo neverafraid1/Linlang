@@ -39,7 +39,7 @@ pub fn virtual_entry_allowed_by_policy(
     true
 }
 
-fn collection_type_allows(collection_type: &str, item_type: &str) -> bool {
+pub(super) fn collection_type_allows(collection_type: &str, item_type: &str) -> bool {
     match collection_type.trim().to_ascii_lowercase().as_str() {
         "movies" => item_type.eq_ignore_ascii_case("Movie"),
         "tvshows" => item_type.eq_ignore_ascii_case("Series"),
@@ -47,19 +47,50 @@ fn collection_type_allows(collection_type: &str, item_type: &str) -> bool {
     }
 }
 
-/// Keep the requested upstream ranks before matching local copies. Lowering
-/// MaxItems must not promote an old, lower-ranked title when a copy is missing.
-pub fn select_chart_window<T: MatchEntry>(list: &ExternalListRow, mut entries: Vec<T>) -> Vec<T> {
+fn select_chart_window_for<T: MatchEntry>(
+    collection_type: &str,
+    max_items: Option<i32>,
+    mut entries: Vec<T>,
+) -> Vec<T> {
     entries.retain(|entry| {
         collection_type_allows(
-            &list.collection_type,
+            collection_type,
             canonical_external_media_type(entry.match_key().1),
         )
     });
-    if let Some(cap) = list.max_items.filter(|&n| n > 0) {
+    if let Some(cap) = max_items.filter(|&n| n > 0) {
         entries.truncate(cap as usize);
     }
     entries
+}
+
+/// Keep the requested upstream ranks before matching local copies. Lowering
+/// MaxItems must not promote an old, lower-ranked title when a copy is missing.
+pub fn select_chart_window<T: MatchEntry>(list: &ExternalListRow, entries: Vec<T>) -> Vec<T> {
+    select_chart_window_for(&list.collection_type, list.max_items, entries)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ChartRankSpec<'a> {
+    pub id: i64,
+    pub collection_type: &'a str,
+    pub max_items: Option<i32>,
+    pub show_missing_items: bool,
+    pub source_library_ids: Option<&'a [i64]>,
+    pub pinned_item_ids: &'a [i64],
+}
+
+impl<'a> ChartRankSpec<'a> {
+    fn from_row(list: &'a ExternalListRow) -> Self {
+        Self {
+            id: list.id,
+            collection_type: &list.collection_type,
+            max_items: list.max_items,
+            show_missing_items: list.show_missing_items,
+            source_library_ids: list.source_library_ids.as_deref(),
+            pinned_item_ids: &list.pinned_item_ids,
+        }
+    }
 }
 
 /// The public ID is a version for a local title and the list item ID for
@@ -78,8 +109,17 @@ pub(super) async fn ranked_items(
     visible: &[i64],
     viewer: Option<&UserAccessContext>,
 ) -> emby_db::DbResult<Vec<RankedItem>> {
-    let mut charts = [(list, ChartRanks::new(list.max_items))];
-    rank_charts(pool, &mut charts, visible, viewer).await?;
+    ranked_items_for_spec(pool, ChartRankSpec::from_row(list), visible, viewer).await
+}
+
+pub(super) async fn ranked_items_for_spec(
+    pool: &emby_db::PgPool,
+    spec: ChartRankSpec<'_>,
+    visible: &[i64],
+    viewer: Option<&UserAccessContext>,
+) -> emby_db::DbResult<Vec<RankedItem>> {
+    let mut charts = [(spec, ChartRanks::new(spec.max_items))];
+    rank_chart_specs(pool, &mut charts, visible, viewer).await?;
     let [(_, ranks)] = charts;
     Ok(ranks.items)
 }
@@ -244,9 +284,31 @@ pub(crate) async fn collection_chart_counts(
         .collect())
 }
 
-async fn rank_charts(
+async fn rank_charts<'a>(
     pool: &emby_db::PgPool,
-    charts: &mut [(&ExternalListRow, ChartRanks)],
+    charts: &mut [(&'a ExternalListRow, ChartRanks)],
+    visible: &[i64],
+    viewer: Option<&UserAccessContext>,
+) -> emby_db::DbResult<()> {
+    let mut specs: Vec<(ChartRankSpec<'a>, ChartRanks)> = charts
+        .iter_mut()
+        .map(|(list, ranks)| {
+            (
+                ChartRankSpec::from_row(list),
+                std::mem::replace(ranks, ChartRanks::new(None)),
+            )
+        })
+        .collect();
+    rank_chart_specs(pool, &mut specs, visible, viewer).await?;
+    for ((_, dst), (_, src)) in charts.iter_mut().zip(specs) {
+        *dst = src;
+    }
+    Ok(())
+}
+
+async fn rank_chart_specs(
+    pool: &emby_db::PgPool,
+    charts: &mut [(ChartRankSpec<'_>, ChartRanks)],
     visible: &[i64],
     viewer: Option<&UserAccessContext>,
 ) -> emby_db::DbResult<()> {
@@ -267,10 +329,9 @@ async fn rank_charts(
     let mut list_ids = Vec::new();
     for (list, ranks) in charts.iter_mut() {
         for pin in list.pinned_item_ids.iter().filter_map(|id| pins.get(id)) {
-            if collection_type_allows(&list.collection_type, &pin.media_type)
+            if collection_type_allows(list.collection_type, &pin.media_type)
                 && list
                     .source_library_ids
-                    .as_ref()
                     .is_none_or(|ids| ids.contains(&pin.library_id))
             {
                 ranks.push_local(
@@ -291,7 +352,13 @@ async fn rank_charts(
     }
     let windows: Vec<_> = charts
         .iter()
-        .map(|(list, _)| select_chart_window(list, grouped.remove(&list.id).unwrap_or_default()))
+        .map(|(list, _)| {
+            select_chart_window_for(
+                list.collection_type,
+                list.max_items,
+                grouped.remove(&list.id).unwrap_or_default(),
+            )
+        })
         .collect();
     let entries: Vec<_> = charts
         .iter()
@@ -299,7 +366,7 @@ async fn rank_charts(
         .flat_map(|((list, _), window)| {
             window
                 .iter()
-                .map(move |stub| (stub, list.source_library_ids.as_deref()))
+                .map(move |stub| (stub, list.source_library_ids))
         })
         .collect();
     let matches =
@@ -318,7 +385,7 @@ async fn rank_charts(
                         !matches.contains_key(&stub.id)
                             && virtual_entry_allowed_by_policy(&stub.media_type, policy)
                     })
-                    .map(move |stub| (stub, list.source_library_ids.as_deref()))
+                    .map(move |stub| (stub, list.source_library_ids))
             })
             .collect();
         if missing_candidates.is_empty() {

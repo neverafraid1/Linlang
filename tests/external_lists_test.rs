@@ -2419,6 +2419,143 @@ async fn external_list_virtual_item_and_collection_authorization_guards() {
         200
     );
 
+    // 3a (M5-OPT-7): External virtual artwork uses managed cache + scaling + nosniff + 304.
+    let img_resp = app
+        .get_auth(
+            &format!("/Items/{virtual_col_item_id}/Images/Primary?maxWidth=16"),
+            &u_with_b_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), 200);
+    assert_eq!(
+        img_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let img_etag = img_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("cached external artwork must emit ETag")
+        .to_owned();
+    let cond_resp = app
+        .get_auth(
+            &format!("/Items/{virtual_col_item_id}/Images/Primary?maxWidth=16"),
+            &u_with_b_token,
+        )
+        .header("If-None-Match", &img_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cond_resp.status(), 304);
+
+    // 3b (M5-P1-12): A duplicate copy of the same canonical movie in unselected lib_a
+    // must NOT authorize u_only_a to see or open AuthzCol (which is scoped only to lib_b),
+    // and static fallback (ShowMissingItems=false) must keep child selection inside lib_b.
+    let _dup_in_a = insert_movie_with_tmdb(
+        &pool,
+        lib_a,
+        &format!("AuthzMovieB_DupA_{suffix}"),
+        &tmdb_b.to_string(),
+        None,
+        2023,
+        &format!("{suffix}_dupa"),
+    )
+    .await;
+    assert_eq!(
+        app.get_auth(
+            &format!("/Users/{u_only_a_id}/Items?ParentId={target_col_id}"),
+            &u_only_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404,
+        "duplicate copy in unselected lib_a must not authorize external collection"
+    );
+    let u_only_a_boxsets: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{u_only_a_id}/Items?Recursive=true&IncludeItemTypes=BoxSet&Ids={target_col_id}"
+            ),
+            &u_only_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        u_only_a_boxsets["TotalRecordCount"], 0,
+        "external collection scoped to lib_b must not appear for u_only_a via lib_a duplicate"
+    );
+    assert_eq!(
+        app.get_auth(
+            &format!("/Items/{target_col_id}/Images/Primary"),
+            &u_only_a_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404,
+        "external collection artwork must not be authorized via lib_a duplicate"
+    );
+
+    // 3c (M5-P2-15): Lowering MaxItems=1 pushes rank-2 virtual_vlib_item_id outside
+    // the active chart window — direct detail and image MUST return 404 even for admin.
+    assert_eq!(
+        put_auth(
+            &app,
+            &format!("/Linlang/ExternalLists/{vlib_list_id}"),
+            &admin_token
+        )
+        .json(&json!({
+            "Name": format!("AuthzVlib_{suffix}"),
+            "Provider": "mdblist",
+            "SourceUrl": list_url,
+            "ShowMissingItems": true,
+            "MaxItems": 1,
+            "CollectionType": "movies",
+            "SourceLibraryIds": [lib_b.to_string()]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        app.get_auth(
+            &format!("/Users/{admin_id}/Items/{virtual_vlib_item_id}"),
+            &admin_token
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404,
+        "virtual item outside MaxItems window must return 404"
+    );
+    assert_eq!(
+        app.get_auth(
+            &format!("/Items/{virtual_vlib_item_id}/Images/Primary"),
+            &admin_token
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404,
+        "virtual item artwork outside MaxItems window must return 404"
+    );
+
     // 4. Turning off ShowMissingItems denies virtual item detail & image even for admin
     assert_eq!(
         put_auth(
@@ -2461,6 +2598,43 @@ async fn external_list_virtual_item_and_collection_authorization_guards() {
         .unwrap()
         .status(),
         404
+    );
+
+    // 5 (M5-P2-15 + M5-D11): Once the previously missing title exists locally in lib_b,
+    // its obsolete virtual item ID MUST return 404 even for unrestricted admin.
+    let _local_now = insert_movie_with_tmdb(
+        &pool,
+        lib_b,
+        &format!("AuthzNowLocal_{suffix}"),
+        &tmdb_missing.to_string(),
+        None,
+        2024,
+        &format!("{suffix}_nowlocal"),
+    )
+    .await;
+    assert_eq!(
+        app.get_auth(
+            &format!("/Users/{admin_id}/Items/{virtual_col_item_id}"),
+            &admin_token
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404,
+        "obsolete virtual item ID must return 404 once matched locally"
+    );
+    assert_eq!(
+        app.get_auth(
+            &format!("/Items/{virtual_col_item_id}/Images/Primary"),
+            &admin_token
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        404,
+        "obsolete virtual item image must return 404 once matched locally"
     );
 
     // Cleanup
@@ -2515,6 +2689,8 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
     m_old.community_rating = Some(9.2);
     m_old.extra_data = json!({"CriticRating": "31"});
     m_old.run_time_ticks = Some(72_000_000_000);
+    m_old.width = Some(1920);
+    m_old.container = Some("matroska".into());
     m_old.genres = json!(["Drama"]);
     m_old.studios = json!(["ChartStudioA"]);
     m_old.provider_ids = json!({ "Tmdb": tmdb_old.to_string() });
@@ -2526,6 +2702,8 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
     m_new.community_rating = Some(7.8);
     m_new.extra_data = json!({"CriticRating": 92});
     m_new.run_time_ticks = Some(60_000_000_000);
+    m_new.width = Some(3840);
+    m_new.container = Some("mov,mp4".into());
     m_new.genres = json!(["Sci-Fi"]);
     m_new.studios = json!(["ChartStudioB"]);
     m_new.provider_ids = json!({ "Tmdb": tmdb_new.to_string() });
@@ -2713,6 +2891,95 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
         assert_eq!(movie["ProviderIds"]["Tmdb"], tmdb_old.to_string());
         assert!(movie.get("ImageTags").is_none());
     }
+
+    // M5-NEW-3: Extended item filters must evaluate accurately on external charts
+    // (authoritative SQL on local entries + fail-closed semantics on virtual entries).
+    let by_local_provider: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&AnyProviderIdEquals=Tmdb.{tmdb_old}"
+            ),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_local_provider["TotalRecordCount"], 1);
+    assert_eq!(by_local_provider["Items"][0]["Id"], old_id.to_string());
+
+    let by_virtual_provider: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&AnyProviderIdEquals=Tmdb.{tmdb_missing}"
+            ),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_virtual_provider["TotalRecordCount"], 1);
+    assert_eq!(by_virtual_provider["Items"][0]["LocationType"], "Virtual");
+
+    let only_4k: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&Is4K=true"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(only_4k["TotalRecordCount"], 1);
+    assert_eq!(only_4k["Items"][0]["Id"], new_id.to_string());
+
+    let hd_mkv: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&IsHD=true&Containers=mkv"
+            ),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hd_mkv["TotalRecordCount"], 1);
+    assert_eq!(hd_mkv["Items"][0]["Id"], old_id.to_string());
+
+    let require_tvdb: Value = app
+        .get_auth(
+            &format!(
+                "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&HasTvdbId=true"
+            ),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(require_tvdb["TotalRecordCount"], 0);
 
     // 1. /Years, /Genres, /Studios, /Items/Prefixes scoped strictly to matched local items
     let years: Value = app

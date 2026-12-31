@@ -183,7 +183,7 @@ async fn collect_virtual_library_candidates(
         pool,
         (!config.source_library_ids.is_empty()).then_some(config.source_library_ids.as_slice()),
         None,
-        None,
+        Some(&library.r#type),
     )
     .await?;
     if source_ids.is_empty() {

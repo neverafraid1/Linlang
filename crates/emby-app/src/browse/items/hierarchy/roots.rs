@@ -272,7 +272,7 @@ async fn rule_library_child_query(
     access: &emby_catalog::access::UserAccessContext,
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
-    visible_sources: &[i64],
+    visible_sources: &[(i64, String)],
 ) -> AppResult<ItemQuery> {
     let mut query = ItemQuery {
         user_id: Some(visibility_user_id),
@@ -280,11 +280,11 @@ async fn rule_library_child_query(
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
-    let sources = visible_sources
-        .iter()
-        .copied()
-        .filter(|id| config.source_library_ids.is_empty() || config.source_library_ids.contains(id))
-        .collect();
+    let sources = emby_catalog::virtual_libraries::select_physical_source_ids(
+        visible_sources,
+        &config.source_library_ids,
+        &library.r#type,
+    );
     emby_catalog::virtual_libraries::apply_rules(
         &state.db,
         library.id,
@@ -352,7 +352,7 @@ pub(in crate::browse::items) async fn library_root_child_counts(
     if !rule_libraries.is_empty() {
         // A rule may include physical libraries outside the current root page.
         let sources =
-            emby_catalog::virtual_libraries::visible_physical_library_ids(&state.db, None, &access)
+            emby_catalog::virtual_libraries::visible_physical_library_sources(&state.db, &access)
                 .await?;
         let mut queries = Vec::with_capacity(rule_libraries.len());
         for (library, config) in rule_libraries {

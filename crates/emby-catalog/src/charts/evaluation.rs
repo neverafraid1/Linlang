@@ -1,5 +1,15 @@
 use super::*;
-use emby_db::repo::items::{SortKey, SortSpec};
+use emby_db::repo::items::{ItemQuery, SortKey, SortSpec};
+
+fn has_non_empty_list(values: &Option<Vec<String>>) -> bool {
+    values
+        .as_deref()
+        .is_some_and(|items| items.iter().any(|item| !item.trim().is_empty()))
+}
+
+fn is_virtual_known_provider(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("tmdb") || name.trim().eq_ignore_ascii_case("imdb")
+}
 
 fn entry_matches_search(entry: &ChartEntry, needle_lower: &str, enable_chinese: bool) -> bool {
     let (name, original_title): (&str, Option<&str>) = match entry {
@@ -168,6 +178,73 @@ impl ExternalListEvalFilters<'_> {
             && !self.exclude_item_types.iter().any(matches_type)
     }
 
+    fn has_extended_predicates(&self) -> bool {
+        self.any_provider_id_equals.is_some()
+            || !self.provider_id_presence.is_empty()
+            || self.has_overview.is_some()
+            || self.has_official_rating.is_some()
+            || self.has_parental_rating.is_some()
+            || has_non_empty_list(&self.official_ratings)
+            || self.min_premiere_date.is_some()
+            || self.max_premiere_date.is_some()
+            || self.is_hd.is_some()
+            || self.is_4k.is_some()
+            || self.is_locked.is_some()
+            || self.has_subtitles.is_some()
+            || has_non_empty_list(&self.video_codecs)
+            || has_non_empty_list(&self.audio_codecs)
+            || has_non_empty_list(&self.subtitle_codecs)
+            || has_non_empty_list(&self.containers)
+            || self.is_special_season.is_some()
+            || self.is_unaired.is_some()
+            || self.parent_index_number.is_some()
+            || has_non_empty_list(&self.person_ids)
+            || has_non_empty_list(&self.person_names)
+    }
+
+    /// Returns `true` when at least one extended predicate cannot possibly be
+    /// satisfied by any virtual missing chart entry (fail-closed for missing
+    /// media-file, rating, person, or unsupported provider attributes).
+    fn virtual_impossible_for_extended_predicates(&self) -> bool {
+        let missing_media_attr = self.is_hd.is_some()
+            || self.is_4k.is_some()
+            || self.has_subtitles == Some(true)
+            || self.has_official_rating == Some(true)
+            || self.has_parental_rating == Some(true)
+            || self.is_locked == Some(true)
+            || self.is_special_season.is_some()
+            || self.is_unaired.is_some()
+            || self.parent_index_number.is_some()
+            || has_non_empty_list(&self.official_ratings)
+            || has_non_empty_list(&self.video_codecs)
+            || has_non_empty_list(&self.audio_codecs)
+            || has_non_empty_list(&self.subtitle_codecs)
+            || has_non_empty_list(&self.containers)
+            || has_non_empty_list(&self.person_ids)
+            || has_non_empty_list(&self.person_names);
+        if missing_media_attr {
+            return true;
+        }
+        if let Some(pairs) = self.any_provider_id_equals.as_deref()
+            && !pairs
+                .iter()
+                .any(|(provider, _)| is_virtual_known_provider(provider))
+        {
+            return true;
+        }
+        self.provider_id_presence
+            .iter()
+            .any(|(provider, expected)| *expected && !is_virtual_known_provider(provider))
+    }
+
+    fn needs_virtual_extended_metadata(&self) -> bool {
+        self.any_provider_id_equals.is_some()
+            || !self.provider_id_presence.is_empty()
+            || self.has_overview.is_some()
+            || self.min_premiere_date.is_some()
+            || self.max_premiere_date.is_some()
+    }
+
     /// Slice ranks when they already determine membership and order, or the
     /// filtered rows when selection depends on metadata or user data.
     fn page<T>(&self, items: Vec<T>) -> (Vec<T>, i32) {
@@ -178,8 +255,167 @@ impl ExternalListEvalFilters<'_> {
     }
 }
 
+fn virtual_premiere_datetime(item: &ExternalListItemRow) -> Option<DateTime<Utc>> {
+    item.production_year
+        .and_then(|year| chrono::NaiveDate::from_ymd_opt(year, 1, 1))
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|dt| dt.and_utc())
+}
+
+fn virtual_matches_provider_pair(item: &ExternalListItemRow, provider: &str, value: &str) -> bool {
+    let expected = value.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    let prov = provider.trim();
+    if prov.eq_ignore_ascii_case("tmdb") {
+        item.tmdb_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| id.eq_ignore_ascii_case(expected))
+    } else if prov.eq_ignore_ascii_case("imdb") {
+        item.imdb_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| id.eq_ignore_ascii_case(expected))
+    } else {
+        false
+    }
+}
+
+fn virtual_matches_extended_filters(
+    item: &ExternalListItemRow,
+    filters: &ExternalListEvalFilters<'_>,
+) -> bool {
+    if filters.virtual_impossible_for_extended_predicates() {
+        return false;
+    }
+    if let Some(pairs) = filters.any_provider_id_equals.as_deref()
+        && !pairs
+            .iter()
+            .any(|(provider, value)| virtual_matches_provider_pair(item, provider, value))
+    {
+        return false;
+    }
+    for (provider, expected) in &filters.provider_id_presence {
+        let present = if provider.trim().eq_ignore_ascii_case("tmdb") {
+            item.tmdb_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        } else if provider.trim().eq_ignore_ascii_case("imdb") {
+            item.imdb_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        } else {
+            false
+        };
+        if present != *expected {
+            return false;
+        }
+    }
+    if let Some(expected) = filters.has_overview {
+        let has = item
+            .overview
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has != expected {
+            return false;
+        }
+    }
+    if filters.min_premiere_date.is_some() || filters.max_premiere_date.is_some() {
+        let Some(premiere) = virtual_premiere_datetime(item) else {
+            return false;
+        };
+        if filters.min_premiere_date.is_some_and(|min| premiere < min)
+            || filters.max_premiere_date.is_some_and(|max| premiere > max)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_local_extended_filter_query(
+    query: &ChartQuery<'_>,
+    filters: &ExternalListEvalFilters<'_>,
+    local_version_ids: Vec<i64>,
+) -> ItemQuery {
+    let mut local_q = ItemQuery {
+        ids: Some(local_version_ids),
+        order_by_ids: false,
+        collapse_media_versions: false,
+        skip_total_count: true,
+        user_id: Some(query.user_id),
+        any_provider_id_equals: filters.any_provider_id_equals.clone(),
+        provider_id_presence: filters.provider_id_presence.clone(),
+        has_overview: filters.has_overview,
+        has_official_rating: filters.has_official_rating,
+        has_parental_rating: filters.has_parental_rating,
+        official_ratings: filters.official_ratings.clone(),
+        min_premiere_date: filters.min_premiere_date,
+        max_premiere_date: filters.max_premiere_date,
+        is_hd: filters.is_hd,
+        is_4k: filters.is_4k,
+        is_locked: filters.is_locked,
+        has_subtitles: filters.has_subtitles,
+        video_codecs: filters.video_codecs.clone(),
+        audio_codecs: filters.audio_codecs.clone(),
+        subtitle_codecs: filters.subtitle_codecs.clone(),
+        containers: filters.containers.clone(),
+        is_special_season: filters.is_special_season,
+        is_unaired: filters.is_unaired,
+        parent_index_number: filters.parent_index_number,
+        person_ids: filters.person_ids.clone(),
+        person_names: filters.person_names.clone(),
+        person_types: filters.person_types.clone(),
+        ..Default::default()
+    };
+    query.access.apply_to_item_query(&mut local_q);
+    local_q.library_ids = Some(query.visible_physical_ids.to_vec());
+    local_q
+}
+
+async fn apply_extended_rank_filters(
+    pool: &emby_db::PgPool,
+    query: &ChartQuery<'_>,
+    filters: &ExternalListEvalFilters<'_>,
+    ranks: &mut Vec<matching::RankedItem>,
+) -> emby_db::DbResult<()> {
+    if !filters.has_extended_predicates() {
+        return Ok(());
+    }
+    let local_ids: Vec<i64> = ranks
+        .iter()
+        .filter(|rank| rank.local.is_some())
+        .map(|rank| rank.id)
+        .collect();
+    let matched_locals: HashSet<i64> = if local_ids.is_empty() {
+        HashSet::new()
+    } else {
+        let local_q = build_local_extended_filter_query(query, filters, local_ids);
+        emby_db::repo::items::query_ordered_version_ids(pool, &local_q)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let prune_virtual = filters.virtual_impossible_for_extended_predicates();
+    ranks.retain(|rank| {
+        if rank.local.is_some() {
+            matched_locals.contains(&rank.id)
+        } else {
+            !prune_virtual
+        }
+    });
+    Ok(())
+}
+
 fn entry_matches_static_filters(entry: &ChartEntry, ctx: &StaticFilterContext<'_>) -> bool {
     let filters = ctx.filters;
+    if let ChartEntry::Virtual(item) = entry
+        && !virtual_matches_extended_filters(item, filters)
+    {
+        return false;
+    }
     let (is_folder, year, rating) = match entry {
         ChartEntry::Local(row) => (row.is_folder, row.production_year, row.community_rating),
         ChartEntry::Virtual(item) => (
@@ -508,21 +744,39 @@ fn sort_chart_entries(
     user_states: &HashMap<i64, EntryUserState>,
     enable_pinyin_sort: bool,
 ) {
+    let random_seed = sort_spec
+        .has_random()
+        .then(|| chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64);
+    sort_chart_entries_with_seed(
+        entries,
+        sort_spec,
+        user_states,
+        enable_pinyin_sort,
+        random_seed,
+    );
+}
+
+fn sort_chart_entries_with_seed(
+    entries: &mut Vec<ChartEntry>,
+    sort_spec: &emby_db::repo::items::SortSpec,
+    user_states: &HashMap<i64, EntryUserState>,
+    enable_pinyin_sort: bool,
+    random_seed: Option<u64>,
+) {
     let mut indexed: Vec<IndexedChartEntry> = entries
         .drain(..)
         .enumerate()
         .map(|(orig_idx, entry)| {
             let sort_key = entry_sort_key(&entry, enable_pinyin_sort);
-            let rand_key = if sort_spec.has_random() {
+            let rand_key = if let Some(seed) = random_seed {
                 let id = match &entry {
                     ChartEntry::Local(r) => r.id,
                     ChartEntry::Virtual(v) => v.id,
                 };
-                // Mix per-request timestamp nanos + id for non-trivial shuffle without external RNG dep
-                let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64;
+                // Mix once-per-request seed + entry id for non-trivial shuffle without external RNG dep
                 (id as u64)
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add(nanos ^ (orig_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    .wrapping_add(seed ^ (orig_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
             } else {
                 0
             };
@@ -587,6 +841,39 @@ async fn fill_search_runtimes(
     Ok(())
 }
 
+async fn rehydrate_chart_page_rows(
+    pool: &emby_db::PgPool,
+    query: &ChartQuery<'_>,
+    page: &mut Vec<ChartEntry>,
+    preserve_search_runtime: bool,
+) -> emby_db::DbResult<()> {
+    let ids: Vec<_> = page
+        .iter()
+        .filter_map(|entry| match entry {
+            ChartEntry::Local(row) => Some(row.id),
+            ChartEntry::Virtual(_) => None,
+        })
+        .collect();
+    let mut rows = query.local_rows(pool, &ids, query.fields).await?;
+    page.retain_mut(|entry| {
+        let ChartEntry::Local(row) = entry else {
+            return true;
+        };
+        let Some(mut fresh) = rows.remove(&row.id) else {
+            return false;
+        };
+        if fresh.entity_id != row.entity_id || fresh.content_id != row.content_id {
+            return false;
+        }
+        if preserve_search_runtime {
+            fresh.run_time_ticks = row.run_time_ticks;
+        }
+        **row = fresh;
+        true
+    });
+    Ok(())
+}
+
 pub async fn select_chart_page(
     pool: &emby_db::PgPool,
     list: &ExternalListRow,
@@ -597,6 +884,9 @@ pub async fn select_chart_page(
     let mut ranks =
         matching::ranked_items(pool, list, query.visible_physical_ids, Some(query.access)).await?;
     ranks.retain(|item| filters.matches_rank(item));
+    if !ranks.is_empty() {
+        apply_extended_rank_filters(pool, &query, filters, &mut ranks).await?;
+    }
     if ranks.is_empty() {
         return Ok((Vec::new(), 0, None));
     }
@@ -657,7 +947,9 @@ pub async fn select_chart_page(
         || !filters.genres.is_empty()
         || !filters.studios.is_empty()
         || !filters.tags.is_empty()
-        || !filters.exclude_tags.is_empty();
+        || !filters.exclude_tags.is_empty()
+        || (filters.needs_virtual_extended_metadata()
+            && ranks.iter().any(|rank| rank.local.is_none()));
     if !needs_metadata {
         let (page, total) = filters.page(ranks);
         return Ok((
@@ -741,30 +1033,7 @@ pub async fn select_chart_page(
 
     let (mut page, total) = filters.page(entries);
     if fields != full {
-        let ids: Vec<_> = page
-            .iter()
-            .filter_map(|entry| match entry {
-                ChartEntry::Local(row) => Some(row.id),
-                ChartEntry::Virtual(_) => None,
-            })
-            .collect();
-        let mut rows = query.local_rows(pool, &ids, query.fields).await?;
-        page.retain_mut(|entry| {
-            let ChartEntry::Local(row) = entry else {
-                return true;
-            };
-            let Some(mut fresh) = rows.remove(&row.id) else {
-                return false;
-            };
-            if fresh.entity_id != row.entity_id || fresh.content_id != row.content_id {
-                return false;
-            }
-            if search_runtime {
-                fresh.run_time_ticks = row.run_time_ticks;
-            }
-            **row = fresh;
-            true
-        });
+        rehydrate_chart_page_rows(pool, &query, &mut page, search_runtime).await?;
     }
     Ok((page, total, preloaded))
 }
@@ -808,4 +1077,211 @@ fn rank_filters_and_paging_preserve_missing_slots_before_hydration() {
     let (local, total) = ranked_page(0, 1, true);
     assert_eq!(total, 1);
     assert_eq!(local[0].id, 11);
+}
+
+#[cfg(test)]
+mod extended_filter_and_sort_tests {
+    use super::*;
+
+    fn sample_virtual(
+        id: i64,
+        title: &str,
+        year: Option<i32>,
+        tmdb: Option<&str>,
+        imdb: Option<&str>,
+    ) -> ExternalListItemRow {
+        ExternalListItemRow {
+            id,
+            list_id: 1,
+            position: id as i32,
+            media_type: "Movie".into(),
+            title: title.into(),
+            original_title: None,
+            production_year: year,
+            overview: Some("A chart overview".into()),
+            community_rating: Some(8.5),
+            tmdb_id: tmdb.map(str::to_owned),
+            imdb_id: imdb.map(str::to_owned),
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!(["Sci-Fi"]),
+            enriched_language: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn virtual_extended_filters_evaluate_metadata_and_fail_closed_for_media_fields() {
+        let item = sample_virtual(
+            100,
+            "Interstellar",
+            Some(2014),
+            Some("157336"),
+            Some("tt0816692"),
+        );
+
+        // Available metadata predicates match accurately.
+        let matching_provider = ExternalListEvalFilters {
+            any_provider_id_equals: Some(vec![("tmdb".into(), "157336".into())]),
+            provider_id_presence: vec![
+                ("Tmdb".into(), true),
+                ("Imdb".into(), true),
+                ("Tvdb".into(), false),
+            ],
+            has_overview: Some(true),
+            has_official_rating: Some(false),
+            has_parental_rating: Some(false),
+            has_subtitles: Some(false),
+            is_locked: Some(false),
+            min_premiere_date: Some(
+                chrono::DateTime::parse_from_rfc3339("2014-01-01T00:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            max_premiere_date: Some(
+                chrono::DateTime::parse_from_rfc3339("2014-12-31T23:59:59Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            ..Default::default()
+        };
+        assert!(virtual_matches_extended_filters(&item, &matching_provider));
+
+        // Mismatched provider ID or empty malformed provider list rejects.
+        assert!(!virtual_matches_extended_filters(
+            &item,
+            &ExternalListEvalFilters {
+                any_provider_id_equals: Some(vec![("tmdb".into(), "999".into())]),
+                ..Default::default()
+            }
+        ));
+        assert!(!virtual_matches_extended_filters(
+            &item,
+            &ExternalListEvalFilters {
+                any_provider_id_equals: Some(vec![]),
+                ..Default::default()
+            }
+        ));
+
+        // Unavailable media-file, rating, codec, person, and tvdb-presence predicates fail closed.
+        let fail_closed_cases = [
+            ExternalListEvalFilters {
+                is_hd: Some(true),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                is_hd: Some(false),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                is_4k: Some(true),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                has_subtitles: Some(true),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                has_official_rating: Some(true),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                has_parental_rating: Some(true),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                is_locked: Some(true),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                official_ratings: Some(vec!["PG-13".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                video_codecs: Some(vec!["hevc".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                audio_codecs: Some(vec!["aac".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                subtitle_codecs: Some(vec!["srt".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                containers: Some(vec!["mkv".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                person_ids: Some(vec!["123".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                person_names: Some(vec!["Nolan".into()]),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                provider_id_presence: vec![("Tvdb".into(), true)],
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                is_special_season: Some(false),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                is_unaired: Some(false),
+                ..Default::default()
+            },
+            ExternalListEvalFilters {
+                parent_index_number: Some(1),
+                ..Default::default()
+            },
+        ];
+        for filters in fail_closed_cases {
+            assert!(
+                filters.virtual_impossible_for_extended_predicates(),
+                "expected virtual_impossible for {filters:?}"
+            );
+            assert!(!virtual_matches_extended_filters(&item, &filters));
+        }
+    }
+
+    #[test]
+    fn random_sort_uses_single_request_seed_deterministically() {
+        let make_entries = || {
+            (1..=6)
+                .map(|id| {
+                    ChartEntry::Virtual(Box::new(sample_virtual(
+                        id,
+                        &format!("Title {id}"),
+                        Some(2020),
+                        None,
+                        None,
+                    )))
+                })
+                .collect::<Vec<_>>()
+        };
+        let sort = SortSpec::parse(Some("Random"), None);
+        let mut first = make_entries();
+        let mut second = make_entries();
+        sort_chart_entries_with_seed(&mut first, &sort, &HashMap::new(), false, Some(0x1234_5678));
+        sort_chart_entries_with_seed(
+            &mut second,
+            &sort,
+            &HashMap::new(),
+            false,
+            Some(0x1234_5678),
+        );
+        let ids = |entries: &[ChartEntry]| {
+            entries
+                .iter()
+                .map(|e| match e {
+                    ChartEntry::Virtual(v) => v.id,
+                    ChartEntry::Local(l) => l.id,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ids(&second));
+    }
 }

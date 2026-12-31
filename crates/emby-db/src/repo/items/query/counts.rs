@@ -15,10 +15,14 @@ use std::collections::HashMap;
 pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
     !q.skip_total_count
         && effective_limit != Some(0)
-        && (q.name_contains.as_deref().is_some_and(|term| !term.trim().is_empty())
+        && (q.normalized_name_contains().is_some()
             // Both page and count would otherwise probe the same TV folders.
-            || (q.user_id.is_some() && q.is_played.is_some()
-                && filters::item_query_can_include_tv_folder(q)))
+            || (q.user_id.is_some()
+                && q.is_played.is_some()
+                && filters::item_query_can_include_tv_folder(q))
+            // A bounded virtual pool with client filters must count client
+            // matches inside the fixed pool rather than clamping a raw count.
+            || filters::is_filtered_bounded_virtual_pool(q))
 }
 
 fn count_select(plan: &QueryPlan<'_>) -> SelectStatement {
@@ -49,13 +53,19 @@ pub async fn count_rule_libraries(
     // Bound the size of the UNION even for unpaged library listings.
     for batch in queries.chunks_mut(32) {
         let mut union: Option<SelectStatement> = None;
+        let mut filtered_bounded = Vec::new();
         for (id, query) in batch.iter_mut() {
             if query.force_empty {
                 counts.insert(*id, 0);
                 continue;
             }
             query.normalize_types();
-            let mut select = count_select(&QueryPlan::new(query, Projection::Rows));
+            let plan = QueryPlan::new(query, Projection::Rows);
+            if super::is_filtered_bounded_virtual_pool(query) {
+                filtered_bounded.push((*id, query.clone()));
+                continue;
+            }
+            let mut select = count_select(&plan);
             select.expr(Expr::val(*id));
             if let Some(combined) = &mut union {
                 combined.union(UnionType::All, select);
@@ -73,11 +83,27 @@ pub async fn count_rule_libraries(
                 *total = capped_total(query, *total);
             }
         }
+        for (id, query) in filtered_bounded {
+            let plan = QueryPlan::new(&query, Projection::Rows);
+            let total = live_count(&db, &plan).await?;
+            counts.insert(id, total);
+        }
     }
     Ok(counts)
 }
 
 async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
+    if let Some(vr) = plan
+        .q
+        .virtual_rule
+        .as_ref()
+        .filter(|vr| vr.max_pool_items.is_some())
+        && super::is_filtered_bounded_virtual_pool(plan.q)
+    {
+        return fetch_optional_value(db, &super::bounded_pool_count_select(plan, vr))
+            .await?
+            .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())));
+    }
     fetch_optional_value(db, &count_select(plan))
         .await?
         .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())))

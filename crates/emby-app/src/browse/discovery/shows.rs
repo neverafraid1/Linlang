@@ -166,6 +166,98 @@ pub async fn get_upcoming(
     virtual_episode_response(&state, &auth, &q, VirtualEpisodeKind::Upcoming).await
 }
 
+async fn load_virtual_episode_page(
+    state: &Browse,
+    user_id: Uuid,
+    access: &UserAccessContext,
+    parent_id: Option<&str>,
+    base_query: emby_db::repo::episode_catalog::VirtualEpisodeQuery,
+) -> AppResult<Option<emby_db::repo::PagedResult<VirtualEpisode>>> {
+    use emby_catalog::virtual_libraries::{ResolvedVirtualScope, virtual_scope_for_library};
+    use emby_db::repo::episode_catalog::{
+        virtual_episode_page_for_virtual_rule, virtual_episode_page_scoped,
+    };
+
+    let policy = access.visibility_policy();
+    let Some(parent_id) = parent_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(Some(
+            virtual_episode_page_scoped(
+                &state.db,
+                &access.visible_library_ids,
+                None,
+                policy,
+                base_query,
+            )
+            .await?,
+        ));
+    };
+    if !is_well_formed_media_id(parent_id) {
+        return Err(AppError::InvalidMediaId);
+    }
+    if let Some(resolved) = parse_media_id(parent_id)
+        && let Some(library) = emby_db::repo::libraries::get_by_id(&state.db, resolved).await?
+    {
+        if let Some(config) = library.virtual_library_config()? {
+            return match virtual_scope_for_library(
+                &state.db,
+                &library,
+                &config,
+                access,
+                user_id,
+                Some(vec!["series".into()]),
+            )
+            .await?
+            {
+                ResolvedVirtualScope::UnboundedRule {
+                    effective_library_ids,
+                    query: rule_query,
+                    ..
+                } => Ok(Some(
+                    virtual_episode_page_for_virtual_rule(
+                        &state.db,
+                        &effective_library_ids,
+                        &rule_query,
+                        policy,
+                        base_query,
+                    )
+                    .await?,
+                )),
+                ResolvedVirtualScope::Materialized(scope) => Ok(Some(
+                    virtual_episode_page_scoped(
+                        &state.db,
+                        &scope.effective_library_ids,
+                        Some(&scope.matched_entity_ids),
+                        policy,
+                        base_query,
+                    )
+                    .await?,
+                )),
+                ResolvedVirtualScope::Empty | ResolvedVirtualScope::Physical => Ok(None),
+            };
+        }
+        if !access.visible_library_ids.contains(&library.id) {
+            return Ok(None);
+        }
+        return Ok(Some(
+            virtual_episode_page_scoped(&state.db, &[library.id], None, policy, base_query).await?,
+        ));
+    }
+
+    let series_row = require_show_series(state, parent_id, access, false).await?;
+    let mut series_query = base_query;
+    series_query.series_id = Some(series_row.id);
+    Ok(Some(
+        virtual_episode_page_scoped(
+            &state.db,
+            &access.visible_library_ids,
+            None,
+            policy,
+            series_query,
+        )
+        .await?,
+    ))
+}
+
 async fn virtual_episode_response(
     state: &Browse,
     auth: &AuthenticatedUser,
@@ -174,20 +266,6 @@ async fn virtual_episode_response(
 ) -> AppResult<Value> {
     let user_id = user_id_from_query(auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let series_id = if let Some(parent_id) = q
-        .parent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if !is_well_formed_media_id(parent_id) {
-            return Err(AppError::InvalidMediaId);
-        }
-        let series_row = require_show_series(state, parent_id, &access, false).await?;
-        Some(series_row.id)
-    } else {
-        None
-    };
     // Missing and Upcoming always use aired order, independent of browse sorting.
     let options = q.list_options(ItemProjection::ShowBrowse, false);
     let image_requested = |kind| {
@@ -198,25 +276,25 @@ async fn virtual_episode_response(
             kind,
         )
     };
-    let page = emby_db::repo::episode_catalog::virtual_episode_page(
-        &state.db,
-        &access.visible_library_ids,
-        access.visibility_policy(),
-        emby_db::repo::episode_catalog::VirtualEpisodeQuery {
-            series_id,
-            kind,
-            start_index: q.start_index.unwrap_or(0).max(0),
-            limit: Some(
-                q.limit
-                    .unwrap_or(VIRTUAL_EPISODES_MAX_LIMIT)
-                    .clamp(0, VIRTUAL_EPISODES_MAX_LIMIT),
-            ),
-            include_total: q.enable_total_record_count != Some(false),
-            primary_image: image_requested("Primary"),
-            thumb_image: image_requested("Thumb"),
-        },
-    )
-    .await?;
+    let base_query = emby_db::repo::episode_catalog::VirtualEpisodeQuery {
+        series_id: None,
+        kind,
+        start_index: q.start_index.unwrap_or(0).max(0),
+        limit: Some(
+            q.limit
+                .unwrap_or(VIRTUAL_EPISODES_MAX_LIMIT)
+                .clamp(0, VIRTUAL_EPISODES_MAX_LIMIT),
+        ),
+        include_total: q.enable_total_record_count != Some(false),
+        primary_image: image_requested("Primary"),
+        thumb_image: image_requested("Thumb"),
+    };
+    let Some(page) =
+        load_virtual_episode_page(state, user_id, &access, q.parent_id.as_deref(), base_query)
+            .await?
+    else {
+        return Ok(empty_items_value());
+    };
     let items: Vec<_> = page
         .items
         .into_iter()
@@ -340,7 +418,9 @@ pub(super) fn show_episodes_cache_key(
     access: &UserAccessContext,
 ) -> Option<String> {
     if access.visibility_policy().is_restricted()
-        || q.search_term.is_some()
+        || q.search_term
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
         || q.start_item_id.is_some()
         || q.adjacent_to.is_some()
         || q.parent_id
@@ -597,7 +677,12 @@ fn apply_show_item_filters(
     item_query.exclude_ids = parse_show_item_ids(query.exclude_item_ids.as_deref())?;
     let is_played = browse_requested_is_played(query);
     let is_favorite = browse_requested_is_favorite(query);
-    item_query.name_contains = query.search_term.clone();
+    item_query.name_contains = query
+        .search_term
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     item_query.is_played = is_played;
     item_query.is_favorite = is_favorite;
     item_query.has_overview = query.has_overview;

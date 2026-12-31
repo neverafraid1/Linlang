@@ -19,7 +19,8 @@ use crate::{
     },
     repo::{
         items::sort::{
-            SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders, projected_sort_order_parts,
+            SortDirection, SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders,
+            projected_sort_order_parts,
         },
         visibility::seaorm_visibility_condition,
     },
@@ -28,8 +29,8 @@ use sea_orm::{
     Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait, JoinType, Statement,
     Value,
     sea_query::{
-        Alias, CommonTableExpression, Expr, Func, PostgresQueryBuilder, Query, SelectStatement,
-        Values, WithClause,
+        Alias, Asterisk, CommonTableExpression, Expr, Func, PostgresQueryBuilder, Query,
+        SelectStatement, Values, WithClause,
     },
 };
 use uuid::Uuid;
@@ -41,6 +42,32 @@ const ENTITY: &str = "_selected_entity_id";
 const PAGE_JOINS: &str = "FROM page
     JOIN media_versions version ON version.id = page._selected_version_id
     JOIN catalog_entries media_items ON media_items.id = version.entity_id";
+
+fn virtual_rule_allows_entity_fast_path(q: &ItemQuery, vr: &VirtualLibraryQuery) -> bool {
+    if q.group_virtual_pool_by_content
+        || vr.min_video_width.is_some()
+        || vr.hdr_mode.is_some()
+        || vr.min_runtime_ticks.is_some()
+        || vr.max_runtime_ticks.is_some()
+        || !vr.pinned_item_ids.is_empty()
+        || vr.max_pool_items.is_some()
+        || vr.deterministic_random_seed.is_some()
+        || vr.taste_profile.is_some()
+    {
+        return false;
+    }
+    // Restrict virtual-rule entity fast path strictly to Movie-only queries:
+    // - Movies always collapse 1:1 by entity (never synthetic Series/Season rows),
+    // - `folder_played` is never invoked (user filters operate on content_id),
+    // - primary_version_id is always an eligible representative with all version
+    //   predicates excluded, and tie-breaking uses primary_version_id for exact
+    //   order parity with the collapsed version path.
+    if let Some(types) = q.item_types.as_deref() {
+        !types.is_empty() && types.iter().all(|t| t == "Movie")
+    } else {
+        q.item_type.as_deref() == Some("Movie")
+    }
+}
 
 /// Returns true when the query explicitly restricts results to a non-empty
 /// subset of entity-grouped types (Movie/Series/Season/Episode), has no
@@ -70,9 +97,11 @@ pub(in crate::repo::items) fn can_use_entity_primary_version_fast_path(
         || q.subtitle_codecs.is_some()
         || q.containers.is_some()
         || q.has_subtitles.is_some()
-        || q.virtual_rule.is_some()
     {
         return false;
+    }
+    if let Some(vr) = q.virtual_rule.as_ref() {
+        return virtual_rule_allows_entity_fast_path(q, vr);
     }
 
     let is_entity_grouped_type = |t: &str| matches!(t, "Movie" | "Series" | "Season" | "Episode");
@@ -83,6 +112,51 @@ pub(in crate::repo::items) fn can_use_entity_primary_version_fast_path(
     } else {
         false
     }
+}
+
+fn apply_virtual_pool_order(
+    select: &mut SelectStatement,
+    vr: &VirtualLibraryQuery,
+    sql_terms: &[SqlSortTerm],
+    primary_dir: SortDirection,
+) {
+    let col = |name: &'static str| Expr::col(Alias::new(name));
+    select
+        .order_by_expr(col("_v_pin_rank"), sea_orm::Order::Asc)
+        .order_by_expr(col("_v_pin_pos"), sea_orm::Order::Asc);
+    if vr.taste_profile.is_some() {
+        select
+            .order_by_expr(col("_v_taste_score"), sea_orm::Order::Desc)
+            .order_by_expr(col("_v_rand_hash"), sea_orm::Order::Asc)
+            .order_by_expr(col(VERSION), sea_orm::Order::Desc);
+    } else if vr.deterministic_random_seed.is_some() {
+        select
+            .order_by_expr(col("_v_rand_hash"), sea_orm::Order::Asc)
+            .order_by_expr(col(VERSION), sea_orm::Order::Asc);
+    } else {
+        apply_projected_sort_orders(select, sql_terms, None, col(VERSION), primary_dir);
+    }
+}
+
+fn join_ordered_ids(select: &mut SelectStatement, ids: &[i64]) {
+    // Project IDs and positions together. A single array bind avoids
+    // both a long CASE expression and an array scan for every row.
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    let len = ids.len() as i64;
+    let input = Query::select()
+        .expr_as(Expr::cust_with_values("unnest($1::bigint[])", [ids]), "id")
+        .expr_as(
+            Expr::cust_with_values("generate_series(1, $1::bigint)", [len]),
+            "pos",
+        )
+        .take();
+    select.join_subquery(
+        JoinType::InnerJoin,
+        input,
+        "requested",
+        Expr::col(("requested", "id")).equals(("version", "id")),
+    );
 }
 
 pub(in crate::repo::items) fn virtual_pool_order_sql(
@@ -123,6 +197,13 @@ impl QueryPlan<'_> {
         })
     }
 
+    fn bounded_virtual_pool(&self) -> Option<&VirtualLibraryQuery> {
+        self.q
+            .virtual_rule
+            .as_ref()
+            .filter(|vr| vr.max_pool_items.is_some())
+    }
+
     fn source(&self) -> SelectStatement {
         let mut select = Query::select();
         // Expand the view before paging only for predicates or sorting on
@@ -132,7 +213,7 @@ impl QueryPlan<'_> {
             || self.q.parent_index_number.is_some()
             || self.q.any_provider_id_equals.is_some()
             || self.q.issue_filter.is_some()
-            || self.q.virtual_rule.is_some()
+            || (self.q.virtual_rule.is_some() && !self.entity)
             || self.sort.clauses.iter().any(|clause| {
                 matches!(
                     clause.key,
@@ -159,24 +240,7 @@ impl QueryPlan<'_> {
             );
         }
         if let Some(ids) = self.q.ordered_ids() {
-            // Project IDs and positions together. A single array bind avoids
-            // both a long CASE expression and an array scan for every row.
-            let mut seen = std::collections::HashSet::with_capacity(ids.len());
-            let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
-            let len = ids.len() as i64;
-            let input = Query::select()
-                .expr_as(Expr::cust_with_values("unnest($1::bigint[])", [ids]), "id")
-                .expr_as(
-                    Expr::cust_with_values("generate_series(1, $1::bigint)", [len]),
-                    "pos",
-                )
-                .take();
-            select.join_subquery(
-                JoinType::InnerJoin,
-                input,
-                "requested",
-                Expr::col(("requested", "id")).equals(("version", "id")),
-            );
+            join_ordered_ids(&mut select, ids);
         }
         if self.q.collection_id.is_some() {
             select.join_as(
@@ -263,7 +327,11 @@ impl QueryPlan<'_> {
     }
 
     fn stable_id(&self) -> &'static str {
-        if self.entity { ENTITY } else { VERSION }
+        if self.entity && self.q.virtual_rule.is_none() {
+            ENTITY
+        } else {
+            VERSION
+        }
     }
 
     fn sort_projected(&self, select: &mut SelectStatement, table: &'static str) {
@@ -298,8 +366,10 @@ impl QueryPlan<'_> {
                 },
             );
         }
-        let stable = if self.entity {
+        let stable = if self.entity && self.q.virtual_rule.is_none() {
             ("media_items", "id")
+        } else if self.entity {
+            ("media_items", "primary_version_id")
         } else {
             ("version", "id")
         };
@@ -395,7 +465,9 @@ pub(super) async fn fetch_identifiers(
             fetch_values(db, &targets).await?,
         ));
     }
-    let rows = if plan.collapse && !plan.entity {
+    let rows = if let Some(vr) = plan.bounded_virtual_pool() {
+        db.query_all(&bounded_pool_page_select(plan, vr)).await
+    } else if plan.collapse && !plan.entity {
         db.query_all_raw(collapsed_statement(plan)).await
     } else {
         db.query_all(&plan.page_select()).await
@@ -440,7 +512,13 @@ pub(super) async fn fetch_page(
         return Ok((rows, None));
     }
     let fields = q.fields;
-    let rows = if plan.collapse && !plan.entity {
+    let rows = if let Some(vr) = plan.bounded_virtual_pool() {
+        let select = bounded_pool_page_select(plan, vr);
+        if plan.window {
+            return fetch_counted_media_items_from_select(db, &select, WINDOW_COL, fields).await;
+        }
+        fetch_media_items_from_select(db, &select, fields).await?
+    } else if plan.collapse && !plan.entity {
         let stmt = collapsed_statement(plan);
         if plan.window {
             return fetch_counted_media_items_from_statement(db, stmt, WINDOW_COL, fields).await;
@@ -534,7 +612,7 @@ fn bind(values: &mut Values, value: impl Into<Value>) -> String {
     format!("${}", values.0.len())
 }
 
-fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral: bool) {
+fn candidate_base_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>) {
     let group = if plan.collapse {
         plan.version_group()
     } else {
@@ -553,12 +631,342 @@ fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral
         .expr_as(Expr::col(("version", "id")), VERSION)
         .column(("version", "run_time_ticks"))
         .expr_as(Expr::cust(group), "_version_group");
+}
+
+fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral: bool) {
+    candidate_base_columns(select, plan);
     for (i, term) in plan.terms.iter().enumerate().skip(usize::from(lateral)) {
         select.expr_as(
             plan.sort_expression(term),
             Alias::new(SqlSortTerm::alias(i)),
         );
     }
+}
+
+/// Builds the Stage 1 membership `ItemQuery` for a bounded virtual pool
+/// (`vr.max_pool_items.is_some()`): physical sources + viewer ACL + configured
+/// collection types + rule predicates + pins + configured membership ranking,
+/// completely isolated from client filters and client presentation sorting.
+fn build_bounded_pool_stage1_query(q: &ItemQuery, vr: &VirtualLibraryQuery) -> ItemQuery {
+    let (item_type, item_types) = if let Some(pool_types) = vr
+        .pool_item_types
+        .as_ref()
+        .filter(|types| !types.is_empty())
+    {
+        if pool_types.len() == 1 {
+            (Some(pool_types[0].clone()), None)
+        } else {
+            (None, Some(pool_types.clone()))
+        }
+    } else {
+        (q.item_type.clone(), q.item_types.clone())
+    };
+    ItemQuery {
+        library_id: q.library_id,
+        library_ids: q.library_ids.clone(),
+        collection_id: q.collection_id,
+        item_type,
+        item_types,
+        parental_rating_limit: q.parental_rating_limit,
+        policy_blocked_tags: q.policy_blocked_tags.clone(),
+        policy_tag_blocking_mode_inclusive: q.policy_tag_blocking_mode_inclusive,
+        policy_block_unrated: q.policy_block_unrated,
+        user_id: q.user_id,
+        enable_pinyin_sort: q.enable_pinyin_sort,
+        collapse_media_versions: true,
+        group_virtual_pool_by_content: q.group_virtual_pool_by_content,
+        sort_by: vr.pool_sort_by.clone().or_else(|| {
+            (!vr.has_explicit_client_sort)
+                .then(|| q.sort_by.clone())
+                .flatten()
+        }),
+        sort_order: vr.pool_sort_order.clone().or_else(|| {
+            (!vr.has_explicit_client_sort)
+                .then(|| q.sort_order.clone())
+                .flatten()
+        }),
+        virtual_rule: Some(vr.clone()),
+        ..Default::default()
+    }
+}
+
+/// Stage 1 (`bounded_pool` CTE): fixes the bounded virtual library's membership
+/// and deterministic pool rank (`_pool_ord`) BEFORE any client filtering or
+/// client presentation sorting is applied.
+fn bounded_pool_subquery(q: &ItemQuery, vr: &VirtualLibraryQuery) -> SelectStatement {
+    let pool_query = build_bounded_pool_stage1_query(q, vr);
+    let pool_plan = QueryPlan::new(&pool_query, Projection::Rows);
+    let needs_pool_sort_terms =
+        vr.taste_profile.is_none() && vr.deterministic_random_seed.is_none();
+
+    let mut stage1 = pool_plan.filtered_select(needs_pool_sort_terms);
+    if needs_pool_sort_terms {
+        candidate_columns(&mut stage1, &pool_plan, false);
+    } else {
+        candidate_base_columns(&mut stage1, &pool_plan);
+    }
+    project_pool(&mut stage1, vr);
+
+    let mut pool_all = Query::select();
+    pool_all
+        .distinct_on(["_version_group"])
+        .column(Asterisk)
+        .from_subquery(stage1, "version_candidates")
+        .order_by("_version_group", sea_orm::Order::Asc);
+    if q.group_virtual_pool_by_content {
+        apply_virtual_pool_order(
+            &mut pool_all,
+            vr,
+            &pool_plan.terms,
+            pool_plan.sort.primary_direction,
+        );
+    } else {
+        pool_all
+            .order_by("_v_pin_rank", sea_orm::Order::Asc)
+            .order_by("_v_pin_pos", sea_orm::Order::Asc)
+            .order_by_expr(Expr::cust(VERSION_PRIORITY), sea_orm::Order::Asc)
+            .order_by(VERSION, sea_orm::Order::Asc);
+    }
+
+    let pool_rank = virtual_pool_order_sql(
+        vr,
+        &pool_plan.terms,
+        "",
+        pool_plan.sort.primary_direction.sql(),
+    );
+    let cap = vr.max_pool_items.map_or(0, |n| Ord::max(n, 0)) as u64;
+    let mut bounded = Query::select();
+    bounded
+        .column(ENTITY)
+        .column(VERSION)
+        .expr_as(
+            Expr::cust(format!("ROW_NUMBER() OVER (ORDER BY {pool_rank})")),
+            "_pool_ord",
+        )
+        .from_subquery(pool_all, "pool_all");
+    apply_virtual_pool_order(
+        &mut bounded,
+        vr,
+        &pool_plan.terms,
+        pool_plan.sort.primary_direction,
+    );
+    bounded.limit(cap);
+    bounded
+}
+
+/// Stage 2 (`client_matches`): joins the fixed `bounded_pool` CTE to hydrate
+/// only the minimal columns needed to evaluate client predicates and optional
+/// client presentation sorting.
+fn stage2_bounded_pool_matches(plan: &QueryPlan<'_>, use_client_sort: bool) -> SelectStatement {
+    let q = plan.q;
+    let needs_catalog = q.parent_id.is_some()
+        || q.parent_index_number.is_some()
+        || q.any_provider_id_equals.is_some()
+        || q.issue_filter.is_some()
+        || (use_client_sort
+            && plan.sort.clauses.iter().any(|clause| {
+                matches!(
+                    clause.key,
+                    SortKey::ParentIndexNumber
+                        | SortKey::SeriesPresentation
+                        | SortKey::SeriesSortName
+                )
+            }));
+    let mut select = Query::select();
+    select.from_as("bounded_pool", "bp").join_as(
+        JoinType::InnerJoin,
+        MediaVersions,
+        "version",
+        Expr::col(("version", "id")).equals(("bp", VERSION)),
+    );
+    if needs_catalog {
+        select.join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
+            "media_items",
+            Expr::col(("media_items", "id")).equals(("bp", ENTITY)),
+        );
+    } else {
+        select.join_as(
+            JoinType::InnerJoin,
+            MediaEntities,
+            "media_items",
+            Expr::col(("media_items", "id")).equals(("bp", ENTITY)),
+        );
+    }
+    if let Some(ids) = q.ordered_ids() {
+        join_ordered_ids(&mut select, ids);
+    }
+    if use_client_sort {
+        if plan
+            .sort
+            .clauses
+            .iter()
+            .any(|c| c.key == SortKey::DateLastContentAdded)
+        {
+            plan.join_episode_dates(&mut select);
+        }
+        if let Some(uid) = plan.sort_user {
+            select.join_as(
+                JoinType::LeftJoin,
+                UserItemData,
+                "sort_user_data",
+                Condition::all()
+                    .add(Expr::col(("sort_user_data", "user_id")).eq(uid))
+                    .add(
+                        Expr::col(("sort_user_data", "content_id"))
+                            .equals(("media_items", "content_id")),
+                    ),
+            );
+        }
+    }
+    select
+        .cond_where(filters::build_client_item_where_condition(plan))
+        .cond_where(filters::build_item_user_condition(
+            plan,
+            q.is_played,
+            q.is_favorite,
+            q.is_resumable,
+        ));
+    select
+}
+
+/// Exact standalone count of client-filtered rows inside a fixed bounded
+/// virtual pool (`Limit=0` and past-the-end pages).
+pub(super) fn bounded_pool_count_select(
+    plan: &QueryPlan<'_>,
+    vr: &VirtualLibraryQuery,
+) -> SelectStatement {
+    let bounded_cte = CommonTableExpression::new()
+        .table_name("bounded_pool")
+        .query(bounded_pool_subquery(plan.q, vr))
+        .to_owned();
+    let mut count = stage2_bounded_pool_matches(plan, false);
+    count
+        .expr(Func::count(Expr::col(Asterisk)))
+        .with_cte(WithClause::new().cte(bounded_cte).to_owned());
+    count
+}
+
+fn bounded_pool_page_select(plan: &QueryPlan<'_>, vr: &VirtualLibraryQuery) -> SelectStatement {
+    let bounded_cte = CommonTableExpression::new()
+        .table_name("bounded_pool")
+        .query(bounded_pool_subquery(plan.q, vr))
+        .to_owned();
+
+    let reorder_by_ids = plan.q.ordered_ids().is_some();
+    let has_non_empty_client_sort = plan.q.collection_id.is_none()
+        || plan
+            .q
+            .sort_by
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+    let use_client_sort =
+        !reorder_by_ids && vr.has_explicit_client_sort && has_non_empty_client_sort;
+    let mut page = stage2_bounded_pool_matches(plan, use_client_sort);
+    page.expr_as(Expr::col(("bp", ENTITY)), ENTITY)
+        .expr_as(Expr::col(("bp", VERSION)), VERSION);
+    if reorder_by_ids {
+        page.expr_as(Expr::col(("requested", "pos")), "_requested_pos")
+            .order_by(("requested", "pos"), sea_orm::Order::Asc);
+    } else if use_client_sort {
+        for (i, term) in plan.terms.iter().enumerate() {
+            let alias = Alias::new(SqlSortTerm::alias(i));
+            let expr = plan.sort_expression(term);
+            page.expr_as(expr, alias.clone());
+            term.apply_order_to_select(&mut page, Expr::col(alias));
+        }
+        page.order_by(("bp", VERSION), plan.sort.primary_direction.sea_order());
+    } else {
+        page.expr_as(Expr::col(("bp", "_pool_ord")), "_pool_ord")
+            .order_by(("bp", "_pool_ord"), sea_orm::Order::Asc);
+    }
+    if plan.window {
+        page.expr(Expr::cust(WINDOW_SQL));
+    }
+    if plan.projection != Projection::Targets {
+        page.offset(plan.start as u64);
+        if let Some(limit) = plan.limit {
+            page.limit(limit as u64);
+        }
+    }
+
+    let page_cte = CommonTableExpression::new()
+        .table_name("page")
+        .query(page)
+        .to_owned();
+
+    let mut select = Query::select();
+    select
+        .with_cte(WithClause::new().cte(bounded_cte).cte(page_cte).to_owned())
+        .from("page");
+    match plan.projection {
+        Projection::Targets => {
+            select.columns([("page", ENTITY), ("page", VERSION)]);
+        }
+        Projection::VersionIds => {
+            select.column(("page", VERSION));
+        }
+        Projection::CoverArtwork => {
+            select.column(("page", ENTITY)).expr(Expr::cust(
+                super::super::lookup::has_cover_artwork("page._selected_entity_id"),
+            ));
+        }
+        Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
+        Projection::Rows => {
+            select
+                .join_as(
+                    JoinType::InnerJoin,
+                    Catalog::Table,
+                    "media_items",
+                    Expr::col(("media_items", "id")).equals(("page", ENTITY)),
+                )
+                .join_as(
+                    JoinType::InnerJoin,
+                    MediaVersions,
+                    "version",
+                    Expr::col(("version", "id")).equals(("page", VERSION)),
+                );
+            apply_media_item_projection(
+                &mut select,
+                Alias::new("media_items"),
+                Alias::new("version"),
+                plan.q.fields,
+            );
+            if plan.window {
+                select.column(("page", WINDOW_COL));
+            }
+        }
+    }
+    if reorder_by_ids {
+        select.order_by(("page", "_requested_pos"), sea_orm::Order::Asc);
+    } else if use_client_sort {
+        apply_projected_sort_orders(
+            &mut select,
+            &plan.terms,
+            Some(Alias::new("page")),
+            Expr::col(("page", VERSION)),
+            plan.sort.primary_direction,
+        );
+    } else {
+        select.order_by(("page", "_pool_ord"), sea_orm::Order::Asc);
+    }
+    select
+}
+
+/// Builds a typed `SELECT media_items.id` subquery representing the canonical
+/// entity membership of an unbounded pure virtual-library rule for SQL
+/// semi-join pushdown.
+pub(super) fn unbounded_virtual_entity_subquery(q: &ItemQuery) -> SelectStatement {
+    let mut normalized = q.clone();
+    normalized.normalize_types();
+    let plan = QueryPlan::new(&normalized, Projection::Targets);
+    let mut select = plan.filtered_select(false);
+    select.column(("media_items", "id"));
+    if normalized.force_empty {
+        select.and_where(Expr::val(false));
+    }
+    select
 }
 
 const VERSION_PRIORITY: &str = "CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END";
@@ -1434,5 +1842,100 @@ mod tests {
         assert!(stmt.sql.contains("empty_stats AS"));
         assert!(stmt.sql.contains("empty_stats.scanned_count < $4"));
         assert!(stmt.sql.contains("empty_stats.oldest_candidate_date"));
+    }
+
+    #[test]
+    fn bounded_virtual_pool_separates_stage1_membership_from_stage2_client_filters_and_sort() {
+        let vr = VirtualLibraryQuery {
+            rule_min_community_rating: Some(7.5),
+            max_pool_items: Some(5),
+            has_explicit_client_sort: true,
+            pool_item_types: Some(vec!["Movie".into(), "Series".into()]),
+            pool_sort_by: Some("CommunityRating".into()),
+            pool_sort_order: Some("Descending".into()),
+            ..Default::default()
+        };
+        let q = ItemQuery {
+            library_ids: Some(vec![10]),
+            item_type: Some("Movie".into()),
+            name_contains: Some("dune".into()),
+            sort_by: Some("SortName".into()),
+            sort_order: Some("Ascending".into()),
+            collapse_media_versions: true,
+            start_index: 0,
+            limit: Some(10),
+            virtual_rule: Some(vr.clone()),
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        assert!(plan.window);
+        let page_sql = DbBackend::Postgres
+            .build(&bounded_pool_page_select(&plan, &vr))
+            .sql
+            .replace('"', "");
+        let (stage1, stage2) = page_sql
+            .split_once("page AS (")
+            .expect("bounded_pool CTE must precede page CTE");
+        // Stage 1 enforces pool types, rule predicates, configured pool sort, and cap
+        // WITHOUT applying client search or client Movie-only narrowing.
+        assert!(stage1.contains("WITH bounded_pool AS"), "{stage1}");
+        assert!(
+            stage1.contains("media_items.type IN ('Movie', 'Series')"),
+            "{stage1}"
+        );
+        assert!(stage1.contains("community_rating"), "{stage1}");
+        assert!(stage1.contains("ROW_NUMBER() OVER"), "{stage1}");
+        assert!(stage1.contains("LIMIT $"), "{stage1}");
+        assert!(!stage1.contains("search_text"), "{stage1}");
+        // Stage 2 applies client narrowing, search, client SortName, and window count.
+        assert!(stage2.contains("FROM bounded_pool AS bp"), "{stage2}");
+        assert!(stage2.contains("media_items.type = 'Movie'"), "{stage2}");
+        assert!(stage2.contains("search_text"), "{stage2}");
+        assert!(stage2.contains("COUNT(*) OVER()"), "{stage2}");
+
+        let count_sql = DbBackend::Postgres
+            .build(&bounded_pool_count_select(&plan, &vr))
+            .sql
+            .replace('"', "");
+        assert!(count_sql.contains("WITH bounded_pool AS"), "{count_sql}");
+        assert!(count_sql.contains("COUNT(*)"), "{count_sql}");
+        assert!(count_sql.contains("FROM bounded_pool AS bp"), "{count_sql}");
+        assert!(
+            count_sql.contains("media_items.type = 'Movie'"),
+            "{count_sql}"
+        );
+    }
+
+    #[test]
+    fn entity_fast_path_for_movie_virtual_rule_uses_media_entities_and_version_tiebreaker() {
+        let q = ItemQuery {
+            library_ids: Some(vec![10]),
+            item_type: Some("Movie".into()),
+            sort_by: Some("CommunityRating".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            limit: Some(20),
+            virtual_rule: Some(VirtualLibraryQuery {
+                min_production_year: Some(2020),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        assert!(plan.entity);
+        let ordered = DbBackend::Postgres
+            .build(&plan.ordered_page())
+            .sql
+            .replace('"', "");
+        assert!(
+            ordered.contains("FROM media_entities AS media_items"),
+            "{ordered}"
+        );
+        assert!(!ordered.contains("catalog_entries"), "{ordered}");
+        assert!(!ordered.contains("media_versions"), "{ordered}");
+        assert!(
+            ordered.contains("media_items.primary_version_id DESC"),
+            "virtual-rule entity fast path must tie-break by primary_version_id for collapsed parity: {ordered}"
+        );
     }
 }

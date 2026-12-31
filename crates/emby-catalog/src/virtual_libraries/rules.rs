@@ -6,7 +6,7 @@ use emby_db::DbResult;
 use emby_db::repo::items::{ItemQuery, VirtualLibraryQuery};
 use uuid::Uuid;
 
-use super::scope::visible_physical_library_ids;
+use super::scope::physical_library_ids;
 use crate::access::UserAccessContext;
 
 pub const TICKS_PER_MINUTE: i64 = 600_000_000;
@@ -75,10 +75,11 @@ pub async fn apply_virtual_library_config_to_item_query(
         return Ok(());
     }
 
-    let ids = visible_physical_library_ids(
+    let ids = physical_library_ids(
         pool,
         (!config.source_library_ids.is_empty()).then_some(config.source_library_ids.as_slice()),
-        access,
+        Some(access),
+        Some(collection_type),
     )
     .await?;
     apply_rules(
@@ -109,6 +110,7 @@ pub async fn apply_rules(
     query.library_ids = Some(effective_source_ids.clone());
     query.collapse_media_versions = true;
 
+    let allowed_types = virtual_library_allowed_types(collection_type);
     if effective_source_ids.is_empty() || !apply_allowed_types_to_query(query, collection_type) {
         query.force_empty = true;
         return Ok(());
@@ -131,9 +133,10 @@ pub async fn apply_rules(
         }
     };
 
-    // Count-only queries (`limit == Some(0)`) never need taste-profile scoring
-    // because taste scoring only affects ranking, not pool cardinality.
-    let skip_taste_load = query.limit == Some(0);
+    // Count-only queries (`limit == Some(0)`) can skip taste-profile scoring
+    // only when pool membership does not depend on ranking — either the pool
+    // is unbounded or there are no client-stage filters narrowing the cap.
+    let skip_taste_load = should_skip_taste_profile_load(query, config, &allowed_types);
     let taste_profile = if !skip_taste_load && config.mode == VirtualLibraryMode::TasteRecommend {
         if let Some(uid) = effective_user_id {
             query.user_id = Some(uid);
@@ -160,6 +163,7 @@ pub async fn apply_rules(
         deterministic_random_seed: config.random_seed_bucket(library_id, now),
         taste_profile,
         has_explicit_client_sort,
+        pool_item_types: Some(allowed_types),
         ..build_virtual_library_rules(config, now)
     };
 
@@ -216,5 +220,106 @@ pub fn build_virtual_library_rules(
         max_pool_items: config.max_items,
         taste_profile: None,
         has_explicit_client_sort: true,
+        pool_item_types: None,
+        pool_sort_by: Some(config.default_sort_by.clone()),
+        pool_sort_order: Some(config.default_sort_order.clone()),
+    }
+}
+
+fn should_skip_taste_profile_load(
+    query: &ItemQuery,
+    config: &VirtualLibraryConfig,
+    allowed_types: &[String],
+) -> bool {
+    query.limit == Some(0)
+        && (config.max_items.is_none()
+            || !query.has_bounded_pool_client_filters(Some(allowed_types)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taste_load_on_zero_limit_only_skips_when_pool_cardinality_is_rank_independent() {
+        let allowed = virtual_library_allowed_types("mixed");
+        let unbounded = VirtualLibraryConfig {
+            mode: VirtualLibraryMode::TasteRecommend,
+            max_items: None,
+            ..Default::default()
+        };
+        let bounded = VirtualLibraryConfig {
+            mode: VirtualLibraryMode::TasteRecommend,
+            max_items: Some(10),
+            ..Default::default()
+        };
+
+        let mut unfiltered = ItemQuery {
+            item_types: Some(allowed.clone()),
+            limit: Some(0),
+            ..Default::default()
+        };
+        assert!(should_skip_taste_profile_load(
+            &unfiltered,
+            &unbounded,
+            &allowed
+        ));
+        assert!(should_skip_taste_profile_load(
+            &unfiltered,
+            &bounded,
+            &allowed
+        ));
+
+        // Whitespace-only search does not count as a client filter.
+        unfiltered.name_contains = Some("   ".into());
+        assert!(should_skip_taste_profile_load(
+            &unfiltered,
+            &bounded,
+            &allowed
+        ));
+
+        // Any real client filter on a bounded pool MUST load taste profile on Limit=0.
+        let mut searched = unfiltered.clone();
+        searched.name_contains = Some("dune".into());
+        assert!(should_skip_taste_profile_load(
+            &searched, &unbounded, &allowed
+        ));
+        assert!(!should_skip_taste_profile_load(
+            &searched, &bounded, &allowed
+        ));
+
+        // Narrowing a mixed bounded pool to Movie-only is also a client filter.
+        let narrowed_type = ItemQuery {
+            item_type: Some("Movie".into()),
+            limit: Some(0),
+            ..Default::default()
+        };
+        assert!(!should_skip_taste_profile_load(
+            &narrowed_type,
+            &bounded,
+            &allowed
+        ));
+
+        // Non-zero limit always loads taste profile.
+        let paged = ItemQuery {
+            item_types: Some(allowed.clone()),
+            limit: Some(20),
+            ..Default::default()
+        };
+        assert!(!should_skip_taste_profile_load(&paged, &bounded, &allowed));
+    }
+
+    #[test]
+    fn build_virtual_library_rules_preserves_configured_pool_sort() {
+        let cfg = VirtualLibraryConfig {
+            default_sort_by: "DateCreated".into(),
+            default_sort_order: "Ascending".into(),
+            max_items: Some(25),
+            ..Default::default()
+        };
+        let vr = build_virtual_library_rules(&cfg, chrono::Utc::now());
+        assert_eq!(vr.pool_sort_by.as_deref(), Some("DateCreated"));
+        assert_eq!(vr.pool_sort_order.as_deref(), Some("Ascending"));
+        assert_eq!(vr.max_pool_items, Some(25));
     }
 }

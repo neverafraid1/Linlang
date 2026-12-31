@@ -29,7 +29,7 @@ pub async fn external_collection_scope(
         &emby_db::repo::collections::CollectionBrowseQuery {
             viewer_user_id: user_id,
             is_admin: false,
-            visible_library_ids: &access.visible_library_ids,
+            visible_library_ids: &visible,
             policy: access.visibility_policy(),
             collection_ids: &[col_id],
             requested_item_ids: &[],
@@ -53,7 +53,12 @@ pub async fn external_collection_scope(
 }
 
 /// Single authoritative ACL gate for external-list virtual item detail reads
-/// and proxied poster/backdrop serving.
+/// and cached/proxied poster/backdrop serving.
+///
+/// Authorizes the requested virtual item against the effective visible ranked
+/// chart membership (accounting for `collection_type`, pins, local content
+/// dedup, hidden-local suppression, `max_items` window, and rejecting obsolete
+/// missing-item IDs once the title is represented locally — even for admins).
 pub async fn can_access_external_list_virtual_item(
     service: AccessService<'_>,
     user_id: Uuid,
@@ -62,6 +67,12 @@ pub async fn can_access_external_list_virtual_item(
     list: &emby_db::repo::external_lists::ExternalListAccess,
 ) -> emby_db::DbResult<bool> {
     if !list.show_missing_items {
+        return Ok(false);
+    }
+    if !matching::collection_type_allows(
+        &list.collection_type,
+        canonical_external_media_type(&item.media_type),
+    ) {
         return Ok(false);
     }
     let access = UserAccessContext::load(service, user_id).await?;
@@ -86,6 +97,9 @@ pub async fn can_access_external_list_virtual_item(
             .await?
         }
         "collection" => {
+            if !list.has_synced {
+                return Ok(false);
+            }
             let Some(id) = list.target_collection_id else {
                 return Ok(false);
             };
@@ -109,17 +123,21 @@ pub async fn can_access_external_list_virtual_item(
         }
         _ => return Ok(false),
     };
-    if policy.is_restricted() && !visible_physical.is_empty() {
-        let local_matches = emby_db::repo::external_lists::match_scoped_items_to_local_targets(
-            service.db,
-            [(item, list.source_library_ids.as_deref())],
-            &visible_physical,
-            emby_db::repo::VisibilityPolicy::default(),
-        )
-        .await?;
-        if local_matches.contains_key(&item.id) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let ranked = matching::ranked_items_for_spec(
+        service.db,
+        matching::ChartRankSpec {
+            id: item.list_id,
+            collection_type: &list.collection_type,
+            max_items: list.max_items,
+            show_missing_items: list.show_missing_items,
+            source_library_ids: list.source_library_ids.as_deref(),
+            pinned_item_ids: &list.pinned_item_ids,
+        },
+        &visible_physical,
+        Some(&access),
+    )
+    .await?;
+    Ok(ranked
+        .iter()
+        .any(|entry| entry.local.is_none() && entry.id == item.id))
 }

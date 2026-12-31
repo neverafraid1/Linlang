@@ -80,7 +80,12 @@ pub struct BoxSetBrowseFilters<'a> {
 
 pub struct CollectionQuery<'a> {
     pub viewer_user_id: Uuid,
-    pub is_admin: bool,
+    /// Authenticated actor's admin entitlement for projecting `CanDelete` on
+    /// manual collections, kept strictly separate from SQL scope bypass.
+    pub actor_is_admin: bool,
+    /// SQL visibility bypass for unscoped global admin reads only. Never set
+    /// in user-scoped paths so other users' private collections cannot leak.
+    pub bypass_user_scope: bool,
     pub include_user_data: bool,
     pub is_favorite: Option<bool>,
     pub start_index: i64,
@@ -98,6 +103,15 @@ pub struct CollectionQuery<'a> {
     pub image_type_limit: Option<i32>,
 }
 
+fn collection_can_delete(
+    management: &str,
+    owner_user_id: Option<Uuid>,
+    viewer_user_id: Uuid,
+    actor_is_admin: bool,
+) -> bool {
+    management == "manual" && (actor_is_admin || owner_user_id == Some(viewer_user_id))
+}
+
 impl CollectionQuery<'_> {
     pub fn browse_query<'a>(
         &'a self,
@@ -106,7 +120,7 @@ impl CollectionQuery<'_> {
     ) -> collections::CollectionBrowseQuery<'a> {
         collections::CollectionBrowseQuery {
             viewer_user_id: self.viewer_user_id,
-            is_admin: self.is_admin,
+            is_admin: self.bypass_user_scope,
             visible_library_ids: &access.visible_library_ids,
             policy: access.visibility_policy(),
             collection_ids: self.collection_ids,
@@ -150,7 +164,7 @@ pub async fn browse(
     .await?;
     let CollectionQuery {
         viewer_user_id,
-        is_admin,
+        actor_is_admin,
         include_user_data,
         extra,
         projection,
@@ -219,10 +233,12 @@ pub async fn browse(
                 etag: Some(collection_etag),
                 date_created: Some(emby_date(collection.created_at)),
                 date_modified: Some(emby_date(collection.date_modified)),
-                can_delete: Some(
-                    row.management == "manual"
-                        && (is_admin || collection.user_id == Some(viewer_user_id)),
-                ),
+                can_delete: Some(collection_can_delete(
+                    &row.management,
+                    collection.user_id,
+                    viewer_user_id,
+                    actor_is_admin,
+                )),
                 linlang_is_private_collection: Some(collection.user_id.is_some()),
                 can_download: Some(false),
                 supports_sync: Some(true),
@@ -340,13 +356,28 @@ fn collection_external_urls_from_providers(
         .unwrap_or_default()
 }
 
-pub async fn visible_chart_for_collection(
+pub enum CollectionChildScope {
+    /// Manual or smart collection — caller uses normal visible library scope.
+    Standard,
+    /// External collection evaluated against local membership (e.g.
+    /// `show_missing_items == false` or pre-first-sync) — constrain child
+    /// queries to the narrowed effective external source libraries.
+    ExternalScoped(Vec<i64>),
+    /// Synchronized external collection with `show_missing_items == true` —
+    /// evaluate dynamically via the chart projection engine.
+    ExternalChart {
+        list: Box<emby_db::models::ExternalListRow>,
+        visible_library_ids: Vec<i64>,
+    },
+}
+
+pub async fn resolve_collection_child_scope(
     pool: &PgPool,
     collection: &emby_db::models::CollectionRow,
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     is_admin: bool,
-) -> DbResult<Option<(emby_db::models::ExternalListRow, Vec<i64>)>> {
+) -> DbResult<CollectionChildScope> {
     let collection_id = collection.id;
     if !is_admin && collection.user_id.is_some() && collection.user_id != Some(viewer_user_id) {
         return Err(DbError::NotFound(format!("Item {collection_id} not found")));
@@ -367,10 +398,31 @@ pub async fn visible_chart_for_collection(
             return Err(DbError::NotFound(format!("Item {collection_id} not found")));
         };
         if ext_list.uses_dynamic_projection() {
-            return Ok(Some((ext_list, visible)));
+            return Ok(CollectionChildScope::ExternalChart {
+                list: Box::new(ext_list),
+                visible_library_ids: visible,
+            });
         }
+        return Ok(CollectionChildScope::ExternalScoped(visible));
     }
-    Ok(None)
+    Ok(CollectionChildScope::Standard)
+}
+
+pub async fn visible_chart_for_collection(
+    pool: &PgPool,
+    collection: &emby_db::models::CollectionRow,
+    access: &UserAccessContext,
+    viewer_user_id: Uuid,
+    is_admin: bool,
+) -> DbResult<Option<(emby_db::models::ExternalListRow, Vec<i64>)>> {
+    match resolve_collection_child_scope(pool, collection, access, viewer_user_id, is_admin).await?
+    {
+        CollectionChildScope::ExternalChart {
+            list,
+            visible_library_ids,
+        } => Ok(Some((*list, visible_library_ids))),
+        CollectionChildScope::Standard | CollectionChildScope::ExternalScoped(_) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -431,5 +483,64 @@ mod boxset_projection_tests {
         );
         assert_eq!(projected["ProviderIds"]["Tmdb"], "10");
         assert_eq!(projected["Overview"], "皮克斯经典动画系列");
+    }
+
+    #[test]
+    fn actor_admin_can_delete_global_manual_collections_without_sql_scope_bypass() {
+        let admin = Uuid::new_v4();
+        let member = Uuid::new_v4();
+        // Global manual collection: deletable by admin actor, not by ordinary viewer.
+        assert!(collection_can_delete("manual", None, admin, true));
+        assert!(collection_can_delete("manual", None, member, true));
+        assert!(!collection_can_delete("manual", None, member, false));
+        // Managed smart/external collections are never directly deletable.
+        assert!(!collection_can_delete("smart", None, admin, true));
+        assert!(!collection_can_delete("external", None, admin, true));
+        // Private manual collection: deletable by owner or admin actor.
+        assert!(collection_can_delete("manual", Some(member), member, false));
+        assert!(!collection_can_delete("manual", Some(admin), member, false));
+
+        let extra = BoxSetBrowseFilters::default();
+        let query = CollectionQuery {
+            viewer_user_id: admin,
+            actor_is_admin: true,
+            bypass_user_scope: false,
+            include_user_data: true,
+            is_favorite: None,
+            start_index: 0,
+            limit: None,
+            list_item_ids: &[],
+            collection_ids: &[],
+            extra: &extra,
+            search_term: None,
+            sort_by: None,
+            sort_order: None,
+            projection: ItemProjection::Browse,
+            fields: None,
+            enable_images: None,
+            enable_image_types: None,
+            image_type_limit: None,
+        };
+        let access = UserAccessContext {
+            is_admin: true,
+            can_download: true,
+            can_delete: true,
+            stream_limited: false,
+            visible_library_ids: vec![1],
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+            block_unrated: emby_db::repo::BlockedUnratedItems::NONE,
+        };
+        let browse = query.browse_query(
+            &access,
+            SearchSortFlags {
+                enable_chinese_search: false,
+                enable_pinyin_sort: false,
+            },
+        );
+        assert!(
+            !browse.is_admin,
+            "user-scoped admin query must keep SQL bypass disabled"
+        );
     }
 }

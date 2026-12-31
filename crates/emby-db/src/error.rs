@@ -17,6 +17,9 @@ pub enum DbError {
     #[error("资源未找到: {0}")]
     NotFound(String),
 
+    #[error("Missing parent {0}")]
+    MissingParent(i64),
+
     #[error("{0}")]
     Conflict(String),
 
@@ -70,6 +73,16 @@ impl DbError {
 
     pub fn is_db_not_found(&self) -> bool {
         matches!(self, Self::Driver(error) if matches!(*error.0, sqlx::Error::RowNotFound))
+    }
+
+    /// Returns the vanished parent version ID when an insert/hierarchy write
+    /// failed because a cached parent no longer exists in `media_versions`.
+    /// Cross-library, generic `NotFound`, and validation errors always return `None`.
+    pub fn missing_parent_id(&self) -> Option<i64> {
+        match self {
+            Self::MissingParent(id) => Some(*id),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -214,10 +227,28 @@ mod tests {
             DbError::InternalError("connection reset".into()),
             DbError::ValidationError("bad input".into()),
             DbError::NotFound("task".into()),
+            DbError::MissingParent(42),
             DbError::IoError(std::io::ErrorKind::ConnectionReset.into()),
             DbError::Orm(OrmError(sea_orm::DbErr::Custom("pool timed out".into()))),
         ] {
             assert!(!error.is_retryable_db_error());
+        }
+    }
+
+    #[test]
+    fn typed_missing_parent_error_never_matches_generic_not_found_strings() {
+        let missing = DbError::MissingParent(42);
+        assert_eq!(missing.missing_parent_id(), Some(42));
+        assert_eq!(missing.to_string(), "Missing parent 42");
+        assert!(!missing.is_retryable_db_error());
+
+        for other in [
+            DbError::NotFound("Missing parent 42".into()),
+            DbError::NotFound("Item 42 not found".into()),
+            DbError::ValidationError("Missing parent 42".into()),
+            DbError::Conflict("Missing parent 42".into()),
+        ] {
+            assert_eq!(other.missing_parent_id(), None, "{other:?}");
         }
     }
 }

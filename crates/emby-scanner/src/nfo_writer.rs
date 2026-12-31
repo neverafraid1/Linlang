@@ -47,35 +47,37 @@ pub use crate::nfo::NfoActor as NfoWriteActor;
 
 /// Write NFO data to a file path.
 ///
-/// Serializes the entire read-patch-publish cycle under the canonical sidecar
-/// path lock inside an owned blocking task so concurrent writers never clobber
-/// each other and cancelling the caller never drops a staged write mid-flight.
+/// Serializes the read-patch-publish cycle under a single canonical sidecar
+/// path lock in two phases:
+/// 1. Phase 1 performs a bounded async read (`nfo::read_xml`, 15s timeout) and
+///    XML patch computation while holding the async path lock, remaining
+///    cancelable before any disk write and returning immediately without
+///    spawning a blocking write if the file is preserved or unchanged.
+/// 2. Phase 2 hands the held path lock into an owned blocking publish task
+///    (`sidecar::publish_with_held_lock`) holding the lock and `TempFileGuard`
+///    until OS rename completes.
 ///
 /// Never overwrites an existing `.nfo` file that has non-whitespace content if
 /// XML patching fails (e.g. URL-only IMDb `.nfo`, hybrid XML + trailing URL,
 /// or multi-root `<episodedetails>`) or if reading the existing file fails with
 /// any error other than `NotFound`.
 pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
-    let data = data.clone();
-    crate::sidecar::run_with_sidecar_lock(path, move |raw_path, canonical_key| {
-        write_nfo_locked_sync(raw_path, canonical_key, &data)
-    })
-    .await
+    write_nfo_with_read(path, data, crate::nfo::read_xml(path)).await
 }
 
-// runtime-guard: allow-blocking(spawn_blocking-nfo-read-modify-write)
-fn write_nfo_locked_sync(
-    raw_path: &Path,
-    canonical_key: &Path,
+async fn write_nfo_with_read(
+    path: &Path,
     data: &NfoWriteData,
+    read_existing: impl std::future::Future<Output = ScannerResult<String>>,
 ) -> ScannerResult<()> {
-    let existing = match crate::nfo::read_xml_sync(raw_path) {
+    let lock = crate::sidecar::lock_sidecar_path(path).await?;
+    let existing = match read_existing.await {
         Ok(xml) => Some(xml),
         Err(ScannerError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error @ ScannerError::IoError(_)) => return Err(error),
         Err(error) => {
             tracing::warn!(
-                path = %raw_path.display(),
+                path = %path.display(),
                 %error,
                 "Preserving existing NFO file without overwriting because it could not be read as UTF-8 XML"
             );
@@ -84,7 +86,7 @@ fn write_nfo_locked_sync(
     };
     let Some(xml) = resolve_nfo_write_xml(data, existing.as_deref()) else {
         tracing::warn!(
-            path = %raw_path.display(),
+            path = %path.display(),
             "Preserving existing non-empty NFO file without overwriting because XML patching is not applicable"
         );
         return Ok(());
@@ -92,21 +94,20 @@ fn write_nfo_locked_sync(
     if existing.as_deref() == Some(xml.as_str()) {
         return Ok(());
     }
-    if let Err(error) = crate::sidecar::publish_locked_sync(
-        raw_path,
-        canonical_key,
-        xml.as_bytes(),
+    if let Err(error) = crate::sidecar::publish_with_held_lock(
+        lock,
+        path,
+        xml.into_bytes(),
         crate::sidecar::PublishMode::Replace,
-    ) {
+    )
+    .await
+    {
         return Err(ScannerError::IoError(std::io::Error::new(
             error.kind(),
-            format!(
-                "Cannot atomically write NFO {}: {error}",
-                raw_path.display()
-            ),
+            format!("Cannot atomically write NFO {}: {error}", path.display()),
         )));
     }
-    tracing::debug!("Wrote NFO: {}", raw_path.display());
+    tracing::debug!("Wrote NFO: {}", path.display());
     Ok(())
 }
 
@@ -827,6 +828,93 @@ mod tests {
         let parsed = crate::nfo::parse_str(&final_xml)?;
         assert_eq!(parsed.title.as_deref(), Some("Serialized Title"));
         assert_eq!(parsed.tagline.as_deref(), Some("Serialized Tagline"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_nfo_phase1_cancellation_and_noop_release_lock_without_writing()
+    -> ScannerResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("phase1.nfo");
+        let original = "<movie><title>Original</title></movie>";
+        tokio::fs::write(&path, original).await?;
+        let data = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("Updated".into()),
+            ..Default::default()
+        };
+
+        // 1. Cancelling during Phase 1 (async read before disk write) releases the
+        //    path lock immediately and leaves the file untouched with zero temp files.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let path_for_cancel = path.clone();
+        let data_for_cancel = data.clone();
+        let task = tokio::spawn(async move {
+            write_nfo_with_read(&path_for_cancel, &data_for_cancel, async move {
+                let _ = entered_tx.send(());
+                std::future::pending::<ScannerResult<String>>().await
+            })
+            .await
+        });
+        entered_rx.await.expect("entered phase-1 async read");
+        task.abort();
+        let _ = task.await;
+
+        assert_eq!(tokio::fs::read_to_string(&path).await?, original);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        // Lock must have been released cleanly so a follow-up write succeeds immediately.
+        write_nfo(&path, &data).await?;
+        assert!(
+            tokio::fs::read_to_string(&path)
+                .await?
+                .contains("<title>Updated</title>")
+        );
+
+        // 2. Unchanged content drops lock without spawning a write or registering self-write.
+        let noop_path = dir.path().join("unchanged.nfo");
+        let locked_xml = "<movie><lockdata>true</lockdata><title>Keep</title></movie>";
+        tokio::fs::write(&noop_path, locked_xml).await?;
+        write_nfo(&noop_path, &data).await?;
+        assert!(!crate::has_recent_linlang_self_write_candidate(&noop_path));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_nfo_phase1_timeout_fails_with_timed_out_and_releases_lock() -> ScannerResult<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let timeout_path = dir.path().join("timeout.nfo");
+        let original = "<movie><title>Original</title></movie>";
+        tokio::fs::write(&timeout_path, original).await?;
+        let data = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("Updated".into()),
+            ..Default::default()
+        };
+
+        let err = write_nfo_with_read(&timeout_path, &data, async {
+            crate::scanner::traversal_io(
+                std::time::Duration::from_millis(5),
+                std::future::pending::<std::io::Result<String>>(),
+            )
+            .await
+            .map_err(ScannerError::IoError)
+        })
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, ScannerError::IoError(io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut, got {err:?}"
+        );
+        assert_eq!(tokio::fs::read_to_string(&timeout_path).await?, original);
+        // Lock must have been released cleanly after Phase 1 timeout.
+        write_nfo(&timeout_path, &data).await?;
+        assert!(
+            tokio::fs::read_to_string(&timeout_path)
+                .await?
+                .contains("<title>Updated</title>")
+        );
         Ok(())
     }
 }

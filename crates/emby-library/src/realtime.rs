@@ -13,6 +13,16 @@ use std::{
     time::Instant,
 };
 use tracing::{debug, info, warn};
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathMissingOutcome {
+    Present,
+    Missing,
+    Unconfirmed {
+        root: Option<PathBuf>,
+        timed_out: bool,
+    },
+}
+
 pub struct RealtimeDeleteProtection<'a> {
     mount_protection: &'a SharedMountProtection,
     library_id: i64,
@@ -77,7 +87,10 @@ impl<'a> RealtimeDeleteProtection<'a> {
             .ok()?;
         let blocked = with_mount_protection(mount_protection, |guard| {
             let now = Instant::now();
-            if guard.probe_backoff.is_backed_off(&root, now) {
+            if roots
+                .iter()
+                .any(|candidate| guard.probe_backoff.is_backed_off(candidate, now))
+            {
                 Some("mount probe backoff")
             } else if !allow_mass_delete && guard.delete_breaker.is_tripped(library.id, now) {
                 Some("delete circuit breaker cooldown")
@@ -119,6 +132,16 @@ impl<'a> RealtimeDeleteProtection<'a> {
 
     pub fn contains_path(&self, path: &Path) -> bool {
         containing_library_root(&self.roots, path).is_some()
+    }
+
+    pub fn root_for_path(&self, path: &Path) -> Option<&Path> {
+        containing_library_root(&self.roots, path)
+    }
+
+    pub fn is_root_backed_off(&self, root: &Path) -> bool {
+        with_mount_protection(self.mount_protection, |guard| {
+            guard.probe_backoff.is_backed_off(root, Instant::now())
+        })
     }
 
     /// Re-verify mount health, sentinel presence, delete circuit breaker state,
@@ -190,24 +213,55 @@ impl<'a> RealtimeDeleteProtection<'a> {
 
     // Only NotFound confirms a deletion. A stale handle or a replacement file
     // must leave the indexed item intact.
-    pub async fn path_is_missing(&self, path: &Path) -> bool {
-        match probe_symlink_metadata(path).await {
-            Err(error) if error.kind() == ErrorKind::NotFound => true,
+    pub async fn probe_path_missing(&self, path: &Path) -> PathMissingOutcome {
+        self.probe_path_missing_with(path, probe_symlink_metadata(path))
+            .await
+    }
+
+    pub async fn probe_path_missing_with<T>(
+        &self,
+        path: &Path,
+        probe: impl Future<Output = std::io::Result<T>>,
+    ) -> PathMissingOutcome {
+        let root = containing_library_root(&self.roots, path).map(Path::to_path_buf);
+        if let Some(root_path) = root.as_deref()
+            && self.is_root_backed_off(root_path)
+        {
+            return PathMissingOutcome::Unconfirmed {
+                root,
+                timed_out: false,
+            };
+        }
+        match probe.await {
+            Err(error) if error.kind() == ErrorKind::NotFound => PathMissingOutcome::Missing,
             Err(error) => {
-                if error.kind() == ErrorKind::TimedOut {
-                    record_mount_failure(self.mount_protection, &self.root);
+                let timed_out = error.kind() == ErrorKind::TimedOut;
+                if timed_out && let Some(root_path) = root.as_deref() {
+                    record_mount_failure(self.mount_protection, root_path);
                 }
                 warn!(path = %path.display(), %error, "Cannot confirm realtime deletion");
-                false
+                PathMissingOutcome::Unconfirmed { root, timed_out }
             }
             Ok(_) => {
                 debug!(path = %path.display(), "Skipping deletion of a path still on disk");
-                false
+                PathMissingOutcome::Present
             }
         }
     }
 
+    // Only NotFound confirms a deletion. A stale handle or a replacement file
+    // must leave the indexed item intact.
+    pub async fn path_is_missing(&self, path: &Path) -> bool {
+        matches!(
+            self.probe_path_missing(path).await,
+            PathMissingOutcome::Missing
+        )
+    }
+
     async fn has_media(&self, root: &Path) -> Option<bool> {
+        if self.is_root_backed_off(root) {
+            return None;
+        }
         root_contains_media(root, &self.scan_options)
             .await
             .inspect_err(|error| {
@@ -351,7 +405,8 @@ impl<'a> RealtimeDeleteProtection<'a> {
         let Some(batch) = directory_budget else {
             return self.reserve(db, path, 1, limits).await;
         };
-        if !self.allow_mass_delete && self.has_media(&self.root).await != Some(true) {
+        let root = self.root_for_path(path).unwrap_or(&self.root);
+        if !self.allow_mass_delete && self.has_media(root).await != Some(true) {
             return Ok(None);
         }
         Ok(batch.take_one(self.library_id))
@@ -564,5 +619,78 @@ mod tests {
             Path::new("/lib/Movie.tmp"),
             Path::new("/lib/Movie.strm")
         ));
+    }
+
+    #[tokio::test]
+    async fn multi_root_probe_timeout_attributes_backoff_only_to_failing_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root_a = temp.path().join("RootA");
+        let root_b = temp.path().join("RootB");
+        tokio::fs::create_dir_all(&root_a).await.unwrap();
+        tokio::fs::create_dir_all(&root_b).await.unwrap();
+
+        let path_a = root_a.join("movie_a.mkv");
+        let path_b1 = root_b.join("movie_b1.mkv");
+        let path_b2 = root_b.join("movie_b2.mkv");
+
+        let library = test_library(2, &[root_a.clone(), root_b.clone()], json!({}));
+        let protection_state = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        // Primary root is resolved from the first candidate (RootA).
+        let guard = RealtimeDeleteProtection::for_library_paths(
+            &protection_state,
+            &library,
+            &[path_a.as_path(), path_b1.as_path()],
+        )
+        .await
+        .expect("healthy multi-root library must initialize protection");
+
+        // Timeout on RootB MUST attribute backoff ONLY to RootB, NEVER to RootA.
+        let timeout_outcome = guard
+            .probe_path_missing_with(&path_b1, async {
+                Err::<(), _>(std::io::Error::new(ErrorKind::TimedOut, "fuse stall"))
+            })
+            .await;
+        assert_eq!(
+            timeout_outcome,
+            PathMissingOutcome::Unconfirmed {
+                root: Some(root_b.clone()),
+                timed_out: true,
+            }
+        );
+        assert!(guard.is_root_backed_off(&root_b));
+        assert!(!guard.is_root_backed_off(&root_a));
+
+        // Subsequent probe on RootB short-circuits without executing the probe future.
+        let mut probed_b2 = false;
+        let skipped_outcome = guard
+            .probe_path_missing_with(&path_b2, async {
+                probed_b2 = true;
+                Err::<(), _>(std::io::Error::new(ErrorKind::NotFound, "missing"))
+            })
+            .await;
+        assert!(!probed_b2, "backed-off root must skip probing");
+        assert_eq!(
+            skipped_outcome,
+            PathMissingOutcome::Unconfirmed {
+                root: Some(root_b),
+                timed_out: false,
+            }
+        );
+
+        // RootA remains unaffected and can still confirm Missing / Present.
+        assert_eq!(
+            guard
+                .probe_path_missing_with(&path_a, async {
+                    Err::<(), _>(std::io::Error::new(ErrorKind::NotFound, "missing"))
+                })
+                .await,
+            PathMissingOutcome::Missing
+        );
+        assert_eq!(
+            guard
+                .probe_path_missing_with(&path_a, async { Ok::<_, std::io::Error>(()) })
+                .await,
+            PathMissingOutcome::Present
+        );
     }
 }

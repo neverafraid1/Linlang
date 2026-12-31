@@ -1327,6 +1327,11 @@ pub(crate) fn start_deleted_media_refresher(
     })
 }
 
+struct TvOrphanPruneLease {
+    _scan_guard: tokio::sync::OwnedMutexGuard<()>,
+    consumed_deferred_flag: bool,
+}
+
 /// Acquire `library_scan_lock` for realtime TV orphan pruning when the library
 /// is idle or only briefly held by a transient realtime mutation. If an active
 /// full or incremental scan is running (or starts while waiting), defer pruning
@@ -1334,7 +1339,7 @@ pub(crate) fn start_deleted_media_refresher(
 async fn acquire_tv_orphan_prune_lock(
     indexing: &crate::runtime::IndexingState,
     library_id: i64,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<TvOrphanPruneLease> {
     let scan_lock = indexing.library_scan_lock(library_id);
     loop {
         if indexing.is_library_scan_active(library_id) {
@@ -1356,8 +1361,49 @@ async fn acquire_tv_orphan_prune_lock(
             _ = &mut scan_started => None,
         };
         if let Some(guard) = guard {
-            let _ = indexing.take_tv_orphan_prune_needed(library_id);
-            return Some(guard);
+            let consumed_deferred_flag = indexing.take_tv_orphan_prune_needed(library_id);
+            return Some(TvOrphanPruneLease {
+                _scan_guard: guard,
+                consumed_deferred_flag,
+            });
+        }
+    }
+}
+
+async fn prune_tv_orphans_for_batch<F, Fut>(
+    indexing: &crate::runtime::IndexingState,
+    library_id: i64,
+    batch: &mut PendingLibraryRemovals,
+    prune: F,
+) where
+    F: FnOnce(Option<Vec<i64>>, Option<Vec<i64>>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Vec<i64>>>,
+{
+    let Some(lease) = acquire_tv_orphan_prune_lock(indexing, library_id).await else {
+        return;
+    };
+    let (seasons_opt, series_opt) = if lease.consumed_deferred_flag {
+        (None, None)
+    } else {
+        let seasons: Vec<i64> = batch.candidate_seasons.iter().copied().collect();
+        let series: Vec<i64> = batch.candidate_series.iter().copied().collect();
+        (
+            (!seasons.is_empty()).then_some(seasons),
+            (!series.is_empty()).then_some(series),
+        )
+    };
+    match prune(seasons_opt, series_opt).await {
+        Ok(orphaned_ids) if !orphaned_ids.is_empty() => {
+            let remaining = MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(batch.item_ids.len());
+            batch
+                .item_ids
+                .extend(orphaned_ids.iter().take(remaining).copied());
+            batch.change_count += orphaned_ids.len();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            indexing.mark_tv_orphan_prune_needed(library_id);
+            warn!(%library_id, %error, "Cannot prune orphaned TV hierarchy after realtime media deletion");
         }
     }
 }
@@ -1379,35 +1425,22 @@ pub(crate) async fn flush_deleted_media_events(
                 None
             }
         };
-        if library.as_ref().is_some_and(|lib| lib.r#type == "tvshows")
-            && let Some(_scan_guard) =
-                acquire_tv_orphan_prune_lock(&state.indexing, library_id).await
-        {
-            let seasons: Vec<i64> = batch.candidate_seasons.iter().copied().collect();
-            let series: Vec<i64> = batch.candidate_series.iter().copied().collect();
-            let seasons_opt = (!seasons.is_empty()).then_some(seasons.as_slice());
-            let series_opt = (!series.is_empty()).then_some(series.as_slice());
-            match crate::indexing::remove_orphaned_tv_hierarchy(
-                state,
+        if library.as_ref().is_some_and(|lib| lib.r#type == "tvshows") {
+            prune_tv_orphans_for_batch(
+                &state.indexing,
                 library_id,
-                seasons_opt,
-                series_opt,
+                &mut batch,
+                |seasons, series| async move {
+                    crate::indexing::remove_orphaned_tv_hierarchy(
+                        state,
+                        library_id,
+                        seasons.as_deref(),
+                        series.as_deref(),
+                    )
+                    .await
+                },
             )
-            .await
-            {
-                Ok(orphaned_ids) if !orphaned_ids.is_empty() => {
-                    let remaining =
-                        MAX_LIBRARY_CHANGED_ITEM_IDS.saturating_sub(batch.item_ids.len());
-                    batch
-                        .item_ids
-                        .extend(orphaned_ids.iter().take(remaining).copied());
-                    batch.change_count += orphaned_ids.len();
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!(%library_id, %error, "Cannot prune orphaned TV hierarchy after realtime media deletion");
-                }
-            }
+            .await;
         }
         let folder_ids = library
             .map(|lib| vec![lib.id.to_string()])
@@ -2170,5 +2203,83 @@ mod tests {
         assert!(indexing.take_tv_orphan_prune_needed(library_id));
         drop(active_scan);
         drop(mutation_guard);
+    }
+
+    #[tokio::test]
+    async fn deferred_tv_orphan_prune_widens_to_whole_library_and_restores_flag_on_db_error() {
+        let state = crate::runtime::tests::test_state();
+        let indexing = &state.indexing;
+        let library_id = 88_i64;
+
+        // 1. Without a deferred flag, pruning stays scoped to the batch's candidate containers.
+        let mut scoped_batch = PendingLibraryRemovals::default();
+        scoped_batch.candidate_seasons.insert(21);
+        scoped_batch.candidate_series.insert(201);
+        let mut seen_scope = None;
+        prune_tv_orphans_for_batch(
+            indexing,
+            library_id,
+            &mut scoped_batch,
+            |seasons, series| {
+                seen_scope = Some((seasons, series));
+                async { Ok(vec![900]) }
+            },
+        )
+        .await;
+        assert_eq!(seen_scope, Some((Some(vec![21]), Some(vec![201]))));
+        assert_eq!(scoped_batch.item_ids, vec![900]);
+        assert_eq!(scoped_batch.change_count, 1);
+        assert!(!indexing.take_tv_orphan_prune_needed(library_id));
+
+        // 2. When an earlier active scan deferred Series A's prune, a later unrelated Series B
+        //    delete batch consumes the flag and MUST widen to whole-library `(None, None)`.
+        indexing.mark_tv_orphan_prune_needed(library_id);
+        let mut series_b_batch = PendingLibraryRemovals::default();
+        series_b_batch.candidate_seasons.insert(31);
+        series_b_batch.candidate_series.insert(301);
+        let mut widened_scope = None;
+        prune_tv_orphans_for_batch(
+            indexing,
+            library_id,
+            &mut series_b_batch,
+            |seasons, series| {
+                widened_scope = Some((seasons, series));
+                async { Ok(vec![101, 102]) }
+            },
+        )
+        .await;
+        assert_eq!(
+            widened_scope,
+            Some((None, None)),
+            "consumed deferred flag must widen prune to whole library"
+        );
+        assert_eq!(series_b_batch.item_ids, vec![101, 102]);
+        assert_eq!(series_b_batch.change_count, 2);
+        assert!(
+            !indexing.take_tv_orphan_prune_needed(library_id),
+            "successful whole-library prune must keep deferred flag cleared"
+        );
+
+        // 3. If the whole-library prune DB call fails, the deferred flag MUST be restored.
+        indexing.mark_tv_orphan_prune_needed(library_id);
+        let mut failing_batch = PendingLibraryRemovals::default();
+        failing_batch.candidate_seasons.insert(41);
+        failing_batch.candidate_series.insert(401);
+        let mut failed_scope = None;
+        prune_tv_orphans_for_batch(
+            indexing,
+            library_id,
+            &mut failing_batch,
+            |seasons, series| {
+                failed_scope = Some((seasons, series));
+                async { Err(anyhow::anyhow!("transient db error")) }
+            },
+        )
+        .await;
+        assert_eq!(failed_scope, Some((None, None)));
+        assert!(
+            indexing.take_tv_orphan_prune_needed(library_id),
+            "failed DB prune must re-mark deferred TV orphan prune flag"
+        );
     }
 }

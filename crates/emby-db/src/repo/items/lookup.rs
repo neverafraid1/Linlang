@@ -1001,6 +1001,46 @@ pub async fn get_scanner_items_by_paths(
     )
 }
 
+query_result! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DeleteCandidateRow {
+        pub id: i64,
+        pub path: String,
+        pub item_type: String,
+        pub season_id: Option<i64>,
+        pub series_id: Option<i64>,
+    }
+    #[derive(FromQueryResult)]
+    struct DeleteCandidateQueryRow;
+}
+
+/// Lightweight 5-column projection for realtime file and directory delete
+/// confirmation, avoiding `media_streams`, `extra_data`, and artwork JSONB
+/// hydration during watcher deletion paths.
+pub async fn delete_candidates_by_paths(
+    pool: &PgPool,
+    library_id: i64,
+    paths: &[String],
+) -> DbResult<Vec<DeleteCandidateRow>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = versions();
+    query
+        .columns([VerCol::Id, VerCol::Path].map(|c| (MediaVersions, c)))
+        .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
+        .column((MediaEntities, Catalog::SeasonId))
+        .column((MediaEntities, Catalog::SeriesId))
+        .and_where(VerCol::LibraryId.eq(library_id))
+        .and_where(VerCol::Path.is_not_null())
+        .and_where(col_eq_any(VerCol::Path, paths.to_vec()));
+    Ok(fetch_rows::<DeleteCandidateQueryRow>(&orm_db(pool), &query)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
 /// Resolve the canonical entity currently attached to an externally
 /// addressable version item.
 pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> DbResult<Option<i64>> {

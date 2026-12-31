@@ -509,6 +509,10 @@ enum ScriptedDirItem {
     Entry(tokio::fs::DirEntry),
     Error(std::io::Error),
     Hang,
+    Pause {
+        entered: tokio::sync::oneshot::Sender<()>,
+    },
+    Trigger(Box<dyn FnOnce() + Send>),
 }
 
 impl DirEntryStream {
@@ -516,25 +520,62 @@ impl DirEntryStream {
         match self {
             Self::Fs(entries) => entries.next_entry().await,
             #[cfg(test)]
-            Self::Scripted(items) => match items.next() {
-                Some(ScriptedDirItem::Entry(entry)) => Ok(Some(entry)),
-                Some(ScriptedDirItem::Error(err)) => Err(err),
-                Some(ScriptedDirItem::Hang) => std::future::pending().await,
-                None => Ok(None),
+            Self::Scripted(items) => loop {
+                match items.next() {
+                    Some(ScriptedDirItem::Entry(entry)) => return Ok(Some(entry)),
+                    Some(ScriptedDirItem::Error(err)) => return Err(err),
+                    Some(ScriptedDirItem::Hang) => return std::future::pending().await,
+                    Some(ScriptedDirItem::Pause { entered }) => {
+                        let _ = entered.send(());
+                        return std::future::pending().await;
+                    }
+                    Some(ScriptedDirItem::Trigger(fire)) => {
+                        fire();
+                    }
+                    None => return Ok(None),
+                }
             },
         }
     }
 }
 
+fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
+    cancel_rx.is_some_and(|rx| *rx.borrow())
+}
+
+trait DirStreamOpener {
+    fn open<'a>(
+        &'a mut self,
+        dir: &'a Path,
+    ) -> impl Future<Output = std::io::Result<DirEntryStream>> + Send + 'a;
+}
+
+struct FsDirStreamOpener;
+
+impl DirStreamOpener for FsDirStreamOpener {
+    async fn open(&mut self, dir: &Path) -> std::io::Result<DirEntryStream> {
+        traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir))
+            .await
+            .map(DirEntryStream::Fs)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn read_directory_files(
     dir: &Path,
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
     collect_tv_assets: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    opener: &mut impl DirStreamOpener,
 ) -> Option<DirectoryFiles> {
-    let entries = match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir)).await {
-        Ok(entries) => entries,
+    if is_cancelled(cancel_rx) {
+        return None;
+    }
+    let open_result = emby_core::concurrency::until_cancelled(cancel_rx, opener.open(dir)).await?;
+    let stream = match open_result {
+        Ok(stream) => stream,
         Err(error) => {
             directory_error(result, dir, error);
             return None;
@@ -550,11 +591,13 @@ async fn read_directory_files(
         ignored_extensions,
         collect_tv_assets,
         TRAVERSAL_TIMEOUT,
-        DirEntryStream::Fs(entries),
+        stream,
+        cancel_rx,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_directory_files_with(
     dir: &Path,
     result: &mut ScanResult,
@@ -563,10 +606,19 @@ async fn read_directory_files_with(
     collect_tv_assets: bool,
     timeout: Duration,
     mut stream: DirEntryStream,
+    cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Option<DirectoryFiles> {
     let mut files = DirectoryFiles::default();
     loop {
-        let entry = match traversal_io(timeout, stream.next_entry()).await {
+        if is_cancelled(cancel_rx) {
+            return None;
+        }
+        let next_result = emby_core::concurrency::until_cancelled(
+            cancel_rx,
+            traversal_io(timeout, stream.next_entry()),
+        )
+        .await?;
+        let entry = match next_result {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -578,17 +630,27 @@ async fn read_directory_files_with(
                 return None;
             }
         };
-        process_directory_entry(
-            dir,
-            entry,
-            &mut files,
-            result,
-            options,
-            ignored_extensions,
-            collect_tv_assets,
-            timeout,
+        if is_cancelled(cancel_rx) {
+            return None;
+        }
+        let processed = emby_core::concurrency::until_cancelled(
+            cancel_rx,
+            process_directory_entry(
+                dir,
+                entry,
+                &mut files,
+                result,
+                options,
+                ignored_extensions,
+                collect_tv_assets,
+                timeout,
+            ),
         )
         .await?;
+        processed?;
+    }
+    if is_cancelled(cancel_rx) {
+        return None;
     }
     Some(files)
 }
@@ -645,6 +707,7 @@ async fn emit_discovered_directory_items(
     media_files: Vec<PathBuf>,
     companion_files: Vec<PathBuf>,
     sink: ScanEventSink<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
     if media_files.is_empty() {
         return true;
@@ -652,11 +715,105 @@ async fn emit_discovered_directory_items(
     let companion_index = CompanionIndex::for_directory(&media_files, companion_files);
     for media_path in media_files {
         let item = build_discovered_item(dir, media_path, &companion_index);
-        if !sink.send_item(item).await {
+        if !emby_core::concurrency::until_cancelled(cancel_rx, sink.send_item(item))
+            .await
+            .unwrap_or(false)
+        {
             return false;
         }
     }
     true
+}
+
+async fn acquire_scan_permit<'a>(
+    dir: &Path,
+    semaphore: &'a Semaphore,
+    result: &mut ScanResult,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    let permit_result =
+        emby_core::concurrency::until_cancelled(cancel_rx, semaphore.acquire()).await?;
+    match permit_result {
+        Ok(permit) => Some(permit),
+        Err(error) => {
+            result.errors.push(format!(
+                "Cannot scan {} because the I/O limiter is closed: {error}",
+                dir.display()
+            ));
+            None
+        }
+    }
+}
+
+enum EnterDirectory<'a> {
+    Proceed(tokio::sync::SemaphorePermit<'a>),
+    Skip,
+    Break,
+    Abort,
+}
+
+async fn enter_directory<'a>(
+    dir: &Path,
+    depth: usize,
+    semaphore: &'a Semaphore,
+    visited_dirs: &mut HashSet<VisitedDirKey>,
+    stack: &mut Vec<TraversalStep>,
+    result: &mut ScanResult,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> EnterDirectory<'a> {
+    let Some(permit) = acquire_scan_permit(dir, semaphore, result, cancel_rx).await else {
+        return EnterDirectory::Abort;
+    };
+    let Some(visited_key) = emby_core::concurrency::until_cancelled(
+        cancel_rx,
+        resolve_visited_dir_key(dir, depth == 0, result),
+    )
+    .await
+    else {
+        return EnterDirectory::Abort;
+    };
+    match visited_key {
+        Ok(Some(key)) => {
+            if !visited_dirs.insert(key.clone()) {
+                // Record the symlink's logical path (never the canonical
+                // ancestor target) so reconciliation preserves only this
+                // cyclic subtree without wedging unrelated deletions.
+                debug!(
+                    "Skipping active ancestor directory (symlink cycle): {}",
+                    dir.display()
+                );
+                result.excluded_prefixes.push(dir.to_path_buf());
+                return EnterDirectory::Skip;
+            }
+            stack.push(TraversalStep::Exit(key));
+            EnterDirectory::Proceed(permit)
+        }
+        Ok(None) => EnterDirectory::Proceed(permit),
+        Err(true) => EnterDirectory::Break,
+        Err(false) => EnterDirectory::Skip,
+    }
+}
+
+async fn emit_dir_assets_if_complete(
+    dir: &Path,
+    mut tv_assets: DirTvAssets,
+    sink: ScanEventSink<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> bool {
+    tv_assets.series_images.sort();
+    tv_assets.season_images.sort();
+    emby_core::concurrency::until_cancelled(
+        cancel_rx,
+        sink.send_dir_assets(ScannedDirAssets {
+            dir: dir.to_path_buf(),
+            series_nfo: tv_assets.series_nfo,
+            series_images: tv_assets.series_images,
+            season_nfo: tv_assets.season_nfo,
+            season_images: tv_assets.season_images,
+        }),
+    )
+    .await
+    .unwrap_or(false)
 }
 
 fn push_recursive_subdirs(
@@ -701,6 +858,32 @@ async fn scan_tree(
     sink: ScanEventSink<'_>,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
+    scan_tree_with(
+        root,
+        recursive,
+        semaphore,
+        result,
+        options,
+        ignored_extensions,
+        sink,
+        cancel_rx,
+        FsDirStreamOpener,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_tree_with(
+    root: &Path,
+    recursive: bool,
+    semaphore: &Arc<Semaphore>,
+    result: &mut ScanResult,
+    options: &ScanOptions,
+    ignored_extensions: &HashSet<String>,
+    sink: ScanEventSink<'_>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    mut opener: impl DirStreamOpener,
+) -> bool {
     let mut stack = vec![TraversalStep::Enter {
         dir: root.to_path_buf(),
         depth: 0,
@@ -715,7 +898,7 @@ async fn scan_tree(
             }
             TraversalStep::Enter { dir, depth } => (dir, depth),
         };
-        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        if is_cancelled(cancel_rx) {
             return false;
         }
         // A Blu-ray title is a package, not one movie per transport-stream segment.
@@ -724,36 +907,22 @@ async fn scan_tree(
         // playlist-aware reader before a main title can be selected safely.
         let is_bdmv_stream = is_bdmv_stream_directory(&dir);
 
-        let _permit = match semaphore.acquire().await {
-            Ok(p) => p,
-            Err(error) => {
-                result.errors.push(format!(
-                    "Cannot scan {} because the I/O limiter is closed: {error}",
-                    dir.display()
-                ));
-                return false;
-            }
+        let _permit = match enter_directory(
+            &dir,
+            depth,
+            semaphore,
+            &mut visited_dirs,
+            &mut stack,
+            result,
+            cancel_rx,
+        )
+        .await
+        {
+            EnterDirectory::Proceed(permit) => permit,
+            EnterDirectory::Skip => continue,
+            EnterDirectory::Break => break,
+            EnterDirectory::Abort => return false,
         };
-
-        match resolve_visited_dir_key(&dir, depth == 0, result).await {
-            Ok(Some(key)) => {
-                if !visited_dirs.insert(key.clone()) {
-                    // Record the symlink's logical path (never the canonical
-                    // ancestor target) so reconciliation preserves only this
-                    // cyclic subtree without wedging unrelated deletions.
-                    debug!(
-                        "Skipping active ancestor directory (symlink cycle): {}",
-                        dir.display()
-                    );
-                    result.excluded_prefixes.push(dir);
-                    continue;
-                }
-                stack.push(TraversalStep::Exit(key));
-            }
-            Ok(None) => {}
-            Err(true) => break,
-            Err(false) => continue,
-        }
 
         let timeouts_before = result.timed_out_directories.len();
         let incomplete_before = result.incomplete;
@@ -763,10 +932,21 @@ async fn scan_tree(
             media: mut media_files,
             companions: mut companion_files,
             mut subdirs,
-            mut tv_assets,
-        }) = read_directory_files(&dir, result, options, ignored_extensions, collect_tv_assets)
-            .await
+            tv_assets,
+        }) = read_directory_files(
+            &dir,
+            result,
+            options,
+            ignored_extensions,
+            collect_tv_assets,
+            cancel_rx,
+            &mut opener,
+        )
+        .await
         else {
+            if is_cancelled(cancel_rx) {
+                return false;
+            }
             if result.timed_out_directories.len() != timeouts_before {
                 // Stop this target's stack, but let the caller scan sibling roots.
                 break;
@@ -774,6 +954,9 @@ async fn scan_tree(
             continue;
         };
         drop(_permit);
+        if is_cancelled(cancel_rx) {
+            return false;
+        }
 
         media_files.sort_unstable();
         companion_files.sort_unstable();
@@ -795,24 +978,14 @@ async fn scan_tree(
         if collect_tv_assets
             && result.incomplete == incomplete_before
             && result.errors.len() == errors_before
+            && !emit_dir_assets_if_complete(&dir, tv_assets, sink, cancel_rx).await
         {
-            tv_assets.series_images.sort();
-            tv_assets.season_images.sort();
-            if !sink
-                .send_dir_assets(ScannedDirAssets {
-                    dir: dir.clone(),
-                    series_nfo: tv_assets.series_nfo,
-                    series_images: tv_assets.series_images,
-                    season_nfo: tv_assets.season_nfo,
-                    season_images: tv_assets.season_images,
-                })
-                .await
-            {
-                return false;
-            }
+            return false;
         }
 
-        if !emit_discovered_directory_items(&dir, media_files, companion_files, sink).await {
+        if !emit_discovered_directory_items(&dir, media_files, companion_files, sink, cancel_rx)
+            .await
+        {
             return false;
         }
 
@@ -1090,6 +1263,7 @@ impl CompanionIndex {
             false,
             TRAVERSAL_TIMEOUT,
             DirEntryStream::Fs(entries),
+            None,
         )
         .await;
         if let Some(files) = files
@@ -1445,6 +1619,7 @@ mod tests {
                     false,
                     Duration::from_millis(10),
                     DirEntryStream::Scripted(scripted.into_iter()),
+                    None,
                 ),
             )
             .await
@@ -1865,6 +2040,7 @@ mod tests {
             false,
             Duration::from_secs(1),
             DirEntryStream::Scripted(scripted.into_iter()),
+            None,
         )
         .await
         .expect("transient NotFound must not abort directory listing");
@@ -2257,5 +2433,188 @@ mod tests {
                     && a.season_nfo.is_none()
                     && a.season_images.is_empty()
         )));
+    }
+
+    struct ScriptedTreeOpener {
+        dir_a: PathBuf,
+        dir_b: PathBuf,
+        dir_a_items: Option<Vec<ScriptedDirItem>>,
+        visited_dir_b: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl DirStreamOpener for ScriptedTreeOpener {
+        async fn open(&mut self, dir: &Path) -> std::io::Result<DirEntryStream> {
+            if dir == self.dir_a {
+                return Ok(DirEntryStream::Scripted(
+                    self.dir_a_items.take().unwrap_or_default().into_iter(),
+                ));
+            }
+            if dir == self.dir_b {
+                self.visited_dir_b
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(DirEntryStream::Fs(tokio::fs::read_dir(dir).await?))
+        }
+    }
+
+    async fn read_dir_entries_for_test(dir: &Path) -> std::io::Result<Vec<tokio::fs::DirEntry>> {
+        let mut entries = Vec::new();
+        let mut rd = tokio::fs::read_dir(dir).await?;
+        while let Some(entry) = rd.next_entry().await? {
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    #[tokio::test]
+    async fn mid_directory_cancellation_stops_read_directory_files_without_partial_batch()
+    -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        tokio::fs::write(dir.join("tvshow.nfo"), b"<tvshow/>").await?;
+        tokio::fs::write(dir.join("S01E01.mkv"), b"video1").await?;
+        tokio::fs::write(dir.join("S01E02.mkv"), b"video2").await?;
+
+        let mut iter = read_dir_entries_for_test(dir).await?.into_iter();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut scripted = vec![ScriptedDirItem::Entry(iter.next().unwrap())];
+        scripted.push(ScriptedDirItem::Trigger(Box::new(move || {
+            let _ = cancel_tx.send(true);
+        })));
+        scripted.extend(iter.map(ScriptedDirItem::Entry));
+
+        let mut result = ScanResult::default();
+        let batch = read_directory_files_with(
+            dir,
+            &mut result,
+            &ScanOptions::default(),
+            &HashSet::new(),
+            true,
+            Duration::from_secs(5),
+            DirEntryStream::Scripted(scripted.into_iter()),
+            Some(&cancel_rx),
+        )
+        .await;
+        assert!(batch.is_none(), "cancelled directory must return None");
+        assert_eq!(result.total_files_scanned, 1);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mid_directory_cancellation_aborts_scan_tree_without_partial_emissions_or_sibling_visit()
+    -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir_a = root.join("01_ShowA");
+        let dir_b = root.join("02_ShowB");
+        tokio::fs::create_dir_all(&dir_a).await?;
+        tokio::fs::create_dir_all(&dir_b).await?;
+        tokio::fs::write(dir_a.join("tvshow.nfo"), b"<tvshow/>").await?;
+        tokio::fs::write(dir_a.join("poster.jpg"), b"poster").await?;
+        tokio::fs::write(dir_a.join("S01E01.mkv"), b"video1").await?;
+        tokio::fs::write(dir_b.join("S01E01.mkv"), b"video2").await?;
+
+        let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel();
+        let first_two: Vec<ScriptedDirItem> = read_dir_entries_for_test(&dir_a)
+            .await?
+            .into_iter()
+            .take(2)
+            .map(ScriptedDirItem::Entry)
+            .chain(std::iter::once(ScriptedDirItem::Pause {
+                entered: entered_tx,
+            }))
+            .collect();
+
+        let visited_dir_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (event_tx, mut event_rx) = mpsc::channel(32);
+        let mut scan_result = ScanResult::default();
+        let opener = ScriptedTreeOpener {
+            dir_a: dir_a.clone(),
+            dir_b: dir_b.clone(),
+            dir_a_items: Some(first_two),
+            visited_dir_b: Arc::clone(&visited_dir_b),
+        };
+        let sem = Arc::new(Semaphore::new(4));
+        let opts = ScanOptions::default();
+        let ignored = HashSet::new();
+        let completed = {
+            let scan_fut = scan_tree_with(
+                root,
+                true,
+                &sem,
+                &mut scan_result,
+                &opts,
+                &ignored,
+                ScanEventSink::Events(&event_tx),
+                Some(&cancel_rx),
+                opener,
+            );
+            tokio::pin!(scan_fut);
+            tokio::select! {
+                done = &mut scan_fut => done,
+                _ = &mut entered_rx => {
+                    let _ = cancel_tx.send(true);
+                    scan_fut.await
+                }
+            }
+        };
+        assert!(!completed, "mid-directory cancel must return false");
+        assert!(
+            !visited_dir_b.load(std::sync::atomic::Ordering::SeqCst),
+            "scan_tree must not continue to sibling dir_b after cancellation"
+        );
+        drop(event_tx);
+        let mut emitted = Vec::new();
+        while let Some(ev) = event_rx.recv().await {
+            emitted.push(ev);
+        }
+        assert!(
+            emitted.iter().all(|ev| !matches!(
+                ev,
+                ScanEvent::DirAssets(a) if a.dir == dir_a || a.dir == dir_b
+            )),
+            "must never emit partial DirAssets for cancelled dir_a or unvisited dir_b: {emitted:?}"
+        );
+        assert!(
+            emitted.iter().all(|ev| !matches!(ev, ScanEvent::Item(_))),
+            "must never emit partial items for cancelled dir_a: {emitted:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_unblocks_waiting_semaphore_acquire_immediately() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        tokio::fs::write(root.join("Movie.mkv"), b"video").await?;
+
+        let busy_sem = Arc::new(Semaphore::new(1));
+        let _held_permit = busy_sem.clone().acquire_owned().await.unwrap();
+        let (sem_cancel_tx, sem_cancel_rx) = watch::channel(false);
+        let (sem_tx, mut sem_rx) = mpsc::channel(8);
+        let targets = [ScanTarget::RecursiveDir(root.to_path_buf())];
+        let sem_opts = ScanOptions::default();
+        let sem_scan = scan_targets_stream_with_assets_cancelable(
+            &targets,
+            busy_sem,
+            &sem_opts,
+            &sem_tx,
+            Some(sem_cancel_rx),
+        );
+        tokio::pin!(sem_scan);
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(sem_scan.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
+            "scan must wait on exhausted semaphore before cancellation"
+        );
+        let _ = sem_cancel_tx.send(true);
+        let sem_res = sem_scan.await.unwrap();
+        assert!(sem_res.incomplete);
+        assert!(sem_res.errors.is_empty(), "{:?}", sem_res.errors);
+        assert!(sem_rx.try_recv().is_err());
+        Ok(())
     }
 }

@@ -1446,7 +1446,7 @@ mod tests {
 
     #[test]
     fn missing_tv_parent_id_matches_only_confirmed_missing_parent_of_item() {
-        let missing_series = emby_db::DbError::NotFound("Missing parent 10".into());
+        let missing_series = emby_db::DbError::MissingParent(10);
         assert_eq!(
             missing_tv_parent_id(&missing_series, Some(10), Some(20)),
             Some(10)
@@ -1456,6 +1456,12 @@ mod tests {
             None
         );
         assert_eq!(missing_tv_parent_id(&missing_series, None, None), None);
+
+        let generic_not_found = emby_db::DbError::NotFound("Missing parent 10".into());
+        assert_eq!(
+            missing_tv_parent_id(&generic_not_found, Some(10), Some(20)),
+            None
+        );
 
         let cross_library =
             emby_db::DbError::ValidationError("Parent 10 is outside library 1".into());

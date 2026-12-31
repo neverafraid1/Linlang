@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 
 const RECENT_SELF_WRITE_TTL: Duration = Duration::from_secs(45);
+const SIDECAR_PATH_TIMEOUT: Duration = Duration::from_secs(15);
+const SELF_WRITE_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 const FULL_DIGEST_MAX_BYTES: usize = 256 * 1024;
 const SAMPLE_SLICE_BYTES: usize = 64 * 1024;
 static NEXT_SELF_WRITE_ID: AtomicU64 = AtomicU64::new(1);
@@ -152,16 +154,32 @@ pub fn is_recent_linlang_self_write_sync(path: &Path) -> bool {
     sample_file_digest_sync(path, record.byte_len) == Some(record.digest)
 }
 
-/// Async counterpart of [`is_recent_linlang_self_write_sync`] for Tokio tasks.
-/// Performs zero syscalls and spawns no blocking task on cache miss.
-pub async fn was_recently_written_by_linlang(path: &Path) -> bool {
+async fn was_recently_written_by_linlang_with<F>(path: &Path, timeout: Duration, check: F) -> bool
+where
+    F: FnOnce(&Path) -> bool + Send + 'static,
+{
     if !has_recent_linlang_self_write_candidate(path) {
         return false;
     }
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || is_recent_linlang_self_write_sync(&path))
+    tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || check(&path)))
         .await
+        .ok()
+        .and_then(Result::ok)
         .unwrap_or(false)
+}
+
+/// Async counterpart of [`is_recent_linlang_self_write_sync`] for Tokio tasks.
+/// Performs zero syscalls and spawns no blocking task on cache miss, and bounds
+/// digest verification to 500ms so stalled FUSE/NAS mounts return `false` and
+/// preserve external events.
+pub async fn was_recently_written_by_linlang(path: &Path) -> bool {
+    was_recently_written_by_linlang_with(
+        path,
+        SELF_WRITE_CHECK_TIMEOUT,
+        is_recent_linlang_self_write_sync,
+    )
+    .await
 }
 
 /// Replace a sidecar by renaming a fully written temporary file in the same directory.
@@ -229,11 +247,25 @@ fn canonical_path_key_sync(target: &Path) -> std::io::Result<PathBuf> {
     Ok(resolved_parent.join(file_name))
 }
 
-async fn canonical_path_key(target: &Path) -> std::io::Result<PathBuf> {
+async fn canonical_path_key_with<F>(
+    target: &Path,
+    timeout: Duration,
+    resolve: F,
+) -> std::io::Result<PathBuf>
+where
+    F: FnOnce(&Path) -> std::io::Result<PathBuf> + Send + 'static,
+{
     let target = target.to_path_buf();
-    tokio::task::spawn_blocking(move || canonical_path_key_sync(&target))
-        .await
-        .map_err(std::io::Error::other)?
+    crate::scanner::traversal_io(timeout, async move {
+        tokio::task::spawn_blocking(move || resolve(&target))
+            .await
+            .map_err(std::io::Error::other)?
+    })
+    .await
+}
+
+async fn canonical_path_key(target: &Path) -> std::io::Result<PathBuf> {
+    canonical_path_key_with(target, SIDECAR_PATH_TIMEOUT, canonical_path_key_sync).await
 }
 
 /// Fixed 45-byte staging filename (`.linlang-{32hex}.tmp`) so long media titles
@@ -341,22 +373,61 @@ impl Drop for SelfWriteRegistrationGuard {
     }
 }
 
-/// Serialize sidecar mutations for the same canonical target path (canonical
-/// parent directory + final filename) inside an owned blocking task so
-/// cancelling/dropping the caller's future never releases the path lock or
-/// abandons a staged temporary file mid-syscall.
-pub(crate) async fn run_with_sidecar_lock<T, E, F>(path: &Path, operation: F) -> Result<T, E>
+/// Owned per-canonical-path async mutex guard acquired before reading/patching
+/// a sidecar and handed directly into [`publish_with_held_lock`] when a disk
+/// write is needed.
+pub(crate) struct SidecarPathLock {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    canonical_key: PathBuf,
+}
+
+/// Acquire the per-canonical-path async lock for `path` after a bounded 15s
+/// parent canonicalization probe so a stalled mount cannot hang indefinitely.
+pub(crate) async fn lock_sidecar_path(path: &Path) -> std::io::Result<SidecarPathLock> {
+    let canonical_key = canonical_path_key(path).await?;
+    let guard = SIDECAR_MUTATIONS.lock_owned(canonical_key.clone()).await;
+    Ok(SidecarPathLock {
+        guard,
+        canonical_key,
+    })
+}
+
+/// Hand an already-held [`SidecarPathLock`] into an owned blocking publish task
+/// so cancelling/dropping the caller future after publish starts never releases
+/// the path lock or abandons a staged temporary file mid-syscall.
+pub(crate) async fn publish_with_held_lock(
+    lock: SidecarPathLock,
+    path: &Path,
+    bytes: Vec<u8>,
+    mode: PublishMode,
+) -> std::io::Result<()> {
+    let raw_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let SidecarPathLock {
+            guard: _guard,
+            canonical_key,
+        } = lock;
+        publish_locked_sync(&raw_path, &canonical_key, &bytes, mode)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+#[cfg(test)]
+async fn run_with_sidecar_lock<T, E, F>(path: &Path, operation: F) -> Result<T, E>
 where
     T: Send + 'static,
     E: From<std::io::Error> + Send + 'static,
     F: FnOnce(&Path, &Path) -> Result<T, E> + Send + 'static,
 {
-    let key = canonical_path_key(path).await?;
-    let guard = SIDECAR_MUTATIONS.lock_owned(key.clone()).await;
+    let SidecarPathLock {
+        guard,
+        canonical_key,
+    } = lock_sidecar_path(path).await?;
     let raw_path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        operation(&raw_path, &key)
+        operation(&raw_path, &canonical_key)
     })
     .await
     .map_err(std::io::Error::other)?
@@ -414,10 +485,9 @@ fn publish_new_sync(temp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<(
 }
 
 /// Publish bytes to `raw_path` while the caller ALREADY holds the path lock
-/// for `canonical_key`. Used directly by `nfo_writer::write_nfo` so the
-/// read-patch-publish cycle acquires the path lock exactly once.
+/// for `canonical_key`.
 // runtime-guard: allow-blocking(spawn_blocking-sidecar-ownership)
-pub(crate) fn publish_locked_sync(
+fn publish_locked_sync(
     raw_path: &Path,
     canonical_key: &Path,
     bytes: &[u8],
@@ -458,11 +528,8 @@ pub(crate) fn publish_locked_sync(
 }
 
 async fn publish(path: &Path, bytes: &[u8], mode: PublishMode) -> std::io::Result<()> {
-    let bytes = bytes.to_vec();
-    run_with_sidecar_lock(path, move |raw_path, canonical_key| {
-        publish_locked_sync(raw_path, canonical_key, &bytes, mode)
-    })
-    .await
+    let lock = lock_sidecar_path(path).await?;
+    publish_with_held_lock(lock, path, bytes.to_vec(), mode).await
 }
 
 #[cfg(test)]
@@ -665,6 +732,62 @@ mod tests {
             "rolled-back guard must restore previous valid self-write record"
         );
         assert!(is_recent_linlang_self_write_sync(&canon_path));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn was_recently_written_by_linlang_bounds_hung_io_and_canonical_key_times_out()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hung.nfo");
+        atomic_write_bytes(&path, b"<movie/>", "hung.nfo").await?;
+        assert!(has_recent_linlang_self_write_candidate(&path));
+
+        // Cache miss never spawns or invokes the blocking checker.
+        let miss_path = dir.path().join("never-written.nfo");
+        let invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let invoked_clone = std::sync::Arc::clone(&invoked);
+        assert!(
+            !was_recently_written_by_linlang_with(
+                &miss_path,
+                SELF_WRITE_CHECK_TIMEOUT,
+                move |_| {
+                    invoked_clone.store(true, Ordering::SeqCst);
+                    true
+                }
+            )
+            .await
+        );
+        assert!(!invoked.load(Ordering::SeqCst));
+
+        assert_eq!(SELF_WRITE_CHECK_TIMEOUT, Duration::from_millis(500));
+        assert_eq!(SIDECAR_PATH_TIMEOUT, Duration::from_secs(15));
+
+        // 1. Hung digest verification hits the timeout bound and returns false so
+        //    external events are preserved without blocking callers.
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let timed_out_result =
+            was_recently_written_by_linlang_with(&path, Duration::from_millis(5), move |_| {
+                let _ = release_rx.blocking_recv();
+                true
+            })
+            .await;
+        assert!(
+            !timed_out_result,
+            "hung self-write verification must time out as false"
+        );
+        let _ = release_tx.send(());
+
+        // 2. Hung canonicalization hits the traversal_io timeout cleanly.
+        let (canon_release_tx, canon_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let err = canonical_path_key_with(&path, Duration::from_millis(5), move |p| {
+            let _ = canon_release_rx.blocking_recv();
+            Ok(p.to_path_buf())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let _ = canon_release_tx.send(());
         Ok(())
     }
 }

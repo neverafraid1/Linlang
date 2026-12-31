@@ -61,6 +61,7 @@
 10. **禁止按目录键聚合 `watcher.rs` 防抖队列（原 M3 `M3-OPT-8b`）**：按父目录合并会丢失同目录内独立文件的创建/重命名/删除语义（如单集更新与同目录删旧并存），防抖必须维持文件级事件粒度以保证精确增量对账。
 11. **禁止在 `sidecar::publish` 中引入可变父目录内存缓存（原 M3 `M3-OPT-9c`）**：外部进程或同步工具随时可能重建/替换目录，缓存可变父目录状态容易引入陈旧缓存与竞态误判，得不偿失。
 12. **禁止在 CloudDrive2 重连时自动触发全库云端扫描（原 M3 `M3-D3`）**：网络抖动或 CD2 进程重启在生产环境中高频发生，自动全库扫描会瞬间打满网盘 API 配额并引发风控限流/封禁；云端扫描必须保持显式触发或由增量变更事件驱动。
+13. **禁止将全局 4 并发 watcher 许可移入 `spawn_blocking` 持至 syscall 返回（原 M3 Codex `M3-R-P2-4` 建议）**：4 个卡死 FUSE 挂载将永久占满全部全局并发许可并彻底饿死健康本地库的 watcher 注册；现有 `in_flight_roots.try_claim((library_id, path))` 已严格保证每个配置根最多 1 个在途阻塞线程，足以防止耗尽阻塞线程池。
 
 ---
 
@@ -84,3 +85,5 @@
 | **M3-DEFER-12**（原 `M3-OPT-3`） | 扫描热路径的进一步分配/I/O 微优化（Codex 降级） | `crates/emby-scanner/src/scanner.rs`、`crates/emby-library/src/ingestion.rs` | 仅在十万级超大型本地媒体库全量冷扫描时显现 CPU/内存分配微差 | 非功能缺陷，当前吞吐满足生产需求，避免过早复杂化代码 | 结合火焰图剖析后再针对热点做路径缓冲复用与批量通道调优 |
 | **M3-DEFER-13**（原 `M3-OPT-9`） | Sidecar 读写与发布路径的次级性能优化（Codex 降级） | `crates/emby-scanner/src/sidecar.rs` | 仅在单目录海量 NFO/字幕同时发布时触发额外元数据 stat 系统调用（已刻意不采纳可变父目录缓存，见第三节第 11 条） | 安全性与一致性优先于微秒级 stat 省略 | 如确需优化，在单次批处理生命周期内使用只读不可跨批次复用的短命目录快照 |
 | **M3-DEFER-14**（原 `M3-OPT-10`） | 监控与增量入库批处理调度细节微调（Codex 降级） | `crates/emby-scanner/src/watcher.rs`、`crates/emby-library/src/realtime.rs` | 仅在短时突发数万个文件系统事件风暴下可能出现队列背压与合批延迟波动 | 现有有界队列与防抖已防止 OOM，无正确性回归 | 按库级背压信号在事件风暴溢流时自动折叠为受影响库的一次增量扫描 |
+| **M3-DEFER-15**（原 `M3-R-P2-4` 后半段） | 合法超大目录树首次递归 `notify::watch` 耗时超过 10s 触发超时与退避重试 | `crates/emby-scanner/src/watcher.rs`、`crates/emby-app/src/indexing/mod.rs` | 仅当单个本地/挂载目录树含数万级子目录导致 `inotify_add_watch` 递归遍历超过 10s 单根超时窗口时，注册调用超时并在下一轮重试（全局 4 并发许可不可移入 `spawn_blocking`，见第三节第 13 条） | 超大目录树递归加监控在极端场景罕见，拉长超时会拖慢卡死 FUSE 的故障隔离 | 将递归 `add_watch` 改为协作式可取消逐层遍历并在健康进度推进时刷新活跃心跳 |
+| **M3-DEFER-16**（原 `M3-R-P2-7`） | `LibraryEventBucket` 超过 512 个互异 `ManualDirectoryRefresh` 严格子目录时静默丢弃超额条目 | `crates/emby-app/src/indexing/mod.rs` | 仅当「活跃扫描长期持锁 + 同库前序含 `Rename/Delete` 阻塞 worker + API 跨防抖窗提交 >512 个互异严格子目录刷新」三重前提同时满足时触发 | 三重前提同时成立的概率极低，已有 512 有界保护防内存膨胀 | 超限时将同父目录下的严格子目录按公共祖先折叠或返回显式背压 `429` 提示 |

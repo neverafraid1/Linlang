@@ -11,7 +11,7 @@ use emby_library::reconcile::{LibraryIndexer, MountUnavailable, RemovalSink, Sca
 use emby_scanner::watcher::{
     FailedWatchRoot, FsWatcherManager, RootWatchOutcome, WatchFailureKind, WatchedRootHandle,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,7 +63,9 @@ use emby_core::settings::EnhancementConfig;
 use emby_core::state::{DebouncedFsEvent, FsEvent, FsEventKind, PathProtectionHandle};
 use emby_db::models::LibraryRow;
 use emby_db::repo::{items, libraries};
-use emby_library::realtime::{PendingRename, RealtimeDeleteProtection, RenameAction};
+use emby_library::realtime::{
+    PathMissingOutcome, PendingRename, RealtimeDeleteProtection, RenameAction,
+};
 use emby_metadata::provider::ProviderBundle;
 use emby_scanner::scanner::ScanTarget;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -217,6 +219,7 @@ pub async fn start_fs_watcher(
         scan_notify: Arc::clone(&scan_notify),
         deleted_media_tx,
         mount_protection: Arc::clone(&mount_protection),
+        rename_handoffs: Arc::new(std::sync::Mutex::new(RenameHandoffStore::default())),
         shutdown_rx: shutdown_rx.clone(),
         jobs_shutdown_rx: events_jobs_shutdown,
     };
@@ -377,6 +380,7 @@ struct WatcherReconcileState {
     registered: HashMap<i64, Vec<PathBuf>>,
     failed_retries: HashMap<(i64, PathBuf), WatchRetryState>,
     degraded_roots: HashSet<(i64, PathBuf)>,
+    pending_initial_scans: BTreeSet<i64>,
 }
 
 impl WatcherReconcileState {
@@ -545,12 +549,14 @@ fn prune_watcher_state_and_collect_due<B: WatchRootBackend>(
     let mut obsolete: HashSet<i64> = state.registered.keys().copied().collect();
     obsolete.extend(state.failed_retries.keys().map(|(id, _)| *id));
     obsolete.extend(state.degraded_roots.iter().map(|(id, _)| *id));
+    obsolete.extend(state.pending_initial_scans.iter().copied());
     for library_id in obsolete {
         if !desired.contains_key(&library_id) {
             backend.unwatch_library(library_id);
             state.registered.remove(&library_id);
             state.failed_retries.retain(|(id, _), _| *id != library_id);
             state.degraded_roots.retain(|(id, _)| *id != library_id);
+            state.pending_initial_scans.remove(&library_id);
         }
     }
 
@@ -623,18 +629,26 @@ fn apply_watch_root_attempt<B: WatchRootBackend>(
     library_id: i64,
     path: PathBuf,
     attempt: WatchRootAttempt<B::Handle>,
+    desired: &BTreeMap<i64, DesiredLibraryWatch>,
     state: &mut WatcherReconcileState,
     backend: &mut B,
-    newly_watched: &mut BTreeMap<i64, Vec<PathBuf>>,
 ) {
     let now = tokio::time::Instant::now();
     match attempt {
         WatchRootAttempt::Watched(handle) => {
+            let was_unwatched = !state.registered.contains_key(&library_id);
             backend.install_watched_root(handle);
             state.failed_retries.remove(&(library_id, path.clone()));
-            state.degraded_roots.remove(&(library_id, path.clone()));
+            state.degraded_roots.remove(&(library_id, path));
             sync_registered_roots(state, backend, library_id);
-            newly_watched.entry(library_id).or_default().push(path);
+            if let Some(spec) = desired.get(&library_id) {
+                if !spec.suppress_initial_scan {
+                    state.pending_initial_scans.insert(library_id);
+                }
+                if was_unwatched {
+                    info!("Realtime monitor configured for library: {}", spec.name);
+                }
+            }
         }
         WatchRootAttempt::Failed(failure) => match failure.kind {
             WatchFailureKind::Degraded => {
@@ -688,7 +702,6 @@ where
         prune_watcher_state_and_collect_due(desired, state, backend, now, reset_degraded);
     let mut in_flight = tokio::task::JoinSet::new();
     let mut active_cancellations: HashMap<(i64, PathBuf), Arc<AtomicBool>> = HashMap::new();
-    let mut newly_watched: BTreeMap<i64, Vec<PathBuf>> = BTreeMap::new();
     let mut interrupt = ReconcileInterrupt::None;
 
     tokio::pin!(cancel);
@@ -750,9 +763,9 @@ where
                             library_id,
                             path,
                             attempt,
+                            desired,
                             state,
                             backend,
-                            &mut newly_watched,
                         );
                     }
                     Err(error) => {
@@ -764,30 +777,39 @@ where
     }
 
     if interrupt == ReconcileInterrupt::None {
-        trigger_initial_scans_for_newly_watched(desired, backend, newly_watched).await;
+        trigger_initial_scans_for_newly_watched(desired, state, backend).await;
     }
     interrupt
 }
 
 async fn trigger_initial_scans_for_newly_watched<B: WatchRootBackend>(
     desired: &BTreeMap<i64, DesiredLibraryWatch>,
+    state: &mut WatcherReconcileState,
     backend: &B,
-    newly_watched: BTreeMap<i64, Vec<PathBuf>>,
 ) {
-    for (library_id, added_roots) in newly_watched {
+    let pending = std::mem::take(&mut state.pending_initial_scans);
+    for library_id in pending {
         let Some(spec) = desired.get(&library_id) else {
+            continue;
+        };
+        let Some(path) = state
+            .registered
+            .get(&library_id)
+            .and_then(|roots| roots.first())
+        else {
+            if !spec.suppress_initial_scan {
+                state.pending_initial_scans.insert(library_id);
+            }
             continue;
         };
         // Native watchers only receive changes made after registration. Queue
         // one reconciliation scan so files written during registration or
         // while a mount was offline are not permanently missed.
         if !spec.suppress_initial_scan
-            && let Some(path) = added_roots.first()
             && let Err(error) = backend.trigger_initial_scan(library_id, path.clone()).await
         {
             warn!("Cannot queue initial real-time scan for library {library_id}: {error}");
         }
-        info!("Realtime monitor configured for library: {}", spec.name);
     }
 }
 
@@ -1352,11 +1374,7 @@ fn coalesce_full_scan(
 
 fn batch_covers_path(batch: &PendingScan, path: &Path, collapsed_dir: &Path) -> bool {
     batch.incremental_paths.iter().any(|existing| {
-        existing == path
-            || path
-                .parent()
-                .is_some_and(|parent| parent == existing.as_path())
-            || (batch.collapsed && existing.as_path() == collapsed_dir)
+        existing == path || (batch.collapsed && existing.as_path() == collapsed_dir)
     })
 }
 
@@ -1634,7 +1652,7 @@ async fn queue_scan_request_inner(
     token: Option<Arc<()>>,
     incremental_path: Option<PathBuf>,
     manual_metadata_refresh: bool,
-) {
+) -> bool {
     let mut pending = pending.lock().await;
     if pending.is_closed() {
         if let Some(refresh) = refresh {
@@ -1642,10 +1660,10 @@ async fn queue_scan_request_inner(
                 .completion
                 .send(Err(SHUTDOWN_SCAN_WORKER_STOPPED_ERR.to_string()));
         }
-        return;
+        return false;
     }
     if refresh.as_ref().is_some_and(|r| r.completion.is_closed()) {
-        return;
+        return true;
     }
     let Some(lib_id) = library_id else {
         let mut merged = coalesce_full_scan(
@@ -1660,7 +1678,7 @@ async fn queue_scan_request_inner(
             record_changed_sidecar_bounded(&mut merged.changed_sidecars, path);
         }
         pending.queue_for(None).push_back(merged);
-        return;
+        return true;
     };
     if let Some(global) = pending
         .requests
@@ -1671,7 +1689,7 @@ async fn queue_scan_request_inner(
         if let Some(path) = incremental_path.as_deref() {
             record_changed_sidecar_bounded(&mut global.changed_sidecars, path);
         }
-        return;
+        return true;
     }
     match incremental_path {
         Some(path) if manual_metadata_refresh => {
@@ -1684,6 +1702,7 @@ async fn queue_scan_request_inner(
             requests.push_back(merged);
         }
     }
+    true
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1761,7 +1780,150 @@ const MAX_FAILED_DELETE_RETRIES: usize = 128;
 const MAX_DELETE_RETRY_ATTEMPTS: u8 = 3;
 const MAX_PER_LIBRARY_MUTATION_QUEUE: usize = 512;
 const MAX_UNRESOLVED_MUTATION_QUEUE: usize = 256;
+const MAX_RENAME_HANDOFFS_PER_LIBRARY: usize = 256;
+const RENAME_HANDOFF_TTL: Duration = Duration::from_secs(60);
 const REALTIME_DELETE_CHUNK_SIZE: usize = crate::indexing::cloud::DIRECTORY_DELETE_DIRECT_LIMIT;
+
+struct RenameHandoffEntry {
+    original_from: PathBuf,
+    recorded_at: Instant,
+    source_protection: Option<PathProtectionHandle>,
+}
+
+#[derive(Default)]
+struct LibraryRenameHandoffs {
+    entries: HashMap<PathBuf, RenameHandoffEntry>,
+    order: VecDeque<PathBuf>,
+}
+
+impl LibraryRenameHandoffs {
+    fn prune_expired(&mut self, now: Instant, ttl: Duration) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) < ttl);
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+
+    fn record(
+        &mut self,
+        pending_to: PathBuf,
+        original_from: PathBuf,
+        source_protection: Option<PathProtectionHandle>,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+    ) {
+        self.prune_expired(now, ttl);
+        if self.entries.contains_key(&pending_to) {
+            self.order.retain(|key| key != &pending_to);
+        }
+        while self.entries.len() >= max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(pending_to.clone());
+        self.entries.insert(
+            pending_to,
+            RenameHandoffEntry {
+                original_from,
+                recorded_at: now,
+                source_protection,
+            },
+        );
+    }
+
+    fn take(&mut self, from: &Path, now: Instant, ttl: Duration) -> Option<RenameHandoffEntry> {
+        self.prune_expired(now, ttl);
+        let entry = self.entries.remove(from)?;
+        self.order.retain(|key| key != from);
+        Some(entry)
+    }
+
+    fn take_descendants(
+        &mut self,
+        dir_from: &Path,
+        now: Instant,
+        ttl: Duration,
+    ) -> Vec<(PathBuf, RenameHandoffEntry)> {
+        self.prune_expired(now, ttl);
+        let mut keys: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|key| key.starts_with(dir_from) && key.as_path() != dir_from)
+            .cloned()
+            .collect();
+        keys.sort();
+        let mut taken = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.order.retain(|queued| queued != &key);
+                taken.push((key, entry));
+            }
+        }
+        taken
+    }
+}
+
+#[derive(Default)]
+struct RenameHandoffStore {
+    per_library: HashMap<i64, LibraryRenameHandoffs>,
+}
+
+impl RenameHandoffStore {
+    #[allow(clippy::too_many_arguments)]
+    fn record_at(
+        &mut self,
+        library_id: i64,
+        pending_to: PathBuf,
+        original_from: PathBuf,
+        source_protection: Option<PathProtectionHandle>,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+    ) {
+        self.per_library.entry(library_id).or_default().record(
+            pending_to,
+            original_from,
+            source_protection,
+            now,
+            ttl,
+            max_entries,
+        );
+    }
+
+    fn take_at(
+        &mut self,
+        library_id: i64,
+        from: &Path,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<RenameHandoffEntry> {
+        let bucket = self.per_library.get_mut(&library_id)?;
+        let entry = bucket.take(from, now, ttl);
+        if bucket.entries.is_empty() {
+            self.per_library.remove(&library_id);
+        }
+        entry
+    }
+
+    fn take_descendants_at(
+        &mut self,
+        library_id: i64,
+        dir_from: &Path,
+        now: Instant,
+        ttl: Duration,
+    ) -> Vec<(PathBuf, RenameHandoffEntry)> {
+        let Some(bucket) = self.per_library.get_mut(&library_id) else {
+            return Vec::new();
+        };
+        let entries = bucket.take_descendants(dir_from, now, ttl);
+        if bucket.entries.is_empty() {
+            self.per_library.remove(&library_id);
+        }
+        entries
+    }
+}
 
 pub struct PendingDeleteRetry {
     library_id: Option<i64>,
@@ -1777,6 +1939,7 @@ struct EventRouterContext {
     scan_notify: Arc<tokio::sync::Notify>,
     deleted_media_tx: mpsc::Sender<DeletedMediaEvent>,
     mount_protection: SharedMountProtection,
+    rename_handoffs: Arc<std::sync::Mutex<RenameHandoffStore>>,
     shutdown_rx: watch::Receiver<bool>,
     jobs_shutdown_rx: watch::Receiver<bool>,
 }
@@ -2143,12 +2306,37 @@ enum LibraryMutation {
     Rename {
         from: PathBuf,
         to: PathBuf,
-        protection: Option<PathProtectionHandle>,
+        protections: Vec<PathProtectionHandle>,
     },
     Delete {
         path: PathBuf,
         attempt: u8,
     },
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left == right || left.starts_with(right) || right.starts_with(left)
+}
+
+fn mutation_touches_path(mutation: &LibraryMutation, path: &Path) -> bool {
+    match mutation {
+        LibraryMutation::Delete { path: target, .. } => paths_overlap(target, path),
+        LibraryMutation::Rename { from, to, .. } => {
+            paths_overlap(from, path) || paths_overlap(to, path)
+        }
+    }
+}
+
+fn record_unexecuted_mutation(
+    library_id: i64,
+    mutation: &LibraryMutation,
+    interrupted: &mut InterruptedScans,
+) {
+    let target = interrupted.entry(Some(library_id)).or_default();
+    match mutation {
+        LibraryMutation::Rename { to, .. } => record_changed_sidecar_bounded(target, to),
+        LibraryMutation::Delete { path, .. } => record_changed_sidecar_bounded(target, path),
+    }
 }
 
 #[derive(Default)]
@@ -2161,6 +2349,47 @@ struct ClassifiedLibraryBatch {
 }
 
 impl ClassifiedLibraryBatch {
+    /// Fold intra-batch linear rename chains (`A -> B` followed by `B -> C`
+    /// with no intervening mutation touching `A` or `B`) into `A -> C`,
+    /// preserving all protection handles until commit.
+    fn fold_linear_rename_chains(&mut self) {
+        let original = std::mem::take(&mut self.mutations);
+        let mut folded: Vec<LibraryMutation> = Vec::with_capacity(original.len());
+        for mutation in original {
+            let LibraryMutation::Rename {
+                from,
+                to,
+                mut protections,
+            } = mutation
+            else {
+                folded.push(mutation);
+                continue;
+            };
+            let chain_idx = find_foldable_rename_chain(&folded, &from);
+            if let Some(idx) = chain_idx
+                && let LibraryMutation::Rename {
+                    from: chain_from,
+                    protections: mut prev_protections,
+                    ..
+                } = folded.remove(idx)
+            {
+                prev_protections.append(&mut protections);
+                folded.push(LibraryMutation::Rename {
+                    from: chain_from,
+                    to,
+                    protections: prev_protections,
+                });
+            } else {
+                folded.push(LibraryMutation::Rename {
+                    from,
+                    to,
+                    protections,
+                });
+            }
+        }
+        self.mutations = folded;
+    }
+
     fn record_interrupted(&self, library_id: i64, interrupted: &mut InterruptedScans) {
         let has_work = !self.mutations.is_empty()
             || !self.incremental_paths.is_empty()
@@ -2172,8 +2401,11 @@ impl ClassifiedLibraryBatch {
         }
         let target = interrupted.entry(Some(library_id)).or_default();
         for mutation in &self.mutations {
-            if let LibraryMutation::Rename { to, .. } = mutation {
-                record_changed_sidecar_bounded(target, to);
+            match mutation {
+                LibraryMutation::Rename { to, .. } => record_changed_sidecar_bounded(target, to),
+                LibraryMutation::Delete { path, .. } => {
+                    record_changed_sidecar_bounded(target, path)
+                }
             }
         }
         for path in &self.incremental_paths {
@@ -2181,6 +2413,27 @@ impl ClassifiedLibraryBatch {
         }
         extend_changed_sidecars_bounded(target, self.overflowed_sidecars.iter().cloned());
     }
+}
+
+fn find_foldable_rename_chain(folded: &[LibraryMutation], from: &Path) -> Option<usize> {
+    for idx in (0..folded.len()).rev() {
+        if let LibraryMutation::Rename {
+            from: prev_from,
+            to: prev_to,
+            ..
+        } = &folded[idx]
+            && prev_to == from
+        {
+            let safe_to_move = folded[idx + 1..]
+                .iter()
+                .all(|mid| !mutation_touches_path(mid, prev_from));
+            return safe_to_move.then_some(idx);
+        }
+        if mutation_touches_path(&folded[idx], from) {
+            break;
+        }
+    }
+    None
 }
 
 struct FailedDeleteRetry {
@@ -2215,24 +2468,12 @@ struct BatchMutationEffects {
     failed_retries: Vec<FailedDeleteRetry>,
 }
 
-struct DeleteCandidateRow {
-    id: i64,
-    path: String,
-    item_type: String,
-    season_id: Option<i64>,
-    series_id: Option<i64>,
-}
-
-impl From<items::ScannerMediaItemRow> for DeleteCandidateRow {
-    fn from(row: items::ScannerMediaItemRow) -> Self {
-        Self {
-            id: row.id,
-            path: row.path,
-            item_type: row.r#type,
-            season_id: row.season_id,
-            series_id: row.series_id,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModifiedProbeOutcome {
+    Missing,
+    Present,
+    Skipped,
+    InterruptedByShutdown,
 }
 
 async fn probe_modified_is_missing(
@@ -2240,25 +2481,70 @@ async fn probe_modified_is_missing(
     library_id: Option<i64>,
     path: &Path,
     next_backoff_warning: &mut Instant,
-) -> Option<bool> {
+) -> ModifiedProbeOutcome {
+    probe_modified_is_missing_with(
+        ctx,
+        library_id,
+        path,
+        next_backoff_warning,
+        probe_symlink_metadata(path),
+    )
+    .await
+}
+
+async fn probe_modified_is_missing_with<T>(
+    ctx: &mut EventRouterContext,
+    library_id: Option<i64>,
+    path: &Path,
+    next_backoff_warning: &mut Instant,
+    probe_fut: impl Future<Output = std::io::Result<T>>,
+) -> ModifiedProbeOutcome {
+    if ctx.is_shutting_down() {
+        return ModifiedProbeOutcome::InterruptedByShutdown;
+    }
     if skip_backed_off_path(&ctx.mount_protection, path, next_backoff_warning) {
-        return None;
+        return ModifiedProbeOutcome::Skipped;
     }
     let probe = tokio::select! {
         biased;
-        _ = wait_for_shutdown(&mut ctx.shutdown_rx) => return None,
-        _ = wait_for_shutdown(&mut ctx.jobs_shutdown_rx) => return None,
-        result = probe_symlink_metadata(path) => result,
+        _ = wait_for_shutdown(&mut ctx.shutdown_rx) => {
+            return ModifiedProbeOutcome::InterruptedByShutdown;
+        }
+        _ = wait_for_shutdown(&mut ctx.jobs_shutdown_rx) => {
+            return ModifiedProbeOutcome::InterruptedByShutdown;
+        }
+        result = probe_fut => result,
     };
     match probe {
         Err(error) if error.kind() == ErrorKind::TimedOut => {
             warn!(path = %path.display(), %error, "Skipping timed-out Modified event");
             back_off_event_root(&ctx.state, &ctx.mount_protection, library_id, path).await;
-            None
+            ModifiedProbeOutcome::Skipped
         }
-        Err(error) => Some(error.kind() == ErrorKind::NotFound),
-        Ok(_) => Some(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => ModifiedProbeOutcome::Missing,
+        Err(_) | Ok(_) => ModifiedProbeOutcome::Present,
     }
+}
+
+fn record_classify_interrupted(
+    library_id: i64,
+    current_path: Option<&Path>,
+    events: VecDeque<QueuedLibraryEvent>,
+    mut classified: ClassifiedLibraryBatch,
+    interrupted: &mut InterruptedScans,
+) {
+    let target = interrupted.entry(Some(library_id)).or_default();
+    if let Some(path) = current_path {
+        record_changed_sidecar_bounded(target, path);
+    }
+    let remaining = DrainedLibraryBatch {
+        events,
+        manual_refresh: classified.manual_refresh,
+        manual_refresh_dirs: std::mem::take(&mut classified.manual_refresh_dirs),
+        overflowed_sidecars: std::mem::take(&mut classified.overflowed_sidecars),
+    };
+    remaining.record_interrupted(Some(library_id), interrupted);
+    classified.record_interrupted(library_id, interrupted);
 }
 
 async fn classify_library_batch(
@@ -2277,15 +2563,8 @@ async fn classify_library_batch(
     let mut events = batch.events;
     while let Some(item) = events.pop_front() {
         if ctx.is_shutting_down() {
-            let remaining = DrainedLibraryBatch {
-                events,
-                manual_refresh: classified.manual_refresh,
-                manual_refresh_dirs: std::mem::take(&mut classified.manual_refresh_dirs),
-                overflowed_sidecars: std::mem::take(&mut classified.overflowed_sidecars),
-            };
             item.record_interrupted(interrupted.entry(Some(library_id)).or_default());
-            remaining.record_interrupted(Some(library_id), interrupted);
-            classified.record_interrupted(library_id, interrupted);
+            record_classify_interrupted(library_id, None, events, classified, interrupted);
             return None;
         }
         match item {
@@ -2299,7 +2578,7 @@ async fn classify_library_batch(
                     classified.mutations.push(LibraryMutation::Rename {
                         from,
                         to: event.path,
-                        protection,
+                        protections: protection.into_iter().collect(),
                     });
                 }
                 FsEventKind::Deleted => {
@@ -2309,30 +2588,43 @@ async fn classify_library_batch(
                     });
                 }
                 FsEventKind::Modified => {
-                    let Some(is_missing) = probe_modified_is_missing(
+                    match probe_modified_is_missing(
                         ctx,
                         Some(library_id),
                         &event.path,
                         next_backoff_warning,
                     )
                     .await
-                    else {
-                        continue;
-                    };
-                    if is_missing {
-                        classified.mutations.push(LibraryMutation::Delete {
-                            path: event.path,
-                            attempt: 0,
-                        });
-                    } else if !is_sidecar_file(&event.path)
-                        || !emby_scanner::was_recently_written_by_linlang(&event.path).await
                     {
-                        classified.incremental_paths.push(event.path);
-                    } else {
-                        debug!(
-                            path = %event.path.display(),
-                            "Suppressing self-written sidecar filesystem event"
-                        );
+                        ModifiedProbeOutcome::InterruptedByShutdown => {
+                            record_classify_interrupted(
+                                library_id,
+                                Some(&event.path),
+                                events,
+                                classified,
+                                interrupted,
+                            );
+                            return None;
+                        }
+                        ModifiedProbeOutcome::Skipped => continue,
+                        ModifiedProbeOutcome::Missing => {
+                            classified.mutations.push(LibraryMutation::Delete {
+                                path: event.path,
+                                attempt: 0,
+                            });
+                        }
+                        ModifiedProbeOutcome::Present => {
+                            if !is_sidecar_file(&event.path)
+                                || !emby_scanner::was_recently_written_by_linlang(&event.path).await
+                            {
+                                classified.incremental_paths.push(event.path);
+                            } else {
+                                debug!(
+                                    path = %event.path.display(),
+                                    "Suppressing self-written sidecar filesystem event"
+                                );
+                            }
+                        }
                     }
                 }
                 FsEventKind::Created => {
@@ -2361,6 +2653,7 @@ async fn classify_library_batch(
             },
         }
     }
+    classified.fold_linear_rename_chains();
     Some(classified)
 }
 
@@ -2432,10 +2725,12 @@ async fn run_library_event_worker(
                 library_id,
                 mutations,
                 &ctx.mount_protection,
+                &ctx.rename_handoffs,
                 &mut next_backoff_warning,
                 &mut effects,
                 &ctx.shutdown_rx,
                 &ctx.jobs_shutdown_rx,
+                &mut interrupted,
             )
             .await;
 
@@ -2468,10 +2763,43 @@ async fn run_library_event_worker(
 
         // Hand off target directories to PendingScanQueue ONLY AFTER all renames
         // in this batch have committed in PostgreSQL (M3-P0-1).
-        handoff_library_batch_scans(&ctx, library_id, classified, effects.rescan_paths).await;
+        handoff_library_batch_scans(
+            &ctx,
+            library_id,
+            classified,
+            effects.rescan_paths,
+            &mut interrupted,
+        )
+        .await;
     }
 
     interrupted
+}
+
+async fn try_queue_library_scan_or_record_interrupted(
+    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
+    library_id: i64,
+    incremental_path: Option<PathBuf>,
+    manual_metadata_refresh: bool,
+    interrupted: &mut InterruptedScans,
+) -> bool {
+    let fallback_path = incremental_path.clone();
+    let queued = queue_scan_request_inner(
+        pending_scans,
+        Some(library_id),
+        None,
+        None,
+        incremental_path,
+        manual_metadata_refresh,
+    )
+    .await;
+    if !queued {
+        let target = interrupted.entry(Some(library_id)).or_default();
+        if let Some(path) = fallback_path.as_deref() {
+            record_changed_sidecar_bounded(target, path);
+        }
+    }
+    queued
 }
 
 async fn handoff_library_batch_scans(
@@ -2479,6 +2807,7 @@ async fn handoff_library_batch_scans(
     library_id: i64,
     classified: ClassifiedLibraryBatch,
     rescan_paths: Vec<PathBuf>,
+    interrupted: &mut InterruptedScans,
 ) {
     let ClassifiedLibraryBatch {
         manual_refresh,
@@ -2489,28 +2818,58 @@ async fn handoff_library_batch_scans(
     } = classified;
     let mut queued_any = false;
     if manual_refresh {
-        queue_scan_request(&ctx.pending_scans, Some(library_id), None).await;
-        queued_any = true;
+        queued_any |= try_queue_library_scan_or_record_interrupted(
+            &ctx.pending_scans,
+            library_id,
+            None,
+            false,
+            interrupted,
+        )
+        .await;
     } else {
         for dir in manual_refresh_dirs {
-            queue_manual_directory_refresh_request(&ctx.pending_scans, library_id, dir).await;
-            queued_any = true;
+            queued_any |= try_queue_library_scan_or_record_interrupted(
+                &ctx.pending_scans,
+                library_id,
+                Some(dir),
+                true,
+                interrupted,
+            )
+            .await;
         }
     }
     for path in rescan_paths {
-        queue_incremental_scan_request(&ctx.pending_scans, library_id, path).await;
-        queued_any = true;
+        queued_any |= try_queue_library_scan_or_record_interrupted(
+            &ctx.pending_scans,
+            library_id,
+            Some(path),
+            false,
+            interrupted,
+        )
+        .await;
     }
     for path in incremental_paths {
         ctx.state
             .indexing
             .unmark_recently_deleted_path(library_id, &path);
-        queue_incremental_scan_request(&ctx.pending_scans, library_id, path).await;
-        queued_any = true;
+        queued_any |= try_queue_library_scan_or_record_interrupted(
+            &ctx.pending_scans,
+            library_id,
+            Some(path),
+            false,
+            interrupted,
+        )
+        .await;
     }
     for sidecar in overflowed_sidecars {
-        queue_incremental_scan_request(&ctx.pending_scans, library_id, sidecar).await;
-        queued_any = true;
+        queued_any |= try_queue_library_scan_or_record_interrupted(
+            &ctx.pending_scans,
+            library_id,
+            Some(sidecar),
+            false,
+            interrupted,
+        )
+        .await;
     }
     if queued_any {
         ctx.scan_notify.notify_one();
@@ -2539,16 +2898,22 @@ async fn run_unresolved_deleted_event(
     append_delete_retries(delete_retries, local_retries);
 }
 
+enum UnresolvedEventOutcome {
+    Done,
+    TriggerGlobalScan,
+    InterruptedByShutdown(PathBuf),
+}
+
 async fn process_unresolved_event_item(
     item: QueuedLibraryEvent,
     ctx: &mut EventRouterContext,
     delete_retries: &Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
     next_backoff_warning: &mut Instant,
-) -> bool {
+) -> UnresolvedEventOutcome {
     match item {
         QueuedLibraryEvent::DeleteRetry { path, attempt } => {
             run_unresolved_deleted_event(ctx, delete_retries, &path, attempt).await;
-            false
+            UnresolvedEventOutcome::Done
         }
         QueuedLibraryEvent::Fs(DebouncedFsEvent {
             event,
@@ -2556,29 +2921,42 @@ async fn process_unresolved_event_item(
         }) => match event.kind {
             FsEventKind::Deleted => {
                 run_unresolved_deleted_event(ctx, delete_retries, &event.path, 0).await;
-                false
+                UnresolvedEventOutcome::Done
             }
             FsEventKind::Modified => {
-                let Some(is_missing) =
-                    probe_modified_is_missing(ctx, None, &event.path, next_backoff_warning).await
-                else {
-                    return false;
-                };
-                if is_missing {
-                    run_unresolved_deleted_event(ctx, delete_retries, &event.path, 0).await;
-                    false
-                } else {
-                    !is_sidecar_file(&event.path)
-                        || !emby_scanner::was_recently_written_by_linlang(&event.path).await
+                match probe_modified_is_missing(ctx, None, &event.path, next_backoff_warning).await
+                {
+                    ModifiedProbeOutcome::InterruptedByShutdown => {
+                        UnresolvedEventOutcome::InterruptedByShutdown(event.path)
+                    }
+                    ModifiedProbeOutcome::Skipped => UnresolvedEventOutcome::Done,
+                    ModifiedProbeOutcome::Missing => {
+                        run_unresolved_deleted_event(ctx, delete_retries, &event.path, 0).await;
+                        UnresolvedEventOutcome::Done
+                    }
+                    ModifiedProbeOutcome::Present => {
+                        if !is_sidecar_file(&event.path)
+                            || !emby_scanner::was_recently_written_by_linlang(&event.path).await
+                        {
+                            UnresolvedEventOutcome::TriggerGlobalScan
+                        } else {
+                            UnresolvedEventOutcome::Done
+                        }
+                    }
                 }
             }
             FsEventKind::Created => {
-                !is_sidecar_file(&event.path)
+                if !is_sidecar_file(&event.path)
                     || !emby_scanner::was_recently_written_by_linlang(&event.path).await
+                {
+                    UnresolvedEventOutcome::TriggerGlobalScan
+                } else {
+                    UnresolvedEventOutcome::Done
+                }
             }
             FsEventKind::Renamed { .. }
             | FsEventKind::ManualRefresh
-            | FsEventKind::ManualDirectoryRefresh => true,
+            | FsEventKind::ManualDirectoryRefresh => UnresolvedEventOutcome::TriggerGlobalScan,
         },
     }
 }
@@ -2601,33 +2979,90 @@ async fn run_unresolved_event_worker(
         }
         let mut trigger_global_scan = batch.manual_refresh || !batch.manual_refresh_dirs.is_empty();
         let mut events = batch.events;
+        let overflowed_sidecars = batch.overflowed_sidecars;
         while let Some(item) = events.pop_front() {
             if ctx.is_shutting_down() {
                 let remaining = DrainedLibraryBatch {
                     events,
                     manual_refresh: trigger_global_scan,
                     manual_refresh_dirs: Vec::new(),
-                    overflowed_sidecars: batch.overflowed_sidecars,
+                    overflowed_sidecars,
                 };
                 item.record_interrupted(interrupted.entry(None).or_default());
                 remaining.record_interrupted(None, &mut interrupted);
                 return interrupted;
             }
-            trigger_global_scan |= process_unresolved_event_item(
+            match process_unresolved_event_item(
                 item,
                 &mut ctx,
                 &delete_retries,
                 &mut next_backoff_warning,
             )
-            .await;
+            .await
+            {
+                UnresolvedEventOutcome::Done => {}
+                UnresolvedEventOutcome::TriggerGlobalScan => trigger_global_scan = true,
+                UnresolvedEventOutcome::InterruptedByShutdown(path) => {
+                    let target = interrupted.entry(None).or_default();
+                    record_changed_sidecar_bounded(target, &path);
+                    let remaining = DrainedLibraryBatch {
+                        events,
+                        manual_refresh: trigger_global_scan,
+                        manual_refresh_dirs: Vec::new(),
+                        overflowed_sidecars,
+                    };
+                    remaining.record_interrupted(None, &mut interrupted);
+                    return interrupted;
+                }
+            }
         }
-        if trigger_global_scan {
-            queue_scan_request(&ctx.pending_scans, None, None).await;
-            ctx.scan_notify.notify_one();
-        }
+        handoff_unresolved_batch_scans(
+            &ctx,
+            trigger_global_scan,
+            overflowed_sidecars,
+            &mut interrupted,
+        )
+        .await;
     }
 
     interrupted
+}
+
+async fn handoff_unresolved_batch_scans(
+    ctx: &EventRouterContext,
+    trigger_global_scan: bool,
+    overflowed_sidecars: HashSet<PathBuf>,
+    interrupted: &mut InterruptedScans,
+) {
+    let mut queued_any = false;
+    if trigger_global_scan {
+        if queue_scan_request_inner(&ctx.pending_scans, None, None, None, None, false).await {
+            queued_any = true;
+        } else {
+            let target = interrupted.entry(None).or_default();
+            extend_changed_sidecars_bounded(target, overflowed_sidecars);
+            return;
+        }
+    }
+    for sidecar in overflowed_sidecars {
+        if queue_scan_request_inner(
+            &ctx.pending_scans,
+            None,
+            None,
+            None,
+            Some(sidecar.clone()),
+            false,
+        )
+        .await
+        {
+            queued_any = true;
+        } else {
+            record_changed_sidecar_bounded(interrupted.entry(None).or_default(), &sidecar);
+        }
+    }
+    if queued_any {
+        ctx.scan_notify.notify_one();
+    }
 }
 
 fn append_delete_retries(
@@ -2734,19 +3169,113 @@ async fn current_delete_limits(state: &IndexingService) -> Option<DeleteLimits> 
     state.runtime_config.read().await.delete_limits()
 }
 
+fn remaining_batch_covers_rename_dest(
+    remaining_mutations: &[LibraryMutation],
+    dest: &Path,
+) -> bool {
+    remaining_mutations.iter().any(|mutation| match mutation {
+        LibraryMutation::Rename { from, .. } => dest.starts_with(from),
+        LibraryMutation::Delete { .. } => false,
+    })
+}
+
+fn resolve_rename_source(
+    rename_handoffs: Option<&Arc<std::sync::Mutex<RenameHandoffStore>>>,
+    library_id: i64,
+    from: PathBuf,
+    now: Instant,
+) -> (PathBuf, Option<PathProtectionHandle>) {
+    match rename_handoffs.and_then(|store| {
+        lock_unpoisoned(store).take_at(library_id, &from, now, RENAME_HANDOFF_TTL)
+    }) {
+        Some(entry) => (entry.original_from, entry.source_protection),
+        None => (from, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_missing_rename_destination(
+    library_id: i64,
+    effective_from: &Path,
+    to: &Path,
+    mount_protection: &SharedMountProtection,
+    excluded_protections: &[PathProtectionHandle],
+    remaining_mutations: &[LibraryMutation],
+    rename_handoffs: Option<&Arc<std::sync::Mutex<RenameHandoffStore>>>,
+    now: Instant,
+) -> RenameAction {
+    let path_protection = with_mount_protection(mount_protection, |g| g.path_protection());
+    let mut all_excluded =
+        Vec::with_capacity(excluded_protections.len() + remaining_mutations.len());
+    all_excluded.extend_from_slice(excluded_protections);
+    for mutation in remaining_mutations {
+        if let LibraryMutation::Rename { protections, .. } = mutation {
+            all_excluded.extend(protections.iter().cloned());
+        }
+    }
+    let covered = remaining_batch_covers_rename_dest(remaining_mutations, to)
+        || path_protection.has_other_source_protection_excluding_at(
+            Some(library_id),
+            to,
+            &all_excluded,
+            now,
+        );
+    if !covered {
+        return RenameAction::DeleteSource;
+    }
+    if let Some(handoffs) = rename_handoffs {
+        let source_guard = PathProtectionHandle::from(path_protection.protect_path_until(
+            Some(library_id),
+            effective_from.to_path_buf(),
+            now + RENAME_HANDOFF_TTL,
+        ));
+        lock_unpoisoned(handoffs).record_at(
+            library_id,
+            to.to_path_buf(),
+            effective_from.to_path_buf(),
+            Some(source_guard),
+            now,
+            RENAME_HANDOFF_TTL,
+            MAX_RENAME_HANDOFFS_PER_LIBRARY,
+        );
+    }
+    debug!(
+        library_id,
+        from = %effective_from.display(),
+        to = %to.display(),
+        "Deferring rename source deletion because destination is covered by a chained rename"
+    );
+    RenameAction::Skip
+}
+
 /// Caller ALREADY holds `library_scan_lock(library_id)` and active rename protection.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_rename_locked(
     state: &IndexingService,
     library_id: i64,
     from: &Path,
     to: &Path,
     mount_protection: &SharedMountProtection,
+    excluded_protections: &[PathProtectionHandle],
+    remaining_mutations: &[LibraryMutation],
+    rename_handoffs: Option<&Arc<std::sync::Mutex<RenameHandoffStore>>>,
     rescan_paths: &mut Vec<PathBuf>,
     migrated_ids: &mut Vec<i64>,
 ) -> RenameAction {
     let to_meta = match probe_metadata(to).await {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return RenameAction::DeleteSource,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return resolve_missing_rename_destination(
+                library_id,
+                from,
+                to,
+                mount_protection,
+                excluded_protections,
+                remaining_mutations,
+                rename_handoffs,
+                Instant::now(),
+            );
+        }
         Err(error) => {
             if error.kind() == ErrorKind::TimedOut {
                 back_off_event_root(state, mount_protection, Some(library_id), to).await;
@@ -2755,6 +3284,9 @@ async fn prepare_rename_locked(
             return RenameAction::Skip;
         }
     };
+    if from == to {
+        return RenameAction::RescanDestination;
+    }
     match emby_library::realtime::migrate(&state.db, library_id, from, to, to_meta.is_dir()).await {
         RenameAction::Migrated(ids) => {
             migrated_ids.extend(ids);
@@ -2779,11 +3311,15 @@ async fn handle_single_rename_locked(
     from: PathBuf,
     to: PathBuf,
     mount_protection: &SharedMountProtection,
+    protection_handles: &mut Vec<PathProtectionHandle>,
+    remaining_mutations: &[LibraryMutation],
+    rename_handoffs: Option<&Arc<std::sync::Mutex<RenameHandoffStore>>>,
     next_backoff_warning: &mut Instant,
     effects: &mut BatchMutationEffects,
     migrated_ids: &mut Vec<i64>,
     shutdown_rx: &watch::Receiver<bool>,
     jobs_shutdown_rx: &watch::Receiver<bool>,
+    interrupted: Option<&mut InterruptedScans>,
 ) {
     if skip_backed_off_path(mount_protection, &from, next_backoff_warning)
         || skip_backed_off_path(mount_protection, &to, next_backoff_warning)
@@ -2791,13 +3327,105 @@ async fn handle_single_rename_locked(
         return;
     }
     let library_id = library.id;
-    state.indexing.unmark_recently_deleted_path(library_id, &to);
+    let raw_from = from.clone();
+    let now = Instant::now();
+    let (effective_from, handoff_guard) =
+        resolve_rename_source(rename_handoffs, library_id, from, now);
+    if let Some(guard) = handoff_guard {
+        protection_handles.push(guard);
+    }
+    if skip_backed_off_path(mount_protection, &effective_from, next_backoff_warning) {
+        return;
+    }
+    let mut interrupted = interrupted;
+    execute_resolved_rename_locked(
+        state,
+        library,
+        &effective_from,
+        &to,
+        mount_protection,
+        protection_handles,
+        remaining_mutations,
+        rename_handoffs,
+        effects,
+        migrated_ids,
+        shutdown_rx,
+        jobs_shutdown_rx,
+        interrupted.as_deref_mut(),
+    )
+    .await;
+
+    // When a directory rename arrives (`ShowB -> ShowC`), also carry forward any
+    // pending descendant handoffs recorded under `ShowB/...` (`ShowA/ep1 -> ShowB/ep1`).
+    let descendants = rename_handoffs
+        .map(|store| {
+            lock_unpoisoned(store).take_descendants_at(
+                library_id,
+                &raw_from,
+                now,
+                RENAME_HANDOFF_TTL,
+            )
+        })
+        .unwrap_or_default();
+    for (pending_to, entry) in descendants {
+        if let Some(guard) = entry.source_protection {
+            protection_handles.push(guard);
+        }
+        let Ok(rel) = pending_to.strip_prefix(&raw_from) else {
+            continue;
+        };
+        let rewritten_to = to.join(rel);
+        if skip_backed_off_path(mount_protection, &entry.original_from, next_backoff_warning)
+            || skip_backed_off_path(mount_protection, &rewritten_to, next_backoff_warning)
+        {
+            continue;
+        }
+        execute_resolved_rename_locked(
+            state,
+            library,
+            &entry.original_from,
+            &rewritten_to,
+            mount_protection,
+            protection_handles,
+            remaining_mutations,
+            rename_handoffs,
+            effects,
+            migrated_ids,
+            shutdown_rx,
+            jobs_shutdown_rx,
+            interrupted.as_deref_mut(),
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_resolved_rename_locked(
+    state: &IndexingService,
+    library: &LibraryRow,
+    effective_from: &Path,
+    to: &Path,
+    mount_protection: &SharedMountProtection,
+    protection_handles: &[PathProtectionHandle],
+    remaining_mutations: &[LibraryMutation],
+    rename_handoffs: Option<&Arc<std::sync::Mutex<RenameHandoffStore>>>,
+    effects: &mut BatchMutationEffects,
+    migrated_ids: &mut Vec<i64>,
+    shutdown_rx: &watch::Receiver<bool>,
+    jobs_shutdown_rx: &watch::Receiver<bool>,
+    interrupted: Option<&mut InterruptedScans>,
+) {
+    let library_id = library.id;
+    state.indexing.unmark_recently_deleted_path(library_id, to);
     let action = prepare_rename_locked(
         state,
         library_id,
-        &from,
-        &to,
+        effective_from,
+        to,
         mount_protection,
+        protection_handles,
+        remaining_mutations,
+        rename_handoffs,
         &mut effects.rescan_paths,
         migrated_ids,
     )
@@ -2809,12 +3437,13 @@ async fn handle_single_rename_locked(
         delete_single_path_locked(
             state,
             library,
-            &from,
+            effective_from,
             0,
             mount_protection,
             effects,
             Some(shutdown_rx),
             Some(jobs_shutdown_rx),
+            interrupted,
         )
         .await;
     }
@@ -2822,30 +3451,71 @@ async fn handle_single_rename_locked(
         action,
         RenameAction::RescanDestination | RenameAction::DeleteAndRescan
     ) {
-        effects.rescan_paths.push(to);
+        effects.rescan_paths.push(to.to_path_buf());
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_library_mutation_batch_locked(
+fn record_unexecuted_deletes(
+    library_id: i64,
+    deletes: &[(PathBuf, u8)],
+    interrupted: &mut InterruptedScans,
+) {
+    if deletes.is_empty() {
+        return;
+    }
+    let target = interrupted.entry(Some(library_id)).or_default();
+    for (path, _) in deletes {
+        record_changed_sidecar_bounded(target, path);
+    }
+}
+
+fn drain_interrupted_mutations(
+    library_id: i64,
+    remaining: impl IntoIterator<Item = LibraryMutation>,
+    protection_handles: &mut Vec<PathProtectionHandle>,
+    interrupted: &mut InterruptedScans,
+) {
+    for mutation in remaining {
+        record_unexecuted_mutation(library_id, &mutation, interrupted);
+        if let LibraryMutation::Rename { protections, .. } = mutation {
+            protection_handles.extend(protections);
+        }
+    }
+}
+
+fn record_library_interrupted(interrupted: &mut Option<&mut InterruptedScans>, library_id: i64) {
+    if let Some(interrupted) = interrupted.as_deref_mut() {
+        interrupted.entry(Some(library_id)).or_default();
+    }
+}
+
+async fn load_physical_library_for_mutations(
     state: &IndexingService,
     library_id: i64,
-    mutations: Vec<LibraryMutation>,
-    mount_protection: &SharedMountProtection,
-    next_backoff_warning: &mut Instant,
+    mutations: &mut Vec<LibraryMutation>,
+    protection_handles: &mut Vec<PathProtectionHandle>,
     effects: &mut BatchMutationEffects,
-    shutdown_rx: &watch::Receiver<bool>,
-    jobs_shutdown_rx: &watch::Receiver<bool>,
-) -> Vec<PathProtectionHandle> {
-    let mut protection_handles = Vec::new();
-    let library = match libraries::get_by_id(&state.db, library_id).await {
-        Ok(Some(library)) if !library.is_virtual() => library,
-        Ok(_) => return protection_handles,
+    is_cancelled: impl Fn() -> bool,
+    interrupted: &mut InterruptedScans,
+) -> Option<LibraryRow> {
+    match libraries::get_by_id(&state.db, library_id).await {
+        Ok(Some(library)) if !library.is_virtual() => Some(library),
+        Ok(_) => {
+            for mutation in mutations.drain(..) {
+                if let LibraryMutation::Rename { protections, .. } = mutation {
+                    protection_handles.extend(protections);
+                }
+            }
+            None
+        }
         Err(error) => {
-            for mutation in mutations {
+            for mutation in mutations.drain(..) {
+                if is_cancelled() {
+                    record_unexecuted_mutation(library_id, &mutation, interrupted);
+                }
                 match mutation {
-                    LibraryMutation::Rename { protection, .. } => {
-                        protection_handles.extend(protection);
+                    LibraryMutation::Rename { protections, .. } => {
+                        protection_handles.extend(protections);
                     }
                     LibraryMutation::Delete { path, attempt } => {
                         effects
@@ -2859,30 +3529,70 @@ async fn execute_library_mutation_batch_locked(
                     }
                 }
             }
-            return protection_handles;
+            None
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_library_mutation_batch_locked(
+    state: &IndexingService,
+    library_id: i64,
+    mut mutations: Vec<LibraryMutation>,
+    mount_protection: &SharedMountProtection,
+    rename_handoffs: &Arc<std::sync::Mutex<RenameHandoffStore>>,
+    next_backoff_warning: &mut Instant,
+    effects: &mut BatchMutationEffects,
+    shutdown_rx: &watch::Receiver<bool>,
+    jobs_shutdown_rx: &watch::Receiver<bool>,
+    interrupted: &mut InterruptedScans,
+) -> Vec<PathProtectionHandle> {
+    let mut protection_handles = Vec::new();
+    let is_cancelled = || *shutdown_rx.borrow() || *jobs_shutdown_rx.borrow();
+    if is_cancelled() {
+        drain_interrupted_mutations(library_id, mutations, &mut protection_handles, interrupted);
+        return protection_handles;
+    }
+
+    let Some(library) = load_physical_library_for_mutations(
+        state,
+        library_id,
+        &mut mutations,
+        &mut protection_handles,
+        effects,
+        is_cancelled,
+        interrupted,
+    )
+    .await
+    else {
+        return protection_handles;
     };
 
     let mut migrated_ids = Vec::new();
     let mut pending_deletes: Vec<(PathBuf, u8)> = Vec::new();
-    let is_cancelled = || *shutdown_rx.borrow() || *jobs_shutdown_rx.borrow();
+    let mut remaining = VecDeque::from(mutations);
 
-    for mutation in mutations {
+    while let Some(mutation) = remaining.pop_front() {
+        if is_cancelled() {
+            record_unexecuted_deletes(library_id, &pending_deletes, interrupted);
+            pending_deletes.clear();
+            drain_interrupted_mutations(
+                library_id,
+                std::iter::once(mutation).chain(remaining),
+                &mut protection_handles,
+                interrupted,
+            );
+            break;
+        }
         match mutation {
             LibraryMutation::Delete { path, attempt } => {
-                if !is_cancelled() {
-                    pending_deletes.push((path, attempt));
-                }
+                pending_deletes.push((path, attempt));
             }
             LibraryMutation::Rename {
                 from,
                 to,
-                protection,
+                protections,
             } => {
-                protection_handles.extend(protection);
-                if is_cancelled() {
-                    continue;
-                }
                 if !pending_deletes.is_empty() {
                     let batch = std::mem::take(&mut pending_deletes);
                     delete_file_batch_locked(
@@ -2893,37 +3603,60 @@ async fn execute_library_mutation_batch_locked(
                         effects,
                         Some(shutdown_rx),
                         Some(jobs_shutdown_rx),
+                        Some(interrupted),
                     )
                     .await;
                 }
+                protection_handles.extend(protections);
+                if is_cancelled() {
+                    let target = interrupted.entry(Some(library_id)).or_default();
+                    record_changed_sidecar_bounded(target, &to);
+                    drain_interrupted_mutations(
+                        library_id,
+                        remaining,
+                        &mut protection_handles,
+                        interrupted,
+                    );
+                    break;
+                }
+                let remaining_slice = remaining.make_contiguous();
                 handle_single_rename_locked(
                     state,
                     &library,
                     from,
                     to,
                     mount_protection,
+                    &mut protection_handles,
+                    remaining_slice,
+                    Some(rename_handoffs),
                     next_backoff_warning,
                     effects,
                     &mut migrated_ids,
                     shutdown_rx,
                     jobs_shutdown_rx,
+                    Some(interrupted),
                 )
                 .await;
             }
         }
     }
 
-    if !pending_deletes.is_empty() && !is_cancelled() {
-        delete_file_batch_locked(
-            state,
-            &library,
-            pending_deletes,
-            mount_protection,
-            effects,
-            Some(shutdown_rx),
-            Some(jobs_shutdown_rx),
-        )
-        .await;
+    if !pending_deletes.is_empty() {
+        if is_cancelled() {
+            record_unexecuted_deletes(library_id, &pending_deletes, interrupted);
+        } else {
+            delete_file_batch_locked(
+                state,
+                &library,
+                pending_deletes,
+                mount_protection,
+                effects,
+                Some(shutdown_rx),
+                Some(jobs_shutdown_rx),
+                Some(interrupted),
+            )
+            .await;
+        }
     }
 
     if !migrated_ids.is_empty() {
@@ -2987,6 +3720,9 @@ pub async fn handle_renamed_fs_event(
             from,
             to,
             mount_protection,
+            &[],
+            &[],
+            None,
             &mut effects.rescan_paths,
             &mut migrated_ids,
         )
@@ -3007,6 +3743,7 @@ pub async fn handle_renamed_fs_event(
                         0,
                         mount_protection,
                         &mut effects,
+                        None,
                         None,
                         None,
                     )
@@ -3101,6 +3838,7 @@ pub async fn handle_deleted_fs_event(
                         attempt,
                         mount_protection,
                         &mut effects,
+                        None,
                         None,
                         None,
                     )
@@ -3212,18 +3950,17 @@ pub async fn handle_deleted_directory_event(
         let scan_lock = state.indexing.library_scan_lock(library_id);
         let _mutation = scan_lock.lock().await;
         match libraries::get_by_id(&state.db, library_id).await {
-            Ok(Some(library)) if !library.is_virtual() => {
-                delete_directory_descendants_locked(
-                    state,
-                    &library,
-                    dir_path,
-                    mount_protection,
-                    &mut deleted_events,
-                    None,
-                    None,
-                )
-                .await
-            }
+            Ok(Some(library)) if !library.is_virtual() => delete_directory_descendants_locked(
+                state,
+                &library,
+                dir_path,
+                mount_protection,
+                &mut deleted_events,
+                None,
+                None,
+            )
+            .await
+            .map(|_| ()),
             Ok(_) => Ok(()),
             Err(error) => Err(error),
         }
@@ -3253,6 +3990,7 @@ async fn delete_single_path_locked(
     effects: &mut BatchMutationEffects,
     shutdown_rx: Option<&watch::Receiver<bool>>,
     jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
+    interrupted: Option<&mut InterruptedScans>,
 ) {
     let library_id = library.id;
     if state.indexing.was_recently_deleted_by_app(library_id, path)
@@ -3291,7 +4029,7 @@ async fn delete_single_path_locked(
             }
             return;
         }
-        if let Err(error) = delete_directory_descendants_locked(
+        match delete_directory_descendants_locked(
             state,
             library,
             path,
@@ -3302,20 +4040,28 @@ async fn delete_single_path_locked(
         )
         .await
         {
-            effects
-                .failed_retries
-                .push(FailedDeleteRetry::from_db_error(
-                    Some(library_id),
-                    path.to_path_buf(),
-                    attempt.saturating_add(1),
-                    &error,
-                ));
+            Ok(true) => {
+                if let Some(interrupted) = interrupted {
+                    interrupted.entry(Some(library_id)).or_default();
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                effects
+                    .failed_retries
+                    .push(FailedDeleteRetry::from_db_error(
+                        Some(library_id),
+                        path.to_path_buf(),
+                        attempt.saturating_add(1),
+                        &error,
+                    ));
+            }
         }
         return;
     };
 
     if is_directory_container(&row.r#type) {
-        if let Err(error) = delete_directory_descendants_locked(
+        match delete_directory_descendants_locked(
             state,
             library,
             path,
@@ -3326,14 +4072,22 @@ async fn delete_single_path_locked(
         )
         .await
         {
-            effects
-                .failed_retries
-                .push(FailedDeleteRetry::from_db_error(
-                    Some(library_id),
-                    path.to_path_buf(),
-                    attempt.saturating_add(1),
-                    &error,
-                ));
+            Ok(true) => {
+                if let Some(interrupted) = interrupted {
+                    interrupted.entry(Some(library_id)).or_default();
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                effects
+                    .failed_retries
+                    .push(FailedDeleteRetry::from_db_error(
+                        Some(library_id),
+                        path.to_path_buf(),
+                        attempt.saturating_add(1),
+                        &error,
+                    ));
+            }
         }
         return;
     }
@@ -3369,7 +4123,7 @@ async fn partition_delete_batch_paths(
     unique_paths: &[(PathBuf, u8)],
     mount_protection: &SharedMountProtection,
     effects: &mut BatchMutationEffects,
-) -> (Vec<(DeleteCandidateRow, u8)>, Vec<(PathBuf, u8)>) {
+) -> (Vec<(items::DeleteCandidateRow, u8)>, Vec<(PathBuf, u8)>) {
     let mut indexed_files = Vec::new();
     let mut directory_targets = Vec::new();
     for chunk in unique_paths.chunks(REALTIME_DELETE_CHUNK_SIZE) {
@@ -3378,7 +4132,7 @@ async fn partition_delete_batch_paths(
             .map(|(p, _)| p.to_string_lossy().into_owned())
             .collect();
         let rows =
-            match items::get_scanner_items_by_paths(&state.db, library_id, &path_strings).await {
+            match items::delete_candidates_by_paths(&state.db, library_id, &path_strings).await {
                 Ok(rows) => rows,
                 Err(error) => {
                     for (path, attempt) in chunk {
@@ -3394,9 +4148,9 @@ async fn partition_delete_batch_paths(
                     continue;
                 }
             };
-        let mut by_path: HashMap<String, DeleteCandidateRow> = rows
+        let mut by_path: HashMap<String, items::DeleteCandidateRow> = rows
             .into_iter()
-            .map(|row| (row.path.clone(), DeleteCandidateRow::from(row)))
+            .map(|row| (row.path.clone(), row))
             .collect();
         for ((path, attempt), path_str) in chunk.iter().zip(path_strings) {
             if let Some(row) = by_path.remove(&path_str) {
@@ -3421,11 +4175,121 @@ async fn partition_delete_batch_paths(
     (indexed_files, directory_targets)
 }
 
-/// Batched realtime file deletion (`M3-OPT-1`): reserves delete budget once for
-/// all indexed media files in the drained batch, then processes chunks of up to
-/// `REALTIME_DELETE_CHUNK_SIZE` (200) items with 1 mount/sentinel/witness check
-/// and 1 batched DB transaction per chunk. On error, retries only the unfinished
-/// sub-scope.
+fn is_shutdown_signaled(
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+    jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> bool {
+    shutdown_rx.is_some_and(|rx| *rx.borrow()) || jobs_shutdown_rx.is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_optional_shutdown(rx: Option<&mut watch::Receiver<bool>>) {
+    match rx {
+        Some(rx) => wait_for_shutdown(rx).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn probe_with_shutdown<T>(
+    probe: impl Future<Output = T>,
+    shutdown: Option<&mut watch::Receiver<bool>>,
+    jobs_shutdown: Option<&mut watch::Receiver<bool>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = wait_optional_shutdown(shutdown) => None,
+        _ = wait_optional_shutdown(jobs_shutdown) => None,
+        outcome = probe => Some(outcome),
+    }
+}
+
+struct ProbedDeleteCandidates<T> {
+    confirmed: Vec<T>,
+    interrupted: bool,
+    timed_out_roots: HashSet<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_delete_candidates_with<T, F, Fut>(
+    items: Vec<T>,
+    protection: &RealtimeDeleteProtection<'_>,
+    library_id: i64,
+    indexing: &IndexingState,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+    jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
+    path_of: impl Fn(&T) -> (&Path, &str),
+    mut probe_fn: F,
+) -> ProbedDeleteCandidates<T>
+where
+    F: FnMut(PathBuf) -> Fut,
+    Fut: Future<Output = PathMissingOutcome>,
+{
+    let mut confirmed: Vec<T> = Vec::with_capacity(items.len());
+    let mut timed_out_roots: HashSet<PathBuf> = HashSet::new();
+    let mut shutdown = shutdown_rx.cloned();
+    let mut jobs_shutdown = jobs_shutdown_rx.cloned();
+    let mut interrupted = false;
+
+    for item in items {
+        if is_shutdown_signaled(shutdown.as_ref(), jobs_shutdown.as_ref()) {
+            interrupted = true;
+            break;
+        }
+        let (path, item_type) = path_of(&item);
+        if is_directory_container(item_type)
+            || indexing.was_recently_deleted_by_app(library_id, path)
+            || timed_out_roots
+                .iter()
+                .any(|failed| path.starts_with(failed))
+        {
+            continue;
+        }
+        let root = protection.root_for_path(path).map(Path::to_path_buf);
+        if root
+            .as_deref()
+            .is_some_and(|r| protection.is_root_backed_off(r))
+        {
+            continue;
+        }
+        let probe_path = path.to_path_buf();
+        let Some(outcome) = probe_with_shutdown(
+            probe_fn(probe_path),
+            shutdown.as_mut(),
+            jobs_shutdown.as_mut(),
+        )
+        .await
+        else {
+            interrupted = true;
+            break;
+        };
+        match outcome {
+            PathMissingOutcome::Missing => confirmed.push(item),
+            PathMissingOutcome::Present
+            | PathMissingOutcome::Unconfirmed {
+                timed_out: false, ..
+            } => {}
+            PathMissingOutcome::Unconfirmed {
+                root: failed_root,
+                timed_out: true,
+            } => {
+                if let Some(failed) = failed_root.or(root) {
+                    confirmed.retain(|kept| !path_of(kept).0.starts_with(&failed));
+                    timed_out_roots.insert(failed);
+                }
+            }
+        }
+    }
+
+    ProbedDeleteCandidates {
+        confirmed,
+        interrupted,
+        timed_out_roots,
+    }
+}
+
+/// Batched realtime file deletion (`M3-OPT-1`): confirms missing files BEFORE
+/// reserving delete budget so stale events never trip the circuit breaker, then
+/// processes chunks of up to `REALTIME_DELETE_CHUNK_SIZE` (200) items with 1
+/// mount/sentinel/witness check and 1 batched DB transaction per chunk.
 #[allow(clippy::too_many_arguments)]
 async fn delete_file_batch_locked(
     state: &IndexingService,
@@ -3435,6 +4299,7 @@ async fn delete_file_batch_locked(
     effects: &mut BatchMutationEffects,
     shutdown_rx: Option<&watch::Receiver<bool>>,
     jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
+    mut interrupted: Option<&mut InterruptedScans>,
 ) {
     if batch.len() == 1 {
         if let Some((path, attempt)) = batch.into_iter().next() {
@@ -3447,6 +4312,7 @@ async fn delete_file_batch_locked(
                 effects,
                 shutdown_rx,
                 jobs_shutdown_rx,
+                interrupted,
             )
             .await;
         }
@@ -3480,7 +4346,7 @@ async fn delete_file_batch_locked(
             .await;
 
     if !indexed_files.is_empty() {
-        execute_batched_indexed_file_deletes_locked(
+        let stopped = execute_batched_indexed_file_deletes_locked(
             state,
             library,
             indexed_files,
@@ -3488,17 +4354,22 @@ async fn delete_file_batch_locked(
             effects,
             shutdown_rx,
             jobs_shutdown_rx,
+            interrupted.as_deref_mut(),
         )
         .await;
+        if stopped {
+            return;
+        }
     }
 
     for (dir_path, attempt) in directory_targets {
-        if shutdown_rx.is_some_and(|rx| *rx.borrow())
-            || jobs_shutdown_rx.is_some_and(|rx| *rx.borrow())
-        {
+        if is_shutdown_signaled(shutdown_rx, jobs_shutdown_rx) {
+            if let Some(interrupted) = interrupted.as_deref_mut() {
+                interrupted.entry(Some(library_id)).or_default();
+            }
             break;
         }
-        if let Err(error) = delete_directory_descendants_locked(
+        match delete_directory_descendants_locked(
             state,
             library,
             &dir_path,
@@ -3509,14 +4380,23 @@ async fn delete_file_batch_locked(
         )
         .await
         {
-            effects
-                .failed_retries
-                .push(FailedDeleteRetry::from_db_error(
-                    Some(library_id),
-                    dir_path,
-                    attempt.saturating_add(1),
-                    &error,
-                ));
+            Ok(true) => {
+                if let Some(interrupted) = interrupted.as_deref_mut() {
+                    interrupted.entry(Some(library_id)).or_default();
+                }
+                break;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                effects
+                    .failed_retries
+                    .push(FailedDeleteRetry::from_db_error(
+                        Some(library_id),
+                        dir_path,
+                        attempt.saturating_add(1),
+                        &error,
+                    ));
+            }
         }
     }
 }
@@ -3525,12 +4405,13 @@ async fn delete_file_batch_locked(
 async fn execute_batched_indexed_file_deletes_locked(
     state: &IndexingService,
     library: &LibraryRow,
-    indexed_files: Vec<(DeleteCandidateRow, u8)>,
+    indexed_files: Vec<(items::DeleteCandidateRow, u8)>,
     mount_protection: &SharedMountProtection,
     effects: &mut BatchMutationEffects,
     shutdown_rx: Option<&watch::Receiver<bool>>,
     jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
-) {
+    mut interrupted: Option<&mut InterruptedScans>,
+) -> bool {
     let raw_paths: Vec<&Path> = indexed_files
         .iter()
         .map(|(row, _)| Path::new(&row.path))
@@ -3538,27 +4419,52 @@ async fn execute_batched_indexed_file_deletes_locked(
     let Some(protection) =
         RealtimeDeleteProtection::for_library_paths(mount_protection, library, &raw_paths).await
     else {
-        return;
+        return false;
     };
-    let valid_files: Vec<(DeleteCandidateRow, u8)> = indexed_files
+    let valid_files: Vec<(items::DeleteCandidateRow, u8)> = indexed_files
         .into_iter()
         .filter(|(row, _)| protection.contains_path(Path::new(&row.path)))
         .collect();
     if valid_files.is_empty() {
-        return;
+        return false;
     }
-    let valid_paths: Vec<&Path> = valid_files
+
+    // Confirm missing paths BEFORE reserving delete budget so stale events on
+    // still-present files never trip the 10-minute circuit breaker and timed-out
+    // roots are backed off and dropped before touching the database.
+    let protection_ref = &protection;
+    let probed = probe_delete_candidates_with(
+        valid_files,
+        protection_ref,
+        library.id,
+        &state.indexing,
+        shutdown_rx,
+        jobs_shutdown_rx,
+        |(row, _)| (Path::new(&row.path), &row.item_type),
+        |path| async move { protection_ref.probe_path_missing(&path).await },
+    )
+    .await;
+    if probed.interrupted {
+        record_library_interrupted(&mut interrupted, library.id);
+        return true;
+    }
+    let confirmed_files = probed.confirmed;
+    if confirmed_files.is_empty() {
+        return false;
+    }
+
+    let confirmed_paths: Vec<&Path> = confirmed_files
         .iter()
         .map(|(row, _)| Path::new(&row.path))
         .collect();
     let mut budget = match protection
-        .reserve_batch(&state.db, &valid_paths, current_delete_limits(state))
+        .reserve_batch(&state.db, &confirmed_paths, current_delete_limits(state))
         .await
     {
         Ok(Some(budget)) => budget,
-        Ok(None) => return,
+        Ok(None) => return false,
         Err(error) => {
-            for (row, attempt) in valid_files {
+            for (row, attempt) in confirmed_files {
                 effects
                     .failed_retries
                     .push(FailedDeleteRetry::from_db_error(
@@ -3568,15 +4474,19 @@ async fn execute_batched_indexed_file_deletes_locked(
                         &error,
                     ));
             }
-            return;
+            return false;
         }
     };
 
-    for (chunk_idx, chunk) in valid_files.chunks(REALTIME_DELETE_CHUNK_SIZE).enumerate() {
-        if budget.exhausted()
-            || shutdown_rx.is_some_and(|rx| *rx.borrow())
-            || jobs_shutdown_rx.is_some_and(|rx| *rx.borrow())
-        {
+    for (chunk_idx, chunk) in confirmed_files
+        .chunks(REALTIME_DELETE_CHUNK_SIZE)
+        .enumerate()
+    {
+        if is_shutdown_signaled(shutdown_rx, jobs_shutdown_rx) {
+            record_library_interrupted(&mut interrupted, library.id);
+            return true;
+        }
+        if budget.exhausted() {
             break;
         }
         if chunk_idx > 0 {
@@ -3587,7 +4497,7 @@ async fn execute_batched_indexed_file_deletes_locked(
             }
         }
         let chunk_reserved = chunk.len().min(budget.remaining());
-        let rows: Vec<&DeleteCandidateRow> =
+        let rows: Vec<&items::DeleteCandidateRow> =
             chunk.iter().take(chunk_reserved).map(|(r, _)| r).collect();
         match execute_deleted_media_chunk_locked(
             state,
@@ -3596,15 +4506,24 @@ async fn execute_batched_indexed_file_deletes_locked(
             &mut budget,
             &rows,
             chunk_reserved,
+            chunk_idx > 0,
+            shutdown_rx,
+            jobs_shutdown_rx,
         )
         .await
         {
-            Ok(mut chunk_events) => effects.deleted_events.append(&mut chunk_events),
+            Ok(mut outcome) => {
+                effects.deleted_events.append(&mut outcome.events);
+                if outcome.interrupted {
+                    record_library_interrupted(&mut interrupted, library.id);
+                    return true;
+                }
+            }
             Err(error) => {
                 // Only fail/retry the unfinished sub-scope (this failed chunk
                 // and any later unstarted chunks); earlier committed chunks stay done.
                 let start_offset = chunk_idx * REALTIME_DELETE_CHUNK_SIZE;
-                for (row, attempt) in &valid_files[start_offset..] {
+                for (row, attempt) in &confirmed_files[start_offset..] {
                     effects
                         .failed_retries
                         .push(FailedDeleteRetry::from_db_error(
@@ -3618,30 +4537,67 @@ async fn execute_batched_indexed_file_deletes_locked(
             }
         }
     }
+    false
 }
 
+struct DeletedChunkOutcome {
+    events: Vec<DeletedMediaEvent>,
+    interrupted: bool,
+    had_timeout: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_deleted_media_chunk_locked(
     state: &IndexingService,
     library: &LibraryRow,
     protection: &RealtimeDeleteProtection<'_>,
     budget: &mut DeleteBudgetGuard,
-    rows: &[&DeleteCandidateRow],
+    rows: &[&items::DeleteCandidateRow],
     chunk_reserved: usize,
-) -> emby_db::DbResult<Vec<DeletedMediaEvent>> {
-    let mut candidates: Vec<(i64, String)> = Vec::with_capacity(rows.len());
+    reprobe: bool,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+    jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> emby_db::DbResult<DeletedChunkOutcome> {
+    let (confirmed_rows, had_timeout) = if reprobe {
+        let probed = probe_delete_candidates_with(
+            rows.to_vec(),
+            protection,
+            library.id,
+            &state.indexing,
+            shutdown_rx,
+            jobs_shutdown_rx,
+            |row| (Path::new(&row.path), &row.item_type),
+            |path| async move { protection.probe_path_missing(&path).await },
+        )
+        .await;
+        if probed.interrupted {
+            return Ok(DeletedChunkOutcome {
+                events: Vec::new(),
+                interrupted: true,
+                had_timeout: !probed.timed_out_roots.is_empty(),
+            });
+        }
+        (probed.confirmed, !probed.timed_out_roots.is_empty())
+    } else {
+        let filtered: Vec<&items::DeleteCandidateRow> = rows
+            .iter()
+            .copied()
+            .filter(|row| {
+                let path = Path::new(&row.path);
+                !is_directory_container(&row.item_type)
+                    && !state.indexing.was_recently_deleted_by_app(library.id, path)
+                    && !protection
+                        .root_for_path(path)
+                        .is_some_and(|root| protection.is_root_backed_off(root))
+            })
+            .collect();
+        (filtered, false)
+    };
+
+    let mut candidates: Vec<(i64, String)> = Vec::with_capacity(confirmed_rows.len());
     let mut meta_by_id: HashMap<i64, (Option<i64>, Option<i64>)> =
-        HashMap::with_capacity(rows.len());
-    for row in rows {
-        if is_directory_container(&row.item_type) {
-            continue;
-        }
-        let path = Path::new(&row.path);
-        if state.indexing.was_recently_deleted_by_app(library.id, path) {
-            continue;
-        }
-        if !protection.path_is_missing(path).await {
-            continue;
-        }
+        HashMap::with_capacity(confirmed_rows.len());
+    for row in confirmed_rows {
         meta_by_id.insert(row.id, (row.season_id, row.series_id));
         candidates.push((row.id, row.path.clone()));
     }
@@ -3652,7 +4608,11 @@ async fn execute_deleted_media_chunk_locked(
             &items::DeletedMediaCleanup::default(),
             &protection.roots,
         );
-        return Ok(Vec::new());
+        return Ok(DeletedChunkOutcome {
+            events: Vec::new(),
+            interrupted: false,
+            had_timeout,
+        });
     }
 
     let capture_webhook = state.events.has_deleted_webhook_subscribers()
@@ -3678,7 +4638,11 @@ async fn execute_deleted_media_chunk_locked(
     budget.commit(chunk_reserved, &cleanup, &protection.roots);
 
     if cleanup.version_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(DeletedChunkOutcome {
+            events: Vec::new(),
+            interrupted: false,
+            had_timeout,
+        });
     }
 
     debug!(
@@ -3716,7 +4680,11 @@ async fn execute_deleted_media_chunk_locked(
             }
         })
         .collect();
-    Ok(deleted_events)
+    Ok(DeletedChunkOutcome {
+        events: deleted_events,
+        interrupted: false,
+        had_timeout,
+    })
 }
 
 async fn fetch_directory_delete_page(
@@ -3752,6 +4720,7 @@ async fn fetch_directory_delete_page(
 /// `library_scan_lock(library.id)`. Reserves overall delete budget once, then
 /// processes keyset chunks of `REALTIME_DELETE_CHUNK_SIZE` (200) items with 1
 /// mount/sentinel/witness check and 1 batched DB transaction per chunk.
+/// Returns `Ok(true)` when stopped early by shutdown.
 async fn delete_directory_descendants_locked(
     state: &IndexingService,
     library: &LibraryRow,
@@ -3760,22 +4729,22 @@ async fn delete_directory_descendants_locked(
     deleted_events: &mut Vec<DeletedMediaEvent>,
     shutdown_rx: Option<&watch::Receiver<bool>>,
     jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
-) -> emby_db::DbResult<()> {
+) -> emby_db::DbResult<bool> {
     let library_id = library.id;
     let prefix = dir_path.to_string_lossy();
     let chunk_size = REALTIME_DELETE_CHUNK_SIZE;
     let (mut page, mut cursor, mut has_more) =
         fetch_directory_delete_page(state, library_id, &prefix, None, chunk_size).await?;
     if page.is_empty() && !has_more {
-        return Ok(());
+        return Ok(false);
     }
     let Some(protection) =
         RealtimeDeleteProtection::for_path(mount_protection, library, dir_path).await
     else {
-        return Ok(());
+        return Ok(false);
     };
     if !protection.path_is_missing(dir_path).await {
-        return Ok(());
+        return Ok(false);
     }
     let missing_count = if has_more {
         items::count_library_paths_under_prefix(&state.db, library_id, &prefix).await?
@@ -3783,7 +4752,7 @@ async fn delete_directory_descendants_locked(
         page.len()
     };
     if missing_count == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let Some(mut budget) = protection
         .reserve(
@@ -3794,16 +4763,16 @@ async fn delete_directory_descendants_locked(
         )
         .await?
     else {
-        return Ok(());
+        return Ok(false);
     };
 
     // New rows can appear between page reads. Never exceed the original approval.
     let max_pages = (missing_count / chunk_size.max(1)).saturating_add(4);
     for page_idx in 0..max_pages {
-        if budget.exhausted()
-            || shutdown_rx.is_some_and(|rx| *rx.borrow())
-            || jobs_shutdown_rx.is_some_and(|rx| *rx.borrow())
-        {
+        if is_shutdown_signaled(shutdown_rx, jobs_shutdown_rx) {
+            return Ok(true);
+        }
+        if budget.exhausted() {
             break;
         }
         if page_idx > 0 && !protection.check_chunk_health().await {
@@ -3816,23 +4785,28 @@ async fn delete_directory_descendants_locked(
         let chunk_reserved = current.len();
         if chunk_reserved > 0 {
             let chunk_paths: Vec<String> = current.into_iter().map(|(_, path)| path).collect();
-            let rows: Vec<DeleteCandidateRow> =
-                items::get_scanner_items_by_paths(&state.db, library_id, &chunk_paths)
-                    .await?
-                    .into_iter()
-                    .map(DeleteCandidateRow::from)
-                    .collect();
-            let row_refs: Vec<&DeleteCandidateRow> = rows.iter().collect();
-            let mut chunk_events = execute_deleted_media_chunk_locked(
+            let rows =
+                items::delete_candidates_by_paths(&state.db, library_id, &chunk_paths).await?;
+            let row_refs: Vec<&items::DeleteCandidateRow> = rows.iter().collect();
+            let mut outcome = execute_deleted_media_chunk_locked(
                 state,
                 library,
                 &protection,
                 &mut budget,
                 &row_refs,
                 chunk_reserved,
+                true,
+                shutdown_rx,
+                jobs_shutdown_rx,
             )
             .await?;
-            deleted_events.append(&mut chunk_events);
+            deleted_events.append(&mut outcome.events);
+            if outcome.interrupted {
+                return Ok(true);
+            }
+            if outcome.had_timeout {
+                break;
+            }
         }
         if !has_more || budget.exhausted() {
             break;
@@ -3843,7 +4817,7 @@ async fn delete_directory_descendants_locked(
             break;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub enum DeletedMediaRemovalOutcome {
@@ -5707,6 +6681,7 @@ mod tests {
             scan_notify: Arc::clone(&scan_notify),
             deleted_media_tx: deleted_tx,
             mount_protection: Arc::clone(&protection),
+            rename_handoffs: Arc::new(std::sync::Mutex::new(RenameHandoffStore::default())),
             shutdown_rx,
             jobs_shutdown_rx,
         };
@@ -6305,6 +7280,7 @@ mod tests {
             scan_notify: Arc::clone(&scan_notify),
             deleted_media_tx: deleted_tx,
             mount_protection: protection,
+            rename_handoffs: Arc::new(std::sync::Mutex::new(RenameHandoffStore::default())),
             shutdown_rx,
             jobs_shutdown_rx,
         };
@@ -6431,5 +7407,860 @@ mod tests {
             normal_incremental_flag,
         ));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_root_batch_delete_probe_isolates_root_timeout_drops_uncommitted_and_spares_breaker_on_present_files()
+    -> anyhow::Result<()> {
+        let state = crate::runtime::tests::test_state();
+        let temp = tempfile::tempdir()?;
+        let root_a = temp.path().join("RootA");
+        let root_b = temp.path().join("RootB");
+        tokio::fs::create_dir_all(&root_a).await?;
+        tokio::fs::create_dir_all(&root_b).await?;
+        tokio::fs::write(root_a.join("witness_a.mkv"), b"a").await?;
+        tokio::fs::write(root_b.join("witness_b.mkv"), b"b").await?;
+
+        let library = LibraryRow {
+            id: 401,
+            name: "MultiRoot".into(),
+            r#type: "movies".into(),
+            kind: "physical".into(),
+            external_list_id: None,
+            paths: serde_json::json!([root_a, root_b]),
+            options: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        let protection_state = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let make_row = |id: i64, path: PathBuf| items::DeleteCandidateRow {
+            id,
+            path: path.to_string_lossy().into_owned(),
+            item_type: "Movie".into(),
+            season_id: None,
+            series_id: None,
+        };
+
+        // 1. Stale delete events on still-present files: probe confirms 0 missing, so
+        //    reserve_batch is never called and the 10-minute circuit breaker is never tripped.
+        let present_rows: Vec<items::DeleteCandidateRow> = (0..60)
+            .map(|idx| make_row(idx + 1, root_a.join(format!("present_{idx}.mkv"))))
+            .collect();
+        let present_refs: Vec<&Path> = present_rows.iter().map(|r| Path::new(&r.path)).collect();
+        let guard =
+            RealtimeDeleteProtection::for_library_paths(&protection_state, &library, &present_refs)
+                .await
+                .expect("healthy roots initialize protection");
+        let guard_ref = &guard;
+        let stale_probed = probe_delete_candidates_with(
+            present_rows,
+            guard_ref,
+            library.id,
+            &state.indexing,
+            None,
+            None,
+            |row| (Path::new(&row.path), &row.item_type),
+            |path| async move {
+                guard_ref
+                    .probe_path_missing_with(&path, async { Ok::<_, std::io::Error>(()) })
+                    .await
+            },
+        )
+        .await;
+        assert!(stale_probed.confirmed.is_empty());
+        assert!(!stale_probed.interrupted);
+        assert!(
+            with_mount_protection(&protection_state, |g| {
+                !g.delete_breaker.is_tripped(library.id, Instant::now())
+            }),
+            "stale delete events on still-present files must never trip the circuit breaker"
+        );
+
+        // 2. Multi-root batch where Root B times out mid-way:
+        //    - Root B backoff is recorded ONLY on Root B (NOT Root A)
+        //    - Remaining Root B candidates after timeout are NOT probed
+        //    - Already-collected uncommitted Root B candidates are DROPPED
+        //    - Root A candidates remain intact
+        let a_missing_1 = root_a.join("a_missing_1.mkv");
+        let b_missing_before_timeout = root_b.join("b_missing_1.mkv");
+        let b_timeout = root_b.join("b_timeout_2.mkv");
+        let b_unprobed_after_timeout = root_b.join("b_after_3.mkv");
+        let a_present = root_a.join("a_present.mkv");
+        let a_missing_2 = root_a.join("a_missing_2.mkv");
+        let mixed_rows = vec![
+            make_row(1, a_missing_1.clone()),
+            make_row(2, b_missing_before_timeout),
+            make_row(3, b_timeout.clone()),
+            make_row(4, b_unprobed_after_timeout.clone()),
+            make_row(5, a_present.clone()),
+            make_row(6, a_missing_2),
+        ];
+        let probed_paths = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let probed_log = Arc::clone(&probed_paths);
+        let probed = probe_delete_candidates_with(
+            mixed_rows,
+            guard_ref,
+            library.id,
+            &state.indexing,
+            None,
+            None,
+            |row| (Path::new(&row.path), &row.item_type),
+            |path_buf| {
+                let probed_log = Arc::clone(&probed_log);
+                let b_timeout_ref = b_timeout.clone();
+                let a_present_ref = a_present.clone();
+                async move {
+                    guard_ref
+                        .probe_path_missing_with(&path_buf, async {
+                            lock_unpoisoned(&probed_log).push(path_buf.clone());
+                            if path_buf == b_timeout_ref {
+                                Err::<(), _>(std::io::Error::new(ErrorKind::TimedOut, "fuse stall"))
+                            } else if path_buf == a_present_ref {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::new(ErrorKind::NotFound, "gone"))
+                            }
+                        })
+                        .await
+                }
+            },
+        )
+        .await;
+
+        assert!(guard.is_root_backed_off(&root_b));
+        assert!(!guard.is_root_backed_off(&root_a));
+        assert_eq!(probed.timed_out_roots, HashSet::from([root_b]));
+        let probed_list = lock_unpoisoned(&probed_paths).clone();
+        assert!(
+            !probed_list.contains(&b_unprobed_after_timeout),
+            "candidates on Root B after a timeout must not be probed"
+        );
+        let confirmed_ids: Vec<i64> = probed.confirmed.iter().map(|r| r.id).collect();
+        assert_eq!(
+            confirmed_ids,
+            vec![1, 6],
+            "uncommitted Root B candidate (id 2) must be dropped while Root A candidates survive"
+        );
+
+        // 3. Shutdown firing mid-probe aborts immediately and marks interrupted.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_slot = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let rows_for_cancel = vec![make_row(10, a_missing_1)];
+        let mut cancel_fut = std::pin::pin!(probe_delete_candidates_with(
+            rows_for_cancel,
+            &guard,
+            library.id,
+            &state.indexing,
+            Some(&shutdown_rx),
+            None,
+            |row| (Path::new(&row.path), &row.item_type),
+            |_| {
+                let started_slot = Arc::clone(&started_slot);
+                async move {
+                    if let Some(tx) = lock_unpoisoned(&started_slot).take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<PathMissingOutcome>().await
+                }
+            },
+        ));
+        assert!(futures_util::poll!(&mut cancel_fut).is_pending());
+        started_rx.await?;
+        shutdown_tx.send_replace(true);
+        let cancelled = cancel_fut.await;
+        assert!(cancelled.interrupted);
+        assert!(cancelled.confirmed.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_scan_queue_shallow_root_does_not_swallow_new_subdirectory_creation() {
+        let pending = tokio::sync::Mutex::new(PendingScanQueue::with_limits(4, 8));
+        let lib_id = 402_i64;
+        let root_dir = PathBuf::from("/movies");
+        let new_subdir = PathBuf::from("/movies/NewFilm");
+
+        // 1. Uncollapsed batch containing library root `/movies` MUST NOT swallow `/movies/NewFilm`.
+        queue_incremental_scan_request(&pending, lib_id, root_dir.clone()).await;
+        queue_incremental_scan_request(&pending, lib_id, new_subdir.clone()).await;
+        let req = take_scan_request(&pending)
+            .await
+            .expect("expected incremental scan request");
+        let paths = req.incremental_paths.expect("expected incremental paths");
+        assert!(paths.contains(&root_dir));
+        assert!(
+            paths.contains(&new_subdir),
+            "uncollapsed library root must not swallow newly moved-in populated subdirectory"
+        );
+
+        // 2. Collapsed batch containing library root `/movies` MUST ALSO NOT swallow `/movies/NewFilm`.
+        let pending_collapsed = tokio::sync::Mutex::new(PendingScanQueue::with_limits(4, 8));
+        queue_incremental_scan_request(
+            &pending_collapsed,
+            lib_id,
+            PathBuf::from("/movies/root_file.mkv"),
+        )
+        .await;
+        for idx in 0..MAX_INCREMENTAL_SCAN_PATHS {
+            queue_incremental_scan_request(
+                &pending_collapsed,
+                lib_id,
+                PathBuf::from(format!("/movies/Existing{idx:03}/movie.mkv")),
+            )
+            .await;
+        }
+        // Now Batch 0 is collapsed and contains `/movies` as one of its collapsed dirs.
+        queue_incremental_scan_request(&pending_collapsed, lib_id, new_subdir.clone()).await;
+        let mut collected = HashSet::new();
+        while let Some(batch) = take_scan_request(&pending_collapsed).await {
+            if let Some(batch_paths) = batch.incremental_paths {
+                collected.extend(batch_paths);
+            }
+        }
+        assert!(collected.contains(&root_dir));
+        assert!(
+            collected.contains(&new_subdir),
+            "collapsed library root must not swallow newly moved-in populated subdirectory"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_recovery_closes_mutation_batch_modified_probe_and_closed_handoff_gaps()
+    -> anyhow::Result<()> {
+        let state = crate::runtime::tests::test_state();
+        let indexer = state.indexer();
+        let pending_scans = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
+        let scan_notify = Arc::new(tokio::sync::Notify::new());
+        let (deleted_tx, _deleted_rx) = mpsc::channel(16);
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let rename_handoffs = Arc::new(std::sync::Mutex::new(RenameHandoffStore::default()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_jobs_tx, jobs_shutdown_rx) = watch::channel(false);
+
+        let lib_id = 403_i64;
+        let path_protection = with_mount_protection(&protection, |g| g.path_protection());
+
+        // Gap 1: execute_library_mutation_batch_locked stops on shutdown and records every
+        // unexecuted mutation (including sidecar paths) in InterruptedScans while preserving handles.
+        let rename_sidecar = PathBuf::from("/media/movies/renamed.nfo");
+        let deleted_sidecar = PathBuf::from("/media/movies/deleted.nfo");
+        let handle = PathProtectionHandle::from(path_protection.protect_pair(
+            Some(lib_id),
+            PathBuf::from("/media/movies/old.nfo"),
+            rename_sidecar.clone(),
+        ));
+        shutdown_tx.send_replace(true);
+        let mut effects = BatchMutationEffects::default();
+        let mut interrupted_gap1 = InterruptedScans::new();
+        let mut next_warn = Instant::now();
+        let returned_handles = execute_library_mutation_batch_locked(
+            &indexer,
+            lib_id,
+            vec![
+                LibraryMutation::Delete {
+                    path: deleted_sidecar.clone(),
+                    attempt: 0,
+                },
+                LibraryMutation::Rename {
+                    from: PathBuf::from("/media/movies/old.nfo"),
+                    to: rename_sidecar.clone(),
+                    protections: vec![handle],
+                },
+            ],
+            &protection,
+            &rename_handoffs,
+            &mut next_warn,
+            &mut effects,
+            &shutdown_rx,
+            &jobs_shutdown_rx,
+            &mut interrupted_gap1,
+        )
+        .await;
+        assert_eq!(returned_handles.len(), 1);
+        drop(returned_handles);
+        assert!(path_protection.is_empty());
+        let recorded_gap1 = interrupted_gap1
+            .get(&Some(lib_id))
+            .expect("unexecuted mutations must record library in InterruptedScans");
+        assert!(recorded_gap1.contains(&rename_sidecar));
+        assert!(recorded_gap1.contains(&deleted_sidecar));
+
+        // Gap 2: probe_modified_is_missing_with interrupted by shutdown returns
+        // InterruptedByShutdown, and classify_library_batch records the Modified sidecar.
+        let (shutdown2_tx, shutdown2_rx) = watch::channel(false);
+        let (_jobs2_tx, jobs2_rx) = watch::channel(false);
+        let mut ctx = EventRouterContext {
+            state: indexer,
+            pending_scans: Arc::clone(&pending_scans),
+            scan_notify: Arc::clone(&scan_notify),
+            deleted_media_tx: deleted_tx,
+            mount_protection: Arc::clone(&protection),
+            rename_handoffs: Arc::clone(&rename_handoffs),
+            shutdown_rx: shutdown2_rx,
+            jobs_shutdown_rx: jobs2_rx,
+        };
+        let modified_nfo = PathBuf::from("/media/movies/edited.nfo");
+        let (probe_started_tx, probe_started_rx) = oneshot::channel();
+        {
+            let mut probe_fut = std::pin::pin!(probe_modified_is_missing_with(
+                &mut ctx,
+                Some(lib_id),
+                &modified_nfo,
+                &mut next_warn,
+                async move {
+                    let _ = probe_started_tx.send(());
+                    std::future::pending::<std::io::Result<()>>().await
+                },
+            ));
+            assert!(futures_util::poll!(&mut probe_fut).is_pending());
+            probe_started_rx.await?;
+            shutdown2_tx.send_replace(true);
+            assert_eq!(probe_fut.await, ModifiedProbeOutcome::InterruptedByShutdown);
+        }
+
+        // Verify classify interruption helper records the current Modified sidecar,
+        // remaining queued events, and previously classified mutations together.
+        let remaining_nfo = PathBuf::from("/media/movies/remaining.nfo");
+        let prev_classified_poster = PathBuf::from("/media/movies/prev.jpg");
+        let mut interrupted_gap2 = InterruptedScans::new();
+        record_classify_interrupted(
+            lib_id,
+            Some(&modified_nfo),
+            VecDeque::from([QueuedLibraryEvent::Fs(DebouncedFsEvent::from(FsEvent {
+                library_id: Some(lib_id),
+                path: remaining_nfo.clone(),
+                kind: FsEventKind::Created,
+            }))]),
+            ClassifiedLibraryBatch {
+                incremental_paths: vec![prev_classified_poster.clone()],
+                ..ClassifiedLibraryBatch::default()
+            },
+            &mut interrupted_gap2,
+        );
+        let recorded_gap2 = interrupted_gap2
+            .get(&Some(lib_id))
+            .expect("interrupted Modified probe must record library in InterruptedScans");
+        assert!(recorded_gap2.contains(&modified_nfo));
+        assert!(recorded_gap2.contains(&remaining_nfo));
+        assert!(recorded_gap2.contains(&prev_classified_poster));
+
+        let batch = DrainedLibraryBatch {
+            events: VecDeque::from([QueuedLibraryEvent::Fs(DebouncedFsEvent::from(FsEvent {
+                library_id: Some(lib_id),
+                path: modified_nfo.clone(),
+                kind: FsEventKind::Modified,
+            }))]),
+            manual_refresh: false,
+            manual_refresh_dirs: Vec::new(),
+            overflowed_sidecars: HashSet::new(),
+        };
+        let mut interrupted_classify = InterruptedScans::new();
+        assert!(
+            classify_library_batch(
+                lib_id,
+                batch,
+                &mut ctx,
+                &mut next_warn,
+                &mut interrupted_classify,
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            interrupted_classify
+                .get(&Some(lib_id))
+                .is_some_and(|paths| paths.contains(&modified_nfo)),
+            "interrupted Modified batch must preserve sidecar in InterruptedScans"
+        );
+
+        // Gap 3: handoff_library_batch_scans against a closed PendingScanQueue records
+        // manual_refresh, manual_refresh_dirs, rescan_paths, incremental_paths, and overflowed_sidecars.
+        let _ = close_scan_queue(&pending_scans).await;
+        let rescan_nfo = PathBuf::from("/media/movies/rescan.nfo");
+        let inc_poster = PathBuf::from("/media/movies/poster.jpg");
+        let overflow_nfo = PathBuf::from("/media/movies/overflow.nfo");
+        let mut interrupted_gap3 = InterruptedScans::new();
+        handoff_library_batch_scans(
+            &ctx,
+            lib_id,
+            ClassifiedLibraryBatch {
+                mutations: Vec::new(),
+                incremental_paths: vec![inc_poster.clone(), PathBuf::from("/media/movies/a.mkv")],
+                manual_refresh: false,
+                manual_refresh_dirs: vec![PathBuf::from("/media/movies/Action")],
+                overflowed_sidecars: HashSet::from([overflow_nfo.clone()]),
+            },
+            vec![rescan_nfo.clone()],
+            &mut interrupted_gap3,
+        )
+        .await;
+        let recorded_gap3 = interrupted_gap3
+            .get(&Some(lib_id))
+            .expect("closed scan queue handoff must record library in InterruptedScans");
+        assert!(recorded_gap3.contains(&rescan_nfo));
+        assert!(recorded_gap3.contains(&inc_poster));
+        assert!(recorded_gap3.contains(&overflow_nfo));
+
+        let mut interrupted_manual = InterruptedScans::new();
+        handoff_library_batch_scans(
+            &ctx,
+            lib_id + 1,
+            ClassifiedLibraryBatch {
+                manual_refresh: true,
+                ..ClassifiedLibraryBatch::default()
+            },
+            Vec::new(),
+            &mut interrupted_manual,
+        )
+        .await;
+        assert!(interrupted_manual.contains_key(&Some(lib_id + 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn chained_rename_folds_intra_batch_and_hands_off_cross_window_without_breaking_rename_delete()
+    {
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let path_protection = with_mount_protection(&protection, |g| g.path_protection());
+        let handoffs = Arc::new(std::sync::Mutex::new(RenameHandoffStore::default()));
+        let lib_id = 404_i64;
+
+        let a = PathBuf::from("/media/movies/a.mkv");
+        let b = PathBuf::from("/media/movies/b.mkv");
+        let c = PathBuf::from("/media/movies/c.mkv");
+        let d = PathBuf::from("/media/movies/d.mkv");
+
+        // 1. Intra-batch folding: A -> B, Delete(C), B -> C, C -> D folds into
+        //    Delete(C), Rename(A -> D) carrying all 3 handles until commit.
+        let h1 = PathProtectionHandle::from(path_protection.protect_pair(
+            Some(lib_id),
+            a.clone(),
+            b.clone(),
+        ));
+        let h2 = PathProtectionHandle::from(path_protection.protect_pair(
+            Some(lib_id),
+            b.clone(),
+            c.clone(),
+        ));
+        let h3 = PathProtectionHandle::from(path_protection.protect_pair(
+            Some(lib_id),
+            c.clone(),
+            d.clone(),
+        ));
+        let mut batch = ClassifiedLibraryBatch {
+            mutations: vec![
+                LibraryMutation::Rename {
+                    from: a.clone(),
+                    to: b.clone(),
+                    protections: vec![h1],
+                },
+                LibraryMutation::Delete {
+                    path: c.clone(),
+                    attempt: 0,
+                },
+                LibraryMutation::Rename {
+                    from: b.clone(),
+                    to: c.clone(),
+                    protections: vec![h2],
+                },
+                LibraryMutation::Rename {
+                    from: c.clone(),
+                    to: d.clone(),
+                    protections: vec![h3],
+                },
+            ],
+            ..ClassifiedLibraryBatch::default()
+        };
+        batch.fold_linear_rename_chains();
+        assert_eq!(batch.mutations.len(), 2);
+        assert!(matches!(
+            &batch.mutations[0],
+            LibraryMutation::Delete { path, .. } if path == &c
+        ));
+        match &batch.mutations[1] {
+            LibraryMutation::Rename {
+                from,
+                to,
+                protections,
+            } => {
+                assert_eq!(from, &a);
+                assert_eq!(to, &d);
+                assert_eq!(protections.len(), 3);
+            }
+            LibraryMutation::Delete { .. } => panic!("expected folded Rename(A -> D)"),
+        }
+        // Intervening Delete(B) breaks folding.
+        let mut blocked_batch = ClassifiedLibraryBatch {
+            mutations: vec![
+                LibraryMutation::Rename {
+                    from: a.clone(),
+                    to: b.clone(),
+                    protections: Vec::new(),
+                },
+                LibraryMutation::Delete {
+                    path: b.clone(),
+                    attempt: 0,
+                },
+                LibraryMutation::Rename {
+                    from: b.clone(),
+                    to: c.clone(),
+                    protections: Vec::new(),
+                },
+            ],
+            ..ClassifiedLibraryBatch::default()
+        };
+        blocked_batch.fold_linear_rename_chains();
+        assert_eq!(blocked_batch.mutations.len(), 3);
+        drop(batch);
+        assert!(path_protection.is_empty());
+
+        // 2. Cross-window chained rename: Window 1 processes A -> B while Window 2's
+        //    B -> C holds h2 in PathProtectionRegistry. B is NotFound on disk.
+        let now = Instant::now();
+        let w1_handle = PathProtectionHandle::from(path_protection.protect_pair(
+            Some(lib_id),
+            a.clone(),
+            b.clone(),
+        ));
+        let w2_handle =
+            PathProtectionHandle::from(path_protection.protect_pair(Some(lib_id), b.clone(), c));
+        let action_w1 = resolve_missing_rename_destination(
+            lib_id,
+            &a,
+            &b,
+            &protection,
+            std::slice::from_ref(&w1_handle),
+            &[],
+            Some(&handoffs),
+            now,
+        );
+        assert_eq!(
+            action_w1,
+            RenameAction::Skip,
+            "A -> B must NOT delete A while B -> C holds another protection handle"
+        );
+        // Dropping Window 1's handle still keeps A protected via the handoff guard!
+        drop(w1_handle);
+        assert!(path_protection.is_protected(lib_id, &a));
+
+        // Window 2 arrives with B -> C: resolves handoff B -> A so it migrates A -> C directly.
+        let (effective_from, handoff_guard) =
+            resolve_rename_source(Some(&handoffs), lib_id, b.clone(), now);
+        assert_eq!(effective_from, a);
+        assert!(handoff_guard.is_some());
+        drop(handoff_guard);
+        drop(w2_handle);
+        assert!(path_protection.is_empty());
+
+        // 3. Genuine Rename(A -> B) followed by Delete(B) where NO other rename protects B:
+        //    MUST still return RenameAction::DeleteSource so A is cleaned up!
+        let solo_handle = PathProtectionHandle::from(path_protection.protect_pair(
+            Some(lib_id),
+            a.clone(),
+            b.clone(),
+        ));
+        let genuine_delete_action = resolve_missing_rename_destination(
+            lib_id,
+            &a,
+            &b,
+            &protection,
+            std::slice::from_ref(&solo_handle),
+            &[LibraryMutation::Delete {
+                path: b.clone(),
+                attempt: 0,
+            }],
+            Some(&handoffs),
+            now,
+        );
+        assert_eq!(
+            genuine_delete_action,
+            RenameAction::DeleteSource,
+            "genuine Rename(A -> B) + Delete(B) must still delete source A"
+        );
+        drop(solo_handle);
+        assert!(path_protection.is_empty());
+
+        // 4. Handoff store enforces per-library bound (256) and TTL expiration cleanly.
+        let mut bounded = RenameHandoffStore::default();
+        for idx in 0..(MAX_RENAME_HANDOFFS_PER_LIBRARY + 10) {
+            let guard = PathProtectionHandle::from(path_protection.protect_path(
+                Some(lib_id),
+                PathBuf::from(format!("/media/movies/src_{idx}.mkv")),
+            ));
+            bounded.record_at(
+                lib_id,
+                PathBuf::from(format!("/media/movies/dst_{idx}.mkv")),
+                PathBuf::from(format!("/media/movies/src_{idx}.mkv")),
+                Some(guard),
+                now,
+                RENAME_HANDOFF_TTL,
+                MAX_RENAME_HANDOFFS_PER_LIBRARY,
+            );
+        }
+        assert_eq!(
+            path_protection.active_count(),
+            MAX_RENAME_HANDOFFS_PER_LIBRARY
+        );
+        assert!(
+            bounded
+                .take_at(
+                    lib_id,
+                    Path::new("/media/movies/dst_0.mkv"),
+                    now,
+                    RENAME_HANDOFF_TTL
+                )
+                .is_none(),
+            "oldest entry beyond 256 cap must be evicted"
+        );
+        // After TTL expires, entries are pruned and all source protections released.
+        assert!(
+            bounded
+                .take_at(
+                    lib_id,
+                    Path::new("/media/movies/dst_260.mkv"),
+                    now + RENAME_HANDOFF_TTL + Duration::from_secs(1),
+                    RENAME_HANDOFF_TTL
+                )
+                .is_none()
+        );
+        assert!(path_protection.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watcher_reconcile_reload_interrupt_persists_pending_initial_scans_to_next_completed_pass()
+     {
+        let root_a = PathBuf::from("/media/lib_a");
+        let root_b = PathBuf::from("/mnt/slow_lib_b");
+        let root_removed = PathBuf::from("/media/lib_removed");
+        let (slow_started_tx, slow_started_rx) = oneshot::channel();
+        let (install_tx, mut install_rx) = mpsc::unbounded_channel();
+
+        let mut backend = MockWatchBackend::new();
+        backend.install_tx = Some(install_tx);
+        backend
+            .behaviors
+            .insert((1, root_a.clone()), MockWatchBehavior::Succeed);
+        backend
+            .behaviors
+            .insert((3, root_removed.clone()), MockWatchBehavior::Succeed);
+        backend.behaviors.insert(
+            (2, root_b.clone()),
+            MockWatchBehavior::Hang {
+                started_tx: std::sync::Mutex::new(Some(slow_started_tx)),
+                captured_cancel: std::sync::Mutex::new(None),
+            },
+        );
+
+        let mut desired = BTreeMap::new();
+        desired.insert(
+            1,
+            DesiredLibraryWatch {
+                name: "LibraryA".into(),
+                paths: vec![root_a.clone()],
+                suppress_initial_scan: false,
+            },
+        );
+        desired.insert(
+            2,
+            DesiredLibraryWatch {
+                name: "SlowB".into(),
+                paths: vec![root_b.clone()],
+                suppress_initial_scan: false,
+            },
+        );
+        desired.insert(
+            3,
+            DesiredLibraryWatch {
+                name: "RemovedC".into(),
+                paths: vec![root_removed],
+                suppress_initial_scan: false,
+            },
+        );
+
+        let mut state = WatcherReconcileState::default();
+        {
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let mut fut = std::pin::pin!(reconcile_watchers_with_backend(
+                &desired,
+                &mut state,
+                &mut backend,
+                tokio::time::Instant::now(),
+                true,
+                Duration::from_secs(30),
+                async move { cancel_rx.await.unwrap_or(ReconcileInterrupt::Reload) },
+            ));
+
+            let mut started_rx = std::pin::pin!(slow_started_rx);
+            let mut slow_started = false;
+            let mut installed = HashSet::new();
+            while !slow_started || !installed.contains(&1) || !installed.contains(&3) {
+                assert!(futures_util::poll!(&mut fut).is_pending());
+                if !slow_started && futures_util::poll!(&mut started_rx).is_ready() {
+                    slow_started = true;
+                }
+                while let Ok((lib_id, _)) = install_rx.try_recv() {
+                    installed.insert(lib_id);
+                }
+                tokio::task::yield_now().await;
+            }
+
+            // Reload interrupts Pass 1 after Library A & C installed but before Slow B finished.
+            let _ = cancel_tx.send(ReconcileInterrupt::Reload);
+            assert_eq!(fut.await, ReconcileInterrupt::Reload);
+        }
+
+        // Neither scan fired during the interrupted pass, and both 1 & 3 persisted.
+        assert!(lock_unpoisoned(&backend.triggered_scans).is_empty());
+        assert!(state.pending_initial_scans.contains(&1));
+        assert!(state.pending_initial_scans.contains(&3));
+
+        // Before Pass 2, Library 3 is removed and Library 2 becomes healthy.
+        desired.remove(&3);
+        backend
+            .behaviors
+            .insert((2, root_b.clone()), MockWatchBehavior::Succeed);
+
+        let interrupt = reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            tokio::time::Instant::now(),
+            true,
+            Duration::from_secs(30),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(interrupt, ReconcileInterrupt::None);
+        assert!(state.pending_initial_scans.is_empty());
+
+        let triggered = lock_unpoisoned(&backend.triggered_scans).clone();
+        assert_eq!(
+            triggered,
+            vec![(1, root_a), (2, root_b)],
+            "Library A's initial scan must survive Reload and fire on Pass 2, while removed Library C is pruned"
+        );
+
+        // Pass 3 does NOT fire duplicate initial scans.
+        let interrupt = reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            tokio::time::Instant::now(),
+            false,
+            Duration::from_secs(30),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(interrupt, ReconcileInterrupt::None);
+        assert_eq!(lock_unpoisoned(&backend.triggered_scans).len(), 2);
+    }
+
+    #[test]
+    fn rename_handoff_ttl_descendant_dir_rewrite_and_destination_only_isolation() {
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let registry = with_mount_protection(&protection, |g| g.path_protection());
+        let handoffs = Arc::new(std::sync::Mutex::new(RenameHandoffStore::default()));
+        let now = Instant::now();
+
+        // 1. Destination-only collision (`A -> B`, `C -> B` in remaining batch or next window):
+        //    neither remaining's `h_cb` nor `C -> B`'s target B may suppress DeleteSource(A).
+        let a = PathBuf::from("/media/a.mkv");
+        let b = PathBuf::from("/media/b.mkv");
+        let c = PathBuf::from("/media/c.mkv");
+        let h_ab = PathProtectionHandle::from(registry.protect_pair(Some(1), a.clone(), b.clone()));
+        let h_cb = PathProtectionHandle::from(registry.protect_pair(Some(1), c.clone(), b.clone()));
+        let remaining_cb = vec![LibraryMutation::Rename {
+            from: c.clone(),
+            to: b.clone(),
+            protections: vec![h_cb.clone()],
+        }];
+        assert!(
+            matches!(
+                resolve_missing_rename_destination(
+                    1,
+                    &a,
+                    &b,
+                    &protection,
+                    std::slice::from_ref(&h_ab),
+                    &remaining_cb,
+                    Some(&handoffs),
+                    now,
+                ),
+                RenameAction::DeleteSource
+            ),
+            "Rename(C->B) in remaining batch must not masquerade as downstream B->?"
+        );
+        // Same across debounce windows (remaining empty, h_cb live in registry):
+        assert!(
+            matches!(
+                resolve_missing_rename_destination(
+                    1,
+                    &a,
+                    &b,
+                    &protection,
+                    std::slice::from_ref(&h_ab),
+                    &[],
+                    Some(&handoffs),
+                    now,
+                ),
+                RenameAction::DeleteSource
+            ),
+            "Cross-window Rename(C->B) target B must not suppress DeleteSource(A)"
+        );
+        drop(h_ab);
+        drop(h_cb);
+
+        // 2. Child moved into dir (`ShowA/ep1 -> ShowB/ep1`) followed by parent dir rename
+        //    (`ShowB -> ShowC`): descendant handoff is extracted & rewritten to `ShowC/ep1`,
+        //    and its TTL-bounded source guard expires cleanly without leaking after 60s.
+        let src_ep = PathBuf::from("/media/ShowA/ep1.mkv");
+        let mid_ep = PathBuf::from("/media/ShowB/ep1.mkv");
+        let dir_b = PathBuf::from("/media/ShowB");
+        let dir_c = PathBuf::from("/media/ShowC");
+        let h_ep = PathProtectionHandle::from(registry.protect_pair(
+            Some(1),
+            src_ep.clone(),
+            mid_ep.clone(),
+        ));
+        let h_dir = PathProtectionHandle::from(registry.protect_pair(
+            Some(1),
+            dir_b.clone(),
+            dir_c.clone(),
+        ));
+        assert!(matches!(
+            resolve_missing_rename_destination(
+                1,
+                &src_ep,
+                &mid_ep,
+                &protection,
+                std::slice::from_ref(&h_ep),
+                &[],
+                Some(&handoffs),
+                now,
+            ),
+            RenameAction::Skip
+        ));
+        drop(h_ep);
+        drop(h_dir);
+
+        // Before TTL expires, source_ep is protected; after TTL expires (even with NO further
+        // renames to trigger prune_expired!), registry stops treating source_ep as protected.
+        assert!(registry.is_protected_at(1, &src_ep, now + Duration::from_secs(30)));
+        assert!(!registry.is_protected_at(1, &src_ep, now + RENAME_HANDOFF_TTL));
+
+        // Directory rename `ShowB -> ShowC` before TTL extracts descendant handoff and rewrites dest.
+        let descendants = lock_unpoisoned(&handoffs).take_descendants_at(
+            1,
+            &dir_b,
+            now + Duration::from_secs(1),
+            RENAME_HANDOFF_TTL,
+        );
+        assert_eq!(descendants.len(), 1);
+        let (pending_to, entry) = &descendants[0];
+        assert_eq!(pending_to, &mid_ep);
+        assert_eq!(entry.original_from, src_ep);
+        let rewritten = dir_c.join(pending_to.strip_prefix(&dir_b).unwrap());
+        assert_eq!(rewritten, PathBuf::from("/media/ShowC/ep1.mkv"));
     }
 }

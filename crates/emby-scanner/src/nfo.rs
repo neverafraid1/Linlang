@@ -83,41 +83,6 @@ pub async fn parse_file(path: &Path) -> ScannerResult<NfoMetadata> {
     parse_str(&read_xml(path).await?)
 }
 
-/// Synchronous bounded NFO XML reader used exclusively inside the path-locked
-/// sidecar ownership worker during `nfo_writer::write_nfo`.
-// runtime-guard: allow-blocking(spawn_blocking-nfo-read-modify-write)
-pub(crate) fn read_xml_sync(path: &Path) -> ScannerResult<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| {
-        ScannerError::IoError(std::io::Error::new(
-            e.kind(),
-            format!("Cannot read NFO {}: {e}", path.display()),
-        ))
-    })?;
-    let mut content = Vec::new();
-    file.take(MAX_NFO_BYTES + 1)
-        .read_to_end(&mut content)
-        .map_err(|e| {
-            ScannerError::IoError(std::io::Error::new(
-                e.kind(),
-                format!("Cannot read NFO {}: {e}", path.display()),
-            ))
-        })?;
-    if content.len() as u64 > MAX_NFO_BYTES {
-        return Err(ScannerError::ValidationError(format!(
-            "NFO {} exceeds the {} MiB size limit",
-            path.display(),
-            MAX_NFO_BYTES / 1024 / 1024
-        )));
-    }
-    String::from_utf8(content).map_err(|error| {
-        ScannerError::ValidationError(format!(
-            "NFO {} is not valid UTF-8: {error}",
-            path.display()
-        ))
-    })
-}
-
 pub(crate) async fn read_xml(path: &Path) -> ScannerResult<String> {
     let mut content = Vec::new();
     crate::scanner::traversal_io(std::time::Duration::from_secs(15), async {

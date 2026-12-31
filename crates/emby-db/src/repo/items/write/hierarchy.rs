@@ -441,6 +441,21 @@ async fn apply_non_reset_episode_update(
     Ok(EpisodeStructureUpdate::LabelsOnly)
 }
 
+/// Extract the subset of source `locked_fields` governing TV episode
+/// coordinates (`IndexNumber` / `ParentIndexNumber` and any aliases matched by
+/// `field_locked` such as `Episode` or `Season`), excluding unrelated manual
+/// field locks and `ProviderIds`.
+fn detached_coordinate_locks(locked_fields: &[String]) -> Vec<String> {
+    locked_fields
+        .iter()
+        .filter(|entry| {
+            let single = std::slice::from_ref(*entry);
+            field_locked(single, "IndexNumber") || field_locked(single, "ParentIndexNumber")
+        })
+        .cloned()
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_episode_identity_reset(
     tx: &DatabaseTransaction,
@@ -449,18 +464,22 @@ async fn apply_episode_identity_reset(
     entity_id: i64,
     siblings: &[(i64, i64)],
     current: &EpisodeQueryRow,
+    locked_fields: &[String],
     plan: &EpisodeReconcilePlan,
     patch: &JsonValue,
 ) -> DbResult<()> {
-    let (entity_id, base_extra, original_title) = if siblings.len() > 1 {
+    let (entity_id, base_extra, original_title, detached_locks) = if siblings.len() > 1 {
         let detached = detach_episode(tx, id, presentation_id, entity_id, siblings).await?;
-        (detached, &JsonValue::Null, None)
+        let coord_locks = detached_coordinate_locks(locked_fields);
+        let persisted_locks = (!coord_locks.is_empty()).then(|| serde_json::json!(coord_locks));
+        (detached, &JsonValue::Null, None, persisted_locks)
     } else {
         clear_entity_provider_identity_tx(tx, entity_id).await?;
         (
             entity_id,
             &current.extra_data,
             current.original_title.as_deref(),
+            None,
         )
     };
     let extra_data = if plan.apply_labels {
@@ -476,7 +495,8 @@ async fn apply_episode_identity_reset(
         current.sort_name.as_deref(),
         &extra_data,
     );
-    let update = Query::update()
+    let mut update = Query::update();
+    update
         .table(MediaEntities)
         .value(EntCol::Type, plan.next_type.clone())
         // An explicit browsing location is independent of TV coordinates.
@@ -493,8 +513,10 @@ async fn apply_episode_identity_reset(
         .value(EntCol::SearchText, search_text)
         .value(EntCol::PinyinSortName, pinyin_sort_name)
         .value(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
-        .and_where(EntCol::Id.eq(entity_id))
-        .take();
+        .and_where(EntCol::Id.eq(entity_id));
+    if let Some(detached_locks) = detached_locks {
+        update.value(EntCol::LockedFields, detached_locks);
+    }
     tx.execute(&update).await.map_err(orm_err)?;
 
     sync_locked_entities_user_data_keys_orm(
@@ -639,6 +661,7 @@ async fn apply_episode_attempt(
         entity_id,
         &siblings,
         &current,
+        &locked_fields,
         &plan,
         patch,
     )
@@ -853,5 +876,65 @@ mod tests {
         for bad in [json!(null), json!("IndexNumber"), json!({}), json!([42])] {
             assert!(decode_locked_fields(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn detached_coordinate_locks_preserve_only_coordinate_aliases_across_second_scan() {
+        let source_locks = vec![
+            "Name".into(),
+            "Overview".into(),
+            "Episode".into(),
+            "ProviderIds".into(),
+            "tmdbid".into(),
+            "ParentIndexNumber".into(),
+            "Genres".into(),
+        ];
+        let detached = detached_coordinate_locks(&source_locks);
+        assert_eq!(
+            detached,
+            vec!["Episode".to_owned(), "ParentIndexNumber".to_owned()]
+        );
+
+        // Simulate a partially locked multi-version episode whose IndexNumber is locked
+        // via the "Episode" alias while its season parent moves on scan 1 -> detaches with
+        // only coordinate locks copied, so scan 2 keeps the locked episode coordinate.
+        let source_partial_locks = vec!["Name".into(), "Episode".into(), "Overview".into()];
+        let initial = EpisodeCurrentState {
+            index_number: Some(5),
+            ..sample_current()
+        };
+        let moved_incoming = EpisodeIncomingState {
+            tv_parent_id: Some(20),
+            tv_parent_type: Some("Season"),
+            index_number: Some(9),
+            index_number_end: None,
+            observed_season_number: Some(2),
+            target_season_index: Some(2),
+        };
+        let first_scan = plan_episode_reconcile(&initial, &source_partial_locks, &moved_incoming);
+        assert!(first_scan.coords_changed);
+        assert_eq!(first_scan.next_tv_parent_id, Some(20));
+        assert_eq!(first_scan.next_index_number, Some(5));
+
+        let provisional_locks = detached_coordinate_locks(&source_partial_locks);
+        assert_eq!(provisional_locks, vec!["Episode".to_owned()]);
+        let detached_state = EpisodeCurrentState {
+            item_type: first_scan.next_type,
+            tv_parent_id: first_scan.next_tv_parent_id,
+            tv_parent_type: first_scan.next_tv_parent_type,
+            index_number: first_scan.next_index_number,
+            index_number_end: first_scan.next_index_number_end,
+            observed_season_number: first_scan.next_observed_season_number,
+            parent_season_index: moved_incoming.target_season_index,
+            is_locked: false,
+        };
+        let second_scan =
+            plan_episode_reconcile(&detached_state, &provisional_locks, &moved_incoming);
+        assert!(
+            !second_scan.coords_changed,
+            "second scan must keep locked episode coordinate without re-triggering reset"
+        );
+        assert_eq!(second_scan.next_index_number, Some(5));
+        assert_eq!(second_scan.next_tv_parent_id, Some(20));
     }
 }

@@ -118,10 +118,11 @@ pub use hierarchy::{
     get_tv_folder_child_paths, get_tv_folder_counts,
 };
 pub use lookup::{
-    CatchUpEpisodeRow, CoverCandidate, MarkerEpisodeRow, MarkerSeriesRow, MigrationMediaCandidate,
-    MigrationSeasonTarget, PlaybackHistoryItemMeta, PlaylistTarget, ScannerMediaItemRow,
-    TvChildMigrationCandidate, content_ids_for_versions, count_library_paths_under_prefix,
-    count_library_physical_versions, cover_candidates, credits_for_edit, deletion_summaries,
+    CatchUpEpisodeRow, CoverCandidate, DeleteCandidateRow, MarkerEpisodeRow, MarkerSeriesRow,
+    MigrationMediaCandidate, MigrationSeasonTarget, PlaybackHistoryItemMeta, PlaylistTarget,
+    ScannerMediaItemRow, TvChildMigrationCandidate, content_ids_for_versions,
+    count_library_paths_under_prefix, count_library_physical_versions, cover_candidates,
+    credits_for_edit, delete_candidates_by_paths, deletion_summaries,
     entity_candidates_by_providers, entity_id_for_version, entity_ids_for_versions,
     existing_version_ids, expand_playable_scope_entity_ids, find_canonical_entity_row_by_provider,
     find_scraped_episode_by_hierarchy, find_synthetic_season_by_number,

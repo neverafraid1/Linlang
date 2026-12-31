@@ -724,7 +724,7 @@ fn map_event_kind(kind: &EventKind) -> Option<FsEventKind> {
     }
 }
 
-struct PendingFsEvent {
+struct PendingStructural {
     event: FsEvent,
     // In A -> B -> C the catalog source is A, but the native Both echo
     // for the last leg still names B.
@@ -733,8 +733,134 @@ struct PendingFsEvent {
     is_directory: bool,
     is_rename_half: bool,
     protection: Option<PathProtectionHandle>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManualIntent {
+    None,
+    DirectoryRefresh,
+    FullRefresh,
+}
+
+impl ManualIntent {
+    fn from_kind(kind: &FsEventKind) -> Option<Self> {
+        match kind {
+            FsEventKind::ManualDirectoryRefresh => Some(Self::DirectoryRefresh),
+            FsEventKind::ManualRefresh => Some(Self::FullRefresh),
+            _ => None,
+        }
+    }
+
+    fn upgrade(&mut self, incoming: Self) {
+        match (*self, incoming) {
+            (Self::FullRefresh, _) | (_, Self::FullRefresh) => *self = Self::FullRefresh,
+            (Self::DirectoryRefresh, _) | (_, Self::DirectoryRefresh) => {
+                *self = Self::DirectoryRefresh;
+            }
+            (Self::None, Self::None) => {}
+        }
+    }
+
+    fn into_kind(self) -> Option<FsEventKind> {
+        match self {
+            Self::None => None,
+            Self::DirectoryRefresh => Some(FsEventKind::ManualDirectoryRefresh),
+            Self::FullRefresh => Some(FsEventKind::ManualRefresh),
+        }
+    }
+}
+
+struct PendingEntry {
+    structural: Option<PendingStructural>,
+    manual: ManualIntent,
     first_seen: Instant,
     due_at: Instant,
+}
+
+impl PendingEntry {
+    fn new_manual(manual: ManualIntent, now: Instant, quiet: Duration) -> Self {
+        Self {
+            structural: None,
+            manual,
+            first_seen: now,
+            due_at: now + quiet,
+        }
+    }
+
+    fn new_structural(structural: PendingStructural, now: Instant, quiet: Duration) -> Self {
+        Self {
+            structural: Some(structural),
+            manual: ManualIntent::None,
+            first_seen: now,
+            due_at: now + quiet,
+        }
+    }
+
+    fn touch(&mut self, due_at: Instant, max_wait: Duration) {
+        self.due_at = due_at.min(self.first_seen + max_wait);
+    }
+
+    fn merge_manual(&mut self, incoming: ManualIntent, due_at: Instant, max_wait: Duration) {
+        self.touch(due_at, max_wait);
+        self.manual.upgrade(incoming);
+    }
+
+    fn merge_structural(
+        &mut self,
+        key_path: &Path,
+        incoming: PendingStructural,
+        due_at: Instant,
+        max_wait: Duration,
+        registry: Option<&PathProtectionRegistry>,
+    ) -> Option<DisplacedDelete> {
+        self.touch(due_at, max_wait);
+        match self.structural.as_mut() {
+            Some(existing) => existing.merge(key_path, incoming, registry),
+            None => {
+                self.structural = Some(incoming);
+                None
+            }
+        }
+    }
+
+    fn push_drained_into(
+        self,
+        library_id: Option<i64>,
+        key_path: PathBuf,
+        out: &mut Vec<PendingFsEvent>,
+    ) {
+        let manual_kind = self.manual.into_kind();
+        if let Some(structural) = self.structural {
+            let preserve_with_manual = matches!(
+                structural.event.kind,
+                FsEventKind::Deleted | FsEventKind::Renamed { .. }
+            );
+            if manual_kind.is_none() || preserve_with_manual {
+                out.push(PendingFsEvent {
+                    event: structural.event,
+                    is_directory: structural.is_directory,
+                    protection: structural.protection,
+                });
+            }
+        }
+        if let Some(kind) = manual_kind {
+            out.push(PendingFsEvent {
+                event: FsEvent {
+                    library_id,
+                    path: key_path,
+                    kind,
+                },
+                is_directory: false,
+                protection: None,
+            });
+        }
+    }
+}
+
+struct PendingFsEvent {
+    event: FsEvent,
+    is_directory: bool,
+    protection: Option<PathProtectionHandle>,
 }
 
 struct DisplacedDelete {
@@ -752,7 +878,7 @@ struct ConsumedSource {
 /// A half-rename is a normal pending create/delete with a cookie. Its lifetime
 /// and memory budget are exactly those of the path it represents.
 struct DebounceState {
-    pending: HashMap<(Option<i64>, PathBuf), PendingFsEvent>,
+    pending: HashMap<(Option<i64>, PathBuf), PendingEntry>,
     overflowed: HashMap<Option<i64>, (Instant, Instant)>,
     path_protection: Option<PathProtectionRegistry>,
     quiet: Duration,
@@ -788,19 +914,23 @@ impl DebounceState {
         let registry = self.path_protection.as_ref()?;
         match &event.kind {
             FsEventKind::Renamed { from } => {
-                let mut paths = Vec::with_capacity(3);
-                paths.push(from.clone());
-                paths.push(event.path.clone());
+                let mut sources = Vec::with_capacity(2);
+                sources.push(from.clone());
                 if let Some(via_path) = via {
-                    paths.push(via_path.to_path_buf());
+                    sources.push(via_path.to_path_buf());
                 }
-                Some(PathProtectionHandle::from(
-                    registry.protect(library_id, paths),
-                ))
+                Some(PathProtectionHandle::from(registry.protect_rename(
+                    library_id,
+                    sources,
+                    [event.path.clone()],
+                )))
             }
-            FsEventKind::Deleted | FsEventKind::Created if is_rename_half => Some(
-                PathProtectionHandle::from(registry.protect_path(library_id, event.path.clone())),
-            ),
+            FsEventKind::Deleted if is_rename_half => Some(PathProtectionHandle::from(
+                registry.protect_rename(library_id, [event.path.clone()], std::iter::empty()),
+            )),
+            FsEventKind::Created if is_rename_half => Some(PathProtectionHandle::from(
+                registry.protect_rename(library_id, std::iter::empty(), [event.path.clone()]),
+            )),
             _ => None,
         }
     }
@@ -809,11 +939,12 @@ impl DebounceState {
         let tracker = incoming.tracker?;
         let event = &incoming.event;
         let library_id = event.library_id;
-        self.pending.iter().find_map(|((_, path), other)| {
-            if other.event.library_id != library_id
-                || other.tracker != Some(tracker)
-                || other.due_at <= now
-            {
+        self.pending.iter().find_map(|((_, path), entry)| {
+            if entry.due_at <= now {
+                return None;
+            }
+            let other = entry.structural.as_ref()?;
+            if other.event.library_id != library_id || other.tracker != Some(tracker) {
                 return None;
             }
             let (from, to) = match (&other.event.kind, &event.kind) {
@@ -835,13 +966,15 @@ impl DebounceState {
         // A missing source reported as Modified is also treated as a deletion
         // by the scanner. Never dispatch either echo ahead of the migration.
         matches!(event.kind, FsEventKind::Deleted | FsEventKind::Modified)
-            && self.pending.values().any(|pending| {
-                pending.event.library_id == event.library_id
-                    && matches!(
-                        &pending.event.kind,
-                        FsEventKind::Renamed { from }
-                            if from == &event.path || pending.via.as_ref() == Some(&event.path)
-                    )
+            && self.pending.values().any(|entry| {
+                entry.structural.as_ref().is_some_and(|pending| {
+                    pending.event.library_id == event.library_id
+                        && matches!(
+                            &pending.event.kind,
+                            FsEventKind::Renamed { from }
+                                if from == &event.path || pending.via.as_ref() == Some(&event.path)
+                        )
+                })
             })
     }
 
@@ -849,6 +982,20 @@ impl DebounceState {
         let library_id = incoming.event.library_id;
         if let Some((first_seen, due)) = self.overflowed.get_mut(&library_id) {
             *due = (now + self.quiet).min(*first_seen + self.max_wait);
+            return;
+        }
+        if let Some(manual_intent) = ManualIntent::from_kind(&incoming.event.kind) {
+            let key = (library_id, incoming.event.path);
+            let due_at = now + self.quiet;
+            if let Some(existing) = self.pending.get_mut(&key) {
+                existing.merge_manual(manual_intent, due_at, self.max_wait);
+            } else {
+                self.insert_bounded(
+                    key,
+                    PendingEntry::new_manual(manual_intent, now, self.quiet),
+                    now,
+                );
+            }
             return;
         }
         if self.is_rename_echo(&incoming.event) {
@@ -898,20 +1045,20 @@ impl DebounceState {
         drop(incoming_guard);
 
         let key = (library_id, change.event.path.clone());
-        let incoming = PendingFsEvent {
+        let structural = PendingStructural {
             event: change.event,
             via,
             tracker: change.tracker,
             is_directory: change.is_directory || source_is_directory,
             is_rename_half: change.is_rename_half,
             protection,
-            first_seen: now,
-            due_at: now + self.quiet,
         };
+        let due_at = now + self.quiet;
         if let Some(previous) = self.pending.get_mut(&key) {
-            if let Some(displaced) = previous.merge(
+            if let Some(displaced) = previous.merge_structural(
                 &key.1,
-                incoming,
+                structural,
+                due_at,
                 self.max_wait,
                 self.path_protection.as_ref(),
             ) {
@@ -919,7 +1066,11 @@ impl DebounceState {
             }
             return;
         }
-        self.insert_bounded(key, incoming, now);
+        self.insert_bounded(
+            key,
+            PendingEntry::new_structural(structural, now, self.quiet),
+            now,
+        );
     }
 
     fn relocate_displaced_delete(
@@ -937,35 +1088,60 @@ impl DebounceState {
             return;
         }
         let key = (library_id, deleted.path.clone());
+        let needs_protection = self
+            .pending
+            .get(&key)
+            .is_none_or(|existing| existing.structural.is_none());
+        let protection = if needs_protection {
+            displaced.protection.or_else(|| {
+                self.protect_pending_paths(library_id, &deleted, None, displaced.is_rename_half)
+            })
+        } else {
+            displaced.protection
+        };
         if let Some(existing) = self.pending.get_mut(&key) {
-            // Never overwrite a newer live event (Created/Modified/Renamed/ManualRefresh)
-            // already recorded at the original path `A` with an older displaced Deleted(A).
-            if matches!(existing.event.kind, FsEventKind::Deleted) {
-                existing.tracker = existing.tracker.or(displaced.tracker);
-                existing.is_rename_half |= displaced.is_rename_half;
-                if existing.protection.is_none() {
-                    existing.protection = displaced.protection;
+            match existing.structural.as_mut() {
+                Some(structural) => {
+                    // Never overwrite a newer live structural event (Created/Modified/Renamed)
+                    // already recorded at the original path `A` with an older displaced Deleted(A).
+                    if matches!(structural.event.kind, FsEventKind::Deleted) {
+                        structural.tracker = structural.tracker.or(displaced.tracker);
+                        structural.is_rename_half |= displaced.is_rename_half;
+                        if structural.protection.is_none() {
+                            structural.protection = protection;
+                        }
+                    }
+                }
+                None => {
+                    existing.structural = Some(PendingStructural {
+                        event: deleted,
+                        via: None,
+                        tracker: displaced.tracker,
+                        is_directory: false,
+                        is_rename_half: displaced.is_rename_half,
+                        protection,
+                    });
+                    existing.touch(now + self.quiet, self.max_wait);
                 }
             }
             return;
         }
-        let protection = displaced.protection.or_else(|| {
-            self.protect_pending_paths(library_id, &deleted, None, displaced.is_rename_half)
-        });
-        let entry = PendingFsEvent {
-            event: deleted,
-            via: None,
-            tracker: displaced.tracker,
-            is_directory: false,
-            is_rename_half: displaced.is_rename_half,
-            protection,
-            first_seen: now,
-            due_at: now + self.quiet,
-        };
+        let entry = PendingEntry::new_structural(
+            PendingStructural {
+                event: deleted,
+                via: None,
+                tracker: displaced.tracker,
+                is_directory: false,
+                is_rename_half: displaced.is_rename_half,
+                protection,
+            },
+            now,
+            self.quiet,
+        );
         self.insert_bounded(key, entry, now);
     }
 
-    fn insert_bounded(&mut self, key: (Option<i64>, PathBuf), entry: PendingFsEvent, now: Instant) {
+    fn insert_bounded(&mut self, key: (Option<i64>, PathBuf), entry: PendingEntry, now: Instant) {
         let library_id = key.0;
         // A burst may exceed the raw queue size even when it drains promptly.
         // Collapse the noisiest library currently occupying `pending` to one
@@ -1004,12 +1180,17 @@ impl DebounceState {
         from: &mut PathBuf,
     ) -> Option<ConsumedSource> {
         let key = (library_id, from.clone());
-        let source = self.pending.remove(&key)?;
+        let (source, remove_entry) = {
+            let entry = self.pending.get_mut(&key)?;
+            let source = entry.structural.take();
+            let remove_entry = entry.manual == ManualIntent::None;
+            (source, remove_entry)
+        };
+        if remove_entry {
+            self.pending.remove(&key);
+        }
+        let source = source?;
         match source.event.kind {
-            FsEventKind::ManualRefresh | FsEventKind::ManualDirectoryRefresh => {
-                self.pending.insert(key, source);
-                None
-            }
             // Multiple moves in one quiet period still refer to the first row.
             FsEventKind::Renamed { from: original } => {
                 *from = original;
@@ -1041,23 +1222,20 @@ impl DebounceState {
     }
 
     fn drain_due_pending(&mut self, now: Option<Instant>) -> Vec<PendingFsEvent> {
-        let mut drained: Vec<PendingFsEvent> = self
+        let mut drained = Vec::new();
+        for ((library_id, key_path), entry) in self
             .pending
             .extract_if(|_, p| now.is_none_or(|t| p.due_at <= t))
-            .map(|(_, p)| p)
-            .collect();
+        {
+            entry.push_drained_into(library_id, key_path, &mut drained);
+        }
         drained.extend(
             self.overflowed
                 .extract_if(|_, (_, due)| now.is_none_or(|t| *due <= t))
-                .map(|(id, (first_seen, due_at))| PendingFsEvent {
+                .map(|(id, _)| PendingFsEvent {
                     event: full_refresh_event(id),
-                    via: None,
-                    tracker: None,
                     is_directory: false,
-                    is_rename_half: false,
                     protection: None,
-                    first_seen,
-                    due_at,
                 }),
         );
         drained
@@ -1083,31 +1261,18 @@ impl DebounceState {
     }
 }
 
-impl PendingFsEvent {
+impl PendingStructural {
     fn merge(
         &mut self,
         key_path: &Path,
         mut incoming: Self,
-        max_wait: Duration,
         registry: Option<&PathProtectionRegistry>,
     ) -> Option<DisplacedDelete> {
-        self.due_at = incoming.due_at.min(self.first_seen + max_wait);
         let mut displaced = None;
         // Keep the strongest event and its cookie through writes to the same
         // destination. Inotify may deliver Both before or after its two halves.
         match (&self.event.kind, &incoming.event.kind) {
-            (
-                FsEventKind::ManualRefresh,
-                FsEventKind::Created
-                | FsEventKind::Modified
-                | FsEventKind::Deleted
-                | FsEventKind::ManualDirectoryRefresh,
-            )
-            | (
-                FsEventKind::ManualDirectoryRefresh,
-                FsEventKind::Created | FsEventKind::Modified | FsEventKind::Deleted,
-            )
-            | (FsEventKind::Renamed { .. }, FsEventKind::Modified) => return None,
+            (FsEventKind::Renamed { .. }, FsEventKind::Modified) => return None,
             (FsEventKind::Renamed { .. }, FsEventKind::Created) => {
                 // A second move may report To before From.
                 self.tracker = incoming.tracker.or(self.tracker);
@@ -1198,7 +1363,6 @@ fn filter_pending_event(
         event,
         is_directory,
         protection,
-        ..
     } = pending;
     let target_is_dir = is_directory || target_exists_as_dir;
     match event.kind {
@@ -1382,12 +1546,7 @@ async fn should_drop_self_write(event: &WatcherEvent, state: &DebounceState, now
     if !event.verify_self_write || state.paired_rename(event, now).is_some() {
         return false;
     }
-    tokio::time::timeout(
-        Duration::from_millis(500),
-        crate::was_recently_written_by_linlang(&event.event.path),
-    )
-    .await
-    .unwrap_or(false)
+    crate::was_recently_written_by_linlang(&event.event.path).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2676,5 +2835,149 @@ mod tests {
         let upgraded = state.drain_due(Some(now + QUIET));
         assert_eq!(upgraded.len(), 1);
         assert!(matches!(upgraded[0].kind, FsEventKind::ManualRefresh));
+    }
+
+    #[test]
+    fn manual_directory_refresh_preserves_renamed_and_protection_handle_in_both_orders() {
+        let now = Instant::now();
+        let dir_a = PathBuf::from("/media/one/ShowA");
+        let dir_b = PathBuf::from("/media/one/ShowB");
+        let roots = [PathBuf::from("/media/one")];
+
+        for rename_first in [true, false] {
+            let registry = PathProtectionRegistry::new();
+            let mut state = DebounceState::new(QUIET, QUIET * 4, 16, Some(registry.clone()));
+            let rename_ev = map_notify_event_with_protection(
+                10,
+                &roots,
+                native_move(
+                    RenameMode::Both,
+                    &[dir_a.to_str().unwrap(), dir_b.to_str().unwrap()],
+                    31,
+                ),
+                Some(&registry),
+            );
+            let manual_ev = WatcherEvent::from(FsEvent {
+                library_id: Some(10),
+                path: dir_b.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            });
+            if rename_first {
+                for ev in rename_ev {
+                    state.push(ev, now);
+                }
+                state.push(manual_ev, now);
+            } else {
+                state.push(manual_ev, now);
+                for ev in rename_ev {
+                    state.push(ev, now);
+                }
+            }
+            assert!(
+                registry.is_protected(10, &dir_a.join("S01E01.mkv"))
+                    && registry.is_protected(10, &dir_b.join("S01E01.mkv")),
+                "rename protection must remain active while debounced (rename_first={rename_first})"
+            );
+
+            let drained = state.drain_due_protected(Some(now + QUIET));
+            assert_eq!(
+                drained.len(),
+                2,
+                "expected Renamed + ManualDirectoryRefresh (rename_first={rename_first}): {drained:?}"
+            );
+            assert_eq!(drained[0].event.path, dir_b);
+            assert!(matches!(
+                &drained[0].event.kind,
+                FsEventKind::Renamed { from } if from == &dir_a
+            ));
+            assert!(
+                drained[0].protection.is_some(),
+                "PathProtectionHandle must transfer on Renamed event (rename_first={rename_first})"
+            );
+            assert!(
+                registry.is_protected(10, &dir_a.join("S01E01.mkv"))
+                    && registry.is_protected(10, &dir_b.join("S01E01.mkv"))
+            );
+            assert_eq!(drained[1].event.path, dir_b);
+            assert!(matches!(
+                drained[1].event.kind,
+                FsEventKind::ManualDirectoryRefresh
+            ));
+            assert!(drained[1].protection.is_none());
+            drop(drained);
+            assert!(registry.is_empty());
+        }
+    }
+
+    #[test]
+    fn manual_directory_refresh_preserves_deleted_and_collapses_created_in_both_orders() {
+        let now = Instant::now();
+        let dir_b = PathBuf::from("/media/one/ShowB");
+        let dir_d = PathBuf::from("/media/one/RemovedDir");
+
+        // 1. ManualDirectoryRefresh(D) + Deleted(D) AND reverse order MUST flush BOTH
+        //    with Deleted(0) < ManualDirectoryRefresh(3).
+        for manual_first in [true, false] {
+            let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
+            let manual_ev = WatcherEvent::from(FsEvent {
+                library_id: Some(10),
+                path: dir_d.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            });
+            let delete_ev = WatcherEvent::from(FsEvent {
+                library_id: Some(10),
+                path: dir_d.clone(),
+                kind: FsEventKind::Deleted,
+            });
+            if manual_first {
+                state.push(manual_ev, now);
+                state.push(delete_ev, now);
+            } else {
+                state.push(delete_ev, now);
+                state.push(manual_ev, now);
+            }
+
+            let drained = state.drain_due(Some(now + QUIET));
+            assert_eq!(
+                drained.len(),
+                2,
+                "expected Deleted + ManualDirectoryRefresh (manual_first={manual_first}): {drained:?}"
+            );
+            assert_eq!(drained[0].path, dir_d);
+            assert!(matches!(drained[0].kind, FsEventKind::Deleted));
+            assert_eq!(drained[1].path, dir_d);
+            assert!(matches!(
+                drained[1].kind,
+                FsEventKind::ManualDirectoryRefresh
+            ));
+        }
+
+        // 2. Created + ManualDirectoryRefresh collapses to 1 ManualDirectoryRefresh in either order.
+        for created_first in [true, false] {
+            let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
+            let created = WatcherEvent::from(FsEvent {
+                library_id: Some(10),
+                path: dir_b.clone(),
+                kind: FsEventKind::Created,
+            });
+            let manual = WatcherEvent::from(FsEvent {
+                library_id: Some(10),
+                path: dir_b.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            });
+            if created_first {
+                state.push(created, now);
+                state.push(manual, now);
+            } else {
+                state.push(manual, now);
+                state.push(created, now);
+            }
+            let drained = state.drain_due(Some(now + QUIET));
+            assert_eq!(drained.len(), 1, "{drained:?}");
+            assert!(matches!(
+                drained[0].kind,
+                FsEventKind::ManualDirectoryRefresh
+            ));
+        }
     }
 }

@@ -20,26 +20,7 @@ use crate::repo::items::version_locks::{self as locks, lock_source_group, pin_li
 pub use batch::{insert_independent_scan_files, insert_scan_files_partitioned};
 use emby_core::media_name::{is_movie_segment, movie_release_signature};
 
-const MISSING_PARENT_PREFIX: &str = "Missing parent ";
 const MEDIA_VERSIONS_LIBRARY_PATH_UNIQUE: &str = "media_versions_library_path_unique";
-
-impl DbError {
-    pub(super) fn missing_parent(id: i64) -> Self {
-        Self::NotFound(format!("{MISSING_PARENT_PREFIX}{id}"))
-    }
-
-    /// Returns the vanished parent version ID when an insert/hierarchy write
-    /// failed because a cached parent no longer exists in `media_versions`.
-    /// Cross-library and generic validation errors always return `None`.
-    pub fn missing_parent_id(&self) -> Option<i64> {
-        match self {
-            Self::NotFound(message) => message
-                .strip_prefix(MISSING_PARENT_PREFIX)
-                .and_then(|raw| raw.parse::<i64>().ok()),
-            _ => None,
-        }
-    }
-}
 
 fn is_library_path_unique_violation_parts(
     sqlstate: Option<&str>,
@@ -140,7 +121,7 @@ pub(super) async fn resolve_parents(
         Some(_) => Err(DbError::ValidationError(format!(
             "Parent {id} is outside library {library}"
         ))),
-        None => Err(DbError::missing_parent(id)),
+        None => Err(DbError::MissingParent(id)),
     };
     let show = series.map(owner).transpose()?;
     let season = season.map(owner).transpose()?;
@@ -922,13 +903,15 @@ mod tests {
 
     #[test]
     fn missing_parent_error_distinguishes_vanished_parents_from_validation_and_generic_errors() {
-        let missing = DbError::missing_parent(42);
+        let missing = DbError::MissingParent(42);
         assert_eq!(missing.missing_parent_id(), Some(42));
+        assert_eq!(missing.to_string(), "Missing parent 42");
         assert!(!missing.is_retryable_db_error());
 
         for non_missing in [
             DbError::ValidationError("Parent 42 is outside library 1".into()),
             DbError::ValidationError("Inconsistent TV parents".into()),
+            DbError::NotFound("Missing parent 42".into()),
             DbError::NotFound("Item 42 not found".into()),
             DbError::NotFound("Missing parent abc".into()),
             DbError::Conflict("Missing parent 42".into()),

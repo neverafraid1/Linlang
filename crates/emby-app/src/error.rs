@@ -122,6 +122,7 @@ impl From<emby_db::DbError> for AppError {
         use emby_db::DbError;
         match error {
             DbError::NotFound(inner) => Self::NotFound(inner),
+            DbError::MissingParent(_) => Self::NotFound(error.to_string()),
             DbError::Conflict(inner) => Self::Conflict(inner),
             DbError::ValidationError(inner) => Self::ValidationError(inner),
             DbError::InternalError(inner) => Self::InternalError(inner),
@@ -278,5 +279,14 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(!transient_http_transport(&error));
+    }
+
+    #[test]
+    fn missing_parent_db_error_maps_to_not_found_app_error() {
+        let app_err = AppError::from(emby_db::DbError::MissingParent(42));
+        assert!(
+            matches!(app_err, AppError::NotFound(ref msg) if msg == "Missing parent 42"),
+            "unexpected mapping: {app_err:?}"
+        );
     }
 }

@@ -15,8 +15,9 @@
 | **S0：PG19 存储 Schema、目录查询与进程内缓存** | 已完成 | `e63ae92`、`46297c6` | 7 P0 + 10 P1 + 21 项 Codex 复审全量根因修复，全量 PG19 回归通过 |
 | **M2：播放、转码、直链、CloudDrive2、字幕** | 已完成 | `32e3fb1`、`5815adc`、`05b0928` | 播放/转码/文件授权/CD2/字幕全链路加固 + 按 B 方案对齐原版 Emby 语义 |
 | **M1：认证、鉴权、会话与 WebSocket** | 已完成 | `e6d0b1c` | 11 P1 + 3 P2 全部根因重构，定向单测 177/177 + 4 套 PG19 集成 68/68 |
-| **M3：扫描、Watcher、挂载健康、CD2 监听与入库编排** | 已完成 | `cbe365b`、本 Wave 2 提交 | 3 路审查 + 2 路 Skeptic + Codex 复审收敛：1 P0 + 11 P1 + 9 P2 + 8 项高 ROI 优化（含 PG19 `008` 前缀索引与零 1s 强杀协作取消） |
-| **M4–M8：刮削/封面、浏览/发现/虚拟库、任务/备份/Webhook、Emby 迁移、Admin UI** | 待审查 | — | 依次逐模块推进 |
+| **M3：扫描、Watcher、挂载健康、CD2 监听与入库编排** | 已完成 | `cbe365b`、`c541a70`、收尾提交 | 3 路审查 + 2 路 Skeptic + Codex 两轮复审闭环：1 P0 + 11 P1 + 9 P2 + 8 项优化 + 12 项复审必改 + 3 项预提交自审修复全清（含 PG19 `008` 前缀索引与零 1s 强杀协作取消） |
+| **M4：刮削编排、元数据 Provider 与封面/图片托管** | 实施中 | — | 3 路审查 + 2 路 Skeptic + Codex 交叉复审与 7 项新发现核验已收敛，分波次落地 |
+| **M5–M8：浏览/发现/虚拟库、任务/备份/Webhook、Emby 迁移、Admin UI** | 推进中 | — | M5 三路审查进行中，M6–M8 依次推进 |
 
 ---
 
@@ -121,7 +122,7 @@
   - `M3-P2-9`：`targets.rs` 对软链子目录跟进有界 `probe_metadata`、校验祖先环与库根边界后走 `RecursiveDir`。
 - **验证（Wave 1）**：`cargo fmt --all -- --check` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告、定向单测 167/167（`emby-core` 5、`emby-scanner` 61、`emby-db` 9、`emby-library` 19、`emby-app` 73）、临时 PG19 `tasks::pg19` 50/50 + `linlang-server` 86/86 + 5 套集成（`library_test` / `search_and_index_regression_test` / `user_data_decoupling_test` / `resilience_test` / `clouddrive_test`，同步修正 `library_test` `probe_only` 夹具路径以匹配 M2 `LocalProbeAuth::Library` 授权约束）80/80 全过。
 
-### Wave 2：CD2/Watcher/NFO/字幕修复 + 确定高 ROI 性能优化与 PG19 索引（已完成）
+### Wave 2：CD2/Watcher/NFO/字幕修复 + 确定高 ROI 性能优化与 PG19 索引（提交 `c541a70`，36 个文件）
 - **CD2 / Watcher / NFO / 命名修复**：
   - `M3-P1-2` + `M3-OPT-11a`：`emby-clouddrive` 拆分瞬态 `StreamTruncated` 与永久 `Framing`，在拒绝 `is_decode()` 前遍历 `Error::source()` 链识别 reqwest 0.13.5 `Response::chunk()` 底层连接重置/断管/超时/瞬态 DNS，`GrpcStatus::Cancelled` 不入通用白名单仅限推送流服务端取消重连，收紧密码 JWT 刷新预算，对瞬时挂载失查增加有界重试与结构化丢弃日志（不清空 `last_good`、绝不重连自动扫云盘）；`indexing/cloud.rs` 预过滤无操作推送，基于 `IndexingState` 独立 `cloud_roots_tx` `watch::Sender<u64>` 缓存 `CloudRoots`（不抢占 `library_watchers_notify`）并记录丢弃计数与原因；
   - `M3-P1-4` + `M3-P2-8` + `M3-OPT-11b`：`watcher.rs` 拆分单根句柄并返回 `WatchRegistrationReport`（区分 `Transient` 指数退避重试与 `Degraded` 降级停旋，保留健康未变根），`indexing/mod.rs` 并发有界（4）可取消注册；`AutomaticRefreshIntervalDays` 首次唤醒按 `last_scan_at` 对齐并对过期库做确定性 15s 错峰；新增 `FsEventKind::ManualDirectoryRefresh`，`POST /Library/Refresh?Directory=<strict-subdir>` 走独立非折叠作用域递归扫并保留远端刮削/补图/TVDB 回填（不改整库 `last_scan_at`、不复位删库熔断、不扩大删除授权，`Directory == root` 与新增路径维持整根递归）；同步修复 `run_fs_event_router` 通道正常关闭提前窃取未调度队列问题，并在 `ingest_batch`/`flush_new`/`scan_single_library_inner`/`rescan_missing` 边界加 `Box::pin` 消除深层嵌套异步状态机栈溢出；
@@ -137,3 +138,11 @@
   - `cargo fmt --all -- --check` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`scripts/test_check_arch_boundaries.py` 全过、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；
   - 定向单测 291/291 全过（`emby-core` 3、`emby-clouddrive` 70、`emby-scanner` 122、`emby-db` 5、`emby-library` 26、`emby-app` 65）；
   - 独立 PG 19.0：`docs/database/verify.sh 19` 全过；非 C 排序 `en_US.utf8` 实测 `EXPLAIN (ANALYZE, BUFFERS)` 验证 3 条 `text_pattern_ops` 索引全命中（`media_versions_library_path_pattern_idx` Index Scan 0.221ms、`media_presentations_library_source_group_pattern_idx` Index Scan 0.231ms、`images_path_pattern_idx` Index Only Scan 0.196ms）；`emby-db::orm::schema_tests::target_schema_roundtrip`（含 `001..008` 幂等重放）1/1、`linlang-server`（默认栈大小）86/86、5 套集成（`library_test` / `search_and_index_regression_test` / `user_data_decoupling_test` / `resilience_test` / `clouddrive_test`）80/80 全过。
+
+### Round 3 收尾：Codex 6.3 Astra Ultra 提交复审闭环 + 预提交自审修复（18 个源码文件）
+基于 Codex 对 `cbe365b` + `c541a70` 的 7 P1 / 7 P2 / 2 OPT 独立复审及对抗核验，落地 **12 项必改 + 2 项顺手优化**，并在预提交独立对抗自审中提前拦截修复 **3 项改名交接与路径保护缺陷**（`M3-R-P2-4` 局部反驳+延后、`M3-R-P2-7` 延后，均记入 [deferred-edge-cases.md](deferred-edge-cases.md)）：
+- **多根删除隔离、停机恢复与 TV 孤儿清理**（`M3-R-P1-1` / `M3-R-P2-1` / `M3-R-OPT-1` / `M3-R-P1-4` / `M3-R-P2-2`）：`RealtimeDeleteProtection::for_library_paths` 按实际路径归属挂载根并三态返回 `Present / Missing / Unconfirmed { root, timed_out }`，先做可取消+单根超时止损探活再按确认缺失量 `reserve_batch`（消除过期删改 0 删除误熔断 10m），下推 5 列轻量 `delete_candidates_by_paths`；补齐停机期间 `execute_library_mutation_batch_locked`、`probe_modified_is_missing` 与关闭队列交接写入 `InterruptedScans`；`tv_orphan_prune_needed` 消费时走整库清理且失败回置。
+- **防抖分槽、去重边界、链式改名、首次扫描持久化与 CD2 预算**（`M3-R-P1-2` / `M3-R-P1-3` / `M3-R-P1-5` / `M3-R-P2-5` / `M3-R-P2-3`）：`watcher.rs` 将 `ManualDirectoryRefresh` 与 `Renamed`/`Deleted` 分槽并存保住 `PathProtectionHandle`；移除 `batch_covers_path` 中 `path.parent() == existing` 误吞子目录；批内折叠 `A→B + B→C => A→C` 并支持跨防抖窗线性改名交接（`RenameHandoffStore`）；`WatcherReconcileState` 跨轮保留 `pending_initial_scans`；CD2 JWT 刷新成功立即扣减 `&mut u8` 预算。
+- **锁定坐标、NFO/Scanner 协作取消与类型化错误**（`M3-R-P1-6` / `M3-R-P1-7` / `M3-R-P2-6` / `M3-R-OPT-2`）：`apply_episode_identity_reset` 拆离多版本剧集保留坐标锁；`canonical_path_key` 加 15s 超时、`write_nfo` 两阶段异步读取+移交锁与 `TempFileGuard` 落盘、`was_recently_written_by_linlang` 加 500ms 超时；`scanner.rs` 向信号量与目录遍历透传 `cancel_rx`；升级类型化 `DbError::MissingParent(i64)`。
+- **预提交自审拦截 3 项阻断修复**：① `ProtectedPathEntry` 增加 `expires_at: Option<Instant>`（`RENAME_HANDOFF_TTL` 60s）避免未消费 `source_guard` 长期驻留；② `RenameHandoffStore::take_descendants_at` + `execute_resolved_rename_locked` 在父目录改名（`ShowB→ShowC`）时同步重写后代交接映射；③ `ProtectedPathEntry` 拆分 `source_paths` 与 `paths` 并纳入 `remaining_mutations` 句柄，防止 `Rename(C→B)` 目标路径误压制 `Rename(A→B)` 的 `DeleteSource(A)`。
+- **验证（Round 3 收尾）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；定向单测 282/282 全过（`emby-core` 4、`emby-clouddrive` 71、`emby-scanner` 130、`emby-library` 27、`emby-app` `workers::tests` 18 + `indexing::tests` 32）；独立临时 PG 19.0 库 `linlang-server` 86/86 + 4 套集成（`library_test` / `user_data_decoupling_test` / `resilience_test` / `clouddrive_test`）67/67 全过。

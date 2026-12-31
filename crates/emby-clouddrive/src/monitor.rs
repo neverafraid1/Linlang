@@ -283,10 +283,9 @@ impl FileSystemChangeMonitor {
         delay: &mut Duration,
         jwt_refreshes_remaining: &mut u8,
     ) -> Result<(), GrpcWebError> {
-        let (mut stream, used_token, open_refreshes) = client
-            .open_push_stream_with_budget(*jwt_refreshes_remaining)
+        let (mut stream, used_token) = client
+            .open_push_stream_with_budget(jwt_refreshes_remaining)
             .await?;
-        *jwt_refreshes_remaining = jwt_refreshes_remaining.saturating_sub(open_refreshes);
         self.set_connected();
         if let Err(error) = client.get_mount_points_cached().await {
             debug!(%error, "Initial mount refresh after CloudDrive2 push connect failed");
@@ -1118,5 +1117,173 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = handle.await;
+    }
+
+    #[derive(Default)]
+    struct Retry503Mock {
+        get_token_calls: std::sync::atomic::AtomicUsize,
+        push_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn start_retry_503_server() -> (String, Arc<Retry503Mock>, tokio::task::JoinHandle<()>) {
+        use axum::{
+            Router,
+            extract::State,
+            http::{StatusCode, header},
+            response::{IntoResponse, Response},
+            routing::post,
+        };
+
+        use crate::{grpc_web::encode_data_frame, proto::ProtoWriter};
+
+        async fn mock_get_token(State(state): State<Arc<Retry503Mock>>) -> Response {
+            let n = state.get_token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut w = ProtoWriter::new();
+            w.write_bool(1, true);
+            w.write_string(3, &format!("jwt-{n}"));
+            let mut body = encode_data_frame(&w.into_bytes());
+            body.extend_from_slice(&raw_trailer_frame(0, ""));
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/grpc-web+proto")],
+                body,
+            )
+                .into_response()
+        }
+
+        async fn mock_get_mounts() -> Response {
+            let mut body = encode_data_frame(&[]);
+            body.extend_from_slice(&raw_trailer_frame(0, ""));
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/grpc-web+proto")],
+                body,
+            )
+                .into_response()
+        }
+
+        async fn mock_push(State(state): State<Arc<Retry503Mock>>) -> Response {
+            match state.push_calls.fetch_add(1, Ordering::SeqCst) {
+                // Attempt 1: force password-auth JWT refresh.
+                0 => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/grpc-web+proto"),
+                        (header::HeaderName::from_static("grpc-status"), "16"),
+                        (
+                            header::HeaderName::from_static("grpc-message"),
+                            "Expired%20token",
+                        ),
+                    ],
+                    Vec::<u8>::new(),
+                )
+                    .into_response(),
+                // Attempt 2 (retried with refreshed JWT): transient HTTP 503.
+                1 => (StatusCode::SERVICE_UNAVAILABLE, "temporarily overloaded").into_response(),
+                // Attempt 3 (next reconnect cycle): Unauthenticated must NOT mint another JWT.
+                _ => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/grpc-web+proto"),
+                        (header::HeaderName::from_static("grpc-status"), "16"),
+                        (
+                            header::HeaderName::from_static("grpc-message"),
+                            "Rejected%20after%20503",
+                        ),
+                    ],
+                    Vec::<u8>::new(),
+                )
+                    .into_response(),
+            }
+        }
+
+        let state = Arc::new(Retry503Mock::default());
+        let app = Router::new()
+            .route(
+                "/clouddrive.CloudDriveFileSrv/GetToken",
+                post(mock_get_token),
+            )
+            .route(
+                "/clouddrive.CloudDriveFileSrv/GetMountPoints",
+                post(mock_get_mounts),
+            )
+            .route("/clouddrive.CloudDriveFileSrv/PushMessage", post(mock_push))
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), state, server_handle)
+    }
+
+    #[tokio::test]
+    async fn monitor_consumes_jwt_refresh_budget_when_retried_stream_open_returns_http_503() {
+        // 1. Direct client check: budget is decremented even though open_push_stream_with_budget returns Err(503).
+        let (url, state, server_handle) = start_retry_503_server().await;
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: url,
+            username: "alice".into(),
+            password: "secret".into(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let client = CloudDriveClient::new(cfg).unwrap();
+        let _ = client.get_mount_points_cached().await.unwrap();
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 1);
+
+        let mut remaining = 1_u8;
+        let Err(err) = client.open_push_stream_with_budget(&mut remaining).await else {
+            panic!("expected HTTP 503 error on retried push stream open");
+        };
+        assert!(
+            matches!(err, GrpcWebError::HttpStatus { status: 503, .. }),
+            "expected HTTP 503 on retried open, got {err:?}"
+        );
+        assert_eq!(
+            remaining, 0,
+            "JWT refresh budget must decrement immediately after GetToken succeeds"
+        );
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.push_calls.load(Ordering::SeqCst), 2);
+        server_handle.abort();
+
+        // 2. End-to-end monitor check: after 503 reconnect, subsequent Unauthenticated stops
+        //    instead of entering an infinite JWT refresh loop.
+        let (url, state, server_handle) = start_retry_503_server().await;
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: url,
+            username: "alice".into(),
+            password: "secret".into(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let client = Arc::new(CloudDriveClient::new(cfg.clone()).unwrap());
+        let _ = client.get_mount_points_cached().await.unwrap();
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 1);
+
+        let monitor = Arc::new(FileSystemChangeMonitor::new(Duration::ZERO, Duration::ZERO));
+        let (_snap_tx, snap_rx) = watch::channel(test_snapshot(cfg, client));
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let (tx, _rx) = mpsc::channel(16);
+
+        let handle = tokio::spawn({
+            let monitor = Arc::clone(&monitor);
+            async move {
+                monitor.run(snap_rx, tx, shut_rx).await;
+            }
+        });
+
+        wait_for_terminal_error(&monitor).await;
+        assert_eq!(
+            state.get_token_calls.load(Ordering::SeqCst),
+            2,
+            "must mint jwt-1 (initial) + jwt-2 (1 refresh) only, never jwt-3"
+        );
+        assert_eq!(state.push_calls.load(Ordering::SeqCst), 3);
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
+        server_handle.abort();
     }
 }

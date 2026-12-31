@@ -251,21 +251,20 @@ impl CloudDriveClient {
 
     async fn with_auth_retry_budget<F, Fut, T>(
         &self,
-        max_refreshes: u8,
+        jwt_refreshes_remaining: &mut u8,
         mut call: F,
-    ) -> Result<(T, u8), GrpcWebError>
+    ) -> Result<T, GrpcWebError>
     where
         F: FnMut(String) -> Fut,
         Fut: Future<Output = Result<T, GrpcWebError>>,
     {
         let mut token = self.resolve_bearer_token(None).await?;
-        let mut refreshes_used = 0_u8;
         loop {
             match call(token.clone()).await {
-                Ok(value) => return Ok((value, refreshes_used)),
-                Err(err) if refreshes_used < max_refreshes => {
+                Ok(value) => return Ok(value),
+                Err(err) if *jwt_refreshes_remaining > 0 => {
                     token = self.refresh_token_for_retry(err, &token).await?;
-                    refreshes_used = refreshes_used.saturating_add(1);
+                    *jwt_refreshes_remaining = jwt_refreshes_remaining.saturating_sub(1);
                 }
                 Err(err) => return Err(err),
             }
@@ -277,10 +276,8 @@ impl CloudDriveClient {
         F: FnMut(String) -> Fut,
         Fut: Future<Output = Result<T, GrpcWebError>>,
     {
-        let (value, _) = self
-            .with_auth_retry_budget(MAX_JWT_REFRESHES_PER_CALL, call)
-            .await?;
-        Ok(value)
+        let mut budget = MAX_JWT_REFRESHES_PER_CALL;
+        self.with_auth_retry_budget(&mut budget, call).await
     }
 
     async fn authenticated_unary<Req: ProtoEncode, Rep: ProtoDecode>(
@@ -524,31 +521,27 @@ impl CloudDriveClient {
     pub async fn open_push_stream(
         &self,
     ) -> Result<(GrpcWebStream<CloudDrivePushMessage>, String), GrpcWebError> {
-        let (stream, token, _) = self
-            .open_push_stream_with_budget(MAX_JWT_REFRESHES_PER_CALL)
-            .await?;
-        Ok((stream, token))
+        let mut budget = MAX_JWT_REFRESHES_PER_CALL;
+        self.open_push_stream_with_budget(&mut budget).await
     }
 
     pub(crate) async fn open_push_stream_with_budget(
         &self,
-        max_jwt_refreshes: u8,
-    ) -> Result<(GrpcWebStream<CloudDrivePushMessage>, String, u8), GrpcWebError> {
-        let ((stream, used_token), refreshes_used) = self
-            .with_auth_retry_budget(max_jwt_refreshes, |token| async move {
-                let stream = self
-                    .channel
-                    .open_stream(
-                        CLOUDDRIVE_SERVICE,
-                        "PushMessage",
-                        &EmptyRequest,
-                        Some(&token),
-                    )
-                    .await?;
-                Ok((stream, token))
-            })
-            .await?;
-        Ok((stream, used_token, refreshes_used))
+        jwt_refreshes_remaining: &mut u8,
+    ) -> Result<(GrpcWebStream<CloudDrivePushMessage>, String), GrpcWebError> {
+        self.with_auth_retry_budget(jwt_refreshes_remaining, |token| async move {
+            let stream = self
+                .channel
+                .open_stream(
+                    CLOUDDRIVE_SERVICE,
+                    "PushMessage",
+                    &EmptyRequest,
+                    Some(&token),
+                )
+                .await?;
+            Ok((stream, token))
+        })
+        .await
     }
 
     pub async fn prefetch_file_ranges(

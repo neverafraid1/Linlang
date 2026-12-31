@@ -979,6 +979,7 @@ async fn accepts_scraped_images(
     owner_type: &str,
     owner_id: i64,
     expected_provider_ids: Option<&JsonValue>,
+    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
     fill: Option<&StagedImage>,
 ) -> DbResult<bool> {
     // The decision to fill a gap precedes the download. An intervening manual
@@ -1000,6 +1001,32 @@ async fn accepts_scraped_images(
     };
     match owner_type {
         "Entity" => {
+            if let Some(expected) = expected_identity {
+                if expected.entity_id != owner_id {
+                    return Ok(false);
+                }
+                let live_version_entity = MediaVersions::find_by_id(expected.version_id)
+                    .select_only()
+                    .column(VerCol::EntityId)
+                    .lock_shared()
+                    .into_tuple::<i64>()
+                    .one(tx)
+                    .await
+                    .map_err(orm_err)?;
+                if live_version_entity != Some(owner_id) {
+                    return Ok(false);
+                }
+                let matches = super::scrape_tracking::load_observed_scrape_identity_tx(
+                    tx,
+                    expected.version_id,
+                    owner_id,
+                )
+                .await?
+                .is_some_and(|live| expected.matches_live(&live));
+                if !matches {
+                    return Ok(false);
+                }
+            }
             let mut query = MediaEntities::find_by_id(owner_id).filter(vacant);
             if let Some(ids) = expected_provider_ids {
                 query = query.filter(super::items::provider_snapshot_matches(ids));
@@ -1048,6 +1075,7 @@ async fn accepts_scraped_images(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn publish_scraped_image(
     pool: &PgPool,
     owner_type: &str,
@@ -1055,6 +1083,7 @@ pub async fn publish_scraped_image(
     index: Option<i32>,
     image: &StagedImage,
     expected_provider_ids: &JsonValue,
+    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
     replace: bool,
 ) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
@@ -1064,6 +1093,7 @@ pub async fn publish_scraped_image(
         owner_type,
         owner_id,
         Some(expected_provider_ids),
+        expected_identity,
         (!replace).then_some(image),
     )
     .await?;
@@ -1079,6 +1109,7 @@ pub async fn publish_scraped_image(
 pub async fn publish_local_images(
     pool: &PgPool,
     entity_id: i64,
+    expected_version: Option<(i64, Option<&str>)>,
     images: &[StagedImage],
     replacements: &[std::path::PathBuf],
 ) -> DbResult<Option<(HashMap<String, String>, Vec<String>)>> {
@@ -1086,8 +1117,36 @@ pub async fn publish_local_images(
         return Ok(None);
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_image_owner(&tx, "Entity", entity_id).await?;
-    if !accepts_scraped_images(&tx, "Entity", entity_id, None, None).await? {
+    if !lock_image_owner_exists(&tx, "Entity", entity_id).await? {
+        tx.commit().await.map_err(orm_err)?;
+        if expected_version.is_some() {
+            return Ok(None);
+        }
+        return Err(DbError::NotFound(format!("Entity {entity_id} not found")));
+    }
+    if let Some((version_id, expected_path)) = expected_version {
+        // Strict catalog lock order: `media_entities` (already locked above) ->
+        // `media_versions` FOR SHARE to block concurrent rename/detach TOCTOU.
+        let Some((live_entity_id, live_path)) = MediaVersions::find_by_id(version_id)
+            .select_only()
+            .columns([VerCol::EntityId, VerCol::Path])
+            .lock_shared()
+            .into_tuple::<(i64, Option<String>)>()
+            .one(&tx)
+            .await
+            .map_err(orm_err)?
+        else {
+            tx.commit().await.map_err(orm_err)?;
+            return Ok(None);
+        };
+        if live_entity_id != entity_id
+            || expected_path.is_some_and(|expected| live_path.as_deref() != Some(expected))
+        {
+            tx.commit().await.map_err(orm_err)?;
+            return Ok(None);
+        }
+    }
+    if !accepts_scraped_images(&tx, "Entity", entity_id, None, None, None).await? {
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);
     }
@@ -1260,6 +1319,7 @@ impl StagedImage {
 pub async fn replace_entity_images(
     pool: &PgPool,
     observed: &crate::models::MediaItemRow,
+    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
     images: &[StagedImage],
 ) -> DbResult<Option<(bool, Vec<String>)>> {
     let entity_id = observed.entity_id;
@@ -1277,7 +1337,15 @@ pub async fn replace_entity_images(
             "image owner".into(),
         )));
     }
-    if !accepts_scraped_images(&tx, "Entity", entity_id, Some(&observed.provider_ids), None).await?
+    if !accepts_scraped_images(
+        &tx,
+        "Entity",
+        entity_id,
+        Some(&observed.provider_ids),
+        expected_identity,
+        None,
+    )
+    .await?
     {
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);

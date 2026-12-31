@@ -103,16 +103,14 @@ fn apply_queued_job_options(
         .iter()
         .map(PathBuf::from)
         .collect::<Vec<_>>();
-    let mut replace_paths = job
+    // The freshly loaded DB queue row is 100% authoritative for queued-mode
+    // paths and replacement authorization. Never union stale caller replacement
+    // paths back on top of DB path rewrites or detaches.
+    let replace_paths = job
         .replace_local_image_paths
         .iter()
         .map(PathBuf::from)
         .collect::<Vec<_>>();
-    for path in &options.replace_local_image_paths {
-        if !replace_paths.contains(path) {
-            replace_paths.push(path.clone());
-        }
-    }
     for path in &replace_paths {
         if !images.contains(path) {
             images.push(path.clone());
@@ -209,14 +207,16 @@ impl ScrapeService {
         let mut options = Cow::Borrowed(request.options);
         let job;
         let images;
+        let mut queue_settlement = scrape_tracking::QueueSettlement::Manual(None);
         let request = match mode {
             ScrapeMode::Queued => {
-                let Some(current) =
-                    scrape_tracking::due_scrape_queue_item(&self.db, item_id).await?
+                let Some((current, snapshot)) =
+                    scrape_tracking::due_scrape_queue_item_with_snapshot(&self.db, item_id).await?
                 else {
                     return Ok(None);
                 };
                 job = current;
+                queue_settlement = scrape_tracking::QueueSettlement::Queued(Some(snapshot));
                 images = apply_queued_job_options(&mut options, &job);
                 ScrapeRequest {
                     name: &job.name,
@@ -232,6 +232,7 @@ impl ScrapeService {
                 if !scrape_tracking::can_catch_up(&self.db, item_id).await? {
                     return Ok(None);
                 }
+                queue_settlement = scrape_tracking::QueueSettlement::CatchUp;
                 request
             }
             ScrapeMode::LocalSidecarOnly => {
@@ -240,7 +241,15 @@ impl ScrapeService {
                 }
                 request
             }
-            ScrapeMode::Manual => request,
+            ScrapeMode::Manual => {
+                let preexisting = if options.local_sidecar_only {
+                    None
+                } else {
+                    scrape_tracking::queue_row_snapshot(&self.db, item_id).await?
+                };
+                queue_settlement = scrape_tracking::QueueSettlement::Manual(preexisting);
+                request
+            }
         };
         // Only admission and provider reads are cancellable. Once started, the
         // scrape retains its version guard until every DB write and acknowledgement
@@ -258,7 +267,7 @@ impl ScrapeService {
                 ..request
             },
             Some(&self.actor_enrichment),
-            mode != ScrapeMode::CatchUp,
+            queue_settlement,
             &mut catalog_written,
         )
         .await;
@@ -349,5 +358,39 @@ mod tests {
         );
         assert!(!opts.reuse_existing_canonical);
         assert!(!opts.replace_images);
+    }
+
+    #[test]
+    fn queued_job_options_never_reintroduce_stale_caller_replacement_paths() {
+        let base = crate::scraper::ScrapeOptions {
+            reuse_existing_canonical: false,
+            replace_local_image_paths: vec![PathBuf::from("/old/poster.jpg")],
+            ..Default::default()
+        };
+
+        // Case 1: Fresh DB queue row detached/cleared replacement paths.
+        let mut cleared_opts = Cow::Borrowed(&base);
+        let cleared_job = emby_db::models::ScrapeQueueItem {
+            image_paths: vec!["/new/fanart.jpg".into()],
+            replace_local_image_paths: vec![],
+            ..Default::default()
+        };
+        let cleared_images = apply_queued_job_options(&mut cleared_opts, &cleared_job);
+        assert_eq!(cleared_images, vec![PathBuf::from("/new/fanart.jpg")]);
+        assert!(cleared_opts.replace_local_image_paths.is_empty());
+
+        // Case 2: Fresh DB queue row rewrote replacement path after directory rename.
+        let mut rewritten_opts = Cow::Borrowed(&base);
+        let rewritten_job = emby_db::models::ScrapeQueueItem {
+            image_paths: vec!["/new/poster.jpg".into()],
+            replace_local_image_paths: vec!["/new/poster.jpg".into()],
+            ..Default::default()
+        };
+        let rewritten_images = apply_queued_job_options(&mut rewritten_opts, &rewritten_job);
+        assert_eq!(rewritten_images, vec![PathBuf::from("/new/poster.jpg")]);
+        assert_eq!(
+            rewritten_opts.replace_local_image_paths,
+            vec![PathBuf::from("/new/poster.jpg")]
+        );
     }
 }

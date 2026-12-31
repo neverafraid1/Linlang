@@ -102,54 +102,19 @@ fn normalized_key(provider: &str, mut url: Url) -> Arc<str> {
     .into()
 }
 
-fn is_secret_artwork_query_param(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "api_key"
-            | "apikey"
-            | "api-key"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "auth"
-            | "auth_token"
-            | "authorization"
-            | "secret"
-            | "client_secret"
-            | "password"
-            | "passwd"
-            | "x-emby-token"
-    )
-}
-
-fn artwork_cache_key(mut url: Url) -> Arc<str> {
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_fragment(None);
-    let mut pairs: Vec<_> = url
-        .query_pairs()
-        .filter(|(name, _)| !is_secret_artwork_query_param(name))
-        .map(|(name, value)| (name.into_owned(), value.into_owned()))
-        .collect();
-    pairs.sort();
-    url.set_query(None);
-    if !pairs.is_empty() {
-        url.query_pairs_mut().extend_pairs(pairs);
-    }
-    let query = url.query().unwrap_or_default();
-    format!(
-        "artwork:{}{}?{}",
-        url.origin().ascii_serialization(),
-        url.path().trim_end_matches('/'),
-        query
-    )
-    .into()
+/// Derive the artwork negative-cache key from the exact same fragment-free,
+/// full-URL SHA-256 digest and [`OutboundPolicy`] used by `ARTWORK_FLIGHTS`.
+/// Credentials never appear in plaintext keys or logs, and distinct auth tokens
+/// or path spellings never poison each other's negative cache entries.
+fn artwork_cache_key(url: &Url, policy: OutboundPolicy) -> Arc<str> {
+    crate::images::ArtworkFlightKey::from_url(url, policy).negative_cache_key()
 }
 
 /// Successful image bodies stream to the blob store. Only negative responses
-/// occupy the shared response cache; identical-URL in-flight coalescing is
-/// performed by `images.rs` on the full (unstripped) URL hash so distinct
-/// authorization query parameters never block or share bytes with each other.
+/// occupy the shared response cache, keyed identically to `ARTWORK_FLIGHTS`
+/// on the full fragment-free URL hash and outbound policy so distinct
+/// authorization query parameters never block, share bytes, or poison misses
+/// across each other.
 pub(crate) async fn get_artwork_response_with_policy(
     client: &reqwest::Client,
     url: &str,
@@ -165,7 +130,7 @@ pub(crate) async fn get_artwork_response_with_policy(
         })?;
     let parsed = Url::parse(validated.as_str())
         .map_err(|_| MetadataError::ValidationError("Invalid artwork URL".into()))?;
-    let key = artwork_cache_key(parsed);
+    let key = artwork_cache_key(&parsed, policy);
     if let Some(body) = super::RESPONSE_CACHE.lookup_negative(&key) {
         let _ = body.into_result()?;
         return Err(MetadataError::NotFound("Artwork HTTP 404 Not Found".into()));
@@ -770,36 +735,75 @@ mod tests {
     }
 
     #[test]
-    fn artwork_keys_preserve_distinct_query_params_while_redacting_secrets() {
-        let img_a = Url::parse(
-            "https://user:pass@images.example.test/proxy?file=poster_a.jpg&api_key=secret1&token=tok1#frag",
+    fn artwork_keys_hash_full_fragment_free_url_and_policy_without_leaking_secrets() {
+        let expired = Url::parse(
+            "https://user:pass@images.example.test/proxy?file=poster_a.jpg&api_key=secret1&token=expired_tok#frag1",
         )
         .unwrap();
-        let img_b = Url::parse(
+        let expired_other_frag = Url::parse(
+            "https://user:pass@images.example.test/proxy?file=poster_a.jpg&api_key=secret1&token=expired_tok#frag2",
+        )
+        .unwrap();
+        let valid_replacement = Url::parse(
+            "https://user:pass@images.example.test/proxy?file=poster_a.jpg&api_key=secret1&token=valid_tok",
+        )
+        .unwrap();
+        let trailing_slash = Url::parse(
+            "https://user:pass@images.example.test/proxy/?file=poster_a.jpg&api_key=secret1&token=expired_tok",
+        )
+        .unwrap();
+        let other_file = Url::parse(
             "https://images.example.test/proxy?file=poster_b.jpg&APIKEY=secret2&X-Emby-Token=tok2",
         )
         .unwrap();
-        let img_a_same =
-            Url::parse("https://images.example.test/proxy/?access_token=other&file=poster_a.jpg")
-                .unwrap();
 
-        let key_a = artwork_cache_key(img_a);
-        let key_b = artwork_cache_key(img_b);
-        let key_a_same = artwork_cache_key(img_a_same);
+        let key_expired = artwork_cache_key(&expired, OutboundPolicy::PublicOnly);
+        let key_expired_frag = artwork_cache_key(&expired_other_frag, OutboundPolicy::PublicOnly);
+        let key_valid = artwork_cache_key(&valid_replacement, OutboundPolicy::PublicOnly);
+        let key_trailing_slash = artwork_cache_key(&trailing_slash, OutboundPolicy::PublicOnly);
+        let key_other_file = artwork_cache_key(&other_file, OutboundPolicy::PublicOnly);
+        let key_loopback_policy =
+            artwork_cache_key(&expired, OutboundPolicy::AllowLoopbackForTests);
 
+        assert_eq!(
+            key_expired, key_expired_frag,
+            "only #fragment is ignored so negative cache matches singleflight identity"
+        );
         assert_ne!(
-            key_a, key_b,
+            key_expired, key_valid,
+            "distinct auth query tokens must produce distinct negative-cache keys"
+        );
+        assert_ne!(
+            key_expired, key_trailing_slash,
+            "distinct URL paths (trailing slash) must produce distinct negative-cache keys"
+        );
+        assert_ne!(
+            key_expired, key_other_file,
             "distinct query-addressed artwork URLs must never share a 404 negative-cache key"
         );
-        assert_eq!(key_a, key_a_same);
-        for leaked in [
-            "secret1", "secret2", "tok1", "tok2", "other", "user", "pass", "frag",
-        ] {
-            assert!(!key_a.contains(leaked), "leaked {leaked} in {key_a}");
-            assert!(!key_b.contains(leaked), "leaked {leaked} in {key_b}");
+        assert_ne!(
+            key_expired, key_loopback_policy,
+            "distinct outbound policies must never share a negative-cache key"
+        );
+
+        for key in [&key_expired, &key_valid, &key_other_file] {
+            assert!(key.starts_with("artwork:public:"));
+            for leaked in [
+                "secret1",
+                "secret2",
+                "expired_tok",
+                "valid_tok",
+                "tok2",
+                "user",
+                "pass",
+                "frag1",
+                "frag2",
+                "poster_a.jpg",
+                "poster_b.jpg",
+            ] {
+                assert!(!key.contains(leaked), "leaked {leaked} in {key}");
+            }
         }
-        assert!(key_a.contains("file=poster_a.jpg"));
-        assert!(key_b.contains("file=poster_b.jpg"));
     }
 
     async fn write_oversized_json_response(stream: &mut tokio::net::TcpStream, chunked: bool) {

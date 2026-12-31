@@ -391,7 +391,7 @@ impl PreparedImageVariant {
         headers: &HeaderMap,
     ) -> Result<Self, Box<Response>> {
         let plan = plan_render(dims, mime, q).unwrap_or(RenderPlan::Original);
-        if let Err(reason) = validate_render_plan_budget(plan) {
+        if let Err(reason) = validate_render_plan_budget(plan, dims) {
             return Err(Box::new(ApiError::ValidationError(reason).into_response()));
         }
         let key = canonical_v2_cache_key(tag, plan);

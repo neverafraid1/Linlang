@@ -8,7 +8,11 @@ pub(super) struct LocalArtwork {
 }
 
 impl ScrapeSession<'_> {
-    pub(super) async fn load_local_artwork(&self, item_id: i64) -> anyhow::Result<LocalArtwork> {
+    pub(super) async fn load_local_artwork(
+        &self,
+        item_id: i64,
+        expected_version_path: Option<&str>,
+    ) -> anyhow::Result<LocalArtwork> {
         let (mut tags, mut backdrops) = existing_image_tags(self.pool, item_id).await?;
         if self.row.is_locked() || row_has_locked_field(self.row, "Images") {
             return Ok(LocalArtwork {
@@ -20,6 +24,8 @@ impl ScrapeSession<'_> {
         let changed = apply_local_images(
             self.pool,
             item_id,
+            self.observed_identity.entity_id,
+            expected_version_path,
             self.media_type,
             self.media_path,
             self.local_image_paths,
@@ -77,7 +83,9 @@ impl ScrapeSession<'_> {
         // newly found file to another work. Local artwork can still be stored
         // against its provisional entity, while existing metadata & artwork
         // remain untouched even during forced refreshes.
-        let artwork = self.load_local_artwork(self.item_id).await?;
+        let artwork = self
+            .load_local_artwork(self.item_id, self.row.path.as_deref())
+            .await?;
         // Successfully importing a poster says nothing about a failed lookup.
         if let Some(error) = last_provider_error {
             return Err(error);
@@ -270,7 +278,9 @@ pub(super) async fn refresh_artwork(
     let local = if options.replace_images {
         LocalArtwork::default()
     } else {
-        session.load_local_artwork(item_id).await?
+        session
+            .load_local_artwork(item_id, existing_row.path.as_deref())
+            .await?
     };
     // Already committed slots do not enter the download plan again. Complete
     // missing local copies on a retry, without replacing the user's files.
@@ -311,6 +321,12 @@ pub(super) async fn refresh_artwork(
             result.dispatch |= artwork
                 .fill_posterizarr(session, &series, fetcher, artwork_merged)
                 .await?;
+            if session.stale_snapshot.load(Ordering::Relaxed) {
+                return Ok(ArtworkResult {
+                    changed: result.changed,
+                    dispatch: false,
+                });
+            }
             continue;
         }
         if src.name == "TheMovieDb"
@@ -325,6 +341,13 @@ pub(super) async fn refresh_artwork(
         else {
             continue;
         };
+        if series_lookup_drifted(&series, &session.observed_identity) {
+            session.stale_snapshot.store(true, Ordering::Relaxed);
+            return Ok(ArtworkResult {
+                changed: result.changed,
+                dispatch: false,
+            });
+        }
         let images = match src.provider.get_images(&ext_id, media_type).await {
             Ok(images) => images,
             Err(error) if error.is_cancelled() => return Err(error.into()),
@@ -340,8 +363,34 @@ pub(super) async fn refresh_artwork(
         artwork.fill(session, &images, image_lang).await?;
     }
 
+    if series_lookup_drifted(&series, &session.observed_identity) {
+        session.stale_snapshot.store(true, Ordering::Relaxed);
+        return Ok(ArtworkResult {
+            changed: result.changed,
+            dispatch: false,
+        });
+    }
     result.changed |= artwork.commit(session).await?;
     Ok(result)
+}
+
+fn series_lookup_drifted(series: &SeriesLookup<'_>, expected: &ObservedScrapeIdentity) -> bool {
+    let Some(loaded) = series.loaded() else {
+        return false;
+    };
+    match (loaded, &expected.parent_provider_ids) {
+        (Some(ctx), Some(expected_parent)) => {
+            ctx.normalized_provider_ids != *expected_parent
+                || ctx.parent_index_number != expected.parent_index_number
+                || ctx.index_number != expected.index_number
+        }
+        (Some(ctx), None) => {
+            ctx.parent_index_number != expected.parent_index_number
+                || ctx.index_number != expected.index_number
+        }
+        (None, Some(_)) => true,
+        (None, None) => false,
+    }
 }
 
 pub(super) struct ArtworkRefresh<'a> {
@@ -424,6 +473,10 @@ impl ArtworkRefresh<'_> {
             return Ok(false);
         }
         let ids = asset_ids(series, session.media_type, merged).await?;
+        if series_lookup_drifted(series, &session.observed_identity) {
+            session.stale_snapshot.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
         if ids.tmdb.is_none() && ids.tvdb.is_none() {
             return Ok(false);
         }
@@ -488,9 +541,13 @@ impl ArtworkRefresh<'_> {
         if self.staged.is_empty() {
             return Ok(self.changed);
         }
-        let Some((changed, removed_paths)) =
-            emby_db::repo::images::replace_entity_images(session.pool, self.observed, &self.staged)
-                .await?
+        let Some((changed, removed_paths)) = emby_db::repo::images::replace_entity_images(
+            session.pool,
+            self.observed,
+            Some(&session.observed_identity),
+            &self.staged,
+        )
+        .await?
         else {
             return Ok(false);
         };
@@ -664,6 +721,7 @@ impl ArtworkRefresh<'_> {
                 slot,
                 &image,
                 &self.observed.provider_ids,
+                Some(&session.observed_identity),
                 false,
             )
             .await?
@@ -720,7 +778,10 @@ async fn save_published_copy(
             session.options.replace_images,
         )
         .await
-        .map_err(|error| anyhow::anyhow!("Cannot save {kind} artwork beside the media: {error}"))?;
+        .map_err(|error| {
+            anyhow::Error::new(MetadataError::IoError(error))
+                .context(format!("Cannot save {kind} artwork beside the media"))
+        })?;
     }
     Ok(())
 }
@@ -804,7 +865,11 @@ pub(super) async fn image_external_id(
         "Bangumi" => match media_type {
             MediaType::Movie | MediaType::Series => merged.provider_ids.get("Bangumi").cloned(),
             MediaType::Season => {
-                if let Some(id) = merged.provider_ids.get("Bangumi") {
+                if let Some(id) = merged
+                    .provider_ids
+                    .get("BangumiSeries")
+                    .or_else(|| merged.provider_ids.get("Bangumi"))
+                {
                     Some(id.clone())
                 } else {
                     series.key(media_type, "Bangumi").await?
@@ -977,7 +1042,12 @@ mod artwork_tests {
             parent_index_number: parent_index,
             index_number: index,
         };
-        assert!(series.row.set(Some(row.into())).is_ok());
+        assert!(
+            series
+                .row
+                .set(Some(SeriesContext::try_from(row).expect("valid hierarchy")))
+                .is_ok()
+        );
         series
     }
 

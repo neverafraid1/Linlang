@@ -139,7 +139,7 @@ impl ImageStore {
 
 use bytes::Bytes;
 use emby_metadata::images::{
-    MAX_STORED_IMAGE_BYTES, StoredImageBlob, decode_image_with_limits,
+    MAX_STORED_IMAGE_BYTES, StoredImageBlob, TaggedImage, decode_image_with_limits,
     read_image_dimensions_with_limits,
 };
 use image::GenericImageView;
@@ -205,18 +205,13 @@ pub fn canonical_image_type(image_type: &str) -> String {
         .unwrap_or_else(|| image_type.trim().to_string())
 }
 
-const IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
-
-/// Compute the SHA-256 content tag for image bytes, offloading large payloads
-/// onto the Tokio blocking pool so multi-megabyte uploads never stall async
-/// worker threads while tiny images keep a zero-overhead inline fast path.
-pub(crate) async fn image_content_tag_async(body: Bytes) -> AppResult<String> {
-    if body.len() <= IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES {
-        return Ok(emby_metadata::images::image_content_tag(&body));
-    }
-    tokio::task::spawn_blocking(move || emby_metadata::images::image_content_tag(&body))
+/// Construct a [`TaggedImage`] computing SHA-256 once, offloading payloads above
+/// `emby_metadata::images::IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES` onto Tokio's
+/// blocking pool so multi-megabyte uploads never stall async worker threads.
+pub(crate) async fn tag_image_bytes_async(body: Bytes) -> AppResult<TaggedImage<Bytes>> {
+    TaggedImage::from_bytes_async(body)
         .await
-        .map_err(|error| AppError::InternalError(format!("Image hash task failed: {error}")))
+        .map_err(AppError::from)
 }
 
 /// Dropping the request detaches a blocking task. Its decode slot must stay
@@ -297,25 +292,29 @@ async fn store_changed_image(
     body: &Bytes,
     content_type: Option<&str>,
 ) -> AppResult<StoredImage> {
+    let mut tagged: Option<TaggedImage<Bytes>> = None;
     if let Some((path, existing_tag)) = existing
         && tokio::fs::symlink_metadata(path)
             .await
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() == body.len() as u64)
     {
-        let computed_tag = image_content_tag_async(body.clone()).await?;
-        if existing_tag.as_str() == computed_tag {
+        let candidate = tag_image_bytes_async(body.clone()).await?;
+        if existing_tag.as_str() == candidate.tag() {
             return Ok(StoredImage::Unchanged);
         }
+        tagged = Some(candidate);
     }
     // Validate & measure before persisting the blob so corrupt payloads never
     // produce orphaned files or invalid database image rows.
     let dimensions = context.validate_image(body.clone()).await?;
+    let tagged = match tagged {
+        Some(tagged) => tagged,
+        None => tag_image_bytes_async(body.clone()).await?,
+    };
     let format = content_type
         .and_then(format_from_content_type)
-        .unwrap_or_else(|| infer_image_format(body));
-    let stored =
-        emby_metadata::images::store_image_blob(cache_dir, body, content_type, Some(format))
-            .await?;
+        .unwrap_or_else(|| infer_image_format(tagged.as_bytes()));
+    let stored = tagged.store(cache_dir, content_type, Some(format)).await?;
     Ok(StoredImage::Updated(stored, dimensions))
 }
 
@@ -455,6 +454,7 @@ pub(crate) async fn save_image_bytes_inner(
                 index,
                 &staged(),
                 &provider_ids,
+                None,
                 replace,
             )
             .await?
@@ -677,16 +677,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn image_content_tag_async_matches_sync_hash_for_inline_and_offloaded_payloads() {
+    async fn tag_image_bytes_async_matches_sync_hash_and_store_changed_image_reuses_tag() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingContext {
+            store: ImageStore,
+            validations: AtomicUsize,
+        }
+
+        impl ImageStoreContext for CountingContext {
+            fn store(&self) -> ImageStore {
+                self.store.clone()
+            }
+
+            async fn validate_image(&self, body: Bytes) -> AppResult<ImageDimensions> {
+                self.validations.fetch_add(1, Ordering::SeqCst);
+                let (width, height) = read_image_dimensions_with_limits(&body)
+                    .map_err(|_| AppError::ValidationError("Invalid image".into()))?;
+                Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
+            }
+        }
+
         let small = Bytes::from_static(b"small-image-bytes");
         assert_eq!(
-            image_content_tag_async(small.clone()).await.unwrap(),
+            tag_image_bytes_async(small.clone()).await.unwrap().tag(),
             emby_metadata::images::image_content_tag(&small)
         );
-        let large = Bytes::from(vec![0x5a_u8; IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES + 1024]);
+        let large = Bytes::from(vec![
+            0x5a_u8;
+            emby_metadata::images::IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES
+                + 1024
+        ]);
         assert_eq!(
-            image_content_tag_async(large.clone()).await.unwrap(),
+            tag_image_bytes_async(large.clone()).await.unwrap().tag(),
             emby_metadata::images::image_content_tag(&large)
         );
+
+        let factory = crate::runtime::tests::test_state();
+        let ctx = CountingContext {
+            store: factory.image_store(),
+            validations: AtomicUsize::new(0),
+        };
+        let cache = tempfile::tempdir().unwrap();
+
+        let make_padded_png = |fill: u8| -> Bytes {
+            let mut png = Vec::new();
+            image::RgbaImage::new(4, 6)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png.resize(
+                emby_metadata::images::IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES + 512,
+                fill,
+            );
+            Bytes::from(png)
+        };
+
+        // 1. Initial upload stores blob and validates once.
+        let v1 = make_padded_png(0x11);
+        let StoredImage::Updated(blob1, dims1) =
+            store_changed_image(&ctx, cache.path(), None, &v1, Some("image/png"))
+                .await
+                .unwrap()
+        else {
+            panic!("initial upload must store blob");
+        };
+        assert_eq!(dims1, (Some(4), Some(6)));
+        assert_eq!(blob1.tag, emby_metadata::images::image_content_tag(&v1));
+        assert_eq!(ctx.validations.load(Ordering::SeqCst), 1);
+
+        let existing = (blob1.path.to_string_lossy().into_owned(), blob1.tag.clone());
+
+        // 2. Identical content returns Unchanged without re-validating.
+        assert!(matches!(
+            store_changed_image(&ctx, cache.path(), Some(&existing), &v1, Some("image/png"))
+                .await
+                .unwrap(),
+            StoredImage::Unchanged
+        ));
+        assert_eq!(ctx.validations.load(Ordering::SeqCst), 1);
+
+        // 3. Changed content with identical byte length computes tag once and publishes new blob.
+        let v2 = make_padded_png(0x22);
+        assert_eq!(v1.len(), v2.len());
+        let StoredImage::Updated(blob2, dims2) =
+            store_changed_image(&ctx, cache.path(), Some(&existing), &v2, Some("image/png"))
+                .await
+                .unwrap()
+        else {
+            panic!("changed upload must publish new blob");
+        };
+        assert_eq!(dims2, (Some(4), Some(6)));
+        assert_eq!(blob2.tag, emby_metadata::images::image_content_tag(&v2));
+        assert_ne!(blob1.tag, blob2.tag);
+        assert_eq!(tokio::fs::read(&blob2.path).await.unwrap(), v2.as_ref());
+        assert_eq!(ctx.validations.load(Ordering::SeqCst), 2);
     }
 }

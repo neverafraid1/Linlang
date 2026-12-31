@@ -1224,6 +1224,97 @@ fn prepared_image_variant_rejects_over_budget_fill_early_and_allows_wide_strip_a
     .expect("Original passthrough must not be blocked by resize budget");
     assert_eq!(original.plan, RenderPlan::Original);
     assert!(original.key.is_none());
+
+    // Format-only JPEG conversion (EncodeOnly) for an over-budget 5000×5000 PNG
+    // is rejected early with 400 Bad Request, even with If-None-Match: *.
+    let encode_only = ImageQuery {
+        format: Some("jpeg".into()),
+        ..Default::default()
+    };
+    let Err(response) = PreparedImageVariant::prepare(
+        Some((5000, 5000)),
+        "image/png",
+        "huge-png",
+        &encode_only,
+        &headers,
+    ) else {
+        panic!("5000x5000 EncodeOnly must be rejected before ETag/304/render");
+    };
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // EncodeOnly for a legal 8192×80 wide strip remains allowed.
+    let wide_encode = PreparedImageVariant::prepare(
+        Some((MAX_RENDER_DIMENSION, 80)),
+        "image/png",
+        "wide-png",
+        &encode_only,
+        &HeaderMap::new(),
+    )
+    .expect("8192x80 EncodeOnly must fit within output render budget");
+    assert_eq!(
+        wide_encode.plan,
+        RenderPlan::EncodeOnly {
+            format: RenderImageFormat::Jpeg,
+            jpeg_quality: Some(DEFAULT_JPEG_QUALITY),
+        }
+    );
+}
+
+#[tokio::test]
+async fn encode_only_serving_probes_missing_dimensions_and_rejects_oversized_png_while_preserving_original()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let path = root.path().join("huge-la8.png");
+    let mut png = Vec::new();
+    image::DynamicImage::new(5000, 5000, image::ColorType::La8)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    tokio::fs::write(&path, &png).await.unwrap();
+    let row = ImageRow {
+        tag: "huge-la8-tag".into(),
+        format: Some("png".into()),
+        width: None,
+        height: None,
+        ..stored_poster(&path)
+    };
+
+    // Original passthrough skips header probe and streams raw bytes untouched.
+    let StoredImageOutcome::Served(orig_resp) = serve_stored_image_row(
+        &state,
+        AccessPrincipal::AnonymousImage,
+        &row,
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+        true,
+    )
+    .await
+    else {
+        panic!("expected original passthrough");
+    };
+    assert_eq!(orig_resp.status(), StatusCode::OK);
+    assert!(state.cached_image_dimensions(&row.tag).is_none());
+
+    // Format-only JPEG request probes header dimensions and rejects with 400
+    // before acquiring any render slot or decoding the 50 MB pixel buffer.
+    let q = ImageQuery {
+        format: Some("jpeg".into()),
+        ..Default::default()
+    };
+    let StoredImageOutcome::Served(resp) = serve_stored_image_row(
+        &state,
+        AccessPrincipal::AnonymousImage,
+        &row,
+        &q,
+        &HeaderMap::new(),
+        true,
+    )
+    .await
+    else {
+        panic!("expected 400 Bad Request for over-budget EncodeOnly");
+    };
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.cached_image_dimensions(&row.tag), Some((5000, 5000)));
 }
 
 #[tokio::test]
@@ -1648,6 +1739,119 @@ async fn image_info_dimensions_uses_bounded_header_reader_and_dimension_cache() 
     };
     assert_eq!(image_info_dimensions(&state, &bad_row).await, None);
     assert!(tokio::fs::try_exists(&oversized_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn bounded_dimension_serving_uses_header_probe_semaphore_before_rendering() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path()).with_image_header_probe_concurrency(1);
+    let path = root.path().join("serve-probe.jpg");
+    tokio::fs::write(&path, test_jpeg(160, 80)).await.unwrap();
+    let row = ImageRow {
+        tag: "serve-probe-tag".into(),
+        width: None,
+        height: None,
+        ..stored_poster(&path)
+    };
+    let q = ImageQuery {
+        max_width: Some(80),
+        ..Default::default()
+    };
+    let headers = HeaderMap::new();
+
+    // Hold the sole header-probe permit: bounded-dimension serving must wait
+    // on header-probe admission before reading headers or starting a render.
+    let permit = state.acquire_image_header_probe_permit().await.unwrap();
+    let serving = serve_stored_image_row(
+        &state,
+        AccessPrincipal::AnonymousImage,
+        &row,
+        &q,
+        &headers,
+        true,
+    );
+    tokio::pin!(serving);
+    assert!(futures_util::poll!(serving.as_mut()).is_pending());
+    assert!(state.cached_image_dimensions(&row.tag).is_none());
+
+    drop(permit);
+    let StoredImageOutcome::Served(resp) = timeout(Duration::from_secs(5), serving).await.unwrap()
+    else {
+        panic!("serving must succeed once header-probe permit is released");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(state.cached_image_dimensions(&row.tag), Some((160, 80)));
+    assert_eq!(state.available_image_header_probe_permits(), 1);
+}
+
+#[test]
+fn cancelled_header_probe_keeps_permit_until_blocking_reader_finishes_for_listing_and_serving() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let path = root.path().join("cancel-probe.jpg");
+        tokio::fs::write(&path, test_jpeg(120, 80)).await.unwrap();
+
+        for (tag, is_serving) in [("cancel-list", false), ("cancel-serve", true)] {
+            let state = render_test_state(root.path()).with_image_header_probe_concurrency(1);
+            let row = ImageRow {
+                tag: tag.into(),
+                width: None,
+                height: None,
+                ..stored_poster(&path)
+            };
+
+            // Pin the sole blocking thread so the spawned header probe cannot
+            // complete before its async caller is cancelled.
+            let (started, entered) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                paused.blocking_recv().unwrap();
+            });
+            entered.await.unwrap();
+
+            if is_serving {
+                let q = ImageQuery {
+                    max_width: Some(60),
+                    ..Default::default()
+                };
+                let headers = HeaderMap::new();
+                let mut req = Box::pin(serve_stored_image_row(
+                    &state,
+                    AccessPrincipal::AnonymousImage,
+                    &row,
+                    &q,
+                    &headers,
+                    true,
+                ));
+                assert!(futures_util::poll!(req.as_mut()).is_pending());
+                drop(req);
+            } else {
+                let mut req = Box::pin(image_info_dimensions(&state, &row));
+                assert!(futures_util::poll!(req.as_mut()).is_pending());
+                drop(req);
+            }
+
+            // Dropping the cancelled caller must NOT release the header-probe
+            // permit while the blocking header-read task is still queued/running.
+            assert_eq!(state.available_image_header_probe_permits(), 0);
+            let next = state.acquire_image_header_probe_permit();
+            tokio::pin!(next);
+            assert!(futures_util::poll!(next.as_mut()).is_pending());
+
+            resume.send(()).unwrap();
+            blocker.await.unwrap();
+            let _next_permit = timeout(Duration::from_secs(5), next)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    });
 }
 
 #[test]

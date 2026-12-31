@@ -67,6 +67,8 @@ fn classify_local_image_error(path: &Path, error: std::io::Error) -> LocalImageE
 pub(super) async fn apply_local_images(
     pool: &PgPool,
     item_id: i64,
+    expected_entity_id: i64,
+    expected_version_path: Option<&str>,
     media_type: MediaType,
     media_path: Option<&Path>,
     local_image_paths: &[PathBuf],
@@ -85,9 +87,6 @@ pub(super) async fn apply_local_images(
     if candidates.is_empty() {
         return Ok(false);
     }
-    let Some(entity_id) = entity_id_for_version(pool, item_id).await? else {
-        return Ok(false);
-    };
     let mut staged = Vec::with_capacity(candidates.len());
     for (image_type, path) in candidates {
         let (tag, size) = match compute_tag(path).await {
@@ -129,10 +128,15 @@ pub(super) async fn apply_local_images(
         return Ok(false);
     }
     // The suffix orders new files only. A user may have reordered existing images.
+    // Revalidate live version ownership and stored path atomically inside the
+    // publication transaction under `media_entities -> media_versions` locks so
+    // a concurrent rename, detach, or re-identification cannot publish obsolete
+    // sidecar artwork onto a moved item.
     staged.sort_by_key(|image| backdrop_number(Path::new(&image.path)));
     let Some((tags, backdrops)) = emby_db::repo::images::publish_local_images(
         pool,
-        entity_id,
+        expected_entity_id,
+        Some((item_id, expected_version_path)),
         &staged,
         replace_local_image_paths,
     )

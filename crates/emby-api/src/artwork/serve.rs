@@ -137,8 +137,10 @@ pub(super) async fn image_info_dimensions(
             if let Some((width, height)) = state.cached_image_dimensions(&row.tag) {
                 return Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?));
             }
-            let _permit = state.acquire_image_header_probe_permit().await?;
-            let (width, height) = read_dimensions(PathBuf::from(&row.path)).await.ok()?;
+            let (width, height) = state
+                .read_image_dimensions(PathBuf::from(&row.path))
+                .await
+                .ok()?;
             state.cache_image_dimensions(row.tag.clone(), (width, height));
             Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
         }
@@ -647,15 +649,14 @@ impl ImageFile<'_> {
         let stored = self
             .row
             .and_then(|row| positive_dimensions(row.width, row.height));
-        if stored.is_some() || !query_has_dimension_bounds(q) {
+        if stored.is_some() || !query_needs_source_dimensions(self.mime, q) {
             return Ok(stored);
         }
         if let Some(dims) = state.cached_image_dimensions(self.tag) {
             return Ok(Some(dims));
         }
 
-        let path = self.path.to_path_buf();
-        let dims = read_dimensions(path).await?;
+        let dims = state.read_image_dimensions(self.path.to_path_buf()).await?;
         state.cache_image_dimensions(self.tag.to_owned(), dims);
         if let Some(row) = self.row
             && !matches!(principal, AccessPrincipal::AnonymousImage)

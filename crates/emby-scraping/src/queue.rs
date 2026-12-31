@@ -318,36 +318,73 @@ impl MetadataWorkQueue {
 
 pub fn merge_queued_metadata_item(existing: &mut QueuedMetadataItem, incoming: QueuedMetadataItem) {
     existing.force_title_search |= incoming.force_title_search;
-    if existing.media_path.is_none() {
+    let observed_changed = match (
+        existing.observed_version_path.as_deref(),
+        incoming.observed_version_path.as_deref(),
+    ) {
+        (Some(old), Some(new)) => old != new,
+        _ => false,
+    };
+    let media_changed = match (
+        existing.media_path.as_deref(),
+        incoming.media_path.as_deref(),
+    ) {
+        (Some(old), Some(new)) => old != new,
+        _ => false,
+    };
+    if observed_changed || media_changed {
+        // The version moved to a new path in the same batch: discard path-bound
+        // pre-rename sidecar hints instead of mixing old and new locations.
         existing.media_path = incoming.media_path;
-    }
-    if existing.observed_version_path.is_none() {
         existing.observed_version_path = incoming.observed_version_path;
-    }
-    if existing.nfo_path.is_none() {
         existing.nfo_path = incoming.nfo_path;
-    }
-    if existing.image_paths.is_empty() {
         existing.image_paths = incoming.image_paths;
-    } else if !incoming.image_paths.is_empty() {
-        for path in incoming.image_paths {
+        existing.replace_local_image_paths = Vec::new();
+        for path in incoming.replace_local_image_paths {
             if !existing.image_paths.contains(&path) {
-                existing.image_paths.push(path);
+                existing.image_paths.push(path.clone());
+            }
+            if !existing.replace_local_image_paths.contains(&path) {
+                existing.replace_local_image_paths.push(path);
+            }
+        }
+        existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
+        existing.sibling_sidecar_checked = incoming.sibling_sidecar_checked;
+    } else {
+        if incoming.media_path.is_some() {
+            existing.media_path = incoming.media_path;
+        }
+        if incoming.observed_version_path.is_some() {
+            existing.observed_version_path = incoming.observed_version_path;
+        }
+        if incoming.nfo_path.is_some() {
+            existing.nfo_path = incoming.nfo_path;
+        }
+        if existing.image_paths.is_empty() {
+            existing.image_paths = incoming.image_paths;
+        } else if !incoming.image_paths.is_empty() {
+            for path in incoming.image_paths {
+                if !existing.image_paths.contains(&path) {
+                    existing.image_paths.push(path);
+                }
+            }
+        }
+        if existing.mediainfo_sidecar_path.is_none() {
+            existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
+        }
+        existing.sibling_sidecar_checked |= incoming.sibling_sidecar_checked;
+        for path in incoming.replace_local_image_paths {
+            if !existing.image_paths.contains(&path) {
+                existing.image_paths.push(path.clone());
+            }
+            if !existing.replace_local_image_paths.contains(&path) {
+                existing.replace_local_image_paths.push(path);
             }
         }
     }
-    if existing.mediainfo_sidecar_path.is_none() {
-        existing.mediainfo_sidecar_path = incoming.mediainfo_sidecar_path;
-    }
-    existing.sibling_sidecar_checked |= incoming.sibling_sidecar_checked;
     existing.probe = existing.probe.max(incoming.probe);
     existing.is_new |= incoming.is_new;
     existing.metadata = existing.metadata.max(incoming.metadata);
-    for path in incoming.replace_local_image_paths {
-        if !existing.replace_local_image_paths.contains(&path) {
-            existing.replace_local_image_paths.push(path);
-        }
-    }
 }
 
 pub fn is_tv_hierarchy_metadata_item(item: &QueuedMetadataItem) -> bool {
@@ -764,6 +801,74 @@ mod tests {
             queue.media_items[0].observed_version_path.as_deref(),
             Some("/media/example.mkv")
         );
+    }
+
+    #[test]
+    fn merge_queued_metadata_item_replaces_path_bound_sidecars_on_rename() {
+        let mut existing = QueuedMetadataItem {
+            id: 42,
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            media_path: Some(PathBuf::from("/media/old/movie.mkv")),
+            observed_version_path: Some("/media/old/movie.mkv".into()),
+            nfo_path: Some(PathBuf::from("/media/old/movie.nfo")),
+            image_paths: vec![PathBuf::from("/media/old/poster.jpg")],
+            replace_local_image_paths: vec![PathBuf::from("/media/old/poster.jpg")],
+            mediainfo_sidecar_path: Some(PathBuf::from("/media/old/movie.mediainfo.json")),
+            sibling_sidecar_checked: true,
+            force_title_search: true,
+            probe: ProbePlan::Live,
+            is_new: true,
+            metadata: MetadataPlan::Scrape,
+            ..Default::default()
+        };
+        merge_queued_metadata_item(
+            &mut existing,
+            QueuedMetadataItem {
+                id: 42,
+                name: "Movie".into(),
+                item_type: "Movie".into(),
+                media_path: Some(PathBuf::from("/media/new/movie.mkv")),
+                observed_version_path: Some("/media/new/movie.mkv".into()),
+                nfo_path: None,
+                image_paths: vec![PathBuf::from("/media/new/fanart.jpg")],
+                replace_local_image_paths: vec![PathBuf::from("/media/new/poster.jpg")],
+                mediainfo_sidecar_path: None,
+                sibling_sidecar_checked: false,
+                force_title_search: false,
+                probe: ProbePlan::Skip,
+                is_new: false,
+                metadata: MetadataPlan::Skip,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            existing.media_path,
+            Some(PathBuf::from("/media/new/movie.mkv"))
+        );
+        assert_eq!(
+            existing.observed_version_path.as_deref(),
+            Some("/media/new/movie.mkv")
+        );
+        assert_eq!(existing.nfo_path, None);
+        assert_eq!(
+            existing.image_paths,
+            vec![
+                PathBuf::from("/media/new/fanart.jpg"),
+                PathBuf::from("/media/new/poster.jpg"),
+            ]
+        );
+        assert_eq!(
+            existing.replace_local_image_paths,
+            vec![PathBuf::from("/media/new/poster.jpg")]
+        );
+        assert_eq!(existing.mediainfo_sidecar_path, None);
+        assert!(!existing.sibling_sidecar_checked);
+        assert!(existing.force_title_search);
+        assert_eq!(existing.probe, ProbePlan::Live);
+        assert!(existing.is_new);
+        assert_eq!(existing.metadata, MetadataPlan::Scrape);
     }
 
     #[tokio::test]

@@ -16,25 +16,411 @@ use sqlx::PgPool;
 use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_entity_provider_ids::{Column as ProviderCol, Entity as Providers},
         media_versions::{self, Column as VerCol, Entity as MediaVersions},
         metadata_scrape_queue::{
             Column as QueueCol, Entity as MetadataScrapeQueue, Model as QueueModel,
             Relation as QueueRel,
         },
     },
-    models::{EntityScrapeState, ScrapeQueueItem},
+    models::{EntityScrapeState, MediaItemRow, ScrapeQueueItem},
     orm::{
-        col_eq_any, col_in_scope, col_ne_all, fetch_optional, fetch_optional_value, fetch_values,
-        orm_db, orm_err,
+        col_eq_any, col_in_scope, col_ne_all, fetch_optional, fetch_optional_value, fetch_rows,
+        fetch_values, orm_db, orm_err,
     },
+    projections::media_item::Catalog as Entry,
     repo::locks::pin_libraries_ordered,
 };
+use serde_json::Value as JsonValue;
 
 pub fn sanitize_scrape_error(error: &str) -> String {
     emby_core::redaction::redact_log_text(&error.replace('\0', ""))
         .chars()
         .take(500)
         .collect()
+}
+
+/// Authoritative identity, hierarchy, and lock snapshot captured before remote
+/// provider I/O or returned directly from inside `bind_scraped_if_unchanged`,
+/// `apply_scraped_if_unchanged`, or `attach_version_if_unchanged`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedScrapeIdentity {
+    pub version_id: i64,
+    pub entity_id: i64,
+    pub normalized_provider_ids: Vec<(String, String)>,
+    pub is_locked: bool,
+    pub locked_fields: Vec<String>,
+    pub series_entity_id: Option<i64>,
+    /// Normalized provider bindings of the parent `Series` entity when child
+    /// lookup resolved through the parent series or when captured post-bind.
+    pub parent_provider_ids: Option<Vec<(String, String)>>,
+    pub parent_index_number: Option<i32>,
+    pub index_number: Option<i32>,
+    pub index_number_end: Option<i32>,
+}
+
+pub fn normalize_observed_pair(provider: &str, external_id: &str) -> (String, String) {
+    let provider = provider.trim().to_ascii_lowercase();
+    let trimmed = external_id.trim();
+    let external = if crate::repo::user_data_key::TRUSTED_PROVIDERS.contains(&provider.as_str()) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    };
+    (provider, external)
+}
+
+pub fn normalize_observed_provider_map(value: &JsonValue) -> DbResult<Vec<(String, String)>> {
+    let fields = value
+        .as_object()
+        .ok_or_else(|| DbError::ValidationError("Expected provider IDs object".into()))?;
+    let mut pairs = BTreeMap::new();
+    for (name, value) in fields {
+        let id = value
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| DbError::ValidationError(format!("Invalid {name} identifier")))?;
+        let (provider, external) = normalize_observed_pair(name, id);
+        if !provider.is_empty() {
+            pairs.insert(provider, external);
+        }
+    }
+    Ok(pairs.into_iter().collect())
+}
+
+impl ObservedScrapeIdentity {
+    pub fn from_row(row: &MediaItemRow) -> DbResult<Self> {
+        Ok(Self {
+            version_id: row.id,
+            entity_id: row.entity_id,
+            normalized_provider_ids: normalize_observed_provider_map(&row.provider_ids)?,
+            is_locked: row.is_locked,
+            locked_fields: super::items::decode_locked_fields(&row.locked_fields)?,
+            series_entity_id: row.series_entity_id,
+            parent_provider_ids: None,
+            parent_index_number: row.parent_index_number,
+            index_number: row.index_number,
+            index_number_end: row.index_number_end,
+        })
+    }
+
+    pub fn matches_live(&self, live: &Self) -> bool {
+        if self.entity_id != live.entity_id
+            || self.is_locked != live.is_locked
+            || self.locked_fields != live.locked_fields
+            || self.normalized_provider_ids != live.normalized_provider_ids
+            || self.series_entity_id != live.series_entity_id
+            || self.parent_index_number != live.parent_index_number
+            || self.index_number != live.index_number
+            || self.index_number_end != live.index_number_end
+        {
+            return false;
+        }
+        if let Some(expected_parent) = &self.parent_provider_ids
+            && live.parent_provider_ids.as_ref() != Some(expected_parent)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn matches_media_row(&self, row: &MediaItemRow) -> DbResult<bool> {
+        if self.version_id != row.id {
+            return Ok(false);
+        }
+        let live = Self::from_row(row)?;
+        Ok(self.entity_id == live.entity_id
+            && self.is_locked == live.is_locked
+            && self.locked_fields == live.locked_fields
+            && self.normalized_provider_ids == live.normalized_provider_ids
+            && self.series_entity_id == live.series_entity_id
+            && self.parent_index_number == live.parent_index_number
+            && self.index_number == live.index_number
+            && self.index_number_end == live.index_number_end)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransferredScrapeQueue {
+    #[default]
+    None,
+    /// Source synthetic version's queue row moved uncontested onto the
+    /// surviving target synthetic version (which previously had no queue row).
+    MovedUncontested { from: i64, to: i64 },
+    /// Target synthetic version already held an independent queue row; any
+    /// extra source flags/paths were coalesced into it and source ownership
+    /// must not acknowledge target's queue row.
+    CoalescedIntoExisting { from: i64, to: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ScrapeBindOutcome {
+    pub write: super::items::MigrationWrite,
+    pub post_bind_snapshot: ObservedScrapeIdentity,
+    pub transferred_queue: TransferredScrapeQueue,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScrapeAttachOutcome {
+    Attached {
+        version_id: i64,
+        post_attach_snapshot: ObservedScrapeIdentity,
+        transferred_queue: TransferredScrapeQueue,
+    },
+    TargetChanged,
+}
+
+/// Exact snapshot of a `metadata_scrape_queue` row observed before remote I/O
+/// begins. Settlement may delete or advance this queue row only while the
+/// locked row still matches this payload and `updated_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRowSnapshot {
+    pub version_id: i64,
+    pub observed_type: String,
+    pub name: String,
+    pub production_year: Option<i32>,
+    pub media_path: Option<String>,
+    pub nfo_path: Option<String>,
+    pub image_paths: Vec<String>,
+    pub replace_local_image_paths: Vec<String>,
+    pub force_title_search: bool,
+    pub is_new: bool,
+    pub attempts: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// How scrape settlement interacts with `metadata_scrape_queue` and catch-up
+/// eligibility under the locked entity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueSettlement {
+    /// Queued scrape: acknowledge/advance only this exact observed queue row
+    /// snapshot if still present and unchanged under row lock.
+    Queued(Option<QueueRowSnapshot>),
+    /// Manual scrape: acknowledge only a pre-existing queue row captured before
+    /// remote I/O if still unchanged under row lock; never delete a job
+    /// enqueued concurrently during manual refresh.
+    Manual(Option<QueueRowSnapshot>),
+    /// Catch-up scrape: never touch `metadata_scrape_queue`, and if any
+    /// matching scan queue row exists for this locked entity, leave entity
+    /// scrape state untouched.
+    CatchUp,
+}
+
+impl QueueSettlement {
+    /// Reconcile owned queue tracking after a synthetic hierarchy merge
+    /// (`source_version_id -> target_version_id`).
+    pub fn apply_transfer(&mut self, transfer: TransferredScrapeQueue) {
+        let slot = match self {
+            Self::Queued(slot) | Self::Manual(slot) => slot,
+            Self::CatchUp => return,
+        };
+        match transfer {
+            TransferredScrapeQueue::None => {}
+            TransferredScrapeQueue::MovedUncontested { from, to } => {
+                if let Some(snapshot) = slot.as_mut()
+                    && snapshot.version_id == from
+                {
+                    snapshot.version_id = to;
+                }
+            }
+            TransferredScrapeQueue::CoalescedIntoExisting { from, .. } => {
+                if slot.as_ref().is_some_and(|s| s.version_id == from) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementOutcome {
+    Settled,
+    SkippedStaleOrSuperseded,
+}
+
+fn is_positive_decimal_provider_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<i64>().is_ok_and(|n| n > 0)
+}
+
+fn normalize_non_negative_i32_part(part: &str) -> Option<String> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || part.parse::<i32>().is_err()
+    {
+        return None;
+    }
+    let stripped = part.trim_start_matches('0');
+    Some(if stripped.is_empty() {
+        "0".to_owned()
+    } else {
+        stripped.to_owned()
+    })
+}
+
+fn normalize_positive_i32_part(part: &str) -> Option<String> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || !part.parse::<i32>().is_ok_and(|n| n > 0)
+    {
+        return None;
+    }
+    Some(part.trim_start_matches('0').to_owned())
+}
+
+/// Validate and canonicalize one trusted provider ID (`tmdb`, `tvdb`, `imdb`,
+/// `bangumi`) against the locked entity's `item_type`:
+/// - `Movie` / `Series`: direct numeric ID (or `tt...` for IMDb) only — never
+///   hierarchy coordinates (`series:season` / `series:season:episode`).
+/// - `Season`: `series:season` hierarchy coordinate, or direct numeric ID for
+///   TMDB/TVDB (bare Bangumi subject IDs are not unique per season).
+/// - `Episode`: `series:season:episode` hierarchy coordinate, or direct numeric
+///   ID (or `tt...` for IMDb).
+pub fn normalize_validated_trusted_provider_id_for_type(
+    item_type: &str,
+    provider: &str,
+    raw: &str,
+) -> Option<String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match provider.as_str() {
+        "imdb" => {
+            let lower = trimmed.to_ascii_lowercase();
+            let digits = lower.strip_prefix("tt")?;
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(lower)
+        }
+        "tmdb" | "tvdb" | "bangumi" => {
+            let parts: Vec<&str> = trimmed.split(':').collect();
+            match parts.as_slice() {
+                [direct] => {
+                    if !is_positive_decimal_provider_id(direct) {
+                        return None;
+                    }
+                    if !super::items::is_unique_binding(item_type, &provider, direct) {
+                        return None;
+                    }
+                    Some(direct.trim_start_matches('0').to_owned())
+                }
+                [series, season] if item_type.eq_ignore_ascii_case("Season") => {
+                    if !is_positive_decimal_provider_id(series) {
+                        return None;
+                    }
+                    let norm_season = normalize_non_negative_i32_part(season)?;
+                    Some(format!("{}:{norm_season}", series.trim_start_matches('0')))
+                }
+                [series, season, episode] if item_type.eq_ignore_ascii_case("Episode") => {
+                    if !is_positive_decimal_provider_id(series) {
+                        return None;
+                    }
+                    let norm_season = normalize_non_negative_i32_part(season)?;
+                    let norm_episode = normalize_positive_i32_part(episode)?;
+                    Some(format!(
+                        "{}:{norm_season}:{norm_episode}",
+                        series.trim_start_matches('0')
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` only when `provider_ids` is a JSON object containing at least
+/// one trusted provider ID (`Tmdb`, `Tvdb`, `Imdb`, `Bangumi`) and every trusted
+/// entry present is structurally valid and compatible with `item_type`.
+pub fn has_validated_trusted_provider_ids_for_type(
+    item_type: &str,
+    provider_ids: &JsonValue,
+) -> bool {
+    let Some(obj) = provider_ids.as_object() else {
+        return false;
+    };
+    let mut found_trusted = false;
+    for (key, value) in obj {
+        let lower = key.trim().to_ascii_lowercase();
+        if !crate::repo::user_data_key::TRUSTED_PROVIDERS.contains(&lower.as_str()) {
+            continue;
+        }
+        let Some(raw) = value.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if normalize_validated_trusted_provider_id_for_type(item_type, &lower, raw).is_none() {
+            return false;
+        }
+        found_trusted = true;
+    }
+    found_trusted
+}
+
+#[derive(FromQueryResult)]
+struct LockedObservedEntityRow {
+    id: i64,
+    is_locked: bool,
+    locked_fields: JsonValue,
+    series_entity_id: Option<i64>,
+    series_provider_ids: Option<JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    index_number_end: Option<i32>,
+}
+
+/// Load the authoritative locked identity, hierarchy, and lock snapshot for
+/// `(version_id, entity_id)` inside an active transaction that already holds a
+/// row lock on `entity_id`.
+pub(crate) async fn load_observed_scrape_identity_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    version_id: i64,
+    entity_id: i64,
+) -> DbResult<Option<ObservedScrapeIdentity>> {
+    let mut query = crate::repo::user_data_key::entity_identity_query();
+    query
+        .column((MediaEntities, EntCol::Id))
+        .column((MediaEntities, EntCol::IsLocked))
+        .column((MediaEntities, EntCol::LockedFields))
+        .column((MediaEntities, Entry::SeriesEntityId))
+        .and_where(Expr::col((MediaEntities, EntCol::Id)).eq(entity_id));
+    let Some(row) = fetch_rows::<LockedObservedEntityRow>(tx, &query)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let raw_bindings = Providers::find()
+        .select_only()
+        .columns([ProviderCol::Provider, ProviderCol::ExternalId])
+        .filter(ProviderCol::EntityId.eq(entity_id))
+        .into_tuple::<(String, String)>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    let mut normalized_provider_ids: Vec<(String, String)> = raw_bindings
+        .into_iter()
+        .map(|(p, id)| normalize_observed_pair(&p, &id))
+        .collect();
+    normalized_provider_ids.sort();
+    normalized_provider_ids.dedup();
+    let parent_provider_ids = match (&row.series_entity_id, &row.series_provider_ids) {
+        (Some(_), Some(value)) => Some(normalize_observed_provider_map(value)?),
+        (Some(_), None) => Some(Vec::new()),
+        (None, _) => None,
+    };
+    Ok(Some(ObservedScrapeIdentity {
+        version_id,
+        entity_id: row.id,
+        normalized_provider_ids,
+        is_locked: row.is_locked,
+        locked_fields: super::items::decode_locked_fields(&row.locked_fields)?,
+        series_entity_id: row.series_entity_id,
+        parent_provider_ids,
+        parent_index_number: row.parent_index_number,
+        index_number: row.index_number,
+        index_number_end: row.index_number_end,
+    }))
 }
 
 #[derive(FromQueryResult)]
@@ -45,22 +431,42 @@ struct PendingVersion {
     version_path: Option<String>,
 }
 
-fn queue_model_to_item(row: PendingVersion) -> DbResult<ScrapeQueueItem> {
-    let m = row.job;
-    let item_id = m.version_id;
-    let image_paths = serde_json::from_value::<Vec<String>>(m.image_paths).map_err(|e| {
+fn decode_queue_string_vec(value: &JsonValue, column: &str, item_id: i64) -> DbResult<Vec<String>> {
+    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| {
         DbError::InternalError(format!(
-            "decode metadata_scrape_queue.image_paths for item_id={item_id}: {e}"
+            "decode metadata_scrape_queue.{column} for item_id={item_id}: {e}"
         ))
-    })?;
-    let replace_local_image_paths = serde_json::from_value::<Vec<String>>(m.replace_image_paths)
-        .map_err(|e| {
-            DbError::InternalError(format!(
-                "decode metadata_scrape_queue.replace_image_paths for item_id={item_id}: {e}"
-            ))
-        })?;
-    Ok(ScrapeQueueItem {
-        item_id,
+    })
+}
+
+fn queue_model_to_snapshot(m: &QueueModel) -> DbResult<QueueRowSnapshot> {
+    let item_id = m.version_id;
+    let image_paths = decode_queue_string_vec(&m.image_paths, "image_paths", item_id)?;
+    let replace_local_image_paths =
+        decode_queue_string_vec(&m.replace_image_paths, "replace_image_paths", item_id)?;
+    Ok(QueueRowSnapshot {
+        version_id: item_id,
+        observed_type: m.observed_type.clone(),
+        name: m.name.clone(),
+        production_year: m.production_year,
+        media_path: m.media_path.clone(),
+        nfo_path: m.nfo_path.clone(),
+        image_paths,
+        replace_local_image_paths,
+        force_title_search: m.force_title_search,
+        is_new: m.is_new,
+        attempts: m.attempts,
+        updated_at: m.updated_at.with_timezone(&Utc),
+    })
+}
+
+fn queue_model_to_item_and_snapshot(
+    row: PendingVersion,
+) -> DbResult<(ScrapeQueueItem, QueueRowSnapshot)> {
+    let m = row.job;
+    let snapshot = queue_model_to_snapshot(&m)?;
+    let item = ScrapeQueueItem {
+        item_id: m.version_id,
         library_id: row.library_id,
         item_type: m.observed_type,
         name: m.name,
@@ -68,13 +474,118 @@ fn queue_model_to_item(row: PendingVersion) -> DbResult<ScrapeQueueItem> {
         media_path: m.media_path,
         observed_version_path: row.version_path,
         nfo_path: m.nfo_path,
-        image_paths,
-        replace_local_image_paths,
+        image_paths: snapshot.image_paths.clone(),
+        replace_local_image_paths: snapshot.replace_local_image_paths.clone(),
         force_title_search: m.force_title_search,
         is_new: m.is_new,
         attempts: m.attempts,
         next_retry_at: m.next_retry_at.with_timezone(&Utc),
         last_error: m.last_error,
+    };
+    Ok((item, snapshot))
+}
+
+fn queue_model_to_item(row: PendingVersion) -> DbResult<ScrapeQueueItem> {
+    Ok(queue_model_to_item_and_snapshot(row)?.0)
+}
+
+fn push_unique_strings(target: &mut Vec<String>, incoming: &[String]) {
+    for value in incoming {
+        if !target.contains(value) {
+            target.push(value.clone());
+        }
+    }
+}
+
+/// Transfer or coalesce `source_version_id`'s pending scrape queue row when a
+/// redundant synthetic `Series`/`Season` version is merged into
+/// `target_version_id`. Both versions must already be locked `FOR UPDATE`.
+pub(crate) async fn transfer_synthetic_scrape_queue_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    source_version_id: i64,
+    target_version_id: i64,
+) -> DbResult<TransferredScrapeQueue> {
+    if source_version_id == target_version_id {
+        return Ok(TransferredScrapeQueue::None);
+    }
+    let mut ids = vec![source_version_id, target_version_id];
+    ids.sort_unstable();
+    let rows = MetadataScrapeQueue::find()
+        .filter(col_eq_any(QueueCol::VersionId, ids))
+        .order_by_asc(QueueCol::VersionId)
+        .lock_exclusive()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    let Some(src) = rows.iter().find(|r| r.version_id == source_version_id) else {
+        return Ok(TransferredScrapeQueue::None);
+    };
+    let Some(tgt) = rows.iter().find(|r| r.version_id == target_version_id) else {
+        MetadataScrapeQueue::update_many()
+            .col_expr(QueueCol::VersionId, Expr::val(target_version_id))
+            .filter(QueueCol::VersionId.eq(source_version_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+        return Ok(TransferredScrapeQueue::MovedUncontested {
+            from: source_version_id,
+            to: target_version_id,
+        });
+    };
+    let mut merged_images =
+        decode_queue_string_vec(&tgt.image_paths, "image_paths", tgt.version_id)?;
+    let src_images = decode_queue_string_vec(&src.image_paths, "image_paths", src.version_id)?;
+    push_unique_strings(&mut merged_images, &src_images);
+
+    let mut merged_replace = decode_queue_string_vec(
+        &tgt.replace_image_paths,
+        "replace_image_paths",
+        tgt.version_id,
+    )?;
+    let src_replace = decode_queue_string_vec(
+        &src.replace_image_paths,
+        "replace_image_paths",
+        src.version_id,
+    )?;
+    push_unique_strings(&mut merged_replace, &src_replace);
+    push_unique_strings(&mut merged_images, &merged_replace);
+
+    let merged_force = tgt.force_title_search || src.force_title_search;
+    let merged_is_new = tgt.is_new || src.is_new;
+    let merged_nfo = tgt.nfo_path.clone().or_else(|| src.nfo_path.clone());
+    let merged_media = tgt.media_path.clone().or_else(|| src.media_path.clone());
+    let merged_next_retry = std::cmp::min(tgt.next_retry_at, src.next_retry_at);
+    let merged_images_json = serde_json::json!(merged_images);
+    let merged_replace_json = serde_json::json!(merged_replace);
+    let changed = merged_images_json != tgt.image_paths
+        || merged_replace_json != tgt.replace_image_paths
+        || merged_force != tgt.force_title_search
+        || merged_is_new != tgt.is_new
+        || merged_nfo != tgt.nfo_path
+        || merged_media != tgt.media_path
+        || merged_next_retry != tgt.next_retry_at;
+    if changed {
+        MetadataScrapeQueue::update_many()
+            .col_expr(QueueCol::MediaPath, Expr::val(merged_media))
+            .col_expr(QueueCol::NfoPath, Expr::val(merged_nfo))
+            .col_expr(QueueCol::ImagePaths, Expr::val(merged_images_json))
+            .col_expr(QueueCol::ReplaceImagePaths, Expr::val(merged_replace_json))
+            .col_expr(QueueCol::ForceTitleSearch, Expr::val(merged_force))
+            .col_expr(QueueCol::IsNew, Expr::val(merged_is_new))
+            .col_expr(QueueCol::NextRetryAt, Expr::val(merged_next_retry))
+            .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+            .filter(QueueCol::VersionId.eq(target_version_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    MetadataScrapeQueue::delete_by_id(source_version_id)
+        .exec(tx)
+        .await
+        .map_err(orm_err)?;
+    Ok(TransferredScrapeQueue::CoalescedIntoExisting {
+        from: source_version_id,
+        to: target_version_id,
     })
 }
 
@@ -219,6 +730,83 @@ pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]
     Ok(enqueue_scan_scrapes(pool, items).await?.0)
 }
 
+fn entry_observed_moved(
+    item: &ScrapeQueueItem,
+    live_path: Option<&str>,
+    is_synthetic: bool,
+) -> bool {
+    // Only physical items can use the discovery path as a fallback snapshot.
+    let expected_version_path = item.observed_version_path.as_ref().or((!is_synthetic)
+        .then_some(&item.media_path)
+        .and_then(|p| p.as_ref()));
+    expected_version_path.is_some_and(|exp| Some(exp.as_str()) != live_path)
+}
+
+/// Coalesce duplicate observations for the same locked version within one
+/// enqueue batch. Durable intent flags (`force_title_search`, `is_new`) are
+/// OR'd across all entries, while path companions (`nfo_path`, `image_paths`,
+/// `replace_local_image_paths`) are retained only from observations matching
+/// the locked live version path. Returns `(coalesced_item, all_moved)`.
+fn coalesce_queue_entries(
+    entries: &[&ScrapeQueueItem],
+    live_path: Option<&str>,
+    is_synthetic: bool,
+) -> (ScrapeQueueItem, bool) {
+    let mut coalesced = entries[0].clone();
+    coalesced.media_path = None;
+    coalesced.nfo_path = None;
+    coalesced.image_paths.clear();
+    coalesced.replace_local_image_paths.clear();
+    coalesced.force_title_search = false;
+    coalesced.is_new = false;
+
+    let mut any_unmoved = false;
+    for entry in entries {
+        coalesced.force_title_search |= entry.force_title_search;
+        coalesced.is_new |= entry.is_new;
+        if !entry.name.trim().is_empty() {
+            coalesced.name.clone_from(&entry.name);
+        }
+        if entry.production_year.is_some() {
+            coalesced.production_year = entry.production_year;
+        }
+        if entry_observed_moved(entry, live_path, is_synthetic) {
+            continue;
+        }
+        any_unmoved = true;
+        if let Some(media) = entry.media_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            coalesced.media_path = Some(media.to_owned());
+        }
+        if let Some(nfo) = entry.nfo_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            coalesced.nfo_path = Some(nfo.to_owned());
+        }
+        push_unique_strings(&mut coalesced.image_paths, &entry.image_paths);
+        push_unique_strings(
+            &mut coalesced.replace_local_image_paths,
+            &entry.replace_local_image_paths,
+        );
+    }
+    if any_unmoved {
+        push_unique_strings(
+            &mut coalesced.image_paths,
+            &coalesced.replace_local_image_paths.clone(),
+        );
+        if is_synthetic {
+            // An unchanged primary folder can coexist with a secondary folder's assets.
+            coalesced.media_path = coalesced
+                .media_path
+                .or_else(|| live_path.map(str::to_owned));
+        } else {
+            coalesced.media_path = live_path.map(str::to_owned);
+        }
+    } else {
+        // The scanner captured pre-rename companions. Drop them for new rows
+        // and retain the queue's already rewritten paths on conflict.
+        coalesced.media_path = live_path.map(str::to_owned);
+    }
+    (coalesced, !any_unmoved)
+}
+
 /// Report backoff separately from deletion, a changed path or a lock. A watcher
 /// can apply edits to those live versions without spending a provider retry.
 pub async fn enqueue_scan_scrapes<'a>(
@@ -229,19 +817,27 @@ pub async fn enqueue_scan_scrapes<'a>(
         return Ok((0, Vec::new()));
     }
 
-    let mut candidates = BTreeMap::new();
+    let mut candidates: BTreeMap<i64, Vec<&'a ScrapeQueueItem>> = BTreeMap::new();
     for item in items {
-        candidates.entry(item.item_id).or_insert(item);
+        candidates.entry(item.item_id).or_default().push(item);
     }
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
     // Follow library cascades and version deletion in the same order. SHARE
     // also waits for a rename's NO KEY UPDATE before reading its final path.
-    let libraries: Vec<_> = candidates.values().map(|item| item.library_id).collect();
+    let libraries: Vec<_> = candidates
+        .values()
+        .flat_map(|group| group.iter().map(|item| item.library_id))
+        .collect();
     let pinned = pin_libraries_ordered(&tx, &libraries).await?;
     let ids = candidates
         .iter()
-        .filter_map(|(&id, item)| pinned.contains(&item.library_id).then_some(id))
+        .filter_map(|(&id, group)| {
+            group
+                .iter()
+                .any(|item| pinned.contains(&item.library_id))
+                .then_some(id)
+        })
         .collect::<Vec<_>>();
     let versions = super::items::lock_version_owners(&tx, &ids).await?;
     let can_scrape: Expr = Expr::case(scrape_due_condition(), true)
@@ -271,40 +867,31 @@ pub async fn enqueue_scan_scrapes<'a>(
         let id = version.id;
         let path = version.path;
         let is_synthetic = version.is_synthetic;
-        let item = candidates[&id];
         let Some((kind, ready)) = unlocked.get(&version.entity_id) else {
             continue;
         };
-        if version.library_id != item.library_id || kind != &item.item_type {
+        let matching: Vec<&'a ScrapeQueueItem> = candidates[&id]
+            .iter()
+            .copied()
+            .filter(|entry| entry.library_id == version.library_id && &entry.item_type == kind)
+            .collect();
+        if matching.is_empty() {
             continue;
         }
-        // Only physical items can use the discovery path as a fallback snapshot.
-        let expected_version_path = item.observed_version_path.as_ref().or((!is_synthetic)
-            .then_some(&item.media_path)
-            .and_then(|p| p.as_ref()));
-        let moved = expected_version_path.is_some_and(|exp| Some(exp.as_str()) != path.as_deref());
         if !ready {
-            if !moved {
-                deferred.push(item);
+            for entry in matching {
+                if !entry_observed_moved(entry, path.as_deref(), is_synthetic) {
+                    deferred.push(entry);
+                }
             }
             continue;
         }
-        let mut item = item.clone();
-        if moved {
-            // The scanner captured pre-rename companions. Drop them for new
-            // rows and retain the queue's already rewritten paths on conflict.
+        let (coalesced, all_moved) =
+            coalesce_queue_entries(&matching, path.as_deref(), is_synthetic);
+        if all_moved {
             stale.push(id);
-            item.media_path = path;
-            item.nfo_path = None;
-            item.image_paths.clear();
-            item.replace_local_image_paths.clear();
-        } else if is_synthetic {
-            // An unchanged primary folder can coexist with a secondary folder's assets.
-            item.media_path = item.media_path.or(path);
-        } else {
-            item.media_path = path;
         }
-        batch.push(item);
+        batch.push(coalesced);
     }
     if batch.is_empty() {
         tx.commit().await.map_err(orm_err)?;
@@ -512,18 +1099,40 @@ fn due_scrapes() -> sea_orm::Select<MetadataScrapeQueue> {
 }
 
 /// A page read before waiting for a library or version may have obsolete
-/// paths or options. Read the actual work and eligibility in one statement.
-pub async fn due_scrape_queue_item(
+/// paths or options. Read the actual work, eligibility, and ownership snapshot
+/// in one statement.
+pub async fn due_scrape_queue_item_with_snapshot(
     pool: &PgPool,
     item_id: i64,
-) -> DbResult<Option<ScrapeQueueItem>> {
+) -> DbResult<Option<(ScrapeQueueItem, QueueRowSnapshot)>> {
     due_scrapes()
         .filter(QueueCol::VersionId.eq(item_id))
         .into_model::<PendingVersion>()
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?
-        .map(queue_model_to_item)
+        .map(queue_model_to_item_and_snapshot)
+        .transpose()
+}
+
+pub async fn due_scrape_queue_item(
+    pool: &PgPool,
+    item_id: i64,
+) -> DbResult<Option<ScrapeQueueItem>> {
+    Ok(due_scrape_queue_item_with_snapshot(pool, item_id)
+        .await?
+        .map(|(item, _)| item))
+}
+
+/// Capture any pre-existing queue row snapshot for `item_id` (including
+/// deferred rows) before manual remote I/O begins.
+pub async fn queue_row_snapshot(pool: &PgPool, item_id: i64) -> DbResult<Option<QueueRowSnapshot>> {
+    MetadataScrapeQueue::find_by_id(item_id)
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
+        .as_ref()
+        .map(queue_model_to_snapshot)
         .transpose()
 }
 
@@ -613,6 +1222,9 @@ fn retry_delay(attempts: Option<i32>, previous_minutes: Option<i64>) -> Option<D
 #[derive(Debug, FromQueryResult)]
 struct ScrapeTargetLock {
     entity_id: i64,
+    item_type: String,
+    is_locked: bool,
+    scrape_status: Option<String>,
     now: DateTime<Utc>,
     previous_minutes: Option<i64>,
 }
@@ -624,17 +1236,252 @@ pub async fn finish_scrape_attempt(
     item_id: i64,
     result: ScrapeResult<'_>,
 ) -> DbResult<()> {
-    finish_scrape_attempt_inner(pool, item_id, result, true).await
+    finish_scrape_attempt_inner(pool, item_id, result).await
 }
 
 /// Record catch-up entity scrape history without deleting or mutating any
-/// unconsumed row in `metadata_scrape_queue`.
+/// unconsumed row in `metadata_scrape_queue`, and skipping settlement if a
+/// competing scan queue row arrived for the locked entity while catch-up ran.
 pub async fn finish_catch_up_attempt(
     pool: &PgPool,
     item_id: i64,
     result: ScrapeResult<'_>,
 ) -> DbResult<()> {
-    finish_scrape_attempt_inner(pool, item_id, result, false).await
+    let _ = settle_scrape_attempt(pool, item_id, result, None, &QueueSettlement::CatchUp).await?;
+    Ok(())
+}
+
+async fn entity_has_competing_queue_row(
+    tx: &sea_orm::DatabaseTransaction,
+    entity_id: i64,
+    entity_type: &str,
+) -> DbResult<bool> {
+    MetadataScrapeQueue::find()
+        .join(JoinType::InnerJoin, QueueRel::MediaVersions.def())
+        .filter(VerCol::EntityId.eq(entity_id))
+        .filter(QueueCol::ObservedType.eq(entity_type))
+        .exists(tx)
+        .await
+        .map_err(orm_err)
+}
+
+async fn load_scrape_target_lock(
+    tx: &sea_orm::DatabaseTransaction,
+    entity_id: i64,
+) -> DbResult<Option<ScrapeTargetLock>> {
+    // arch-guard: allow-raw-sql(PostgreSQL interval extraction for the previous retry delay under the validated owner lock)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT e.id AS entity_id, e.type AS item_type, e.is_locked, e.scrape_status,
+                NOW() AS now,
+                CASE WHEN e.scrape_status = 'failed' THEN
+                    EXTRACT(EPOCH FROM e.scrape_next_retry_at - e.scrape_attempted_at)::bigint / 60
+                END AS previous_minutes
+           FROM media_entities e WHERE e.id = $1",
+        [entity_id.into()],
+    );
+    fetch_optional::<ScrapeTargetLock>(tx, stmt).await
+}
+
+async fn apply_owned_queue_settlement(
+    tx: &sea_orm::DatabaseTransaction,
+    target: &ScrapeTargetLock,
+    result: &ScrapeResult<'_>,
+    expected_q: &QueueRowSnapshot,
+    allow_missing_for_failure: bool,
+) -> DbResult<Option<Option<DateTime<Utc>>>> {
+    let live = MetadataScrapeQueue::find_by_id(expected_q.version_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .map_err(orm_err)?;
+    match live {
+        Some(model) => {
+            let live_snapshot = queue_model_to_snapshot(&model)?;
+            if live_snapshot != *expected_q {
+                // Concurrent watcher/rename/admin updated the queue row; never
+                // acknowledge or suppress the newer payload.
+                return Ok(matches!(result, ScrapeResult::Ok).then_some(None));
+            }
+            if let ScrapeResult::RetryableFailure(error) = result {
+                let retry = retry_delay(Some(model.attempts), target.previous_minutes)
+                    .map(|delay| target.now + delay);
+                if let Some(at) = retry {
+                    MetadataScrapeQueue::update_many()
+                        .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
+                        .col_expr(QueueCol::NextRetryAt, Expr::val(at))
+                        .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
+                        .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+                        .filter(QueueCol::VersionId.eq(expected_q.version_id))
+                        .exec(tx)
+                        .await
+                        .map_err(orm_err)?;
+                } else {
+                    complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
+                }
+                return Ok(Some(retry));
+            }
+            complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
+            let retry =
+                matches!(result, ScrapeResult::NoMatch).then(|| target.now + Duration::hours(24));
+            Ok(Some(retry))
+        }
+        None => {
+            if !matches!(result, ScrapeResult::Ok)
+                && (!allow_missing_for_failure
+                    || entity_has_competing_queue_row(tx, target.entity_id, &target.item_type)
+                        .await?)
+            {
+                return Ok(None);
+            }
+            let retry = match result {
+                ScrapeResult::RetryableFailure(_) => {
+                    retry_delay(None, target.previous_minutes).map(|delay| target.now + delay)
+                }
+                ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
+                _ => None,
+            };
+            Ok(Some(retry))
+        }
+    }
+}
+
+fn scrape_result_status<'a>(result: &ScrapeResult<'a>) -> Option<(&'static str, Option<&'a str>)> {
+    match *result {
+        ScrapeResult::Locked => None,
+        ScrapeResult::Ok => Some(("ok", None)),
+        ScrapeResult::NoMatch => Some(("no_match", None)),
+        ScrapeResult::NeedsConfirmation(reason) => Some(("needs_confirmation", Some(reason))),
+        ScrapeResult::PermanentFailure(error) | ScrapeResult::RetryableFailure(error) => {
+            Some(("failed", Some(error)))
+        }
+    }
+}
+
+fn default_entity_retry(
+    target: &ScrapeTargetLock,
+    result: &ScrapeResult<'_>,
+) -> Option<DateTime<Utc>> {
+    match result {
+        ScrapeResult::RetryableFailure(_) => {
+            retry_delay(None, target.previous_minutes).map(|delay| target.now + delay)
+        }
+        ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
+        _ => None,
+    }
+}
+
+async fn settle_locked_attempt_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    target: &ScrapeTargetLock,
+    observed: Option<&ObservedScrapeIdentity>,
+    queue: &QueueSettlement,
+) -> DbResult<bool> {
+    if observed.is_none()
+        && !target.is_locked
+        && target.scrape_status.as_deref() != Some("needs_confirmation")
+    {
+        return Ok(false);
+    }
+    match queue {
+        QueueSettlement::Queued(Some(expected_q)) | QueueSettlement::Manual(Some(expected_q)) => {
+            Ok(
+                apply_owned_queue_settlement(tx, target, &ScrapeResult::Locked, expected_q, false)
+                    .await?
+                    .is_some(),
+            )
+        }
+        QueueSettlement::Queued(None)
+        | QueueSettlement::Manual(None)
+        | QueueSettlement::CatchUp => Ok(true),
+    }
+}
+
+async fn resolve_settlement_retry_tx(
+    tx: &sea_orm::DatabaseTransaction,
+    target: &ScrapeTargetLock,
+    result: &ScrapeResult<'_>,
+    queue: &QueueSettlement,
+) -> DbResult<Option<Option<DateTime<Utc>>>> {
+    match queue {
+        QueueSettlement::CatchUp => {
+            if entity_has_competing_queue_row(tx, target.entity_id, &target.item_type).await? {
+                return Ok(None);
+            }
+            Ok(Some(default_entity_retry(target, result)))
+        }
+        QueueSettlement::Queued(Some(expected_q)) => {
+            apply_owned_queue_settlement(tx, target, result, expected_q, false).await
+        }
+        QueueSettlement::Manual(Some(expected_q)) => {
+            apply_owned_queue_settlement(tx, target, result, expected_q, true).await
+        }
+        QueueSettlement::Queued(None) | QueueSettlement::Manual(None) => {
+            if !matches!(result, ScrapeResult::Ok)
+                && entity_has_competing_queue_row(tx, target.entity_id, &target.item_type).await?
+            {
+                return Ok(None);
+            }
+            Ok(Some(default_entity_retry(target, result)))
+        }
+    }
+}
+
+/// Atomically verify the observed pre-settlement identity/hierarchy/lock
+/// snapshot, check competing queue ownership, acknowledge only an unchanged
+/// owned queue payload, and record entity scrape state inside one transaction.
+pub async fn settle_scrape_attempt(
+    pool: &PgPool,
+    version_id: i64,
+    result: ScrapeResult<'_>,
+    observed: Option<&ObservedScrapeIdentity>,
+    queue: &QueueSettlement,
+) -> DbResult<SettlementOutcome> {
+    let db = orm_db(pool);
+    let tx = db.begin().await.map_err(orm_err)?;
+    let entity_id = match super::items::lock_item_for_edit(&tx, version_id).await {
+        Ok(id) => id,
+        Err(DbError::NotFound(_)) => {
+            tx.rollback().await.map_err(orm_err)?;
+            return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(expected) = observed {
+        let matches = load_observed_scrape_identity_tx(&tx, version_id, entity_id)
+            .await?
+            .is_some_and(|live| expected.matches_live(&live));
+        if !matches {
+            tx.rollback().await.map_err(orm_err)?;
+            return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
+        }
+    }
+    let Some(target) = load_scrape_target_lock(&tx, entity_id).await? else {
+        tx.rollback().await.map_err(orm_err)?;
+        return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
+    };
+
+    if matches!(result, ScrapeResult::Locked) {
+        if !settle_locked_attempt_tx(&tx, &target, observed, queue).await? {
+            tx.rollback().await.map_err(orm_err)?;
+            return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
+        }
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(SettlementOutcome::Settled);
+    }
+
+    let Some((status, error)) = scrape_result_status(&result) else {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(SettlementOutcome::Settled);
+    };
+    let Some(retry) = resolve_settlement_retry_tx(&tx, &target, &result, queue).await? else {
+        tx.rollback().await.map_err(orm_err)?;
+        return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
+    };
+
+    record_scrape_outcome_on(&tx, target.entity_id, status, error, retry).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(SettlementOutcome::Settled)
 }
 
 async fn settle_retryable_failure_queue(
@@ -675,21 +1522,10 @@ async fn finish_scrape_attempt_inner(
     pool: &PgPool,
     item_id: i64,
     result: ScrapeResult<'_>,
-    settle_queue: bool,
 ) -> DbResult<()> {
-    let (status, error) = match result {
-        ScrapeResult::Locked => {
-            if settle_queue {
-                complete_scrape_queue_item(pool, item_id).await?;
-            }
-            return Ok(());
-        }
-        ScrapeResult::Ok => ("ok", None),
-        ScrapeResult::NoMatch => ("no_match", None),
-        ScrapeResult::NeedsConfirmation(reason) => ("needs_confirmation", Some(reason)),
-        ScrapeResult::PermanentFailure(error) | ScrapeResult::RetryableFailure(error) => {
-            ("failed", Some(error))
-        }
+    let Some((status, error)) = scrape_result_status(&result) else {
+        complete_scrape_queue_item(pool, item_id).await?;
+        return Ok(());
     };
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
@@ -700,31 +1536,14 @@ async fn finish_scrape_attempt_inner(
         Err(DbError::NotFound(_)) => return Ok(()),
         Err(error) => return Err(error),
     };
-    // arch-guard: allow-raw-sql(PostgreSQL interval extraction for the previous retry delay under the validated owner lock)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT e.id AS entity_id, NOW() AS now,
-                CASE WHEN e.scrape_status = 'failed' THEN
-                    EXTRACT(EPOCH FROM e.scrape_next_retry_at - e.scrape_attempted_at)::bigint / 60
-                END AS previous_minutes
-           FROM media_entities e WHERE e.id = $1",
-        [entity_id.into()],
-    );
-    let Some(target) = fetch_optional::<ScrapeTargetLock>(&tx, stmt).await? else {
+    let Some(target) = load_scrape_target_lock(&tx, entity_id).await? else {
         return Ok(());
     };
     let now = target.now;
     let retry = if let ScrapeResult::RetryableFailure(error) = result {
-        if settle_queue {
-            settle_retryable_failure_queue(&tx, item_id, now, target.previous_minutes, error)
-                .await?
-        } else {
-            retry_delay(None, target.previous_minutes).map(|delay| now + delay)
-        }
+        settle_retryable_failure_queue(&tx, item_id, now, target.previous_minutes, error).await?
     } else {
-        if settle_queue {
-            complete_scrape_queue_item_on(&tx, item_id).await?;
-        }
+        complete_scrape_queue_item_on(&tx, item_id).await?;
         matches!(result, ScrapeResult::NoMatch).then(|| now + Duration::hours(24))
     };
     record_scrape_outcome_on(&tx, target.entity_id, status, error, retry).await?;
@@ -1030,5 +1849,233 @@ mod tests {
         };
         assert!(queue_model_to_item(bad_row).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn coalesce_queue_entries_merges_flags_paths_and_filters_stale_moved_observations() {
+        let first = ScrapeQueueItem {
+            item_id: 42,
+            library_id: 1,
+            item_type: "Movie".into(),
+            name: "Film".into(),
+            production_year: Some(2024),
+            media_path: Some("/movies/Film/Film.mkv".into()),
+            observed_version_path: Some("/movies/Film/Film.mkv".into()),
+            nfo_path: Some("/movies/Film/Film.nfo".into()),
+            image_paths: vec!["/movies/Film/fanart.jpg".into()],
+            replace_local_image_paths: vec![],
+            force_title_search: false,
+            is_new: false,
+            ..Default::default()
+        };
+        let second = ScrapeQueueItem {
+            item_id: 42,
+            library_id: 1,
+            item_type: "Movie".into(),
+            name: "Film (Updated)".into(),
+            production_year: None,
+            media_path: Some("/movies/Film/Film.mkv".into()),
+            observed_version_path: Some("/movies/Film/Film.mkv".into()),
+            nfo_path: None,
+            image_paths: vec![
+                "/movies/Film/fanart.jpg".into(),
+                "/movies/Film/clearlogo.png".into(),
+            ],
+            replace_local_image_paths: vec!["/movies/Film/poster.jpg".into()],
+            force_title_search: true,
+            is_new: true,
+            ..Default::default()
+        };
+        let (merged, all_moved) =
+            coalesce_queue_entries(&[&first, &second], Some("/movies/Film/Film.mkv"), false);
+        assert!(!all_moved);
+        assert_eq!(merged.name, "Film (Updated)");
+        assert_eq!(merged.production_year, Some(2024));
+        assert_eq!(merged.nfo_path.as_deref(), Some("/movies/Film/Film.nfo"));
+        assert!(merged.force_title_search);
+        assert!(merged.is_new);
+        assert_eq!(
+            merged.replace_local_image_paths,
+            vec!["/movies/Film/poster.jpg".to_string()]
+        );
+        assert_eq!(
+            merged.image_paths,
+            vec![
+                "/movies/Film/fanart.jpg".to_string(),
+                "/movies/Film/clearlogo.png".to_string(),
+                "/movies/Film/poster.jpg".to_string(),
+            ]
+        );
+
+        // Pre-rename observation mixed with live observation drops stale companions
+        // while keeping durable intent flags.
+        let stale_obs = ScrapeQueueItem {
+            item_id: 42,
+            library_id: 1,
+            item_type: "Movie".into(),
+            name: "Old".into(),
+            media_path: Some("/old/Film.mkv".into()),
+            observed_version_path: Some("/old/Film.mkv".into()),
+            nfo_path: Some("/old/Film.nfo".into()),
+            image_paths: vec!["/old/poster.jpg".into()],
+            replace_local_image_paths: vec!["/old/poster.jpg".into()],
+            force_title_search: true,
+            is_new: false,
+            ..Default::default()
+        };
+        let live_obs = ScrapeQueueItem {
+            item_id: 42,
+            library_id: 1,
+            item_type: "Movie".into(),
+            name: "New".into(),
+            media_path: Some("/new/Film.mkv".into()),
+            observed_version_path: Some("/new/Film.mkv".into()),
+            nfo_path: Some("/new/Film.nfo".into()),
+            image_paths: vec!["/new/fanart.jpg".into()],
+            replace_local_image_paths: vec!["/new/poster.jpg".into()],
+            force_title_search: false,
+            is_new: true,
+            ..Default::default()
+        };
+        let (resolved, all_moved) =
+            coalesce_queue_entries(&[&stale_obs, &live_obs], Some("/new/Film.mkv"), false);
+        assert!(!all_moved);
+        assert!(resolved.force_title_search);
+        assert!(resolved.is_new);
+        assert_eq!(resolved.media_path.as_deref(), Some("/new/Film.mkv"));
+        assert_eq!(resolved.nfo_path.as_deref(), Some("/new/Film.nfo"));
+        assert_eq!(
+            resolved.replace_local_image_paths,
+            vec!["/new/poster.jpg".to_string()]
+        );
+        assert_eq!(
+            resolved.image_paths,
+            vec!["/new/fanart.jpg".to_string(), "/new/poster.jpg".to_string()]
+        );
+
+        // When every observation is stale, companions are dropped and all_moved is true.
+        let (moved_only, all_moved) =
+            coalesce_queue_entries(&[&stale_obs], Some("/new/Film.mkv"), false);
+        assert!(all_moved);
+        assert!(moved_only.force_title_search);
+        assert_eq!(moved_only.media_path.as_deref(), Some("/new/Film.mkv"));
+        assert!(moved_only.nfo_path.is_none());
+        assert!(moved_only.image_paths.is_empty());
+        assert!(moved_only.replace_local_image_paths.is_empty());
+    }
+
+    #[test]
+    fn trusted_provider_validation_enforces_item_type_compatibility() {
+        use serde_json::json;
+
+        // Movie & Series reject hierarchy coordinates and accept direct IDs only.
+        for kind in ["Movie", "Series"] {
+            assert_eq!(
+                normalize_validated_trusted_provider_id_for_type(kind, "tmdb", " 00550 "),
+                Some("550".into())
+            );
+            assert_eq!(
+                normalize_validated_trusted_provider_id_for_type(kind, "imdb", " TT0137523 "),
+                Some("tt0137523".into())
+            );
+            assert_eq!(
+                normalize_validated_trusted_provider_id_for_type(kind, "tvdb", "81189"),
+                Some("81189".into())
+            );
+            assert_eq!(
+                normalize_validated_trusted_provider_id_for_type(kind, "bangumi", "400602"),
+                Some("400602".into())
+            );
+            assert_eq!(
+                normalize_validated_trusted_provider_id_for_type(kind, "tmdb", "1396:1"),
+                None
+            );
+            assert_eq!(
+                normalize_validated_trusted_provider_id_for_type(kind, "tmdb", "1396:1:1"),
+                None
+            );
+            assert!(!has_validated_trusted_provider_ids_for_type(
+                kind,
+                &json!({"Tmdb": "1396:1:1"})
+            ));
+            assert!(has_validated_trusted_provider_ids_for_type(
+                kind,
+                &json!({"Tmdb": "550", "Douban": "1292000"})
+            ));
+        }
+
+        // Season accepts series:season coordinates and direct TMDB/TVDB IDs,
+        // rejects episode coordinates and bare Bangumi subject IDs.
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "tmdb", "1396:00"),
+            Some("1396:0".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "bangumi", "400602:0"),
+            Some("400602:0".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "tmdb", "98765"),
+            Some("98765".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "bangumi", "400602"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "tmdb", "1396:1:1"),
+            None
+        );
+
+        // Episode accepts series:season:episode and direct numeric IDs, rejects 2-part season keys.
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Episode", "tmdb", "1396:00:01"),
+            Some("1396:0:1".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Episode", "tmdb", "62085"),
+            Some("62085".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Episode", "tmdb", "1396:1"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Episode", "tmdb", "1396:1:0"),
+            None
+        );
+    }
+
+    #[test]
+    fn queue_settlement_transfer_handles_uncontested_and_coalesced_merges() {
+        let now = Utc::now();
+        let snap = QueueRowSnapshot {
+            version_id: 10,
+            observed_type: "Series".into(),
+            name: "Show".into(),
+            production_year: Some(2024),
+            media_path: None,
+            nfo_path: None,
+            image_paths: vec![],
+            replace_local_image_paths: vec![],
+            force_title_search: false,
+            is_new: false,
+            attempts: 0,
+            updated_at: now,
+        };
+        let mut moved = QueueSettlement::Queued(Some(snap.clone()));
+        moved.apply_transfer(TransferredScrapeQueue::MovedUncontested { from: 10, to: 20 });
+        assert_eq!(
+            moved,
+            QueueSettlement::Queued(Some(QueueRowSnapshot {
+                version_id: 20,
+                ..snap.clone()
+            }))
+        );
+
+        let mut coalesced = QueueSettlement::Queued(Some(snap));
+        coalesced
+            .apply_transfer(TransferredScrapeQueue::CoalescedIntoExisting { from: 10, to: 20 });
+        assert_eq!(coalesced, QueueSettlement::Queued(None));
     }
 }

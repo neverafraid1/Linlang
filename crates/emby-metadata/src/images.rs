@@ -27,14 +27,35 @@ static IMAGE_DECODE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
 
 static ARTWORK_FLIGHTS: LazyLock<ArtworkFlightTable> = LazyLock::new(ArtworkFlightTable::default);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct ArtworkFlightKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ArtworkFlightKey {
     url_hash: [u8; 32],
     policy: OutboundPolicy,
 }
 
+impl ArtworkFlightKey {
+    /// Hash the full URL (including userinfo, path, and all query/auth parameters,
+    /// excluding only `#fragment`) together with `policy` so both in-flight
+    /// coalescing and negative caching share one exact authorization identity
+    /// without storing raw URLs or credentials in memory or logs.
+    pub(crate) fn from_url(url: &reqwest::Url, policy: OutboundPolicy) -> Self {
+        let mut normalized = url.clone();
+        normalized.set_fragment(None);
+        let url_hash: [u8; 32] = Sha256::digest(normalized.as_str().as_bytes()).into();
+        Self { url_hash, policy }
+    }
+
+    pub(crate) fn negative_cache_key(&self) -> Arc<str> {
+        let policy_tag = match self.policy {
+            OutboundPolicy::PublicOnly => "public",
+            OutboundPolicy::AllowLoopbackForTests => "loopback_test",
+        };
+        format!("artwork:{policy_tag}:{}", hex::encode(self.url_hash)).into()
+    }
+}
+
 struct DownloadedArtwork {
-    bytes: Vec<u8>,
+    tagged: TaggedImage<Arc<[u8]>>,
     content_type: Option<String>,
     dimensions: (u32, u32),
 }
@@ -98,14 +119,8 @@ impl ArtworkFlightTable {
     }
 }
 
-/// Hash the full URL (including all query/auth parameters, excluding only `#fragment`)
-/// so concurrent downloads coalesce ONLY when the full authorization context matches
-/// and never store raw URL tokens in map keys.
 fn artwork_flight_key(url: &reqwest::Url, policy: OutboundPolicy) -> ArtworkFlightKey {
-    let mut normalized = url.clone();
-    normalized.set_fragment(None);
-    let url_hash: [u8; 32] = Sha256::digest(normalized.as_str().as_bytes()).into();
-    ArtworkFlightKey { url_hash, policy }
+    ArtworkFlightKey::from_url(url, policy)
 }
 
 pub const MAX_STORED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -309,6 +324,8 @@ pub struct StoredImageBlob {
     pub already_existed: bool,
 }
 
+pub const IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+
 /// Stable content identity shared by scraper, upload, and Emby import paths.
 pub fn image_content_tag(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -323,7 +340,8 @@ pub async fn store_image_blob(
     content_type: Option<&str>,
     format_hint: Option<&str>,
 ) -> ProviderResult<StoredImageBlob> {
-    TaggedImage::new(bytes)
+    TaggedImage::from_bytes_async(bytes.to_vec())
+        .await?
         .store(cache_dir, content_type, format_hint)
         .await
 }
@@ -388,21 +406,41 @@ pub fn prune_unreferenced_image(path: &Path, cutoff: SystemTime) -> io::Result<O
 }
 
 /// Keep the SHA-256 tied to the exact bytes that will be published.
-pub struct TaggedImage<'a> {
-    bytes: &'a [u8],
+#[derive(Debug, Clone)]
+pub struct TaggedImage<B> {
+    bytes: B,
     tag: String,
 }
 
-impl<'a> TaggedImage<'a> {
-    pub fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            tag: image_content_tag(bytes),
-        }
+impl<B: AsRef<[u8]>> TaggedImage<B> {
+    pub fn new(bytes: B) -> Self {
+        let tag = image_content_tag(bytes.as_ref());
+        Self { bytes, tag }
     }
 
     pub fn tag(&self) -> &str {
         &self.tag
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl<B: AsRef<[u8]> + Send + 'static> TaggedImage<B> {
+    /// Compute the SHA-256 content tag once, offloading payloads above
+    /// [`IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES`] onto Tokio's blocking pool so
+    /// multi-megabyte uploads never stall async worker threads while retaining
+    /// the digest bound to the exact bytes for comparison and publication.
+    pub async fn from_bytes_async(bytes: B) -> ProviderResult<Self> {
+        if bytes.as_ref().len() <= IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES {
+            return Ok(Self::new(bytes));
+        }
+        tokio::task::spawn_blocking(move || Self::new(bytes))
+            .await
+            .map_err(|error| {
+                MetadataError::InternalError(format!("Image hash task failed: {error}"))
+            })
     }
 
     pub async fn store(
@@ -412,18 +450,20 @@ impl<'a> TaggedImage<'a> {
         format_hint: Option<&str>,
     ) -> ProviderResult<StoredImageBlob> {
         let Self { bytes, tag } = self;
-        let format = normalized_image_format(content_type, format_hint, bytes).to_string();
+        let slice = bytes.as_ref();
+        let format = normalized_image_format(content_type, format_hint, slice).to_string();
+        let size = i64::try_from(slice.len())
+            .map_err(|_| MetadataError::ValidationError("Image is too large".into()))?;
         let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
         let name = format!("{tag}.{format}");
         let path = directory.join(&name);
         let guard = BLOB_WRITES.lock_for(name.into()).lock_owned().await;
         let target = path.clone();
-        let owned = bytes.to_owned();
         // A cancelled caller only drops the join handle. The worker owns
         // both the path guard and the temporary file through publication.
         let already_existed = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            publish_blob(&target, &owned)
+            publish_blob(&target, bytes.as_ref())
         })
         .await
         .map_err(io::Error::other)??;
@@ -432,8 +472,7 @@ impl<'a> TaggedImage<'a> {
             tag,
             width: None,
             height: None,
-            size: i64::try_from(bytes.len())
-                .map_err(|_| MetadataError::ValidationError("Image is too large".into()))?,
+            size,
             format,
             already_existed,
         })
@@ -481,8 +520,9 @@ async fn fetch_and_validate_artwork(
         })
         .await?;
     let (bytes, dimensions) = validate_remote_image_cancelable(bytes, cancel_rx).await?;
+    let tagged = TaggedImage::from_bytes_async(Arc::<[u8]>::from(bytes)).await?;
     let artwork = Arc::new(DownloadedArtwork {
-        bytes,
+        tagged,
         content_type,
         dimensions,
     });
@@ -539,13 +579,15 @@ pub async fn download_image_with_policy_cancelable(
         return Err(artwork_cancelled());
     }
     let format_hint = image_extension(parsed.as_str());
-    let mut stored = store_image_blob(
-        cache_dir,
-        &downloaded.bytes,
-        downloaded.content_type.as_deref(),
-        Some(format_hint),
-    )
-    .await?;
+    let mut stored = downloaded
+        .tagged
+        .clone()
+        .store(
+            cache_dir,
+            downloaded.content_type.as_deref(),
+            Some(format_hint),
+        )
+        .await?;
     stored.width = Some(downloaded.dimensions.0);
     stored.height = Some(downloaded.dimensions.1);
     debug!(path = %stored.path.display(), reused = stored.already_existed, "Stored image blob");
@@ -1684,6 +1726,116 @@ mod tests {
             (Some(3), Some(5))
         );
         server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_expired_token_404_never_poisons_valid_replacement_token()
+    -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let png = valid_test_png();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = std::sync::Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            // Request 1: expired token -> 404 Not Found.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let req1 = read_test_http_head(&mut s1).await;
+            assert!(req1.contains("token=EXPIRED_TOKEN_1"));
+            s1.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Request 2: valid replacement token on the exact same path -> 200 OK.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let req2 = read_test_http_head(&mut s2).await;
+            assert!(req2.contains("token=VALID_TOKEN_2"));
+            write_png_response(&mut s2, &png).await;
+        });
+
+        let client = shared_http_client_with_policy(
+            None,
+            std::time::Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let cache = tempfile::tempdir()?;
+        let expired_url = format!("http://{addr}/poster.png?token=EXPIRED_TOKEN_1");
+        let valid_url = format!("http://{addr}/poster.png?token=VALID_TOKEN_2");
+
+        // First request caches 404 for the expired token URL.
+        assert!(matches!(
+            super::download_image_with_policy(
+                &client,
+                &expired_url,
+                cache.path(),
+                OutboundPolicy::AllowLoopbackForTests,
+            )
+            .await,
+            Err(MetadataError::NotFound(_))
+        ));
+
+        // Second request with a distinct valid token MUST NOT hit the expired token's 404 cache.
+        let stored = super::download_image_with_policy(
+            &client,
+            &valid_url,
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+        )
+        .await?;
+        assert_eq!((stored.width, stored.height), (Some(3), Some(5)));
+        server.await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Repeating the expired token URL (even with a different `#fragment`) hits negative cache.
+        let expired_with_frag = format!("{expired_url}#retry");
+        assert!(matches!(
+            super::download_image_with_policy(
+                &client,
+                &expired_with_frag,
+                cache.path(),
+                OutboundPolicy::AllowLoopbackForTests,
+            )
+            .await,
+            Err(MetadataError::NotFound(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tagged_image_from_bytes_async_handles_inline_and_offloaded_payloads()
+    -> anyhow::Result<()> {
+        let cache = tempfile::tempdir()?;
+        let small = valid_test_png();
+        let tagged_small = super::TaggedImage::from_bytes_async(small.clone()).await?;
+        assert_eq!(tagged_small.tag(), image_content_tag(&small));
+        let stored_small = tagged_small
+            .store(cache.path(), Some("image/png"), Some("png"))
+            .await?;
+        assert_eq!(stored_small.tag, image_content_tag(&small));
+        assert_eq!(tokio::fs::read(&stored_small.path).await?, small);
+
+        let mut large = valid_test_png();
+        large.resize(super::IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES + 2048, 0x5a);
+        let tagged_large =
+            super::TaggedImage::from_bytes_async(std::sync::Arc::<[u8]>::from(large.clone()))
+                .await?;
+        assert_eq!(tagged_large.tag(), image_content_tag(&large));
+        let stored_large = tagged_large
+            .store(cache.path(), Some("image/png"), Some("png"))
+            .await?;
+        assert_eq!(stored_large.tag, image_content_tag(&large));
+        assert_eq!(tokio::fs::read(&stored_large.path).await?, large);
         Ok(())
     }
 }

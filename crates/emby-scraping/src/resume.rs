@@ -333,12 +333,10 @@ fn resume_scrape_options(
         crate::scraper::ScrapeOptions::from_library_options(ctx_options, &item.item_type);
     opts.library_name = Some(library_name.to_owned());
     opts.force_title_search = item.force_title_search;
-    opts.replace_local_image_paths = item
-        .replace_local_image_paths
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    opts.reuse_existing_canonical = item.replace_local_image_paths.is_empty();
+    // Queued execution re-reads the authoritative fresh DB queue row under the
+    // version guard; never seed stale page-read replacement paths on options.
+    opts.replace_local_image_paths.clear();
+    opts.reuse_existing_canonical = true;
     opts
 }
 
@@ -430,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_scrape_options_threads_watcher_replacements_without_clobbering_other_slots() {
+    fn resume_scrape_options_defers_replacement_paths_to_fresh_queued_db_read() {
         let lib_opts = serde_json::json!({});
         let normal = ScrapeQueueItem {
             item_type: "Movie".into(),
@@ -448,11 +446,8 @@ mod tests {
             ..Default::default()
         };
         let watcher_opts = resume_scrape_options(&lib_opts, "Movies", &watcher);
-        assert!(!watcher_opts.reuse_existing_canonical);
-        assert_eq!(
-            watcher_opts.replace_local_image_paths,
-            vec![PathBuf::from("/movies/A/poster.jpg")]
-        );
+        assert!(watcher_opts.reuse_existing_canonical);
+        assert!(watcher_opts.replace_local_image_paths.is_empty());
         assert!(!watcher_opts.replace_images);
     }
 }

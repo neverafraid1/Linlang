@@ -167,6 +167,7 @@ pub(super) struct IdentityResolution {
     pub(super) hierarchy: HashMap<&'static str, HierarchyLookup>,
     pub(super) replace_stored: bool,
     pub(super) provider_ids_locked: bool,
+    pub(super) is_season: bool,
 }
 
 impl IdentityResolution {
@@ -211,6 +212,7 @@ impl IdentityResolution {
         options: &ScrapeOptions,
         provider_ids_locked: bool,
     ) -> Self {
+        let is_season = item_type.eq_ignore_ascii_case("Season");
         let mut stored = provider_ids_json_to_map(stored);
         let mut hierarchy = Self::take_hierarchy(&mut stored, item_type);
         if provider_ids_locked {
@@ -221,6 +223,7 @@ impl IdentityResolution {
                 hierarchy,
                 replace_stored: false,
                 provider_ids_locked: true,
+                is_season,
             };
         }
         let mut ids = HashMap::new();
@@ -239,6 +242,7 @@ impl IdentityResolution {
             hierarchy,
             replace_stored,
             provider_ids_locked: false,
+            is_season,
         };
         if options.read_local_metadata
             && !options.replace_metadata
@@ -263,9 +267,40 @@ impl IdentityResolution {
         if self.provider_ids_locked {
             return false;
         }
-        // Promoting even a secondary ID must replace its old normalized
-        // binding. An enrichment-only write would reject it as a conflict.
-        self.replace_stored || self.hierarchy.keys().any(|key| self.ids.contains_key(*key))
+        // Promoting a hierarchy lookup key to a different canonical ID must
+        // replace its old normalized binding. Refreshing a verified Bangumi
+        // season coordinate (`subject:season`) that stayed identical is not a
+        // conflicting replacement.
+        self.replace_stored
+            || self.hierarchy.iter().any(|(key, expected)| {
+                self.ids
+                    .get(*key)
+                    .is_some_and(|resolved| !resolved.eq_ignore_ascii_case(&expected.external_id))
+            })
+    }
+
+    pub(super) fn canonicalize_accepted_provider_ids(
+        &self,
+        lookup: &ProviderLookup,
+        provider_ids: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut normalized = provider_ids.clone();
+        if self.is_season
+            && let ProviderLookup::Hierarchy {
+                provider: "Bangumi",
+                key,
+            } = lookup
+        {
+            if let Some(resolved_subject) = normalized
+                .get("Bangumi")
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty() && !id.contains(':'))
+            {
+                normalized.insert("BangumiSeries".into(), resolved_subject);
+            }
+            normalized.insert("Bangumi".into(), key.external_id.clone());
+        }
+        normalized
     }
 
     // Series IDs come exclusively from the accepted identity. Only child
@@ -309,16 +344,17 @@ impl IdentityResolution {
         {
             return false;
         }
-        let detail = compare_identity(&self.ids, &result.provider_ids);
+        let accepted_ids = self.canonicalize_accepted_provider_ids(lookup, &result.provider_ids);
+        let detail = compare_identity(&self.ids, &accepted_ids);
         if detail == IdentityMatch::Conflict {
             return false;
         }
         if let ProviderLookup::Search { evidence, .. } = lookup
-            && !self.verifies_search(evidence, &result.provider_ids, detail)
+            && !self.verifies_search(evidence, &accepted_ids, detail)
         {
             return false;
         }
-        merge_provider_ids(&mut self.ids, &result.provider_ids);
+        merge_provider_ids(&mut self.ids, &accepted_ids);
         true
     }
 
@@ -570,7 +606,8 @@ impl ScrapeSession<'_> {
             )
         {
             if !self.local_image_paths.is_empty() {
-                self.load_local_artwork(self.item_id).await?;
+                self.load_local_artwork(self.item_id, self.row.path.as_deref())
+                    .await?;
             }
             info!(
                 item_id = self.item_id,
@@ -662,40 +699,47 @@ impl ScrapeSession<'_> {
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                 .collect(),
         );
-        let bound_id = match MediaItemUpdate::attach_version_if_unchanged(
-            pool,
-            self.row,
-            target_row.entity_id,
-            &incoming_json,
-            expected_episode_coords,
-        )
-        .await?
-        {
-            None => {
-                info!(
-                    item_id = %item_id,
-                    entity_id = %self.row.entity_id,
-                    name = %name,
-                    reason = %reason,
-                    "Aborting stale canonical reuse because entity identity or locks changed concurrently"
-                );
-                self.stale_snapshot.store(true, Ordering::Relaxed);
-                return Ok(Some(ScrapeOutcome::SkippedLocked));
-            }
-            Some(AttachCanonicalOutcome::Attached(bound_id)) => bound_id,
-            Some(AttachCanonicalOutcome::TargetChanged) => {
-                debug!(
-                    item_id = %item_id,
-                    target_entity_id = %target_row.entity_id,
-                    name = %name,
-                    reason = %reason,
-                    "Canonical reuse target changed or conflicted during attach; proceeding with normal scrape"
-                );
-                return Ok(None);
-            }
-        };
+        let (bound_id, post_attach_snapshot, transferred_queue) =
+            match MediaItemUpdate::attach_version_if_unchanged(
+                pool,
+                &self.observed_identity,
+                target_row.entity_id,
+                &incoming_json,
+                expected_episode_coords,
+            )
+            .await?
+            {
+                None => {
+                    info!(
+                        item_id = %item_id,
+                        entity_id = %self.observed_identity.entity_id,
+                        name = %name,
+                        reason = %reason,
+                        "Aborting stale canonical reuse because entity identity, hierarchy, or locks changed concurrently"
+                    );
+                    self.stale_snapshot.store(true, Ordering::Relaxed);
+                    return Ok(Some(ScrapeOutcome::SkippedLocked));
+                }
+                Some(ScrapeAttachOutcome::Attached {
+                    version_id,
+                    post_attach_snapshot,
+                    transferred_queue,
+                }) => (version_id, post_attach_snapshot, transferred_queue),
+                Some(ScrapeAttachOutcome::TargetChanged) => {
+                    debug!(
+                        item_id = %item_id,
+                        target_entity_id = %target_row.entity_id,
+                        name = %name,
+                        reason = %reason,
+                        "Canonical reuse target changed or conflicted during attach; proceeding with normal scrape"
+                    );
+                    return Ok(None);
+                }
+            };
         self.catalog_written.store(true, Ordering::Relaxed);
         self.item_id = bound_id;
+        self.observed_identity = post_attach_snapshot;
+        self.record_queue_transfer(transferred_queue);
         if target_row.is_locked() {
             info!(
                 item_id = %bound_id,
@@ -707,7 +751,14 @@ impl ScrapeSession<'_> {
             return Ok(Some(ScrapeOutcome::LockedAfterChange));
         }
         if !self.local_image_paths.is_empty() && !row_has_locked_field(target_row, "Images") {
-            self.load_local_artwork(bound_id).await?;
+            let expected_path = if bound_id == self.row.id {
+                self.row.path.as_deref()
+            } else if bound_id == target_row.id {
+                target_row.path.as_deref()
+            } else {
+                None
+            };
+            self.load_local_artwork(bound_id, expected_path).await?;
         }
         info!(
             item_id = %bound_id,
@@ -802,6 +853,27 @@ impl ScrapeSession<'_> {
         }
     }
 
+    fn sync_series_snapshot(&mut self, series: &SeriesLookup<'_>) -> bool {
+        let Some(Some(ctx)) = series.loaded() else {
+            return true;
+        };
+        if ctx.parent_index_number != self.observed_identity.parent_index_number
+            || ctx.index_number != self.observed_identity.index_number
+        {
+            info!(
+                item_id = %self.item_id,
+                entity_id = %self.observed_identity.entity_id,
+                "Aborting child scrape because hierarchy coordinates changed before remote lookup"
+            );
+            self.stale_snapshot.store(true, Ordering::Relaxed);
+            return false;
+        }
+        if self.observed_identity.parent_provider_ids.is_none() {
+            self.observed_identity.parent_provider_ids = Some(ctx.normalized_provider_ids.clone());
+        }
+        true
+    }
+
     pub(super) async fn resolve_providers(
         &mut self,
         sources: &[&ScrapeSource<'_>],
@@ -840,6 +912,9 @@ impl ScrapeSession<'_> {
                     &mut last_error,
                 )
                 .await;
+            if !self.sync_series_snapshot(&series) {
+                return Ok(Some(ScrapeOutcome::SkippedLocked));
+            }
             let lookup = match lookup {
                 Ok(Some(lookup)) => lookup,
                 Ok(None) => continue,
@@ -870,7 +945,7 @@ impl ScrapeSession<'_> {
                 return Ok(Some(outcome));
             }
 
-            let Some(detail) = self
+            let Some(mut detail) = self
                 .fetch_detail(source, lookup.external_id(), &mut last_error)
                 .await?
             else {
@@ -885,6 +960,8 @@ impl ScrapeSession<'_> {
                 );
                 continue;
             }
+            detail.provider_ids =
+                identity.canonicalize_accepted_provider_ids(&lookup, &detail.provider_ids);
             let priority = metadata_result_priority(self.options, index, source.priority);
             results.push((priority, detail));
         }

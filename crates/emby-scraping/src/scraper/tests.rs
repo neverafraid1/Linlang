@@ -1200,6 +1200,7 @@ mod decoupling_unit_tests {
             artwork: &NoArtwork,
             pool,
             row,
+            observed_identity: ObservedScrapeIdentity::from_row(row).unwrap(),
             item_id: row.id,
             name: &row.name,
             item_type: "Movie",
@@ -1220,6 +1221,7 @@ mod decoupling_unit_tests {
             catalog_written: AtomicBool::new(false),
             stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
+            queue_transfers: Vec::new(),
         }
     }
 
@@ -1617,6 +1619,7 @@ mod decoupling_unit_tests {
             pool: &pool,
             item_id: row.id,
             row: &row,
+            observed_identity: ObservedScrapeIdentity::from_row(&row).unwrap(),
             name: &row.name,
             item_type: "Movie",
             media_type: MediaType::Movie,
@@ -1636,6 +1639,7 @@ mod decoupling_unit_tests {
             catalog_written: AtomicBool::new(false),
             stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
+            queue_transfers: Vec::new(),
         };
         let tvdb = ScrapeSource {
             name: "TheTvDb",
@@ -1677,7 +1681,7 @@ mod decoupling_unit_tests {
             parent_index_number: Some(0),
             index_number: Some(5),
         };
-        assert!(series.row.set(Some(row.into())).is_ok());
+        assert!(series.row.set(Some(SeriesContext::try_from(row)?)).is_ok());
         let media = MediaType::Episode;
         let metadata = MetadataResult::default();
         assert_eq!(series.key(media, "Tmdb").await?.as_deref(), Some("12:0:5"));
@@ -2507,27 +2511,168 @@ mod decoupling_unit_tests {
         );
     }
 
+    #[tokio::test]
+    async fn bangumi_seasons_preserve_distinct_coordinate_bindings_across_repeated_refreshes()
+    -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let options = ScrapeOptions {
+            read_local_metadata: false,
+            replace_metadata: true,
+            ..Default::default()
+        };
+
+        for (season_number, expected_coord, returned_subject) in [
+            (0, "400602:0", "400602"),
+            (1, "400602:1", "400602"),
+            (2, "400602:2", "450000"),
+        ] {
+            let series = SeriesLookup::new(&pool, 400 + i64::from(season_number));
+            let hierarchy_row = emby_db::repo::items::SeriesHierarchy {
+                provider_ids: json!({"Bangumi": "400602"}),
+                parent_index_number: None,
+                index_number: Some(season_number),
+            };
+            assert!(
+                series
+                    .row
+                    .set(Some(SeriesContext::try_from(hierarchy_row)?))
+                    .is_ok()
+            );
+
+            // Refresh 1: initial scrape resolves via parent series coordinate.
+            let mut stored = json!({});
+            for refresh in 1..=2 {
+                let mut identity = IdentityResolution::new(&stored, None, None, "Season", &options);
+                if refresh == 2 {
+                    assert!(identity.is_anchored());
+                    assert!(identity.hierarchy.contains_key("Bangumi"));
+                }
+                let lookup = identity
+                    .lookup_key(&series, MediaType::Season, "Bangumi")
+                    .await?
+                    .unwrap();
+                assert_eq!(lookup.external_id(), expected_coord);
+
+                // Bangumi provider returns the resolved bare subject ID alongside
+                // `BangumiSeries`, matching `crates/emby-metadata/src/bangumi.rs`.
+                let mut detail = MetadataResult {
+                    season_number: Some(season_number),
+                    title: Some(format!("Season {season_number}")),
+                    provider_ids: HashMap::from([
+                        ("Bangumi".into(), returned_subject.into()),
+                        ("BangumiSeries".into(), "400602".into()),
+                    ]),
+                    ..Default::default()
+                };
+                assert!(identity.accept(&lookup, &detail));
+                detail.provider_ids =
+                    identity.canonicalize_accepted_provider_ids(&lookup, &detail.provider_ids);
+                assert!(!identity.replaces_bindings());
+
+                let merged = merge(&[(1, detail)]);
+                assert_eq!(
+                    merged.provider_ids.get("Bangumi").map(String::as_str),
+                    Some(expected_coord)
+                );
+                assert_eq!(
+                    merged.provider_ids.get("BangumiSeries").map(String::as_str),
+                    Some(returned_subject)
+                );
+                assert_eq!(
+                    build_external_urls(&merged, MediaType::Season),
+                    json!([{
+                        "Name": "Bangumi",
+                        "Url": format!("https://bgm.tv/subject/{returned_subject}")
+                    }])
+                );
+                assert_eq!(
+                    image_external_id(&series, MediaType::Season, "Bangumi", &merged)
+                        .await?
+                        .as_deref(),
+                    Some(returned_subject)
+                );
+
+                // Persistable DB row retains only the unique normalized `Bangumi`
+                // coordinate (`media_entity_provider_ids` skips `BangumiSeries`).
+                stored = json!({ "Bangumi": merged.provider_ids["Bangumi"] });
+            }
+            assert_eq!(stored, json!({ "Bangumi": expected_coord }));
+        }
+        Ok(())
+    }
+
     #[test]
-    fn row_identity_and_locks_match_detects_concurrent_edits() {
-        let base = sample_row("Movie");
+    fn retryable_scrape_error_classifies_wrapped_transient_io_across_crates() {
+        let sidecar_timeout = anyhow::Error::new(MetadataError::IoError(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "fuse timeout",
+        )))
+        .context("Cannot save Primary artwork beside the media");
+        assert!(retryable_scrape_error(&sidecar_timeout));
+
+        let nfo_timeout = anyhow::Error::new(emby_scanner::ScannerError::IoError(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "smb interrupted"),
+        ))
+        .context("Cannot write local NFO");
+        assert!(retryable_scrape_error(&nfo_timeout));
+
+        let sidecar_denied = anyhow::Error::new(MetadataError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "read-only mount",
+        )))
+        .context("Cannot save Primary artwork beside the media");
+        assert!(!retryable_scrape_error(&sidecar_denied));
+
+        let nfo_denied = anyhow::Error::new(emby_scanner::ScannerError::IoError(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+        ));
+        assert!(!retryable_scrape_error(&nfo_denied));
+
+        let nfo_invalid = anyhow::Error::new(emby_scanner::ScannerError::ValidationError(
+            "bad path".into(),
+        ));
+        assert!(!retryable_scrape_error(&nfo_invalid));
+    }
+
+    #[test]
+    fn observed_scrape_identity_matches_media_row_detects_concurrent_edits() -> anyhow::Result<()> {
+        let mut base = sample_row("Episode");
+        base.series_entity_id = Some(50);
+        base.parent_index_number = Some(1);
+        base.index_number = Some(2);
+        base.index_number_end = None;
+        let observed = ObservedScrapeIdentity::from_row(&base)?;
         let same = base.clone();
-        assert!(row_identity_and_locks_match(&base, &same));
+        assert!(observed.matches_media_row(&same)?);
 
         let mut moved = base.clone();
         moved.entity_id += 1;
-        assert!(!row_identity_and_locks_match(&base, &moved));
+        assert!(!observed.matches_media_row(&moved)?);
 
         let mut reidentified = base.clone();
         reidentified.provider_ids = json!({"Tmdb": "99999"});
-        assert!(!row_identity_and_locks_match(&base, &reidentified));
+        assert!(!observed.matches_media_row(&reidentified)?);
 
         let mut locked = base.clone();
         locked.is_locked = true;
-        assert!(!row_identity_and_locks_match(&base, &locked));
+        assert!(!observed.matches_media_row(&locked)?);
 
         let mut field_locked = base.clone();
         field_locked.locked_fields = json!(["ProviderIds"]);
-        assert!(!row_identity_and_locks_match(&base, &field_locked));
+        assert!(!observed.matches_media_row(&field_locked)?);
+
+        let mut reparented = base.clone();
+        reparented.series_entity_id = Some(51);
+        assert!(!observed.matches_media_row(&reparented)?);
+
+        let mut renumbered = base.clone();
+        renumbered.index_number = Some(3);
+        assert!(!observed.matches_media_row(&renumbered)?);
+
+        let mut spanned = base.clone();
+        spanned.index_number_end = Some(4);
+        assert!(!observed.matches_media_row(&spanned)?);
+        Ok(())
     }
 }
 

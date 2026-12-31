@@ -55,7 +55,13 @@ pub(super) async fn enqueue_person_enrichment(
         cache_dir: cache_dir.to_path_buf(),
         language: language.to_owned(),
     };
-    runtime.enqueue(batch, people).await;
+    runtime.enqueue(batch, people);
+}
+
+async fn release_cancelled_person_claim(pool: &PgPool, observed: &PortraitSnapshot) {
+    if let Err(error) = release_claimed_metadata_refresh(pool, observed).await {
+        debug!(%error, identity_key = %observed.identity_key, "Cannot release cancelled person refresh claim");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,9 +77,11 @@ pub(super) async fn refresh_person(
     shutdown_rx: &tokio::sync::watch::Receiver<bool>,
 ) {
     let Some(tmdb_id) = credit.provider_ids.get("Tmdb") else {
+        release_cancelled_person_claim(pool, &observed).await;
         return;
     };
     if *cancel_rx.borrow() || *shutdown_rx.borrow() {
+        release_cancelled_person_claim(pool, &observed).await;
         return;
     }
     // Only the read-only remote metadata fetch is cancellable on shutdown.
@@ -83,17 +91,22 @@ pub(super) async fn refresh_person(
     )
     .await
     else {
+        release_cancelled_person_claim(pool, &observed).await;
         return;
     };
     let detail = match detail_result {
         Ok(detail) => detail,
-        Err(error) if error.is_cancelled() => return,
+        Err(error) if error.is_cancelled() => {
+            release_cancelled_person_claim(pool, &observed).await;
+            return;
+        }
         Err(error) => {
             warn!(%error, person = %credit.name, "Person metadata lookup failed");
             return;
         }
     };
     if *cancel_rx.borrow() || *shutdown_rx.borrow() {
+        release_cancelled_person_claim(pool, &observed).await;
         return;
     }
     let image_url = detail
@@ -114,7 +127,10 @@ pub(super) async fn refresh_person(
                 Some(stored.path.to_string_lossy().to_string()),
                 Some(stored.tag),
             ),
-            Err(error) if error.is_cancelled() => return,
+            Err(error) if error.is_cancelled() => {
+                release_cancelled_person_claim(pool, &observed).await;
+                return;
+            }
             Err(error) => {
                 warn!(%error, person = %credit.name, "Person image download failed");
                 (None, None)

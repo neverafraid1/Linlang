@@ -1,11 +1,15 @@
 use sea_orm::{DatabaseConnection, DatabaseTransaction, sea_query::UpdateStatement};
 
 use super::super::versions::{
-    AttachCanonicalOutcome, CanonicalResolution, CanonicalResolveOptions, CanonicalVersion,
-    IdentityReset, MetadataLocks, ObservedScrapeIdentity,
+    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, IdentityReset, MetadataLocks,
     attach_version_to_existing_entity_checked, canonical_entity_for_version_with_options,
 };
 use super::*;
+use crate::repo::scrape_tracking::{
+    ObservedScrapeIdentity, ScrapeAttachOutcome, ScrapeBindOutcome, TransferredScrapeQueue,
+    has_validated_trusted_provider_ids_for_type, load_observed_scrape_identity_tx,
+    normalize_validated_trusted_provider_id_for_type,
+};
 use emby_core::media_info::ProbedMediaFields;
 use emby_core::metadata_fields::{field_locked, merged_lock_fields};
 
@@ -81,51 +85,61 @@ impl MediaItemUpdate {
     }
 
     /// Bind a scraped identity only while the version's entity ID, normalized
-    /// provider IDs, and lock state still match `observed` captured before
-    /// remote provider lookups began. Returns `Ok(None)` without mutating
-    /// anything when a concurrent manual edit, re-identification, reset, or
-    /// lock superseded this scrape attempt.
+    /// provider IDs, hierarchy coordinates, parent bindings, and lock state
+    /// still match `observed`. Returns `Ok(None)` without mutating anything on
+    /// drift, or returns the authoritative post-binding snapshot captured
+    /// inside the binding transaction before commit.
     pub async fn bind_scraped_if_unchanged(
         &self,
         pool: &PgPool,
-        observed: &crate::models::MediaItemRow,
+        observed: &ObservedScrapeIdentity,
         force_title_search: bool,
-    ) -> DbResult<Option<MigrationWrite>> {
-        let snapshot = ObservedScrapeIdentity::from_row(observed)?;
+    ) -> DbResult<Option<ScrapeBindOutcome>> {
         let source = if force_title_search {
             validate_title_search_provider_ids(self.provider_ids.as_ref())?;
             MetadataSource::TitleSearch
         } else {
             MetadataSource::Background
         };
-        update_metadata_with_status_checked(
-            &orm_db(pool),
-            observed.id,
-            self,
-            source,
-            Some(&snapshot),
-        )
-        .await
+        let Some((write, post_bind_snapshot, transferred_queue)) =
+            update_metadata_with_status_checked(
+                &orm_db(pool),
+                observed.version_id,
+                self,
+                source,
+                Some(observed),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let post_bind_snapshot = post_bind_snapshot.ok_or_else(|| {
+            DbError::InternalError("Missing post-binding scrape identity snapshot".into())
+        })?;
+        Ok(Some(ScrapeBindOutcome {
+            write,
+            post_bind_snapshot,
+            transferred_queue,
+        }))
     }
 
     /// Conditionally attach a version onto an existing canonical entity only
-    /// while the version's pre-remote-I/O identity and locks still match
-    /// `observed`. Returns `Ok(None)` when `observed` changed concurrently.
+    /// while the version's pre-remote-I/O identity, hierarchy, and locks still
+    /// match `observed`. Returns `Ok(None)` when `observed` changed concurrently.
     pub async fn attach_version_if_unchanged(
         pool: &PgPool,
-        observed: &crate::models::MediaItemRow,
+        observed: &ObservedScrapeIdentity,
         expected_target_entity_id: i64,
         incoming_provider_ids: &JsonValue,
         expected_episode_coords: Option<emby_core::episode_range::EpisodeCoords>,
-    ) -> DbResult<Option<AttachCanonicalOutcome>> {
-        let snapshot = ObservedScrapeIdentity::from_row(observed)?;
+    ) -> DbResult<Option<ScrapeAttachOutcome>> {
         attach_version_to_existing_entity_checked(
             pool,
-            observed.id,
+            observed.version_id,
             expected_target_entity_id,
             incoming_provider_ids,
             expected_episode_coords,
-            Some(&snapshot),
+            Some(observed),
         )
         .await
     }
@@ -238,29 +252,44 @@ impl MediaItemUpdate {
     ) -> DbResult<MigrationWrite> {
         let entity_id = observed.entity_id;
         let version_id = observed.id;
+        let snapshot = ObservedScrapeIdentity::from_row(observed)?;
         Ok(self
-            .apply_scraped_if_unchanged(pool, observed)
+            .apply_scraped_if_unchanged(pool, &snapshot)
             .await?
+            .map(|outcome| outcome.write)
             .unwrap_or_else(|| MigrationWrite::preserved(version_id, entity_id)))
     }
 
     /// Apply the final scrape patch only while the version's entity,
-    /// provider bindings, and field locks still match `observed`. Returns
-    /// `Ok(None)` without mutating anything when a concurrent edit, manual
-    /// re-identification, or reset changed the snapshot during artwork I/O.
+    /// provider bindings, hierarchy coordinates, parent bindings, and locks
+    /// still match `observed`. Returns `Ok(None)` without mutating anything on
+    /// drift, or returns the authoritative post-apply snapshot captured inside
+    /// the transaction before commit.
     pub async fn apply_scraped_if_unchanged(
         &self,
         pool: &PgPool,
-        observed: &crate::models::MediaItemRow,
-    ) -> DbResult<Option<MigrationWrite>> {
-        update_metadata_with_status_checked(
-            &orm_db(pool),
-            observed.id,
-            self,
-            MetadataSource::Scrape(observed),
-            None,
-        )
-        .await
+        observed: &ObservedScrapeIdentity,
+    ) -> DbResult<Option<ScrapeBindOutcome>> {
+        let Some((write, post_bind_snapshot, transferred_queue)) =
+            update_metadata_with_status_checked(
+                &orm_db(pool),
+                observed.version_id,
+                self,
+                MetadataSource::Background,
+                Some(observed),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let post_bind_snapshot = post_bind_snapshot.ok_or_else(|| {
+            DbError::InternalError("Missing post-apply scrape identity snapshot".into())
+        })?;
+        Ok(Some(ScrapeBindOutcome {
+            write,
+            post_bind_snapshot,
+            transferred_queue,
+        }))
     }
 }
 
@@ -269,7 +298,6 @@ enum MetadataSource<'a> {
     Manual,
     Background,
     TitleSearch,
-    Scrape(&'a crate::models::MediaItemRow),
     Import {
         media: Option<&'a ProbedMediaFields>,
         chapters: Option<&'a JsonValue>,
@@ -338,75 +366,8 @@ async fn update_metadata_with_status(
 ) -> DbResult<MigrationWrite> {
     update_metadata_with_status_checked(db, id, row, source, None)
         .await?
+        .map(|(write, _, _)| write)
         .ok_or_else(|| DbError::Conflict("Observed entity snapshot changed unexpectedly".into()))
-}
-
-fn is_positive_decimal_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.bytes().all(|b| b.is_ascii_digit())
-        && raw.parse::<i64>().is_ok_and(|n| n > 0)
-}
-
-fn is_valid_numeric_or_hierarchy_id(raw: &str) -> bool {
-    let mut parts = raw.split(':');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !is_positive_decimal_id(first) {
-        return false;
-    }
-    let Some(second) = parts.next() else {
-        return true;
-    };
-    if second.is_empty()
-        || !second.bytes().all(|b| b.is_ascii_digit())
-        || second.parse::<i32>().is_err()
-    {
-        return false;
-    }
-    match parts.next() {
-        None => true,
-        Some(third) => {
-            parts.next().is_none()
-                && !third.is_empty()
-                && third.bytes().all(|b| b.is_ascii_digit())
-                && third.parse::<i32>().is_ok_and(|n| n > 0)
-        }
-    }
-}
-
-fn normalize_validated_trusted_id(provider: &str, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    match provider {
-        "imdb" => {
-            let lower = trimmed.to_ascii_lowercase();
-            let digits = lower.strip_prefix("tt")?;
-            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(lower)
-        }
-        "tmdb" | "tvdb" | "bangumi" => {
-            if !is_valid_numeric_or_hierarchy_id(trimmed) {
-                return None;
-            }
-            let normalized = trimmed
-                .split(':')
-                .enumerate()
-                .map(|(idx, part)| {
-                    if idx == 1 {
-                        let stripped = part.trim_start_matches('0');
-                        if stripped.is_empty() { "0" } else { stripped }
-                    } else {
-                        part.trim_start_matches('0')
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(":");
-            Some(normalized)
-        }
-        _ => None,
-    }
 }
 
 async fn load_trusted_bindings_for_entity_raw(
@@ -431,11 +392,19 @@ async fn load_trusted_bindings_for_entity_raw(
 async fn maybe_clear_needs_confirmation_on_manual_provider_change(
     tx: &DatabaseTransaction,
     entity_id: i64,
+    item_type: &str,
+    submitted_provider_ids: Option<&JsonValue>,
     before_trusted: &[(String, String)],
     bindings_changed: bool,
     redirected_to_existing_entity: bool,
 ) -> DbResult<()> {
     if !bindings_changed && !redirected_to_existing_entity {
+        return Ok(());
+    }
+    let Some(submitted) = submitted_provider_ids else {
+        return Ok(());
+    };
+    if !has_validated_trusted_provider_ids_for_type(item_type, submitted) {
         return Ok(());
     }
     let post_rows = load_trusted_bindings_for_entity_raw(tx, entity_id).await?;
@@ -444,7 +413,9 @@ async fn maybe_clear_needs_confirmation_on_manual_provider_change(
     }
     let mut post_trusted = Vec::with_capacity(post_rows.len());
     for (provider, id) in post_rows {
-        let Some(normalized) = normalize_validated_trusted_id(&provider, &id) else {
+        let Some(normalized) =
+            normalize_validated_trusted_provider_id_for_type(item_type, &provider, &id)
+        else {
             return Ok(());
         };
         post_trusted.push((provider, normalized));
@@ -453,8 +424,9 @@ async fn maybe_clear_needs_confirmation_on_manual_provider_change(
     let mut before_normalized: Vec<(String, String)> = before_trusted
         .iter()
         .map(|(provider, id)| {
-            let normalized = normalize_validated_trusted_id(provider, id)
-                .unwrap_or_else(|| id.trim().to_ascii_lowercase());
+            let normalized =
+                normalize_validated_trusted_provider_id_for_type(item_type, provider, id)
+                    .unwrap_or_else(|| id.trim().to_ascii_lowercase());
             (provider.clone(), normalized)
         })
         .collect();
@@ -481,13 +453,38 @@ async fn maybe_clear_needs_confirmation_on_manual_provider_change(
     Ok(())
 }
 
+type CheckedMetadataWrite = (
+    MigrationWrite,
+    Option<ObservedScrapeIdentity>,
+    TransferredScrapeQueue,
+);
+
+async fn load_post_scrape_snapshot_tx(
+    tx: &DatabaseTransaction,
+    observed_bind: Option<&ObservedScrapeIdentity>,
+    version_id: i64,
+    entity_id: i64,
+    fallback: bool,
+) -> DbResult<Option<ObservedScrapeIdentity>> {
+    let Some(observed) = observed_bind else {
+        return Ok(None);
+    };
+    match load_observed_scrape_identity_tx(tx, version_id, entity_id).await? {
+        Some(snapshot) => Ok(Some(snapshot)),
+        None if fallback => Ok(Some(observed.clone())),
+        None => Err(DbError::InternalError(
+            "Locked canonical entity vanished before scrape commit".into(),
+        )),
+    }
+}
+
 async fn update_metadata_with_status_checked(
     db: &DatabaseConnection,
     id: i64,
     row: &MediaItemUpdate,
     source: MetadataSource<'_>,
     observed_bind: Option<&ObservedScrapeIdentity>,
-) -> DbResult<Option<MigrationWrite>> {
+) -> DbResult<Option<CheckedMetadataWrite>> {
     let locks = match source {
         MetadataSource::Manual => MetadataLocks::ManualEdit,
         MetadataSource::Import { .. } => MetadataLocks::Import,
@@ -498,10 +495,6 @@ async fn update_metadata_with_status_checked(
             decode_locked_fields(fields)?
         }
         _ => Vec::new(),
-    };
-    let observed = match source {
-        MetadataSource::Scrape(row) => Some(row),
-        _ => None,
     };
     let provider_ids_obj = row.provider_ids.as_ref();
     let title_search = matches!(source, MetadataSource::TitleSearch);
@@ -540,7 +533,7 @@ async fn update_metadata_with_status_checked(
         )
         .await?
         {
-            CanonicalResolution::Resolved(canonical) => canonical,
+            CanonicalResolution::Resolved(canonical) => *canonical,
             CanonicalResolution::TargetChanged => {
                 transaction.rollback().await.map_err(orm_err)?;
                 continue;
@@ -550,6 +543,9 @@ async fn update_metadata_with_status_checked(
                 return Ok(None);
             }
             CanonicalResolution::SourceLocked(entity_id, local) => {
+                let post_snapshot =
+                    load_post_scrape_snapshot_tx(&transaction, observed_bind, id, entity_id, true)
+                        .await?;
                 // LockData protects shared metadata. A physical file may still
                 // receive its own tracks and chapters, never those of a sibling.
                 if matches!(
@@ -564,7 +560,11 @@ async fn update_metadata_with_status_checked(
                 } else {
                     transaction.rollback().await.map_err(orm_err)?;
                 }
-                return Ok(Some(MigrationWrite::preserved(id, entity_id)));
+                return Ok(Some((
+                    MigrationWrite::preserved(id, entity_id),
+                    post_snapshot,
+                    TransferredScrapeQueue::None,
+                )));
             }
         };
         let entity_id = canonical.entity_id;
@@ -584,14 +584,11 @@ async fn update_metadata_with_status_checked(
                 &transaction,
                 entity_id,
                 row,
-                observed,
+                None,
                 canonical.bindings_changed,
             )
             .await?
         {
-            // Canonical resolution may have changed bindings in this transaction.
-            // Signal snapshot drift cleanly via `Ok(None)` so callers do not
-            // settle or clear newly enqueued manual-identify work.
             transaction.rollback().await.map_err(orm_err)?;
             return Ok(None);
         }
@@ -619,24 +616,38 @@ async fn update_metadata_with_status_checked(
             maybe_clear_needs_confirmation_on_manual_provider_change(
                 &transaction,
                 entity_id,
+                &canonical.item_type,
+                provider_ids_obj,
                 &canonical.source_trusted_bindings,
                 canonical.bindings_changed,
                 canonical.redirected_to_existing_entity,
             )
             .await?;
         }
-        transaction.commit().await.map_err(orm_err)?;
-        return Ok(Some(MigrationWrite {
-            version_id: canonical.version_id,
+        let post_snapshot = load_post_scrape_snapshot_tx(
+            &transaction,
+            observed_bind,
+            canonical.version_id,
             entity_id,
-            created: false,
-            preserved_locked_target,
-            artwork: if preserved_locked_target || field_locked(local, "Images") {
-                MigrationArtwork::Preserve
-            } else {
-                MigrationArtwork::Import
+            false,
+        )
+        .await?;
+        transaction.commit().await.map_err(orm_err)?;
+        return Ok(Some((
+            MigrationWrite {
+                version_id: canonical.version_id,
+                entity_id,
+                created: false,
+                preserved_locked_target,
+                artwork: if preserved_locked_target || field_locked(local, "Images") {
+                    MigrationArtwork::Preserve
+                } else {
+                    MigrationArtwork::Import
+                },
             },
-        }));
+            post_snapshot,
+            canonical.transferred_queue,
+        )));
     }
 
     Err(DbError::InternalError(
@@ -798,8 +809,6 @@ pub(super) async fn write_current_metadata(
                 return Ok(false);
             }
             query = query.filter(EntCol::LockedFields.eq(snapshot.locked_fields.clone()));
-            // The provider was bound before artwork I/O. A later manual
-            // reidentification must never be overwritten by this old result.
             query = query.filter(crate::repo::items::provider_snapshot_matches(
                 &snapshot.provider_ids,
             ));
@@ -940,7 +949,7 @@ pub async fn apply_manual_identification(
         )
         .await?
         {
-            CanonicalResolution::Resolved(canonical) => canonical,
+            CanonicalResolution::Resolved(canonical) => *canonical,
             CanonicalResolution::TargetChanged => {
                 transaction.rollback().await.map_err(orm_err)?;
                 continue;
@@ -1090,32 +1099,70 @@ mod tests {
     #[test]
     fn normalize_validated_trusted_id_canonicalizes_and_rejects_invalid_entries() {
         assert_eq!(
-            normalize_validated_trusted_id("tmdb", " 00550 "),
+            normalize_validated_trusted_provider_id_for_type("Movie", "tmdb", " 00550 "),
             Some("550".into())
         );
         assert_eq!(
-            normalize_validated_trusted_id("tmdb", "1396:00:01"),
+            normalize_validated_trusted_provider_id_for_type("Movie", "tmdb", "1396:00:01"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Series", "tmdb", "1396:00"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "tmdb", "1396:00"),
+            Some("1396:0".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "bangumi", "400602"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Season", "bangumi", "400602:0"),
+            Some("400602:0".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Episode", "tmdb", "1396:00:01"),
             Some("1396:0:1".into())
         );
         assert_eq!(
-            normalize_validated_trusted_id("imdb", " TT0137523 "),
+            normalize_validated_trusted_provider_id_for_type("Movie", "imdb", " TT0137523 "),
             Some("tt0137523".into())
         );
         assert_eq!(
-            normalize_validated_trusted_id("tvdb", "81189"),
+            normalize_validated_trusted_provider_id_for_type("Series", "tvdb", "81189"),
             Some("81189".into())
         );
         assert_eq!(
-            normalize_validated_trusted_id("bangumi", "400602"),
+            normalize_validated_trusted_provider_id_for_type("Series", "bangumi", "400602"),
             Some("400602".into())
         );
 
-        assert_eq!(normalize_validated_trusted_id("tmdb", "0"), None);
-        assert_eq!(normalize_validated_trusted_id("tmdb", "abc"), None);
-        assert_eq!(normalize_validated_trusted_id("tmdb", "1396:1:0"), None);
-        assert_eq!(normalize_validated_trusted_id("imdb", "tt"), None);
-        assert_eq!(normalize_validated_trusted_id("imdb", "12345"), None);
-        assert_eq!(normalize_validated_trusted_id("douban", "12345"), None);
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Movie", "tmdb", "0"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Movie", "tmdb", "abc"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Episode", "tmdb", "1396:1:0"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Movie", "imdb", "tt"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Movie", "imdb", "12345"),
+            None
+        );
+        assert_eq!(
+            normalize_validated_trusted_provider_id_for_type("Movie", "douban", "12345"),
+            None
+        );
     }
 
     #[test]

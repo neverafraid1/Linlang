@@ -19,6 +19,17 @@ pub(super) fn query_has_dimension_bounds(q: &ImageQuery) -> bool {
         .any(|value| value > 0)
 }
 
+/// True whenever serving this request requires knowing native source dimensions
+/// — either to resolve resize bounds or to enforce the output budget before
+/// running an encode-only transcode/recompression.
+pub(super) fn query_needs_source_dimensions(source_mime: &str, q: &ImageQuery) -> bool {
+    query_has_dimension_bounds(q)
+        || matches!(
+            plan_render(None, source_mime, q),
+            Some(RenderPlan::EncodeOnly { .. })
+        )
+}
+
 /// Only an exact two-axis box can crop or upscale. Fit dimensions are final
 /// output sizes so equivalent bounds share both a cache key and a validator.
 fn resize_geometry((src_w, src_h): (u32, u32), q: &ImageQuery) -> Option<ResizeGeometry> {
@@ -388,5 +399,24 @@ mod tests {
         // A wildcard is valid only when it is the entire combined field.
         headers.append(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         assert!(check(&headers).is_none());
+    }
+
+    #[test]
+    fn query_needs_source_dimensions_for_bounds_and_encode_only_but_not_original_passthrough() {
+        let needs = |mime: &str, params: &str| {
+            let query: ImageQuery = serde_urlencoded::from_str(params).unwrap();
+            query_needs_source_dimensions(mime, &query)
+        };
+        assert!(!needs("image/png", ""));
+        assert!(!needs("image/jpeg", "format=jpg"));
+        assert!(!needs("image/png", "quality=80"));
+        assert!(!needs("image/webp", "quality=80"));
+        assert!(!needs("image/gif", "maxWidth=0&format=tiff"));
+
+        assert!(needs("image/png", "format=jpeg"));
+        assert!(needs("image/jpeg", "quality=80"));
+        assert!(needs("image/gif", "format=webp"));
+        assert!(needs("image/png", "maxWidth=100"));
+        assert!(needs("image/png", "width=99999&height=80"));
     }
 }

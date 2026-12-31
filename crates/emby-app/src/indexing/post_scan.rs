@@ -383,11 +383,14 @@ fn apply_item_scrape_flags(
     if automatic {
         scrape_opts.force_title_search = force_title_search;
         scrape_opts.reuse_existing_canonical = !edited;
+        // Queued scrapes load authoritative replacement paths from the locked DB
+        // queue row right before execution; do not pass stale in-memory paths.
+        scrape_opts.replace_local_image_paths.clear();
     } else {
         scrape_opts.save_local_metadata = false;
         scrape_opts.read_local_metadata &= edited_nfo_present;
+        scrape_opts.replace_local_image_paths = edited_images.to_vec();
     }
-    scrape_opts.replace_local_image_paths = edited_images.to_vec();
 }
 
 struct PostScan {
@@ -1647,7 +1650,7 @@ mod tests {
         assert!(auto_opts.force_title_search);
         assert!(!auto_opts.reuse_existing_canonical);
         assert!(auto_opts.save_local_metadata);
-        assert_eq!(auto_opts.replace_local_image_paths, replaced);
+        assert!(auto_opts.replace_local_image_paths.is_empty());
 
         let mut local_only = cache.options_for(&lib_opts, "Movies", true, "Series");
         apply_item_scrape_flags(&mut local_only, false, true, true, false, &replaced);

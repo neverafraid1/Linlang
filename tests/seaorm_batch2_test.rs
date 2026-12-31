@@ -482,17 +482,30 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
         local("Primary", "poster", "poster"),
     ];
     let replacements = [std::path::PathBuf::from(path("poster"))];
-    let first = images::publish_local_images(&pool, entity, &artwork, &replacements)
+    let first = images::publish_local_images(&pool, entity, None, &artwork, &replacements)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.0["Primary"], "poster");
     assert_eq!(first.1, ["a", "b", "c"]);
     assert!(
-        images::publish_local_images(&pool, entity, &artwork[2..], &replacements)
+        images::publish_local_images(&pool, entity, None, &artwork[2..], &replacements)
             .await
             .unwrap()
             .is_none()
+    );
+    // Stale version path or detached version must be rejected atomically inside publish_local_images.
+    assert!(
+        images::publish_local_images(
+            &pool,
+            entity,
+            Some((version, Some("/renamed/path/movie.mkv"))),
+            &artwork[..1],
+            &replacements,
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     assert_movie_artwork(&pool, entity, &["a", "b", "c"]).await;
     let removed = images::delete_owner_images(&pool, "Entity", entity, "Backdrop", Some(1))
@@ -649,6 +662,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
             Some(0),
             &staged,
             &current.provider_ids,
+            None,
             false,
         )
         .await
@@ -668,6 +682,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
                 Some(0),
                 &staged,
                 &row.provider_ids,
+                None,
                 true,
             )
             .await
@@ -675,7 +690,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
             allowed
         );
         assert_eq!(
-            images::replace_entity_images(&pool, row, std::slice::from_ref(&staged))
+            images::replace_entity_images(&pool, row, None, std::slice::from_ref(&staged))
                 .await
                 .unwrap()
                 .is_some(),
@@ -687,10 +702,39 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
             .unwrap();
         assert_eq!(poster.tag, if allowed { "new" } else { "poster" });
     }
+    // Hierarchy coordinate drift must also invalidate both publish_scraped_image and replace_entity_images.
+    let mut drifted_identity =
+        emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&current).unwrap();
+    drifted_identity.index_number = Some(999);
+    assert!(
+        !images::publish_scraped_image(
+            &pool,
+            "Entity",
+            entity,
+            Some(0),
+            &staged,
+            &current.provider_ids,
+            Some(&drifted_identity),
+            true,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        images::replace_entity_images(
+            &pool,
+            &current,
+            Some(&drifted_identity),
+            std::slice::from_ref(&staged),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     let poster = || images::get_owner_image(&pool, "Entity", entity, "Primary", 0);
     let stable = poster().await.unwrap().unwrap();
     let (changed, paths) =
-        images::replace_entity_images(&pool, &current, std::slice::from_ref(&staged))
+        images::replace_entity_images(&pool, &current, None, std::slice::from_ref(&staged))
             .await
             .unwrap()
             .unwrap();
@@ -701,7 +745,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
     let mut repaired = staged;
     repaired.reused_blob = false;
     assert!(
-        images::replace_entity_images(&pool, &current, std::slice::from_ref(&repaired))
+        images::replace_entity_images(&pool, &current, None, std::slice::from_ref(&repaired))
             .await
             .unwrap()
             .unwrap()
@@ -737,6 +781,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
                 Some(0),
                 &repaired,
                 source,
+                None,
                 replace,
             )
             .await
@@ -750,7 +795,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
         .await
         .unwrap();
     snapshot.entity_id = -1;
-    let err = images::replace_entity_images(&pool, &snapshot, &[])
+    let err = images::replace_entity_images(&pool, &snapshot, None, &[])
         .await
         .unwrap_err();
     assert!(err.is_db_not_found(), "{err:?}");

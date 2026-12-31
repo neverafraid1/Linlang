@@ -249,9 +249,7 @@ struct BangumiRelatedSubject {
 
 #[derive(Debug, Default, Deserialize)]
 struct BangumiEpisodesResponse {
-    #[serde(default)]
-    total: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    total: usize,
     data: Vec<BangumiEpisode>,
 }
 
@@ -437,28 +435,35 @@ impl BangumiProvider {
         ep_type: u8,
     ) -> ProviderResult<Vec<BangumiEpisode>> {
         let mut all = Vec::new();
+        let mut seen_ids = HashSet::new();
         let mut expected_total: Option<usize> = None;
 
         for page in 0..MAX_EPISODE_PAGES {
             let offset = page * EPISODE_PAGE_LIMIT;
             let resp = self.get_episodes_page(subject_id, ep_type, offset).await?;
-            if let Some(total) = resp.total {
-                if let Some(expected) = expected_total
-                    && expected != total
-                {
+            let total = resp.total;
+            if let Some(expected) = expected_total
+                && expected != total
+            {
+                return Err(MetadataError::BadGateway(format!(
+                    "Bangumi episode catalog total changed mid-pagination for subject {subject_id} (type={ep_type}): {expected} -> {total}"
+                )));
+            }
+            expected_total = Some(total);
+
+            let page_len = resp.data.len();
+            for ep in resp.data {
+                if ep.id <= 0 || !seen_ids.insert(ep.id) {
                     return Err(MetadataError::BadGateway(format!(
-                        "Bangumi episode catalog total changed mid-pagination for subject {subject_id} (type={ep_type}): {expected} -> {total}"
+                        "Duplicate or invalid Bangumi episode id {} in catalog pagination for subject {subject_id} (type={ep_type}, offset={offset})",
+                        ep.id
                     )));
                 }
-                expected_total = Some(total);
+                all.push(ep);
             }
-            let page_len = resp.data.len();
-            all.extend(resp.data);
 
             if page_len < EPISODE_PAGE_LIMIT {
-                if let Some(total) = expected_total
-                    && all.len() != total
-                {
+                if all.len() != total {
                     return Err(MetadataError::BadGateway(format!(
                         "Incomplete Bangumi episode catalog for subject {subject_id} (type={ep_type}): received {} of {total} episodes",
                         all.len()
@@ -467,16 +472,14 @@ impl BangumiProvider {
                 return Ok(all);
             }
 
-            if let Some(total) = expected_total {
-                if all.len() == total {
-                    return Ok(all);
-                }
-                if all.len() > total {
-                    return Err(MetadataError::BadGateway(format!(
-                        "Inconsistent Bangumi episode catalog for subject {subject_id} (type={ep_type}): received {} episodes exceeding total {total}",
-                        all.len()
-                    )));
-                }
+            if all.len() == total {
+                return Ok(all);
+            }
+            if all.len() > total {
+                return Err(MetadataError::BadGateway(format!(
+                    "Inconsistent Bangumi episode catalog for subject {subject_id} (type={ep_type}): received {} episodes exceeding total {total}",
+                    all.len()
+                )));
             }
         }
 
@@ -511,11 +514,7 @@ impl BangumiProvider {
                 }
             }
 
-            if page_len < EPISODE_PAGE_LIMIT
-                || resp
-                    .total
-                    .is_some_and(|total| total > 0 && collected >= total)
-            {
+            if page_len < EPISODE_PAGE_LIMIT || (resp.total > 0 && collected >= resp.total) {
                 break;
             }
         }
@@ -2368,6 +2367,71 @@ mod tests {
             provider.get_episode_catalog("720002", None).await,
             Err(MetadataError::BadGateway(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn episode_catalog_rejects_repeated_pages_missing_or_null_data_and_missing_total_but_allows_explicit_empty()
+    -> ProviderResult<()> {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            // Repeated page 2: page 0 returns episodes 1..=100 with total=200,
+            // and page 1 erroneously repeats episodes 1..=100 with the same total.
+            "/v0/episodes?subject_id=725001&type=0&limit=100&offset=0"
+            | "/v0/episodes?subject_id=725001&type=0&limit=100&offset=100" => {
+                ep_page_json(200, sequential_eps(725_000, 1, 100, 0))
+            }
+            // Missing `data` field completely.
+            "/v0/episodes?subject_id=725002&type=0&limit=100&offset=0" => {
+                (200, serde_json::json!({ "total": 0 }).to_string())
+            }
+            // Explicit `"data": null`.
+            "/v0/episodes?subject_id=725003&type=0&limit=100&offset=0" => (
+                200,
+                serde_json::json!({ "total": 0, "data": null }).to_string(),
+            ),
+            // Missing `total` on an empty page (ambiguous completeness).
+            "/v0/episodes?subject_id=725004&type=0&limit=100&offset=0" => {
+                (200, serde_json::json!({ "data": [] }).to_string())
+            }
+            // Missing `total` on a non-empty page (ambiguous completeness).
+            "/v0/episodes?subject_id=725005&type=0&limit=100&offset=0" => (
+                200,
+                serde_json::json!({ "data": sequential_eps(725_500, 1, 2, 0) }).to_string(),
+            ),
+            // Legitimate explicitly empty catalog: `"total": 0, "data": []`.
+            "/v0/episodes?subject_id=725006&type=0&limit=100&offset=0"
+            | "/v0/episodes?subject_id=725006&type=1&limit=100&offset=0" => {
+                ep_page_json(0, Vec::new())
+            }
+            "/v0/subjects/725006/subjects" => (200, "[]".into()),
+            _ => (404, r#"{}"#.into()),
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+
+        for bad_subject in ["725001", "725002", "725003", "725004", "725005"] {
+            let result = provider.get_episode_catalog(bad_subject, None).await;
+            assert!(
+                matches!(result, Err(MetadataError::BadGateway(_))),
+                "subject {bad_subject} must be rejected as BadGateway, got {result:?}"
+            );
+        }
+
+        // Single-episode lookup also fails closed on missing/null `data`.
+        for bad_subject in ["725002", "725003"] {
+            let result = provider
+                .get_metadata(&format!("{bad_subject}:1:1"), MediaType::Episode, None)
+                .await;
+            assert!(
+                matches!(result, Err(MetadataError::BadGateway(_))),
+                "episode lookup on {bad_subject} must reject missing/null data, got {result:?}"
+            );
+        }
+
+        // Explicit empty catalog (`"data": [], "total": 0`) remains accepted.
+        let empty = provider.get_episode_catalog("725006", None).await?;
+        assert!(empty.is_empty());
+        Ok(())
     }
 
     fn build_paged_episodes_response(offset: usize, total: usize) -> (u16, String) {

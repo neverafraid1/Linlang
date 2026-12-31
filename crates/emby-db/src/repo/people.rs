@@ -963,6 +963,38 @@ pub async fn claim_metadata_refreshes(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+/// Conditionally relinquish an unstarted or shutdown-cancelled refresh claim
+/// without touching rows already refreshed or claimed by a newer attempt.
+pub async fn release_claimed_metadata_refresh(
+    pool: &PgPool,
+    observed: &PortraitSnapshot,
+) -> DbResult<bool> {
+    let (Some(person_id), Some(attempted_at)) =
+        (observed.person_id, observed.metadata_refresh_attempted_at)
+    else {
+        return Ok(false);
+    };
+    let mut filter = Condition::all()
+        .add(Col::Id.eq(person_id))
+        .add(Col::IdentityKey.eq(&observed.identity_key))
+        .add(Col::MetadataRefreshAttemptedAt.eq(attempted_at));
+    filter = match observed.metadata_refreshed_at {
+        Some(previous) => filter.add(Col::MetadataRefreshedAt.eq(previous)),
+        None => filter.add(Col::MetadataRefreshedAt.is_null()),
+    };
+    let updated = People::update_many()
+        .filter(filter)
+        .col_expr(
+            Col::MetadataRefreshAttemptedAt,
+            Expr::val(Option::<DateTime<Utc>>::None),
+        )
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
+        .rows_affected;
+    Ok(updated == 1)
+}
+
 /// Imports without a prior refresh claim can fill an empty portrait only.
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_metadata_refresh(

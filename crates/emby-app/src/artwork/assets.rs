@@ -539,22 +539,24 @@ impl RemotePortrait {
             .jobs
             .run_owned(async move {
                 let _guard = guard;
-                let tag = crate::image_store::image_content_tag_async(bytes.clone()).await?;
-                Ok((tag, portrait.publish(&owner, &bytes, mime).await))
+                let tagged = crate::image_store::tag_image_bytes_async(bytes).await?;
+                let tag = tagged.tag().to_owned();
+                Ok((tag, portrait.publish(&owner, tagged, mime).await))
             })
             .await
     }
-    async fn publish(&self, state: &Artwork, bytes: &[u8], mime: &str) -> AppResult<bool> {
+    async fn publish(
+        &self,
+        state: &Artwork,
+        tagged: emby_metadata::images::TaggedImage<bytes::Bytes>,
+        mime: &str,
+    ) -> AppResult<bool> {
         let Some(identity_key) = self.identity_key.as_deref() else {
             return Ok(true);
         };
-        let stored = emby_metadata::images::store_image_blob(
-            &state.cache_dir,
-            bytes,
-            Some(mime),
-            format_from_content_type(mime),
-        )
-        .await?;
+        let stored = tagged
+            .store(&state.cache_dir, Some(mime), format_from_content_type(mime))
+            .await?;
         let path = stored.path.to_string_lossy().into_owned();
         let result = people::set_local_image_if_unchanged(
             &state.db,
@@ -692,12 +694,26 @@ impl Artwork {
             .await
     }
 }
-pub async fn read_dimensions(path: PathBuf) -> Result<(u32, u32), image::ImageError> {
-    tokio::task::spawn_blocking(move || {
+/// Read image dimensions on a blocking worker while moving the admission permit
+/// into the blocking task so cancelling the async future cannot release the
+/// permit before the blocking reader actually exits.
+pub async fn read_dimensions(
+    path: PathBuf,
+    permit: impl Send + 'static,
+) -> Result<(u32, u32), image::ImageError> {
+    read_dimensions_with_reader(permit, move || {
         emby_metadata::images::read_image_dimensions_from_file_with_limits(&path)
     })
     .await
-    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+}
+
+async fn read_dimensions_with_reader(
+    permit: impl Send + 'static,
+    read: impl FnOnce() -> Result<(u32, u32), image::ImageError> + Send + 'static,
+) -> Result<(u32, u32), image::ImageError> {
+    crate::image_store::spawn_image_task(permit, read)
+        .await
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
 }
 
 #[cfg(test)]
@@ -753,5 +769,44 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, ExternalArtwork::Missing));
+    }
+
+    #[tokio::test]
+    async fn cancelled_header_probe_keeps_permit_until_blocked_reader_exits() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{Semaphore, oneshot};
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let probe = tokio::spawn(read_dimensions_with_reader(permit, move || {
+            entered_tx.send(()).unwrap();
+            release_rx.blocking_recv().unwrap();
+            Ok((320, 180))
+        }));
+
+        // Wait until the blocking reader has actually started.
+        entered_rx.await.unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+
+        // Cancel the async caller while the blocking reader is still blocked.
+        probe.abort();
+        assert!(probe.await.unwrap_err().is_cancelled());
+
+        // The owned permit lives inside the blocking closure and MUST remain
+        // unavailable until the reader finishes.
+        assert_eq!(semaphore.available_permits(), 0);
+        let next = Arc::clone(&semaphore).acquire_owned();
+        tokio::pin!(next);
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+
+        release_tx.send(()).unwrap();
+        let _next_permit = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

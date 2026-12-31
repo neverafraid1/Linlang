@@ -5,7 +5,7 @@ pub mod remote;
 mod scheduler;
 use crate::image_store::format_from_content_type;
 use emby_catalog::{libraries::library_fallback_primary_image_tag, presentation::stable_tag};
-use emby_metadata::images::decode_image_with_limits;
+use emby_metadata::images::{decode_image_with_limits, read_image_dimensions_with_limits};
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
     ColorType, DynamicImage, GenericImageView, ImageError, ImageFormat, RgbImage,
@@ -139,8 +139,44 @@ fn checked_working_memory_bytes(
     Ok(())
 }
 
+fn encode_scratch_bytes_per_pixel(color: ColorType, format: RenderImageFormat) -> u64 {
+    match format {
+        RenderImageFormat::Jpeg => match color {
+            ColorType::Rgb8 | ColorType::L8 => 0,
+            // Both `composite_over_black` (alpha) and `to_rgb8` (16-bit / float)
+            // allocate a full-frame Rgb8 buffer alongside the decoded image.
+            _ => 3,
+        },
+        RenderImageFormat::WebP => match color {
+            ColorType::Rgb8 | ColorType::Rgba8 => 0,
+            _ if color.has_alpha() => 4,
+            _ => 3,
+        },
+        RenderImageFormat::Png => match color {
+            ColorType::Rgb32F => 3,
+            ColorType::Rgba32F => 4,
+            _ => 0,
+        },
+    }
+}
+
+fn validate_encoded_image_budget(
+    image: &DynamicImage,
+    format: RenderImageFormat,
+) -> Result<(), ImageError> {
+    let (width, height) = image.dimensions();
+    checked_working_memory_bytes(
+        width,
+        height,
+        pixel_bytes_for_color(image.color()),
+        encode_scratch_bytes_per_pixel(image.color(), format),
+    )
+    .map_err(|reason| ImageError::IoError(io::Error::new(io::ErrorKind::InvalidData, reason)))
+}
+
 /// Validates output pixel count and working-buffer memory budget for a planned
-/// on-demand resize before allocating cache keys, ETags, or pixel buffers.
+/// on-demand render (resize or encode-only) before allocating cache keys,
+/// ETags, or pixel buffers.
 pub fn validate_render_output_budget(
     width: u32,
     height: u32,
@@ -154,11 +190,21 @@ pub fn validate_render_output_budget(
     checked_working_memory_bytes(width, height, 4, jpeg_composite_bpp)
 }
 
-/// Validates a resolved [`RenderPlan`] against the on-demand output budget.
-/// Original passthrough and encode-only plans are unaffected.
-pub fn validate_render_plan_budget(plan: RenderPlan) -> Result<(), String> {
+/// Validates a resolved [`RenderPlan`] against the on-demand output pixel and
+/// working-memory budget. Original passthrough skips decode/encode and is
+/// unaffected; encode-only plans validate the source's native dimensions.
+pub fn validate_render_plan_budget(
+    plan: RenderPlan,
+    source_dimensions: Option<(u32, u32)>,
+) -> Result<(), String> {
     match plan {
-        RenderPlan::Original | RenderPlan::EncodeOnly { .. } => Ok(()),
+        RenderPlan::Original => Ok(()),
+        RenderPlan::EncodeOnly { format, .. } => {
+            let (width, height) = source_dimensions.ok_or_else(|| {
+                "Source dimensions are required to validate encode-only render budget".to_owned()
+            })?;
+            validate_render_output_budget(width, height, format)
+        }
         RenderPlan::Resize {
             geometry, format, ..
         } => {
@@ -257,6 +303,9 @@ pub fn encode_dynamic_image(
     format: RenderImageFormat,
     jpeg_quality: Option<u8>,
 ) -> Result<(Vec<u8>, &'static str), ImageError> {
+    // Re-check against the actual decoded pixel format and conversion scratch
+    // requirements (e.g. alpha-to-RGB compositing for JPEG) before allocating.
+    validate_encoded_image_budget(image, format)?;
     let mut output = Vec::new();
     match format {
         RenderImageFormat::Jpeg => {
@@ -308,11 +357,27 @@ pub fn render_bytes_with_plan(
     source_mime: &str,
     plan: RenderPlan,
 ) -> Result<(Vec<u8>, &'static str), ImageError> {
-    if plan == RenderPlan::Original {
-        let mime = format_from_content_type(source_mime)
-            .map(format_to_mime)
-            .unwrap_or("image/jpeg");
-        return Ok((source, mime));
+    match plan {
+        RenderPlan::Original => {
+            let mime = format_from_content_type(source_mime)
+                .map(format_to_mime)
+                .unwrap_or("image/jpeg");
+            return Ok((source, mime));
+        }
+        RenderPlan::EncodeOnly { format, .. } => {
+            let (width, height) = read_image_dimensions_with_limits(&source)?;
+            validate_render_output_budget(width, height, format).map_err(|reason| {
+                ImageError::IoError(io::Error::new(io::ErrorKind::InvalidData, reason))
+            })?;
+        }
+        RenderPlan::Resize {
+            geometry, format, ..
+        } => {
+            let (width, height) = geometry.dimensions();
+            validate_render_output_budget(width, height, format).map_err(|reason| {
+                ImageError::IoError(io::Error::new(io::ErrorKind::InvalidData, reason))
+            })?;
+        }
     }
     let image = decode_image_with_limits(&source)?;
     drop(source);
@@ -580,13 +645,20 @@ mod tests {
                 jpeg_quality: (format == RenderImageFormat::Jpeg).then_some(90),
             };
             assert!(
-                validate_render_plan_budget(plan).is_ok(),
+                validate_render_plan_budget(plan, Some((50, 50))).is_ok(),
                 "expected {geometry:?} ({format:?}) within budget"
             );
         }
 
-        // Original passthrough is unaffected.
-        assert!(validate_render_plan_budget(RenderPlan::Original).is_ok());
+        // Original passthrough is unaffected even for oversized native dimensions.
+        assert!(
+            validate_render_plan_budget(
+                RenderPlan::Original,
+                Some((assets::MAX_RENDER_DIMENSION, assets::MAX_RENDER_DIMENSION)),
+            )
+            .is_ok()
+        );
+        assert!(validate_render_plan_budget(RenderPlan::Original, None).is_ok());
 
         // 8192×80 actually resizes cleanly in resize_dynamic_image too.
         let wide = resize_dynamic_image(
@@ -606,11 +678,14 @@ mod tests {
             height: assets::MAX_RENDER_DIMENSION,
         };
         assert!(
-            validate_render_plan_budget(RenderPlan::Resize {
-                geometry: huge,
-                format: RenderImageFormat::Jpeg,
-                jpeg_quality: Some(90),
-            })
+            validate_render_plan_budget(
+                RenderPlan::Resize {
+                    geometry: huge,
+                    format: RenderImageFormat::Jpeg,
+                    jpeg_quality: Some(90),
+                },
+                Some((50, 50)),
+            )
             .is_err()
         );
         let err = resize_dynamic_image(DynamicImage::new_rgb8(50, 50), huge).unwrap_err();
@@ -632,6 +707,67 @@ mod tests {
             high_bpp,
             Err(ImageError::IoError(io_err)) if io_err.kind() == io::ErrorKind::InvalidData
         ));
+    }
+
+    #[test]
+    fn encode_only_enforces_pixel_and_actual_color_working_memory_budgets() {
+        let encode_jpeg = RenderPlan::EncodeOnly {
+            format: RenderImageFormat::Jpeg,
+            jpeg_quality: Some(90),
+        };
+        let encode_webp = RenderPlan::EncodeOnly {
+            format: RenderImageFormat::WebP,
+            jpeg_quality: None,
+        };
+
+        // Planning checks native dimensions for EncodeOnly (fail-closed if unknown).
+        assert!(validate_render_plan_budget(encode_jpeg, None).is_err());
+        assert!(validate_render_plan_budget(encode_jpeg, Some((4096, 2160))).is_ok());
+        assert!(
+            validate_render_plan_budget(encode_jpeg, Some((assets::MAX_RENDER_DIMENSION, 80)))
+                .is_ok()
+        );
+        assert!(validate_render_plan_budget(encode_jpeg, Some((5000, 5000))).is_err());
+        assert!(validate_render_plan_budget(encode_webp, Some((5000, 5000))).is_err());
+
+        // Compressible 5000×5000 grayscale-alpha PNG -> JPEG is rejected BEFORE
+        // decoding pixels (and before allocating a 75 MB RGB composite buffer).
+        let mut la8_png = Vec::new();
+        DynamicImage::new(5000, 5000, ColorType::La8)
+            .write_to(&mut Cursor::new(&mut la8_png), ImageFormat::Png)
+            .unwrap();
+        let bytes_err =
+            render_bytes_with_plan(la8_png.clone(), "image/png", encode_jpeg).unwrap_err();
+        assert!(matches!(
+            bytes_err,
+            ImageError::IoError(io_err) if io_err.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // Original passthrough of the exact same 5000×5000 PNG skips decode/encode.
+        let (passthrough, mime) =
+            render_bytes_with_plan(la8_png.clone(), "image/png", RenderPlan::Original).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(passthrough, la8_png);
+
+        // Post-decode actual pixel-format check catches high-precision images
+        // whose pixel count fits <= 4K but whose decoded + conversion scratch
+        // exceeds the 64 MiB working-memory cap (e.g. 2500×2500 Rgba16 -> JPEG:
+        // 6.25M * (8 + 3) = 68.75 MB > 64 MiB; 2048×2048 Rgba32F -> JPEG: 79.7 MB).
+        for (width, height, color, format) in [
+            (2500, 2500, ColorType::Rgba16, RenderImageFormat::Jpeg),
+            (2048, 2048, ColorType::Rgba32F, RenderImageFormat::Jpeg),
+            (4096, 2160, ColorType::La16, RenderImageFormat::WebP),
+        ] {
+            let img = DynamicImage::new(width, height, color);
+            let err = encode_dynamic_image(&img, format, Some(90)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ImageError::IoError(io_err) if io_err.kind() == io::ErrorKind::InvalidData
+                ),
+                "expected {width}x{height} {color:?} -> {format:?} to exceed 64 MiB budget"
+            );
+        }
     }
 }
 

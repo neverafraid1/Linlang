@@ -27,15 +27,17 @@ use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, publish_scraped_catalog},
     images::{StagedImage, publish_scraped_image},
     items::{
-        AttachCanonicalOutcome, MediaItemUpdate, MigrationWrite, entity_id_for_version,
-        find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
+        MediaItemUpdate, MigrationWrite, find_canonical_entity_row_by_provider,
+        find_scraped_episode_by_hierarchy,
     },
     people::{
         PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh_with_primary,
+        release_claimed_metadata_refresh,
     },
     scrape_tracking::{
-        ScrapeResult, finish_catch_up_attempt, finish_scrape_attempt, sanitize_scrape_error,
-        scrape_target,
+        ObservedScrapeIdentity, QueueSettlement, ScrapeAttachOutcome, ScrapeResult,
+        SettlementOutcome, TransferredScrapeQueue, normalize_observed_provider_map,
+        queue_row_snapshot, sanitize_scrape_error, scrape_target, settle_scrape_attempt,
     },
 };
 use emby_metadata::images::StoredImageBlob;
@@ -171,10 +173,24 @@ struct ScrapeSession<'a> {
     // hide catalog writes that already committed.
     catalog_written: AtomicBool,
     // Set when a concurrent manual edit/identify/lock superseded this scrape's
-    // pre-remote-I/O snapshot so we neither overwrite nor settle scrape history.
+    // pre-remote-I/O or post-bind snapshot so we neither overwrite nor settle
+    // scrape history.
     stale_snapshot: AtomicBool,
+    // Authoritative identity, hierarchy, and lock snapshot carried continuously
+    // from pre-lookup -> bind -> artwork -> metadata apply -> settlement.
+    observed_identity: ObservedScrapeIdentity,
+    // Queue ownership transfers observed during synthetic hierarchy merges.
+    queue_transfers: Vec<TransferredScrapeQueue>,
     // Held until persistence completes, strictly after the entity lock.
     provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl ScrapeSession<'_> {
+    fn record_queue_transfer(&mut self, transfer: TransferredScrapeQueue) {
+        if transfer != TransferredScrapeQueue::None {
+            self.queue_transfers.push(transfer);
+        }
+    }
 }
 
 pub struct ScrapeRequest<'a> {
@@ -200,12 +216,22 @@ pub(crate) fn is_cancelled_anyhow(error: &anyhow::Error) -> bool {
 }
 
 fn retryable_scrape_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<MetadataError>()
-        .is_some_and(MetadataError::is_retryable)
-        || error
-            .downcast_ref::<emby_db::DbError>()
-            .is_some_and(emby_db::DbError::is_retryable_db_error)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<MetadataError>()
+            .is_some_and(MetadataError::is_retryable)
+            || cause
+                .downcast_ref::<emby_db::DbError>()
+                .is_some_and(emby_db::DbError::is_retryable_db_error)
+            || cause
+                .downcast_ref::<emby_scanner::ScannerError>()
+                .is_some_and(|err| match err {
+                    emby_scanner::ScannerError::IoError(io) => {
+                        MetadataError::IoError(std::io::Error::from(io.kind())).is_retryable()
+                    }
+                    emby_scanner::ScannerError::ValidationError(_) => false,
+                })
+    })
 }
 
 /// Scrape one version, recording the result against the surviving version.
@@ -215,7 +241,12 @@ pub async fn scrape_item_full(
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
-    scrape_tracked(pool, cache_dir, artwork, request, None, true, &mut false).await
+    let queue = if request.options.local_sidecar_only {
+        QueueSettlement::Manual(None)
+    } else {
+        QueueSettlement::Manual(queue_row_snapshot(pool, request.item_id).await?)
+    };
+    scrape_tracked(pool, cache_dir, artwork, request, None, queue, &mut false).await
 }
 
 pub(crate) async fn scrape_tracked(
@@ -224,13 +255,14 @@ pub(crate) async fn scrape_tracked(
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
     actor_enrichment: Option<&ActorEnrichmentRuntime>,
-    settle_queue: bool,
+    mut queue_settlement: QueueSettlement,
     catalog_written: &mut bool,
 ) -> anyhow::Result<ScrapeOutcome> {
     let mut version_id = request.item_id;
     let mut stale_snapshot = false;
+    let mut observed_identity = None;
     let options = request.options;
-    let result = scrape_version(
+    let mut result = scrape_version(
         pool,
         &mut version_id,
         cache_dir,
@@ -239,6 +271,8 @@ pub(crate) async fn scrape_tracked(
         actor_enrichment,
         catalog_written,
         &mut stale_snapshot,
+        &mut observed_identity,
+        &mut queue_settlement,
     )
     .await;
     if !options.local_sidecar_only && !stale_snapshot {
@@ -264,29 +298,29 @@ pub(crate) async fn scrape_tracked(
                 }
             }
         };
-        *catalog_written |= result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed);
-        if settle_queue {
-            finish_scrape_attempt(pool, version_id, status).await?;
-        } else {
-            finish_catch_up_attempt(pool, version_id, status).await?;
+        let wrote_catalog =
+            *catalog_written || result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed);
+        *catalog_written = wrote_catalog;
+        let settled = settle_scrape_attempt(
+            pool,
+            version_id,
+            status,
+            observed_identity.as_ref(),
+            &queue_settlement,
+        )
+        .await?;
+        if settled == SettlementOutcome::SkippedStaleOrSuperseded
+            && !wrote_catalog
+            && (matches!(result, Ok(ScrapeOutcome::NoMatch)) || result.is_err())
+        {
+            info!(
+                item_id = %version_id,
+                "Skipping stale or superseded scrape settlement because entity identity, locks, or queue ownership changed concurrently"
+            );
+            result = Ok(ScrapeOutcome::SkippedLocked);
         }
     }
     result
-}
-
-fn row_identity_and_locks_match(expected: &MediaItemRow, live: &MediaItemRow) -> bool {
-    expected.entity_id == live.entity_id
-        && expected.is_locked == live.is_locked
-        && expected.locked_fields == live.locked_fields
-        && expected.provider_ids == live.provider_ids
-}
-
-async fn observed_row_changed(pool: &PgPool, version_id: i64, expected: &MediaItemRow) -> bool {
-    match emby_db::repo::items::get_by_id(pool, version_id).await {
-        Ok(Some(live)) => !row_identity_and_locks_match(expected, &live),
-        Ok(None) => true,
-        Err(_) => false,
-    }
 }
 
 fn drop_conflicting_locked_nfo(
@@ -318,6 +352,8 @@ async fn scrape_version(
     actor_enrichment: Option<&ActorEnrichmentRuntime>,
     catalog_written: &mut bool,
     stale_snapshot: &mut bool,
+    observed_identity_out: &mut Option<ObservedScrapeIdentity>,
+    queue_settlement: &mut QueueSettlement,
 ) -> anyhow::Result<ScrapeOutcome> {
     let ScrapeRequest {
         name,
@@ -386,7 +422,9 @@ async fn scrape_version(
         None => return Ok(ScrapeOutcome::NoMatch),
     };
 
+    let current_observed = ObservedScrapeIdentity::from_row(&current_row)?;
     if current_row.is_locked() {
+        *observed_identity_out = Some(current_observed);
         return Ok(ScrapeOutcome::SkippedLocked);
     }
     let current_has_locked_fields = current_row
@@ -437,6 +475,8 @@ async fn scrape_version(
         retrying,
         catalog_written: AtomicBool::new(false),
         stale_snapshot: AtomicBool::new(false),
+        observed_identity: current_observed,
+        queue_transfers: Vec::new(),
         provider_guard: None,
     };
     let mut identity = IdentityResolution::new_with_lock(
@@ -447,7 +487,7 @@ async fn scrape_version(
         options,
         provider_ids_locked,
     );
-    let mut result = async {
+    let result = async {
         if let Some(outcome) = session.reuse_local(&identity).await? {
             return Ok(outcome);
         }
@@ -491,26 +531,103 @@ async fn scrape_version(
         .await
     }
     .await;
-    let wrote_catalog = session.catalog_written.into_inner();
-    let mut is_stale = session.stale_snapshot.into_inner();
-    let unwritten_non_cancel_miss_or_err = !is_stale
-        && !wrote_catalog
-        && (matches!(result, Ok(ScrapeOutcome::NoMatch))
-            || matches!(&result, Err(err) if !is_cancelled_anyhow(err)));
-    if unwritten_non_cancel_miss_or_err && observed_row_changed(pool, item_id, &current_row).await {
+    *catalog_written = session.catalog_written.into_inner();
+    *stale_snapshot = session.stale_snapshot.into_inner();
+    *version_id = session.item_id;
+    *observed_identity_out = Some(session.observed_identity);
+    for transfer in session.queue_transfers {
+        queue_settlement.apply_transfer(transfer);
+    }
+    result
+}
+
+enum BoundScrapeTarget {
+    Ready {
+        binding: MigrationWrite,
+        existing_row: Box<MediaItemRow>,
+        binding_changed: bool,
+    },
+    Finished(ScrapeOutcome),
+}
+
+async fn bind_and_load_target(
+    session: &mut ScrapeSession<'_>,
+    merged: &MetadataResult,
+    replace_provider_ids: bool,
+) -> anyhow::Result<BoundScrapeTarget> {
+    let pool = session.pool;
+    let name = session.name;
+    let provider_ids_json = serde_json::to_value(&merged.provider_ids)?;
+    let Some(bind_outcome) = MediaItemUpdate {
+        provider_ids: Some(provider_ids_json),
+        replace_provider_ids,
+        ..Default::default()
+    }
+    .bind_scraped_if_unchanged(
+        pool,
+        &session.observed_identity,
+        session.options.force_title_search,
+    )
+    .await?
+    else {
+        info!(
+            item_id = %session.item_id,
+            entity_id = %session.observed_identity.entity_id,
+            name = %name,
+            "Aborting stale scrape bind because entity identity, hierarchy, or locks changed concurrently during remote lookup"
+        );
+        session.stale_snapshot.store(true, Ordering::Relaxed);
+        return Ok(BoundScrapeTarget::Finished(ScrapeOutcome::SkippedLocked));
+    };
+    session.record_queue_transfer(bind_outcome.transferred_queue);
+    let binding = bind_outcome.write;
+    let item_id = binding.version_id;
+    session.item_id = item_id;
+    session.observed_identity = bind_outcome.post_bind_snapshot;
+    let rebound = binding.entity_id != session.row.entity_id || item_id != session.row.id;
+    if binding.preserved_locked_target {
+        return Ok(BoundScrapeTarget::Finished(ScrapeOutcome::locked(rebound)));
+    }
+    session.catalog_written.store(true, Ordering::Relaxed);
+    let Some(existing_row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
         info!(
             item_id = %item_id,
-            entity_id = %current_row.entity_id,
+            entity_id = %session.observed_identity.entity_id,
             name = %name,
-            "Skipping stale scrape settlement because entity identity or locks changed concurrently"
+            "Media version disappeared after scrape bind; aborting stale metadata write"
         );
-        is_stale = true;
-        result = Ok(ScrapeOutcome::SkippedLocked);
+        session.stale_snapshot.store(true, Ordering::Relaxed);
+        return Ok(BoundScrapeTarget::Finished(ScrapeOutcome::SkippedLocked));
+    };
+    if !session.observed_identity.matches_media_row(&existing_row)? {
+        info!(
+            item_id = %item_id,
+            entity_id = %session.observed_identity.entity_id,
+            name = %name,
+            "Entity identity, hierarchy, or locks changed between scrape bind and reread; aborting stale artwork and metadata write"
+        );
+        session.stale_snapshot.store(true, Ordering::Relaxed);
+        return Ok(BoundScrapeTarget::Finished(ScrapeOutcome::SkippedLocked));
     }
-    *catalog_written = wrote_catalog;
-    *stale_snapshot = is_stale;
-    *version_id = session.item_id;
-    result
+    // Re-check `is_locked` AFTER binding to the canonical entity: a newly
+    // discovered second version can bind onto an already-locked work.
+    let binding_changed = rebound || existing_row.provider_ids != session.row.provider_ids;
+    if existing_row.is_locked() {
+        info!(
+            item_id = %item_id,
+            entity_id = %existing_row.entity_id,
+            name = %name,
+            "Canonical entity has LockData enabled; keeping version binding without overwriting locked metadata or artwork"
+        );
+        return Ok(BoundScrapeTarget::Finished(ScrapeOutcome::locked(
+            binding_changed,
+        )));
+    }
+    Ok(BoundScrapeTarget::Ready {
+        binding,
+        existing_row: Box::new(existing_row),
+        binding_changed,
+    })
 }
 
 async fn persist_scrape(
@@ -533,58 +650,34 @@ async fn persist_scrape(
     // Bind the file version to its canonical work before importing artwork.
     // This makes two parallel version scrapes share one entity, normalized
     // identity mapping, image records, and cache filename prefix.
-    let provider_ids_json = serde_json::to_value(&merged.provider_ids)?;
-    let Some(binding) = MediaItemUpdate {
-        provider_ids: Some(provider_ids_json),
-        replace_provider_ids,
-        ..Default::default()
-    }
-    .bind_scraped_if_unchanged(pool, session.row, session.options.force_title_search)
-    .await?
-    else {
-        info!(
-            item_id = %session.item_id,
-            entity_id = %session.row.entity_id,
-            name = %name,
-            "Aborting stale scrape bind because entity identity or locks changed concurrently during remote lookup"
-        );
-        session.stale_snapshot.store(true, Ordering::Relaxed);
-        return Ok(ScrapeOutcome::SkippedLocked);
-    };
+    let (binding, existing_row, binding_changed) =
+        match bind_and_load_target(session, merged, replace_provider_ids).await? {
+            BoundScrapeTarget::Ready {
+                binding,
+                existing_row,
+                binding_changed,
+            } => (binding, *existing_row, binding_changed),
+            BoundScrapeTarget::Finished(outcome) => return Ok(outcome),
+        };
     let item_id = binding.version_id;
-    session.item_id = item_id;
-    let rebound = binding.entity_id != session.row.entity_id || item_id != session.row.id;
-    if binding.preserved_locked_target {
-        return Ok(ScrapeOutcome::locked(rebound));
-    }
-    session.catalog_written.store(true, Ordering::Relaxed);
-    let existing_row = emby_db::repo::items::get_by_id(pool, item_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!("Media version {item_id} disappeared during metadata scrape")
-        })?;
-    // Re-check `is_locked` AFTER binding to the canonical entity: a newly
-    // discovered second version can bind onto an already-locked work, or a user
-    // could enable LockData while upstream HTTP requests were in flight.
-    let binding_changed = rebound || existing_row.provider_ids != session.row.provider_ids;
-    if existing_row.is_locked() {
+    let artwork =
+        refresh_artwork(session, &existing_row, image_providers, image_lang, merged).await?;
+    if session.stale_snapshot.load(Ordering::Relaxed) {
         info!(
             item_id = %item_id,
             entity_id = %existing_row.entity_id,
             name = %name,
-            "Canonical entity has LockData enabled; keeping version binding without overwriting locked metadata or artwork"
+            "Parent hierarchy changed during artwork refresh; discarding stale metadata patch without settling queue"
         );
-        return Ok(ScrapeOutcome::locked(binding_changed));
+        return Ok(ScrapeOutcome::locked(binding_changed || artwork.changed));
     }
-    let artwork =
-        refresh_artwork(session, &existing_row, image_providers, image_lang, merged).await?;
     let dispatch = artwork.dispatch;
     let update = metadata_update(session, &existing_row, merged);
     // The artwork fetch may have overlapped a user's manual re-identification,
-    // reset, or field-lock edit. Abort cleanly without settling the scrape
-    // queue if the snapshot drifted.
-    let Some(write) = update
-        .apply_scraped_if_unchanged(pool, &existing_row)
+    // reset, hierarchy edit, or field-lock edit. Abort cleanly without settling
+    // the scrape queue if the authoritative post-bind snapshot drifted.
+    let Some(apply_outcome) = update
+        .apply_scraped_if_unchanged(pool, &session.observed_identity)
         .await?
     else {
         session.stale_snapshot.store(true, Ordering::Relaxed);
@@ -592,12 +685,15 @@ async fn persist_scrape(
             item_id = %item_id,
             entity_id = %existing_row.entity_id,
             name = %name,
-            "Entity identity or field locks changed during artwork refresh; discarding stale metadata patch without settling queue"
+            "Entity identity, hierarchy, or field locks changed during artwork refresh; discarding stale metadata patch without settling queue"
         );
-        return Ok(ScrapeOutcome::SkippedLocked);
+        return Ok(ScrapeOutcome::locked(binding_changed || artwork.changed));
     };
+    session.record_queue_transfer(apply_outcome.transferred_queue);
+    let write = apply_outcome.write;
     let metadata_item_id = write.version_id;
     session.item_id = metadata_item_id;
+    session.observed_identity = apply_outcome.post_bind_snapshot;
     if write.preserved_locked_target {
         return Ok(ScrapeOutcome::locked(
             binding_changed
@@ -1077,7 +1173,11 @@ fn tmdb_external_url(
 fn build_external_urls(meta: &MetadataResult, media_type: MediaType) -> serde_json::Value {
     let mut urls = Vec::new();
 
-    if let Some(bangumi) = provider_id(&meta.provider_ids, "Bangumi") {
+    if let Some(bangumi) = match media_type {
+        MediaType::Season => provider_id(&meta.provider_ids, "BangumiSeries")
+            .or_else(|| provider_id(&meta.provider_ids, "Bangumi").filter(|id| !id.contains(':'))),
+        _ => provider_id(&meta.provider_ids, "Bangumi"),
+    } {
         let url = match media_type {
             MediaType::Episode => Some(format!("https://bgm.tv/ep/{bangumi}")),
             MediaType::Movie | MediaType::Series | MediaType::Season => {
@@ -1150,17 +1250,22 @@ fn provider_ids_json_to_map(value: &serde_json::Value) -> HashMap<String, String
 
 struct SeriesContext {
     ids: HashMap<String, String>,
+    normalized_provider_ids: Vec<(String, String)>,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
 }
 
-impl From<emby_db::repo::items::SeriesHierarchy> for SeriesContext {
-    fn from(row: emby_db::repo::items::SeriesHierarchy) -> Self {
-        Self {
+impl TryFrom<emby_db::repo::items::SeriesHierarchy> for SeriesContext {
+    type Error = emby_db::DbError;
+
+    fn try_from(row: emby_db::repo::items::SeriesHierarchy) -> Result<Self, Self::Error> {
+        let normalized_provider_ids = normalize_observed_provider_map(&row.provider_ids)?;
+        Ok(Self {
             ids: provider_ids_json_to_map(&row.provider_ids),
+            normalized_provider_ids,
             parent_index_number: row.parent_index_number,
             index_number: row.index_number,
-        }
+        })
     }
 }
 
@@ -1185,11 +1290,16 @@ impl<'a> SeriesLookup<'a> {
         self.row
             .get_or_try_init(|| async {
                 emby_db::repo::items::series_hierarchy(self.pool, self.item_id)
-                    .await
-                    .map(|row| row.map(SeriesContext::from))
+                    .await?
+                    .map(SeriesContext::try_from)
+                    .transpose()
             })
             .await
             .map(Option::as_ref)
+    }
+
+    fn loaded(&self) -> Option<Option<&SeriesContext>> {
+        self.row.get().map(Option::as_ref)
     }
 
     async fn key(

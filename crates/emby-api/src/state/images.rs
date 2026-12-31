@@ -714,6 +714,18 @@ impl ArtworkRoutes {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_image_header_probe_concurrency(mut self, max_concurrent: usize) -> Self {
+        Arc::make_mut(&mut self.images).image_header_probe_semaphore =
+            Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_image_header_probe_permits(&self) -> usize {
+        self.images.image_header_probe_semaphore.available_permits()
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_image_target_cache_limits(
         mut self,
         hot_limit: usize,
@@ -844,6 +856,29 @@ impl ArtworkRoutes {
         })
     }
 
+    /// Read stored image header dimensions on a blocking worker while holding an
+    /// owned header-probe permit inside the blocking closure so cancelling the
+    /// async request cannot release the permit before the reader actually exits.
+    pub(crate) async fn read_image_dimensions(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<(u32, u32), image::ImageError> {
+        let permit = self
+            .images
+            .image_header_probe_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Image header probe limiter closed",
+                )
+            })?;
+        emby_app::artwork::assets::read_dimensions(path, permit).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn acquire_image_header_probe_permit(
         &self,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {

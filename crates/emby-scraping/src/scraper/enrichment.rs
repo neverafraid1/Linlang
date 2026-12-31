@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use emby_core::concurrency::{InflightClaimSet, InflightGuard, lock_unpoisoned, wait_for_shutdown};
 use emby_db::PgPool;
-use emby_db::repo::people::{PortraitSnapshot, claim_metadata_refreshes};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use emby_db::repo::people::claim_metadata_refreshes;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::warn;
 
 use super::{PersonInfo, refresh_person};
@@ -37,7 +37,7 @@ type TestJobFn =
 enum JobPayload {
     RefreshPerson {
         batch: Arc<ActorBatch>,
-        snapshot: Box<PortraitSnapshot>,
+        identity_key: String,
         credit: Box<PersonInfo>,
     },
     #[cfg(test)]
@@ -54,16 +54,37 @@ impl Job {
         match self.payload {
             JobPayload::RefreshPerson {
                 batch,
-                snapshot,
+                identity_key,
                 credit,
             } => {
+                if shutdown_signaled(cancel_rx) || shutdown_signaled(shutdown_rx) {
+                    return;
+                }
+                // Claim the 1-hour refresh cooldown strictly at worker
+                // execution time so queued jobs discarded on shutdown never
+                // burn their retry window.
+                let snapshots = match claim_metadata_refreshes(
+                    &batch.pool,
+                    std::slice::from_ref(&identity_key),
+                )
+                .await
+                {
+                    Ok(snapshots) => snapshots,
+                    Err(error) => {
+                        warn!(%error, identity_key, "Cannot reserve person metadata refresh");
+                        return;
+                    }
+                };
+                let Some(snapshot) = snapshots.into_iter().next() else {
+                    return;
+                };
                 refresh_person(
                     &batch.pool,
                     &batch.provider,
                     &batch.client,
                     &batch.cache_dir,
                     &batch.language,
-                    *snapshot,
+                    snapshot,
                     *credit,
                     cancel_rx,
                     shutdown_rx,
@@ -169,30 +190,60 @@ impl ActorEnrichmentRuntime {
         if let Some(tx) = state.tx.as_ref().filter(|tx| !tx.is_closed()) {
             return Some((tx.clone(), state.cancel_tx.subscribe()));
         }
-        let (tx, rx) = mpsc::channel::<Job>(self.inner.capacity);
-        let receiver = Arc::new(tokio::sync::Mutex::new(rx));
-        let mut handles = Vec::with_capacity(self.inner.worker_count);
-        for _ in 0..self.inner.worker_count {
-            let receiver = Arc::clone(&receiver);
-            let mut worker_cancel_rx = state.cancel_tx.subscribe();
-            let mut worker_shutdown_rx = self.inner.shutdown_rx.clone();
-            handles.push(tokio::spawn(async move {
-                loop {
-                    let job = {
-                        let mut guard = receiver.lock().await;
-                        tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut worker_shutdown_rx) => None,
-                            _ = wait_for_shutdown(&mut worker_cancel_rx) => None,
-                            job = guard.recv() => job,
+        let (tx, mut rx) = mpsc::channel::<Job>(self.inner.capacity);
+        let permits = Arc::new(Semaphore::new(self.inner.worker_count));
+        let mut dispatch_cancel_rx = state.cancel_tx.subscribe();
+        let mut dispatch_shutdown_rx = self.inner.shutdown_rx.clone();
+        let worker_cancel_template = state.cancel_tx.subscribe();
+        let worker_shutdown_template = self.inner.shutdown_rx.clone();
+        let dispatcher = tokio::spawn(async move {
+            let mut tasks = JoinSet::new();
+            loop {
+                while tasks.try_join_next().is_some() {}
+                let permit = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut dispatch_shutdown_rx) => break,
+                    _ = wait_for_shutdown(&mut dispatch_cancel_rx) => break,
+                    acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    },
+                };
+                let job = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut dispatch_shutdown_rx) => {
+                        drop(permit);
+                        break;
+                    }
+                    _ = wait_for_shutdown(&mut dispatch_cancel_rx) => {
+                        drop(permit);
+                        break;
+                    }
+                    job = rx.recv() => match job {
+                        Some(job) => job,
+                        None => {
+                            drop(permit);
+                            break;
                         }
-                    };
-                    let Some(job) = job else { break };
+                    },
+                };
+                let worker_cancel_rx = worker_cancel_template.clone();
+                let worker_shutdown_rx = worker_shutdown_template.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
                     job.run(&worker_cancel_rx, &worker_shutdown_rx).await;
+                });
+            }
+            // Drop unstarted buffered jobs without touching DB cooldowns, then
+            // drain every already-started task cleanly to completion.
+            drop(rx);
+            while let Some(joined) = tasks.join_next().await {
+                if let Err(error) = joined {
+                    warn!(%error, "Actor enrichment task exited with error during shutdown");
                 }
-            }));
-        }
-        state.workers.extend(handles);
+            }
+        });
+        state.workers.push(dispatcher);
         let cancel_rx = state.cancel_tx.subscribe();
         state.tx = Some(tx.clone());
         Some((tx, cancel_rx))
@@ -238,57 +289,30 @@ impl ActorEnrichmentRuntime {
         }
     }
 
-    pub(super) async fn enqueue(&self, mut batch: ActorBatch, people: HashMap<String, PersonInfo>) {
+    pub(super) fn enqueue(&self, mut batch: ActorBatch, people: HashMap<String, PersonInfo>) {
         let Some((tx, cancel_rx)) = self.ensure_open_sender() else {
             return;
         };
-        // Reserve both queue space and the local identity before recording a
-        // database refresh attempt. Never spend the retry window on dropped jobs.
-        let mut reserved: HashMap<_, _> = people
-            .into_iter()
-            .filter(|(_, person)| person.provider_ids.contains_key("Tmdb"))
-            .filter_map(|(id, credit)| Some((id.clone(), (self.reserve(&tx, &id)?, credit))))
-            .collect();
-        drop(tx);
-        if reserved.is_empty() || self.is_shutting_down() {
-            return;
-        }
-        let keys: Vec<_> = reserved.keys().cloned().collect();
-        let snapshots = match claim_metadata_refreshes(&batch.pool, &keys).await {
-            Ok(snapshots) => snapshots,
-            Err(error) => {
-                warn!(%error, "Cannot reserve person metadata refreshes");
-                return;
-            }
-        };
-        if self.is_shutting_down() {
-            return;
-        }
         batch.provider = batch.provider.for_background_enrichment(cancel_rx);
         let batch = Arc::new(batch);
-        let pending: Vec<_> = snapshots
-            .into_iter()
-            .filter_map(|snapshot| {
-                let ((permit, claim), credit) = reserved.remove(&snapshot.identity_key)?;
-                Some((
-                    permit,
-                    Job {
-                        payload: JobPayload::RefreshPerson {
-                            batch: Arc::clone(&batch),
-                            snapshot: Box::new(snapshot),
-                            credit: Box::new(credit),
-                        },
-                        _claim: claim,
-                    },
-                ))
-            })
-            .collect();
-        drop(batch);
-        for (permit, job) in pending {
+        for (identity_key, credit) in people {
             if self.is_shutting_down() {
                 break;
             }
-            let _ = permit.send(job);
+            if !credit.provider_ids.contains_key("Tmdb") {
+                continue;
+            }
+            let Some((permit, claim)) = self.reserve(&tx, &identity_key) else {
+                continue;
+            };
+            let _ = permit.send(Job {
+                payload: JobPayload::RefreshPerson {
+                    batch: Arc::clone(&batch),
+                    identity_key,
+                    credit: Box::new(credit),
+                },
+                _claim: claim,
+            });
         }
     }
 
@@ -420,6 +444,55 @@ mod tests {
         assert!(closed.is_shutting_down());
         assert!(!closed.try_enqueue_custom("after-drop", |_, _| async {}));
         assert!(lock_unpoisoned(&closed.inner.state).workers.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_unstarted_buffered_jobs_without_running_or_leaking_claims()
+    -> anyhow::Result<()> {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runtime = ActorEnrichmentRuntime::with_limits(shutdown_rx, 8, 1);
+
+        let (first_started_tx, first_started_rx) = oneshot::channel();
+        let (release_first_tx, release_first_rx) = oneshot::channel();
+        let buffered_started = Arc::new(AtomicBool::new(false));
+        let buffered_flag = Arc::clone(&buffered_started);
+
+        assert!(runtime.try_enqueue_custom(
+            "person-running",
+            move |_cancel, _shutdown| async move {
+                let _ = first_started_tx.send(());
+                let _ = release_first_rx.await;
+            }
+        ));
+        first_started_rx.await?;
+
+        // Single worker permit is occupied; this job sits buffered in the channel.
+        assert!(runtime.try_enqueue_custom(
+            "person-buffered",
+            move |_cancel, _shutdown| async move {
+                buffered_flag.store(true, Ordering::SeqCst);
+            }
+        ));
+        assert!(
+            runtime
+                .inner
+                .claims
+                .is_claimed(&"person-buffered".to_owned())
+        );
+
+        let drain_runtime = runtime.clone();
+        let mut drain = std::pin::pin!(drain_runtime.shutdown_and_drain());
+        assert!(futures_util::poll!(&mut drain).is_pending());
+
+        let _ = release_first_tx.send(());
+        drain.await;
+
+        assert!(
+            !buffered_started.load(Ordering::SeqCst),
+            "unstarted buffered job must never execute or claim cooldown during shutdown"
+        );
+        assert!(runtime.inner.claims.is_empty());
         Ok(())
     }
 }

@@ -194,6 +194,18 @@
 - **预提交对抗自审拦截 3 项阻断 + 3 项优化修复**：① `ActorEnrichmentRuntime::default()` 持有内部保活发送端并把外部发送端关闭识别为已停机，根除空转自杀与 `JoinHandle` 泄漏；② `TmdbProvider::for_background_enrichment()` 脱离前台 `TaskResponseCache` 并恢复 24h 共享缓存，防止后台演员查询驱逐整季 JSON 或钉死 16 MiB 任务缓存；③ `local_artwork.rs` 将非跳过 I/O 错误统一包装为 `MetadataError::IoError`，确保 FUSE/CD2 `TimedOut` 走瞬态重试而非误删队列；④ 同步修复行锁下读取 `source_trusted_bindings`、catch-up 队列 `observed_type` 对齐、`identify.rs` 切 `IDENTIFICATION_FIELDS`；登记 M4 延后项至 [deferred-edge-cases.md](deferred-edge-cases.md)。
 - **验证（M4 Wave 3）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`python3 -m unittest` 152/152、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 517/517 全过（`emby-db` 142、`emby-metadata` 154、`emby-scraping` 88、`emby-app` 133）；独立临时 PG 19.0 库 `docs/database/verify.sql` + `target_schema_roundtrip`（443 列，`001..009` 幂等重放）1/1 + 5 套集成（`scrape_governance_test` 8、`module4_metadata_images_test` 6、`seaorm_foundation_test` 12、`user_data_decoupling_test` 24、`posterizarr_test` 4）54/54 全过。
 
+### M4 收口（Codex 6.3 Astra Ultra Fast 提交复审闭环，31 个源码与测试文件）
+针对 Codex 对 `d1fd5e4` / `4dea9ae` / `cbe26e7` 独立复审检出的全部 8 项 P1、8 项 P2 与 1 项 OPT（0 P0，`009` 迁移 0 缺陷）完成根因收口：
+- **刮削身份、队列所有权、锁序与边界防护**（`M4-R-P1-01..03` / `M4-R-P1-05..08` / `M4-R-P2-05..08`）：
+  - `ObservedScrapeIdentity` 补齐 `series_entity_id` / `parent_provider_ids` / `parent_index_number` / `index_number` / `index_number_end` 完整层级快照，并在 `bind_scraped_if_unchanged`、`attach_version_if_unchanged`、`apply_scraped_if_unchanged`、`settle_scrape_attempt`、`publish_scraped_image` 与 `replace_entity_images` 全链路行锁下原子校验；
+  - 刮削结算改为单事务原子比对 `QueueRowSnapshot` + 实体身份快照与竞争队列归属（`QueueSettlement::Queued/Manual/CatchUp`），并跟踪合成层级合并后的 `TransferredScrapeQueue`（无竞争迁移 vs 并入已有队列），严禁在并发重识别/改名/新入队后误删新队列行；
+  - `enqueue_scan_scrapes` 与 `merge_queued_metadata_item` 在同批路径变更时剥离旧路径侧车（`nfo_path`/`image_paths`/`replace_local_image_paths`），`publish_local_images` 在 `media_entities -> media_versions` 严锁序内原子校验版本归属与路径消除 TOCTOU；
+  - `ActorEnrichmentRuntime` 升级为按 `entity_id` 串行化并尊重停机取消的受管工作器；`repo/people.rs` 人物身份写入全链路严守咨询锁序并阻断冲突覆盖；手工改 `ProviderIds` 仅在实际变更可信绑定后清理 `needs_confirmation`；`fill_posterizarr` 在 `asset_ids` 后立刻校验 `series_lookup_drifted`。
+- **图片渲染、磁盘预算对账与元数据客户端加固**（`M4-R-P1-04` / `M4-R-P2-01..04` / `M4-R-OPT-01`）：
+  - `RenderedDiskCacheBudget` 引入 `ReconcileWindow` 与 `record_file_removed` 零字节覆盖（防并发扫描与清理窗口双计/漏减）；`emby-api/src/artwork/{plan,render,serve}.rs` 与 `state/images.rs` 修复匿名/认证跟随者升级落盘竞争、尺寸校验与有界解码；`emby-metadata/{bangumi,images,provider/cache}.rs` 收口分页边界、重定向校验与缓存驱逐策略。
+- **预提交对抗自审拦截 3 项阻断 + 2 项细节修复**：① `merge_queued_metadata_item` 路径变更时重置全部路径绑定侧车；② `publish_scraped_image` / `replace_entity_images` 接入 `ObservedScrapeIdentity` 事务内校验且 `fill_posterizarr` 提前检查 `series_lookup_drifted`；③ `publish_local_images` 事务内加 `media_versions FOR SHARE` 校验版本归属与实时路径并移除外置 TOCTOU 读；④ `workers.rs` `record_file_removed` 写入 `0` 字节记录；⑤ `apply_owned_queue_settlement` 在 `Manual(Some(_))` 缺失分支补齐竞争队列校验。
+- **验证（M4 Closeout）**：`cargo fmt --all -- --check` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 1,196/1,196 全过（`emby-app` 743、`emby-db` 153、`emby-metadata` 157、`emby-scraping` 93、`emby-api::artwork` 50）；独立临时 PG 19.0 库 9 套集成（`scrape_governance_test`、`module4_metadata_images_test`、`user_data_decoupling_test`、`seaorm_foundation_test`、`seaorm_batch2_test`、`images_test`、`cover_generator_test`、`posterizarr_test`、`seaorm_batch3_people_test`）73/73 全过。**M4 全部闭环完成。**
+
 ---
 
 ## 七、M5：浏览、发现、合集、播放列表、虚拟库与外部榜单

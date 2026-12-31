@@ -224,6 +224,7 @@ async fn refresh_collection_images(
             slot,
             &image,
             &provider_ids,
+            None,
             false,
         )
         .await

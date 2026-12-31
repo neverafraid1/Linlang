@@ -48,7 +48,13 @@ use crate::{
     },
     orm::{col_eq_any, fetch_optional_value, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
-        VisibilityPolicy, images, seaorm_visibility_condition,
+        VisibilityPolicy, images,
+        scrape_tracking::{
+            ObservedScrapeIdentity, ScrapeAttachOutcome, TransferredScrapeQueue,
+            load_observed_scrape_identity_tx, normalize_observed_pair,
+            transfer_synthetic_scrape_queue_tx,
+        },
+        seaorm_visibility_condition,
         user_data_key::{self, KeySyncExtra, KeySyncMode},
     },
 };
@@ -57,7 +63,7 @@ use crate::{
 /// Matching metadata is shared by moving only the current presentation's
 /// versions to the canonical entity; other directory groups remain intact.
 pub(super) enum CanonicalResolution {
-    Resolved(CanonicalVersion),
+    Resolved(Box<CanonicalVersion>),
     /// A candidate target entity resolved before acquiring Tier 2c row locks
     /// vanished, changed provider identity, conflicted, shifted Episode
     /// coordinates, or changed presentation membership while waiting. Callers
@@ -70,80 +76,6 @@ pub(super) enum CanonicalResolution {
     /// before row locks were acquired. Callers MUST roll back with zero
     /// mutations and MUST NOT settle scrape status over the newer state.
     StaleSnapshot,
-}
-
-/// Concrete pre-remote-I/O identity and lock snapshot captured before remote
-/// provider lookups begin. Re-checked inside the binding transaction strictly
-/// before any split, clear, move, or provider-binding mutation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ObservedScrapeIdentity {
-    pub(super) entity_id: i64,
-    pub(super) normalized_provider_ids: Vec<(String, String)>,
-    pub(super) is_locked: bool,
-    pub(super) locked_fields: Vec<String>,
-}
-
-fn normalize_observed_pair(provider: &str, external_id: &str) -> (String, String) {
-    let provider = provider.trim().to_ascii_lowercase();
-    let trimmed = external_id.trim();
-    let external = if crate::repo::user_data_key::TRUSTED_PROVIDERS.contains(&provider.as_str()) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
-    };
-    (provider, external)
-}
-
-fn normalize_observed_provider_map(value: &JsonValue) -> DbResult<Vec<(String, String)>> {
-    let fields = value
-        .as_object()
-        .ok_or_else(|| DbError::ValidationError("Expected provider IDs object".into()))?;
-    let mut pairs = std::collections::BTreeMap::new();
-    for (name, value) in fields {
-        let id = value
-            .as_str()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| DbError::ValidationError(format!("Invalid {name} identifier")))?;
-        let (provider, external) = normalize_observed_pair(name, id);
-        if !provider.is_empty() {
-            pairs.insert(provider, external);
-        }
-    }
-    Ok(pairs.into_iter().collect())
-}
-
-impl ObservedScrapeIdentity {
-    pub(super) fn from_row(row: &crate::models::MediaItemRow) -> DbResult<Self> {
-        Ok(Self {
-            entity_id: row.entity_id,
-            normalized_provider_ids: normalize_observed_provider_map(&row.provider_ids)?,
-            is_locked: row.is_locked,
-            locked_fields: super::decode_locked_fields(&row.locked_fields)?,
-        })
-    }
-
-    pub(super) fn matches_live(
-        &self,
-        live_entity_id: i64,
-        live_bindings: &[(String, String)],
-        live_is_locked: bool,
-        live_locked_fields: &[String],
-    ) -> bool {
-        if self.entity_id != live_entity_id
-            || self.is_locked != live_is_locked
-            || self.locked_fields != live_locked_fields
-        {
-            return false;
-        }
-        let mut normalized_live: Vec<_> = live_bindings
-            .iter()
-            .map(|(provider, external_id)| normalize_observed_pair(provider, external_id))
-            .collect();
-        normalized_live.sort();
-        normalized_live.dedup();
-        self.normalized_provider_ids == normalized_live
-    }
 }
 
 type ExpectedTarget = (i64, Option<EpisodeCoords>);
@@ -204,7 +136,9 @@ struct LockedEntitySnapshot {
     locked_fields: JsonValue,
     provider_ids: JsonValue,
     content_id: i64,
+    series_entity_id: Option<i64>,
     series_id: Option<i64>,
+    series_provider_ids: Option<JsonValue>,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
     index_number_end: Option<i32>,
@@ -213,6 +147,35 @@ struct LockedEntitySnapshot {
 }
 
 impl LockedEntitySnapshot {
+    fn to_observed_scrape_identity(&self, version_id: i64) -> DbResult<ObservedScrapeIdentity> {
+        let mut normalized_provider_ids: Vec<(String, String)> = self
+            .normalized_identities
+            .iter()
+            .map(|(provider, external_id)| normalize_observed_pair(provider, external_id))
+            .collect();
+        normalized_provider_ids.sort();
+        normalized_provider_ids.dedup();
+        let parent_provider_ids = match (&self.series_entity_id, &self.series_provider_ids) {
+            (Some(_), Some(value)) => {
+                Some(crate::repo::scrape_tracking::normalize_observed_provider_map(value)?)
+            }
+            (Some(_), None) => Some(Vec::new()),
+            (None, _) => None,
+        };
+        Ok(ObservedScrapeIdentity {
+            version_id,
+            entity_id: self.id,
+            normalized_provider_ids,
+            is_locked: self.is_locked,
+            locked_fields: super::decode_locked_fields(&self.locked_fields)?,
+            series_entity_id: self.series_entity_id,
+            parent_provider_ids,
+            parent_index_number: self.parent_index_number,
+            index_number: self.index_number,
+            index_number_end: self.index_number_end,
+        })
+    }
+
     fn has_provider_ids(&self) -> bool {
         self.provider_ids != serde_json::json!({})
     }
@@ -260,6 +223,7 @@ async fn load_locked_entity_snapshots(
         .column((MediaEntities, EntCol::Id))
         .column((MediaEntities, EntCol::LockedFields))
         .column((MediaEntities, EntCol::IsLocked))
+        .column((MediaEntities, Entry::SeriesEntityId))
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
         .and_where(col_eq_any(EntCol::Id, ids.clone()));
     let rows = fetch_rows::<LockedEntitySnapshot>(transaction, &query).await?;
@@ -719,7 +683,7 @@ async fn resolve_without_provider_change(
     // `parent_index_number`) or `TmdbSeries` without changing normalized
     // `provider_ids`, still acquire Tier 1d cross-library key scopes BEFORE
     // Tier 2 row locks so concurrent upgrades share the same advisory lock.
-    let probed_entity = if will_sync_key {
+    let probed = if will_sync_key {
         let (entity_id, item_type) = MediaVersions::find_by_id(version_id)
             .select_only()
             .column(VerCol::EntityId)
@@ -732,51 +696,45 @@ async fn resolve_without_provider_change(
             .ok_or_else(|| orm_err(DbErr::RecordNotFound("version entity".into())))?;
         acquire_udk_scopes_for_entity_in_tx(transaction, entity_id, None, &item_type, provider_ids)
             .await?;
-        Some(entity_id)
+        Some((entity_id, item_type))
     } else {
         None
     };
 
     let entity_id = locks::lock_item_for_edit(transaction, version_id).await?;
-    if probed_entity.is_some_and(|id| id != entity_id) {
+    if probed.as_ref().is_some_and(|(id, _)| *id != entity_id) {
         return Ok(CanonicalResolution::TargetChanged);
     }
     if observed_source.is_some_and(|obs| obs.entity_id != entity_id) {
         return Ok(CanonicalResolution::StaleSnapshot);
     }
+    let mut item_type = probed.map(|(_, kind)| kind).unwrap_or_default();
     let mut import_locks = Vec::new();
     if observed_source.is_some() || locks != MetadataLocks::ManualEdit {
-        let (locked, fields) = MediaEntities::find_by_id(entity_id)
-            .select_only()
-            .columns([EntCol::IsLocked, EntCol::LockedFields])
-            .into_tuple::<(bool, JsonValue)>()
-            .one(transaction)
-            .await
-            .map_err(orm_err)?
-            .ok_or_else(|| orm_err(DbErr::RecordNotFound("source entity".into())))?;
+        let snapshots = load_locked_entity_snapshots(transaction, &[entity_id]).await?;
+        let Some(snapshot) = snapshots.get(&entity_id) else {
+            return Err(orm_err(DbErr::RecordNotFound("source entity".into())));
+        };
+        item_type.clone_from(&snapshot.item_type);
         if let Some(observed) = observed_source {
-            let live_locked = super::decode_locked_fields(&fields)?;
-            let live_bindings: Vec<_> = bindings_for_entities(transaction, vec![entity_id])
-                .await?
-                .into_iter()
-                .map(|(_, provider, external_id)| (provider, external_id))
-                .collect();
-            if !observed.matches_live(entity_id, &live_bindings, locked, &live_locked) {
+            let live = snapshot.to_observed_scrape_identity(version_id)?;
+            if !observed.matches_live(&live) {
                 return Ok(CanonicalResolution::StaleSnapshot);
             }
         }
         if locks != MetadataLocks::ManualEdit {
-            import_locks = locks.locked_fields(&fields)?;
-            if locked {
+            import_locks = locks.locked_fields(&snapshot.locked_fields)?;
+            if snapshot.is_locked {
                 return Ok(CanonicalResolution::SourceLocked(entity_id, import_locks));
             }
         }
     }
-    Ok(CanonicalResolution::Resolved(CanonicalVersion {
+    Ok(CanonicalResolution::Resolved(Box::new(CanonicalVersion {
         import_locks,
         bindings_changed: false,
         entity_id,
         version_id,
+        item_type,
         locked_descendant_entity_ids: Vec::new(),
         key_sync_extra: KeySyncExtra::default(),
         unlocked_descendant_representative_ids: Vec::new(),
@@ -784,7 +742,8 @@ async fn resolve_without_provider_change(
         target_is_locked: false,
         source_conflicted: false,
         source_trusted_bindings: Vec::new(),
-    }))
+        transferred_queue: TransferredScrapeQueue::None,
+    })))
 }
 
 pub(super) async fn synthetic_version_id(
@@ -991,7 +950,7 @@ async fn apply_canonical_redirect(
     allow_source_absorption: bool,
     source_series_child_entities: Vec<i64>,
     key_sync_extra: &mut KeySyncExtra,
-) -> DbResult<(i64, i64)> {
+) -> DbResult<(i64, i64, TransferredScrapeQueue)> {
     if is_synthetic && matches!(item_type, "Series" | "Season") {
         let target_version_id = target_synthetic_version_id.ok_or_else(|| {
             DbError::InternalError(
@@ -1010,21 +969,22 @@ async fn apply_canonical_redirect(
                 .repointed_descendant_ids
                 .extend(source_series_child_entities);
         }
-        if let Some(old_key) = remove_redundant_synthetic_hierarchy_version(
+        let (old_key, transferred_queue) = remove_redundant_synthetic_hierarchy_version(
             transaction,
             version_id,
             presentation_id,
             current_entity_id,
             target_version_id,
         )
-        .await?
+        .await?;
+        if let Some(old_key) = old_key
             && allow_source_absorption
         {
             key_sync_extra
                 .absorbed_source_keys
                 .push((old_key, target_entity_id));
         }
-        return Ok((target_version_id, target_entity_id));
+        return Ok((target_version_id, target_entity_id, transferred_queue));
     }
 
     if is_synthetic
@@ -1049,7 +1009,7 @@ async fn apply_canonical_redirect(
             .absorbed_source_keys
             .push((old_key, target_entity_id));
     }
-    Ok((version_id, target_entity_id))
+    Ok((version_id, target_entity_id, TransferredScrapeQueue::None))
 }
 
 async fn reject_manual_group_change(
@@ -1207,16 +1167,11 @@ pub(super) async fn canonical_entity_for_version_with_options(
     let Some(source_snapshot) = snapshots.get(&initial_entity_id) else {
         return Ok(CanonicalResolution::TargetChanged);
     };
-    // Verify pre-remote-I/O identity & lock state BEFORE any lock-skip,
-    // split, clear, redirect, or provider-binding mutation.
+    // Verify pre-remote-I/O identity, hierarchy coordinates, parent bindings,
+    // and lock state BEFORE any lock-skip, split, clear, redirect, or write.
     if let Some(observed) = observed_source {
-        let live_locked_fields = super::decode_locked_fields(&source_snapshot.locked_fields)?;
-        if !observed.matches_live(
-            initial_entity_id,
-            &source_snapshot.normalized_identities,
-            source_snapshot.is_locked,
-            &live_locked_fields,
-        ) {
+        let live = source_snapshot.to_observed_scrape_identity(version_id)?;
+        if !observed.matches_live(&live) {
             return Ok(CanonicalResolution::StaleSnapshot);
         }
     }
@@ -1340,11 +1295,12 @@ pub(super) async fn canonical_entity_for_version_with_options(
     }
 
     let mut canonical_version_id = version_id;
+    let mut transferred_queue = TransferredScrapeQueue::None;
     if let Some(target_entity_id) = matching_entity_id
         && target_entity_id != current_entity_id
     {
         let preserve_target_catalog = target_is_locked || replace_provider_ids || source_conflicted;
-        (canonical_version_id, current_entity_id) = apply_canonical_redirect(
+        (canonical_version_id, current_entity_id, transferred_queue) = apply_canonical_redirect(
             transaction,
             &item_type,
             is_synthetic,
@@ -1378,11 +1334,12 @@ pub(super) async fn canonical_entity_for_version_with_options(
         false
     };
 
-    Ok(CanonicalResolution::Resolved(CanonicalVersion {
+    Ok(CanonicalResolution::Resolved(Box::new(CanonicalVersion {
         import_locks,
         bindings_changed,
         entity_id: current_entity_id,
         version_id: canonical_version_id,
+        item_type,
         locked_descendant_entity_ids,
         key_sync_extra,
         unlocked_descendant_representative_ids,
@@ -1390,7 +1347,8 @@ pub(super) async fn canonical_entity_for_version_with_options(
         target_is_locked,
         source_conflicted,
         source_trusted_bindings,
-    }))
+        transferred_queue,
+    })))
 }
 
 pub(super) struct CanonicalVersion {
@@ -1398,6 +1356,7 @@ pub(super) struct CanonicalVersion {
     pub(super) bindings_changed: bool,
     pub(super) entity_id: i64,
     pub(super) version_id: i64,
+    pub(super) item_type: String,
     pub(super) locked_descendant_entity_ids: Vec<i64>,
     pub(super) key_sync_extra: KeySyncExtra,
     pub(super) unlocked_descendant_representative_ids: Vec<i64>,
@@ -1405,6 +1364,7 @@ pub(super) struct CanonicalVersion {
     pub(super) target_is_locked: bool,
     pub(super) source_conflicted: bool,
     pub(super) source_trusted_bindings: Vec<(String, String)>,
+    pub(super) transferred_queue: TransferredScrapeQueue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1435,7 +1395,7 @@ pub async fn attach_version_to_existing_entity(
     incoming_provider_ids: &JsonValue,
     expected_episode_coords: Option<EpisodeCoords>,
 ) -> DbResult<AttachCanonicalOutcome> {
-    Ok(attach_version_to_existing_entity_checked(
+    let outcome = attach_version_to_existing_entity_checked(
         pool,
         version_id,
         expected_target_entity_id,
@@ -1443,13 +1403,19 @@ pub async fn attach_version_to_existing_entity(
         expected_episode_coords,
         None,
     )
-    .await?
-    .unwrap_or(AttachCanonicalOutcome::TargetChanged))
+    .await?;
+    Ok(match outcome {
+        Some(ScrapeAttachOutcome::Attached { version_id, .. }) => {
+            AttachCanonicalOutcome::Attached(version_id)
+        }
+        None | Some(ScrapeAttachOutcome::TargetChanged) => AttachCanonicalOutcome::TargetChanged,
+    })
 }
 
 /// Same as [`attach_version_to_existing_entity`], additionally verifying an
 /// optional pre-remote-I/O [`ObservedScrapeIdentity`]. Returns `Ok(None)`
-/// without mutating anything when the observed source went stale concurrently.
+/// without mutating anything when the observed source went stale concurrently,
+/// and returns the authoritative post-attach snapshot when attached.
 pub(super) async fn attach_version_to_existing_entity_checked(
     pool: &PgPool,
     version_id: i64,
@@ -1457,12 +1423,12 @@ pub(super) async fn attach_version_to_existing_entity_checked(
     incoming_provider_ids: &JsonValue,
     expected_episode_coords: Option<EpisodeCoords>,
     observed_source: Option<&ObservedScrapeIdentity>,
-) -> DbResult<Option<AttachCanonicalOutcome>> {
+) -> DbResult<Option<ScrapeAttachOutcome>> {
     let is_multi_episode = expected_episode_coords.is_some_and(|c| c.span.is_multi_episode());
     let incoming_identities =
         user_data_key::trusted_provider_pairs_from_json(incoming_provider_ids);
     if !is_multi_episode && incoming_identities.is_empty() {
-        return Ok(Some(AttachCanonicalOutcome::TargetChanged));
+        return Ok(Some(ScrapeAttachOutcome::TargetChanged));
     }
     let empty_providers = serde_json::json!({});
     let effective_providers = if is_multi_episode {
@@ -1489,20 +1455,20 @@ pub(super) async fn attach_version_to_existing_entity_checked(
     )
     .await?
     {
-        CanonicalResolution::Resolved(canonical) => canonical,
+        CanonicalResolution::Resolved(canonical) => *canonical,
         CanonicalResolution::StaleSnapshot => {
             transaction.rollback().await.map_err(orm_err)?;
             return Ok(None);
         }
         CanonicalResolution::TargetChanged | CanonicalResolution::SourceLocked(..) => {
             transaction.rollback().await.map_err(orm_err)?;
-            return Ok(Some(AttachCanonicalOutcome::TargetChanged));
+            return Ok(Some(ScrapeAttachOutcome::TargetChanged));
         }
     };
 
     if canonical.entity_id != expected_target_entity_id {
         transaction.rollback().await.map_err(orm_err)?;
-        return Ok(Some(AttachCanonicalOutcome::TargetChanged));
+        return Ok(Some(ScrapeAttachOutcome::TargetChanged));
     }
 
     if !canonical.locked_descendant_entity_ids.is_empty()
@@ -1519,8 +1485,18 @@ pub(super) async fn attach_version_to_existing_entity_checked(
         )
         .await?;
     }
+    let post_attach_snapshot =
+        load_observed_scrape_identity_tx(&transaction, canonical.version_id, canonical.entity_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::InternalError("Attached canonical entity vanished before commit".into())
+            })?;
     transaction.commit().await.map_err(orm_err)?;
-    Ok(Some(AttachCanonicalOutcome::Attached(canonical.version_id)))
+    Ok(Some(ScrapeAttachOutcome::Attached {
+        version_id: canonical.version_id,
+        post_attach_snapshot,
+        transferred_queue: canonical.transferred_queue,
+    }))
 }
 
 /// Resolve a public version to its current playback identity without loading
@@ -1651,7 +1627,7 @@ async fn remove_redundant_synthetic_hierarchy_version(
     source_presentation_id: i64,
     source_entity_id: i64,
     target_version_id: i64,
-) -> DbResult<Option<i64>> {
+) -> DbResult<(Option<i64>, TransferredScrapeQueue)> {
     // Both sets must contain exactly the locked source. A second match is
     // sufficient to reject the operation, even for a large presentation.
     let members = MediaVersions::find()
@@ -1673,6 +1649,10 @@ async fn remove_redundant_synthetic_hierarchy_version(
         ));
     }
 
+    let transferred_queue =
+        transfer_synthetic_scrape_queue_tx(transaction, source_version_id, target_version_id)
+            .await?;
+
     locks::migrate_version_references(transaction, &[source_version_id], &[target_version_id])
         .await?;
 
@@ -1681,7 +1661,8 @@ async fn remove_redundant_synthetic_hierarchy_version(
         .await
         .map_err(orm_err)?;
     cleanup::delete_empty_presentations(transaction, vec![source_presentation_id]).await?;
-    cleanup::delete_entity_if_unused(transaction, source_entity_id).await
+    let absorbed_key = cleanup::delete_entity_if_unused(transaction, source_entity_id).await?;
+    Ok((absorbed_key, transferred_queue))
 }
 
 /// Only these item types expose sibling versions in detail and playback responses.
@@ -1867,8 +1848,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn observed_scrape_identity_detects_entity_provider_and_lock_drift() -> DbResult<()> {
+    fn observed_scrape_identity_detects_entity_provider_hierarchy_and_lock_drift() -> DbResult<()> {
+        use crate::repo::scrape_tracking::normalize_observed_provider_map;
+
         let observed = ObservedScrapeIdentity {
+            version_id: 100,
             entity_id: 42,
             normalized_provider_ids: normalize_observed_provider_map(&json!({
                 "Tmdb": "27205",
@@ -1877,33 +1861,84 @@ mod tests {
             }))?,
             is_locked: false,
             locked_fields: vec!["Overview".into()],
+            series_entity_id: Some(7),
+            parent_provider_ids: Some(vec![("tmdb".into(), "1396".into())]),
+            parent_index_number: Some(1),
+            index_number: Some(3),
+            index_number_end: None,
         };
-        let matching_live = vec![
-            ("custom".to_string(), "AbC".to_string()),
-            ("imdb".to_string(), "tt1375666".to_string()),
-            ("tmdb".to_string(), "27205".to_string()),
-        ];
-        assert!(observed.matches_live(42, &matching_live, false, &["Overview".into()]));
+        let base_live = ObservedScrapeIdentity {
+            version_id: 100,
+            entity_id: 42,
+            normalized_provider_ids: vec![
+                ("custom".to_string(), "AbC".to_string()),
+                ("imdb".to_string(), "tt1375666".to_string()),
+                ("tmdb".to_string(), "27205".to_string()),
+            ],
+            is_locked: false,
+            locked_fields: vec!["Overview".into()],
+            series_entity_id: Some(7),
+            parent_provider_ids: Some(vec![("tmdb".into(), "1396".into())]),
+            parent_index_number: Some(1),
+            index_number: Some(3),
+            index_number_end: None,
+        };
+        assert!(observed.matches_live(&base_live));
         // Different entity ID (version moved/split concurrently)
-        assert!(!observed.matches_live(43, &matching_live, false, &["Overview".into()]));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            entity_id: 43,
+            ..base_live.clone()
+        }));
         // Concurrent manual identity edit
-        let reidentified = vec![
-            ("custom".to_string(), "AbC".to_string()),
-            ("imdb".to_string(), "tt1375666".to_string()),
-            ("tmdb".to_string(), "99999".to_string()),
-        ];
-        assert!(!observed.matches_live(42, &reidentified, false, &["Overview".into()]));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            normalized_provider_ids: vec![
+                ("custom".to_string(), "AbC".to_string()),
+                ("imdb".to_string(), "tt1375666".to_string()),
+                ("tmdb".to_string(), "99999".to_string()),
+            ],
+            ..base_live.clone()
+        }));
         // Concurrent identity reset
-        assert!(!observed.matches_live(42, &[], false, &["Overview".into()]));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            normalized_provider_ids: vec![],
+            ..base_live.clone()
+        }));
         // Concurrent LockData toggle
-        assert!(!observed.matches_live(42, &matching_live, true, &["Overview".into()]));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            is_locked: true,
+            ..base_live.clone()
+        }));
         // Concurrent locked_fields edit
-        assert!(!observed.matches_live(
-            42,
-            &matching_live,
-            false,
-            &["Overview".into(), "ProviderIds".into()]
-        ));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            locked_fields: vec!["Overview".into(), "ProviderIds".into()],
+            ..base_live.clone()
+        }));
+        // Concurrent parent series reparenting or re-identification
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            series_entity_id: Some(8),
+            ..base_live.clone()
+        }));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            parent_provider_ids: Some(vec![("tmdb".into(), "9999".into())]),
+            ..base_live.clone()
+        }));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            parent_provider_ids: Some(vec![]),
+            ..base_live.clone()
+        }));
+        // Concurrent episode/season coordinate edits
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            parent_index_number: Some(2),
+            ..base_live.clone()
+        }));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            index_number: Some(4),
+            ..base_live.clone()
+        }));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            index_number_end: Some(4),
+            ..base_live
+        }));
         Ok(())
     }
 

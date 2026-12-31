@@ -315,6 +315,15 @@ async fn rank_chart_specs(
     let policy = viewer
         .map(UserAccessContext::visibility_policy)
         .unwrap_or_default();
+    rank_chart_specs_with_policy(pool, charts, visible, policy).await
+}
+
+async fn rank_chart_specs_with_policy(
+    pool: &emby_db::PgPool,
+    charts: &mut [(ChartRankSpec<'_>, ChartRanks)],
+    visible: &[i64],
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+) -> emby_db::DbResult<()> {
     let pin_ids: Vec<_> = charts
         .iter()
         .flat_map(|(list, _)| list.pinned_item_ids.iter().copied())
@@ -485,7 +494,10 @@ fn chart_covers_share_ranks_with_pins_duplicates_and_missing_entries() {
     };
     let ids: Vec<_> = summary.items.iter().map(|item| item.id).collect();
     assert_eq!(ids, [11, 42, 22]);
-    assert_eq!(summary.cover_versions(&HashSet::from([11]), 8), [22]);
+    assert_eq!(
+        cover_slots(summary.items),
+        [Some((1, 11)), None, Some((2, 22))]
+    );
 }
 
 #[cfg(test)]
@@ -552,26 +564,27 @@ fn virtual_entry_policy_enforces_unrated_negative_limit_and_inclusive_tags() {
 /// entries still occupy their rank and excluded posters do not expand the chart.
 pub(crate) async fn cover_versions(
     pool: &emby_db::PgPool,
-    library_id: i64,
-    list_id: Option<i64>,
-    excluded: &HashSet<i64>,
-    limit: usize,
-) -> emby_db::DbResult<Vec<i64>> {
-    let Some(list) = resolve_external_list_for_library(pool, library_id, list_id).await? else {
-        return Ok(vec![]);
-    };
-    let summary = summarize_external_list_visible_targets(pool, &list, None).await?;
-    Ok(summary.cover_versions(excluded, limit))
-}
-impl ExternalListVisibleSummary {
-    fn cover_versions(self, excluded: &HashSet<i64>, limit: usize) -> Vec<i64> {
-        self.items
+    list: &ExternalListRow,
+    sources: &[i64],
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+) -> emby_db::DbResult<Vec<Option<(i64, i64)>>> {
+    let mut charts = [(
+        ChartRankSpec::from_row(list),
+        ChartRanks::new(list.max_items),
+    )];
+    rank_chart_specs_with_policy(pool, &mut charts, sources, policy).await?;
+    Ok(cover_slots(
+        charts
             .into_iter()
-            .filter_map(|item| item.local.map(|_| item.id))
-            .filter(|id| !excluded.contains(id))
-            .take(limit)
-            .collect()
-    }
+            .next()
+            .map_or_else(Vec::new, |(_, ranks)| ranks.items),
+    ))
+}
+fn cover_slots(items: Vec<RankedItem>) -> Vec<Option<(i64, i64)>> {
+    items
+        .into_iter()
+        .map(|item| item.local.map(|(entity, _)| (entity, item.id)))
+        .collect()
 }
 
 /// Resolve the current owners together. An explicitly configured list must

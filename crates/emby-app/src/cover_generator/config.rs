@@ -17,7 +17,17 @@ pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGenera
     let cfg: CoverGeneratorConfig = serde_json::from_str(raw).map_err(|_| invalid())?;
     // Only API edits may normalize values. Reject a baseline if a later
     // save would discard, merge, truncate or rewrite any stored override.
-    if cfg != cfg.clone().normalized() {
+    if cfg.targets.values().any(|target| {
+        target
+            .last_generated_entity_ids
+            .as_ref()
+            .is_some_and(|ids| {
+                target.last_generated_tag.is_none()
+                    || ids.iter().any(|id| *id <= 0)
+                    || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+            })
+    }) || cfg != cfg.clone().normalized()
+    {
         return Err(invalid());
     }
     Ok(cfg)

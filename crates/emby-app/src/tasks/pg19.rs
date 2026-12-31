@@ -244,6 +244,7 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
             width: 1,
             height: 1,
             palette_hex: String::new(),
+            decoded_poster_indices: vec![],
         };
         let result =
             apply_rendered_cover(&state, &descriptor, rendered, CoverAction::Generate(None)).await;

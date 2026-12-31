@@ -69,6 +69,10 @@ pub struct CoverTargetConfig {
     pub excluded_item_ids: Vec<i64>,
     pub last_generated_tag: Option<String>,
     pub last_generated_at: Option<String>,
+    /// None denotes a legacy image with unknown provenance. An empty array
+    /// is positive evidence of a purely decorative render.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_generated_entity_ids: Option<Vec<i64>>,
     pub excluded: bool,
 }
 
@@ -260,10 +264,7 @@ impl CoverGeneratorConfig {
         let title = truncate_trimmed(raw_title, MAX_TITLE_LEN);
         let subtitle = match override_cfg.and_then(|cfg| cfg.subtitle.as_deref()) {
             Some(explicit) => truncate_trimmed(explicit, MAX_SUBTITLE_LEN),
-            None => truncate_trimmed(
-                &default_english_subtitle_for_kind(&title, kind),
-                MAX_SUBTITLE_LEN,
-            ),
+            None => default_target_subtitle(default_name, kind),
         };
         let font = override_cfg
             .and_then(|cfg| cfg.font.as_deref())
@@ -387,6 +388,15 @@ pub fn parse_custom_font_id(font_id: &str) -> Option<Result<String, String>> {
     font_id
         .strip_prefix(CUSTOM_FONT_PREFIX)
         .map(sanitize_custom_font_filename)
+}
+
+/// Always derive from the bounded target name, independently of title edits.
+pub(super) fn default_target_subtitle(name: &str, kind: CoverTargetKind) -> String {
+    let bounded = truncate_trimmed(name, MAX_TITLE_LEN);
+    truncate_trimmed(
+        &default_english_subtitle_for_kind(&bounded, kind),
+        MAX_SUBTITLE_LEN,
+    )
 }
 
 /// Map a library or collection name to a tasteful English subtitle.
@@ -630,6 +640,7 @@ mod tests {
                 pinned_item_ids: vec![101, 102],
                 excluded_item_ids: vec![201],
                 last_generated_tag: Some("abc123".to_string()),
+                last_generated_entity_ids: Some(vec![11, 22]),
                 last_generated_at: Some("2026-12-25T08:00:00Z".to_string()),
                 excluded: false,
             },

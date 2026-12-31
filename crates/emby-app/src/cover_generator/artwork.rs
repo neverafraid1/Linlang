@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) struct SelectedPoster {
+    pub(super) entity_id: i64,
+    pub(super) input: CoverPosterInput,
+}
+
 pub(super) const POSTER_PREFETCH_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -20,7 +25,7 @@ pub(super) async fn append_local_entity_posters_cancellable(
     state: &ImageStore,
     entity_ids: &[i64],
     options: PrefetchOptions,
-    posters: &mut Vec<CoverPosterInput>,
+    posters: &mut Vec<SelectedPoster>,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<bool> {
     if is_cancelled(cancel_rx) {
@@ -48,7 +53,7 @@ pub(super) async fn prefetch_entity_posters_ordered<F, Fut>(
     entity_ids: &[i64],
     paths: &HashMap<(i64, bool), String>,
     options: PrefetchOptions,
-    posters: &mut Vec<CoverPosterInput>,
+    posters: &mut Vec<SelectedPoster>,
     cancel_rx: Option<&watch::Receiver<bool>>,
     read_image: &F,
 ) -> bool
@@ -63,7 +68,7 @@ where
         return true;
     }
 
-    let mut has_backdrop = posters.iter().any(|poster| poster.is_backdrop);
+    let mut has_backdrop = posters.iter().any(|poster| poster.input.is_backdrop);
     let mut start = 0usize;
     if options.prefer_backdrop && !has_backdrop {
         // Once we find one widescreen backdrop for HeroBackdrop, stop backdrop-first
@@ -80,7 +85,7 @@ where
             return false;
         }
         start = consumed;
-        has_backdrop = posters.iter().any(|poster| poster.is_backdrop);
+        has_backdrop = posters.iter().any(|poster| poster.input.is_backdrop);
     }
 
     if posters.len() >= options.limit || start >= entity_ids.len() {
@@ -101,7 +106,7 @@ where
 async fn prefetch_stage<F, Fut>(
     entity_ids: &[i64],
     stage: &PrefetchStage<'_>,
-    posters: &mut Vec<CoverPosterInput>,
+    posters: &mut Vec<SelectedPoster>,
     read_image: &F,
 ) -> (bool, usize)
 where
@@ -126,7 +131,10 @@ where
                 if let Some(path) = path
                     && let Some(bytes) = read_image(path).await
                 {
-                    return Some(CoverPosterInput { bytes, is_backdrop });
+                    return Some(SelectedPoster {
+                        entity_id,
+                        input: CoverPosterInput { bytes, is_backdrop },
+                    });
                 }
             }
             None
@@ -145,7 +153,7 @@ where
         };
         consumed += 1;
         if let Some(poster) = maybe_poster {
-            let found_backdrop = poster.is_backdrop;
+            let found_backdrop = poster.input.is_backdrop;
             posters.push(poster);
             if stage.stop_on_backdrop && found_backdrop {
                 break;

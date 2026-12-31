@@ -1,126 +1,18 @@
 use super::*;
-use crate::user_policy::ParsedUserPolicy;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct UniversalBoxsetScope {
-    pub(super) allowed_library_ids: Vec<i64>,
-    pub(super) max_parental_rating: Option<i32>,
-    pub(super) exclude_unrated: bool,
-    pub(super) blocked_tags: Vec<String>,
-    pub(super) inclusive_tag_allowlists: Vec<Vec<String>>,
-}
-
-/// Computes the universally safe visibility intersection across all active
-/// non-admin users for the single shared system `boxsets` library cover.
-/// Returns `None` if no libraries or ratings remain universally accessible, or
-/// if any persisted active user policy is malformed (Fail-Closed).
-pub(super) fn compute_universal_boxset_scope(
-    all_content_library_ids: &[i64],
-    active_policies: &[serde_json::Value],
-) -> Option<UniversalBoxsetScope> {
-    let mut allowed: Vec<i64> = all_content_library_ids.to_vec();
-    allowed.sort_unstable();
-    allowed.dedup();
-    if allowed.is_empty() {
-        return None;
-    }
-
-    let mut max_parental_rating: Option<i32> = None;
-    let mut exclude_unrated = false;
-    let mut blocked_tags_set: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    let mut inclusive_tag_allowlists: Vec<Vec<String>> = Vec::new();
-
-    for raw in active_policies {
-        let Ok(policy) = ParsedUserPolicy::parse(raw) else {
-            return None;
-        };
-        if policy.is_administrator {
-            continue;
-        }
-
-        if !policy.enable_all_folders {
-            let enabled: HashSet<_> = policy.enabled_folders.iter().copied().collect();
-            allowed.retain(|id| enabled.contains(id));
-            if allowed.is_empty() {
-                return None;
-            }
-        }
-
-        if let Some(rating) = policy.effective_parental_rating_limit() {
-            if rating < 0 {
-                return None;
-            }
-            max_parental_rating = Some(match max_parental_rating {
-                Some(existing) => existing.min(rating),
-                None => rating,
-            });
-        }
-
-        if !policy.effective_block_unrated().is_empty() {
-            exclude_unrated = true;
-        }
-
-        if let Some(tags) = policy.effective_tag_visibility() {
-            if tags.inclusive {
-                let mut allowed_tags = tags.tags;
-                allowed_tags.sort();
-                allowed_tags.dedup();
-                inclusive_tag_allowlists.push(allowed_tags);
-            } else {
-                blocked_tags_set.extend(tags.tags);
-            }
-        }
-    }
-
-    Some(UniversalBoxsetScope {
-        allowed_library_ids: allowed,
-        max_parental_rating,
-        exclude_unrated,
-        blocked_tags: blocked_tags_set.into_iter().collect(),
-        inclusive_tag_allowlists,
-    })
-}
 
 pub(super) async fn collect_boxsets_library_candidates(
     pool: &PgPool,
-    library: &LibraryRow,
+    scope: &CoverScope,
     mode: CoverSelectionMode,
     excluded_set: &HashSet<i64>,
     candidate_limit: usize,
 ) -> DbResult<Vec<i64>> {
-    let grouped = if emby_db::repo::libraries::is_system_boxsets_library(library) {
-        let content_library_ids: Vec<i64> = emby_db::repo::libraries::list_ids_and_types(pool)
-            .await?
-            .into_iter()
-            .filter_map(|(id, is_system_boxsets)| (!is_system_boxsets).then_some(id))
-            .collect();
-        let policies = emby_db::repo::users::list_active_policies(pool).await?;
-        let Some(universal) = compute_universal_boxset_scope(&content_library_ids, &policies)
-        else {
-            return Ok(Vec::new());
-        };
-        let db_scope = emby_db::repo::collections::PublicCollectionSampleScope {
-            allowed_library_ids: Some(&universal.allowed_library_ids),
-            max_parental_rating: universal.max_parental_rating,
-            exclude_unrated: universal.exclude_unrated,
-            blocked_tags: &universal.blocked_tags,
-            inclusive_tag_allowlists: &universal.inclusive_tag_allowlists,
-        };
-        emby_db::repo::collections::list_non_empty_public_collection_item_ids(
-            pool,
-            &db_scope,
-            MAX_BOXSET_SAMPLE_COLLECTIONS,
-        )
-        .await?
-    } else {
-        emby_db::repo::collections::list_non_empty_public_collection_item_ids(
-            pool,
-            &emby_db::repo::collections::PublicCollectionSampleScope::default(),
-            MAX_BOXSET_SAMPLE_COLLECTIONS,
-        )
-        .await?
-    };
+    let grouped = emby_db::repo::collections::list_non_empty_public_collection_item_ids(
+        pool,
+        &scope.as_db_scope(),
+        MAX_BOXSET_SAMPLE_COLLECTIONS,
+    )
+    .await?;
 
     if grouped.is_empty() {
         return Ok(Vec::new());
@@ -169,7 +61,6 @@ pub(super) fn sample_boxset_item_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     #[test]
     fn boxsets_sampling_round_robins_items() {
         let per_col = vec![
@@ -183,86 +74,6 @@ mod tests {
             sampled,
             vec![101, 301, 102, 302, 103, 203],
             "round-robin must sample fairly across public collections while skipping excluded and duplicate items"
-        );
-    }
-
-    #[test]
-    fn universal_boxset_scope_intersects_active_non_admin_folders_ratings_and_tags() {
-        // Admin users do not restrict universal scope.
-        let admin = json!({
-            "IsAdministrator": true,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["10"],
-            "MaxParentalRating": 1,
-            "BlockedTags": ["Secret"]
-        });
-        let unrestricted =
-            compute_universal_boxset_scope(&[20, 10, 30], std::slice::from_ref(&admin))
-                .expect("all libraries remain accessible");
-        assert_eq!(unrestricted.allowed_library_ids, vec![10, 20, 30]);
-        assert_eq!(unrestricted.max_parental_rating, None);
-        assert!(!unrestricted.exclude_unrated);
-        assert!(unrestricted.blocked_tags.is_empty());
-
-        // Active non-admin users intersect EnabledFolders, pick strictest MaxParentalRating,
-        // union BlockedTags, and honor BlockUnratedItems.
-        let user_a = json!({
-            "IsAdministrator": false,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["10", "20"],
-            "MaxParentalRating": 9,
-            "BlockedTags": [" NSFW ", "Adult"]
-        });
-        let user_b = json!({
-            "IsAdministrator": false,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["20", "30"],
-            "MaxParentalRating": 5,
-            "BlockUnratedItems": ["Movie", "Series"],
-            "BlockedTags": ["adult", "Horror"]
-        });
-        let intersected =
-            compute_universal_boxset_scope(&[10, 20, 30], &[admin, user_a.clone(), user_b])
-                .expect("library 20 is shared");
-        assert_eq!(intersected.allowed_library_ids, vec![20]);
-        assert_eq!(intersected.max_parental_rating, Some(5));
-        assert!(intersected.exclude_unrated);
-        assert_eq!(
-            intersected.blocked_tags,
-            vec![
-                "adult".to_string(),
-                "horror".to_string(),
-                "nsfw".to_string()
-            ]
-        );
-
-        // Disjoint EnabledFolders yields None so a clean typography cover is rendered.
-        let user_c = json!({
-            "IsAdministrator": false,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["30"]
-        });
-        assert_eq!(
-            compute_universal_boxset_scope(&[10, 20, 30], &[user_a, user_c]),
-            None
-        );
-
-        // Boolean BlockUnratedItems and negative MaxParentalRating are also respected.
-        let user_bool_unrated = json!({
-            "IsAdministrator": false,
-            "BlockUnratedItems": true
-        });
-        let scope_unrated =
-            compute_universal_boxset_scope(&[10], &[user_bool_unrated]).expect("scope");
-        assert!(scope_unrated.exclude_unrated);
-
-        let user_neg_rating = json!({
-            "IsAdministrator": false,
-            "MaxParentalRating": -1
-        });
-        assert_eq!(
-            compute_universal_boxset_scope(&[10], &[user_neg_rating]),
-            None
         );
     }
 }

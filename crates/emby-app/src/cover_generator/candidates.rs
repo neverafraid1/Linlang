@@ -13,6 +13,19 @@ pub(super) struct CandidatePaginationBudget {
     pub(super) shuffle_seed: u64,
 }
 
+impl TargetDescriptor {
+    pub(super) fn cover_source(&self) -> emby_catalog::covers::CoverSource<'_> {
+        use emby_catalog::covers::CoverSource;
+        match &self.source {
+            TargetSource::PhysicalLibrary(library) => CoverSource::Physical(library),
+            TargetSource::VirtualLibrary { library, config } => {
+                CoverSource::Virtual(library, config)
+            }
+            TargetSource::Collection(collection) => CoverSource::Collection(collection.id),
+        }
+    }
+}
+
 struct PaginationState {
     offset: usize,
     scanned_candidates: usize,
@@ -42,7 +55,12 @@ pub async fn collect_target_posters(
         None,
     )
     .await?
-    .unwrap_or_default())
+    .ok_or_else(|| {
+        AppError::InternalError("Cover poster collection unexpectedly cancelled".into())
+    })?
+    .into_iter()
+    .map(|poster| poster.input)
+    .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56,7 +74,7 @@ pub(super) async fn collect_target_posters_cancellable(
     seed: u64,
     limit: usize,
     cancel_rx: Option<&watch::Receiver<bool>>,
-) -> AppResult<Option<Vec<CoverPosterInput>>> {
+) -> AppResult<Option<Vec<SelectedPoster>>> {
     if is_cancelled(cancel_rx) {
         return Ok(None);
     }
@@ -64,16 +82,14 @@ pub(super) async fn collect_target_posters_cancellable(
         return Ok(Some(Vec::new()));
     }
 
-    use emby_catalog::covers::{
-        CoverSource, candidate_batch_size, candidate_entities, resolve_pinned_entities,
-    };
-    let source = match &target.source {
-        TargetSource::PhysicalLibrary(library) => CoverSource::Physical(library),
-        TargetSource::VirtualLibrary { library, config } => CoverSource::Virtual(library, config),
-        TargetSource::Collection(collection) => CoverSource::Collection(collection.id),
-    };
+    use emby_catalog::covers::{CoverAudience, candidate_batch_size};
+    let plan = target
+        .cover_source()
+        .plan(&state.db, CoverAudience::Shared)
+        .await?;
+    let plan = &plan;
     let batch_size = candidate_batch_size(limit);
-    let pinned_ids = resolve_pinned_entities(&state.db, pinned).await?;
+    let pinned_ids = plan.resolve_pinned_entities(&state.db, pinned).await?;
     if is_cancelled(cancel_rx) {
         return Ok(None);
     }
@@ -97,7 +113,7 @@ pub(super) async fn collect_target_posters_cancellable(
         budget,
         cancel_rx,
         |offset, page_limit| async move {
-            candidate_entities(&state.db, source, mode, excluded, offset, page_limit)
+            plan.candidate_entities(&state.db, mode, excluded, offset, page_limit)
                 .await
                 .map_err(AppError::from)
         },
@@ -137,12 +153,12 @@ pub(super) async fn collect_posters_paginated<Fetch, FetchFut, Load, LoadFut>(
     cancel_rx: Option<&watch::Receiver<bool>>,
     mut fetch_page: Fetch,
     mut load_batch: Load,
-) -> AppResult<Option<Vec<CoverPosterInput>>>
+) -> AppResult<Option<Vec<SelectedPoster>>>
 where
     Fetch: FnMut(usize, usize) -> FetchFut,
     FetchFut: Future<Output = AppResult<(Vec<Option<i64>>, bool)>>,
-    Load: FnMut(Vec<i64>, Vec<CoverPosterInput>) -> LoadFut,
-    LoadFut: Future<Output = AppResult<Option<Vec<CoverPosterInput>>>>,
+    Load: FnMut(Vec<i64>, Vec<SelectedPoster>) -> LoadFut,
+    LoadFut: Future<Output = AppResult<Option<Vec<SelectedPoster>>>>,
 {
     if is_cancelled(cancel_rx) {
         return Ok(None);

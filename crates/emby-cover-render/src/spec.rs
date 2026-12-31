@@ -161,6 +161,9 @@ pub struct RenderedCover {
     pub width: u32,
     pub height: u32,
     pub palette_hex: String,
+    /// Zero-based indices into the `posters` slice that actually decoded and
+    /// participated in the rendered cover.
+    pub decoded_poster_indices: Vec<usize>,
 }
 
 #[cfg(test)]

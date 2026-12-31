@@ -1,5 +1,22 @@
 use super::fonts::load_cover_fonts_for_text;
 use super::*;
+use emby_catalog::covers::CoverAudience;
+
+pub(crate) struct RenderedTarget {
+    image: RenderedCover,
+    contributors: Vec<i64>,
+}
+
+// The settings corruption regression supplies a synthetic, poster-free render.
+#[cfg(test)]
+impl From<RenderedCover> for RenderedTarget {
+    fn from(image: RenderedCover) -> Self {
+        Self {
+            image,
+            contributors: Vec::new(),
+        }
+    }
+}
 
 pub(super) struct EffectiveCoverRender {
     pub(super) resolved: ResolvedCoverTargetConfig,
@@ -23,6 +40,7 @@ pub async fn preview_target_cover(
     );
     render_resolved_target(state, &descriptor, effective.resolved, seed, None)
         .await?
+        .map(|rendered| rendered.image)
         .ok_or_else(|| AppError::InternalError("Cover preview unexpectedly cancelled".into()))
 }
 
@@ -66,28 +84,18 @@ fn resolve_effective_overrides(
     let mut effective = ov.clone();
     let existing_subtitle_none = existing.is_none_or(|e| e.subtitle.is_none());
     // Changing only the title must not also change the resolved subtitle.
-    if effective.title.is_some() && effective.subtitle.is_none() && existing_subtitle_none {
-        let previous_title = existing
-            .and_then(|e| e.title.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_target_name.trim());
-        let bounded_previous = truncate_trimmed(previous_title, MAX_TITLE_LEN);
-        effective.subtitle = Some(default_english_subtitle_for_kind(
-            &bounded_previous,
-            target_kind,
-        ));
-    } else if effective
-        .subtitle
+    // Ignore explicit empty/whitespace title overrides (which clear the title).
+    if effective
+        .title
         .as_deref()
-        .is_some_and(|s| s.trim().is_empty())
+        .is_some_and(|t| !t.trim().is_empty())
+        && effective.subtitle.is_none()
+        && existing_subtitle_none
     {
-        let bounded_default = truncate_trimmed(default_target_name, MAX_TITLE_LEN);
-        effective.subtitle = Some(default_english_subtitle_for_kind(
-            &bounded_default,
-            target_kind,
-        ));
+        effective.subtitle = Some(default_target_subtitle(default_target_name, target_kind));
     }
+    // Preserve Some("") until merge: it clears an old explicit override and
+    // lets resolve_target derive the default without freezing an automatic value.
     effective
 }
 
@@ -110,7 +118,7 @@ pub(super) async fn render_resolved_target(
     resolved: ResolvedCoverTargetConfig,
     seed: u64,
     cancel_rx: Option<&watch::Receiver<bool>>,
-) -> AppResult<Option<RenderedCover>> {
+) -> AppResult<Option<RenderedTarget>> {
     if is_cancelled(cancel_rx) {
         return Ok(None);
     }
@@ -118,6 +126,17 @@ pub(super) async fn render_resolved_target(
     else {
         return Ok(None);
     };
+    render_with_permit(state, descriptor, resolved, seed, cancel_rx, permit).await
+}
+
+async fn render_with_permit(
+    state: &ImageStore,
+    descriptor: &TargetDescriptor,
+    resolved: ResolvedCoverTargetConfig,
+    seed: u64,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> AppResult<Option<RenderedTarget>> {
     if is_cancelled(cancel_rx) {
         return Ok(None);
     }
@@ -167,7 +186,21 @@ pub(super) async fn render_resolved_target(
             spec.title.trim(),
             spec.subtitle.trim(),
         );
-        render_cover(&spec, &posters, &fonts)
+        let (entity_ids, inputs): (Vec<_>, Vec<_>) = posters
+            .into_iter()
+            .map(|poster| (poster.entity_id, poster.input))
+            .unzip();
+        render_cover(&spec, &inputs, &fonts).map(|image| {
+            let contributors = image
+                .decoded_poster_indices
+                .iter()
+                .filter_map(|&idx| entity_ids.get(idx).copied())
+                .collect();
+            RenderedTarget {
+                image,
+                contributors,
+            }
+        })
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Cover render task failed: {error}")))?
@@ -236,6 +269,28 @@ pub async fn generate_and_apply_cover(
 pub(crate) enum CoverAction {
     Generate(Option<Box<CoverOverrideParams>>),
     Batch { force: bool },
+    Repair { stale_tag: String },
+}
+
+impl CoverAction {
+    fn skip_status(
+        &self,
+        cfg: &CoverGeneratorConfig,
+        key: &str,
+        current: Option<&str>,
+    ) -> Option<BatchItemStatus> {
+        match self {
+            Self::Generate(_) => None,
+            Self::Batch { force } => cfg.batch_skip_status(key, current, *force),
+            Self::Repair { stale_tag } => {
+                if current != Some(stale_tag.as_str()) || cfg.is_manual_cover(key, current) {
+                    return Some(BatchItemStatus::SkippedManual);
+                }
+                cfg.is_excluded(key)
+                    .then_some(BatchItemStatus::SkippedExcluded)
+            }
+        }
+    }
 }
 
 pub(crate) enum CoverPublication {
@@ -249,6 +304,7 @@ pub(super) fn finalize_generated_cover_config(
     saved_overrides: Option<&CoverOverrideParams>,
     image_tag: String,
     generated_at: String,
+    contributors: Vec<i64>,
 ) -> CoverGeneratorConfig {
     let entry = cfg.targets.entry(target_key.to_owned()).or_default();
     if let Some(overrides) = saved_overrides {
@@ -256,16 +312,22 @@ pub(super) fn finalize_generated_cover_config(
     }
     entry.last_generated_tag = Some(image_tag);
     entry.last_generated_at = Some(generated_at);
+    entry.last_generated_entity_ids = Some(contributors);
     cfg.normalized()
 }
 
 pub(crate) async fn apply_rendered_cover(
     state: &ImageStore,
     descriptor: &TargetDescriptor,
-    rendered: RenderedCover,
+    rendered: impl Into<RenderedTarget>,
     action: CoverAction,
 ) -> AppResult<CoverPublication> {
-    let owner_type = descriptor.kind.owner_type();
+    let RenderedTarget {
+        image: rendered,
+        contributors,
+    } = rendered.into();
+    let kind = descriptor.kind;
+    let owner_type = kind.owner_type();
     let id = descriptor.target_id;
     let target_key = descriptor.target_key.clone();
     // Reject malformed settings before creating a blob. Concurrent edits are
@@ -274,6 +336,19 @@ pub(crate) async fn apply_rendered_cover(
     let jobs = state.jobs.clone();
     let state = state.clone();
     jobs.run_owned(async move {
+        // Re-read the target, grants, membership and item metadata after
+        // rendering and before staging a blob on disk. Do not borrow a second
+        // pool connection while holding the publication transaction.
+        let current = resolve_target_by_id(&state, kind, id).await?;
+        let plan = current
+            .cover_source()
+            .plan(&state.db, CoverAudience::Shared)
+            .await?;
+        if !plan.permits_contributors(&state.db, &contributors).await? {
+            return Err(AppError::Conflict(
+                "Cover contributors are no longer eligible".into(),
+            ));
+        }
         let image = state
             .stage_primary_image(&rendered.bytes, rendered.content_type)
             .await?;
@@ -285,14 +360,13 @@ pub(crate) async fn apply_rendered_cover(
             let cfg = parse_persisted_config(raw.as_deref())?;
             let previous =
                 emby_db::repo::images::lock_owner_image_tx(&tx, owner_type, id, &image).await?;
-            if let CoverAction::Batch { force } = action
-                && let Some(status) = cfg.batch_skip_status(
-                    &target_key,
-                    previous.as_ref().map(|(_, tag)| tag.as_str()),
-                    force,
-                )
-            {
+            let previous_tag = previous.as_ref().map(|(_, tag)| tag.as_str());
+            if let Some(status) = action.skip_status(&cfg, &target_key, previous_tag) {
                 tx.rollback().await?;
+                if !image.reused_blob {
+                    crate::image_store::remove_unreferenced_image_paths(&state, &[image.path])
+                        .await;
+                }
                 return Ok(CoverPublication::Skipped(
                     status,
                     previous.map(|(_, tag)| tag),
@@ -300,7 +374,7 @@ pub(crate) async fn apply_rendered_cover(
             }
             let saved_overrides = match &action {
                 CoverAction::Generate(overrides) => overrides.as_deref(),
-                CoverAction::Batch { .. } => None,
+                CoverAction::Batch { .. } | CoverAction::Repair { .. } => None,
             };
             let updated_cfg = finalize_generated_cover_config(
                 cfg,
@@ -308,6 +382,7 @@ pub(crate) async fn apply_rendered_cover(
                 saved_overrides,
                 image.tag.clone(),
                 Utc::now().to_rfc3339(),
+                contributors,
             );
             let serialized = encode_config(&updated_cfg)?;
             let changed = !image.reused_blob
@@ -340,6 +415,116 @@ pub(crate) async fn apply_rendered_cover(
         }))
     })
     .await
+}
+
+pub(crate) async fn check_cover_delivery(
+    state: &ImageStore,
+    kind: CoverTargetKind,
+    id: i64,
+    image: &emby_db::models::ImageRow,
+    audience: CoverAudience,
+) -> AppResult<()> {
+    let key = format_cover_target_key(kind, id);
+    let cfg = load_config(state).await?;
+    let hidden = || AppError::NotFound("Cover unavailable".into());
+    if cfg.is_manual_cover(&key, Some(&image.tag)) {
+        // The metadata may already describe a replacement. Never mistake
+        // the old generated row for manual artwork in that case.
+        let current =
+            emby_db::repo::images::get_owner_image(&state.db, kind.owner_type(), id, "Primary", 0)
+                .await?;
+        return current
+            .filter(|row| row.id == image.id && row.tag == image.tag && row.path == image.path)
+            .map(|_| ())
+            .ok_or_else(hidden);
+    }
+
+    let evidence = cfg
+        .targets
+        .get(&key)
+        .and_then(|target| target.last_generated_entity_ids.as_deref());
+    if let Some(ids) = evidence {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let descriptor = resolve_target_by_id(state, kind, id).await?;
+        let plan = descriptor.cover_source().plan(&state.db, audience).await?;
+        if plan.permits_contributors(&state.db, ids).await? {
+            return Ok(());
+        }
+    }
+    // Anonymous delivery is stricter than target eligibility. It cannot
+    // trigger regeneration or change an unrelated user's shared image.
+    if !matches!(audience, CoverAudience::Anonymous) && !cfg.is_excluded(&key) {
+        schedule_cover_repair(state, key, image.tag.clone());
+    }
+    Err(hidden())
+}
+
+// Admit only one repair for a given target and only with available render
+// capacity. The next authenticated miss or scheduled batch can revisit it.
+fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: String) {
+    let Ok(guard) = target_cover_lock(&key).try_lock_owned() else {
+        return;
+    };
+    let Ok(permit) = Arc::clone(cover_render_semaphore()).try_acquire_owned() else {
+        return;
+    };
+    let store = state.clone();
+    let result = state.jobs.spawn_owned(async move {
+        let _guard = guard;
+        if let Err(error) = repair_cover(&store, &key, stale_tag, permit).await {
+            warn!(%key, %error, "Cannot refresh stale generated cover");
+        }
+    });
+    if let Err(error) = result {
+        warn!(%error, "Cannot schedule cover regeneration");
+    }
+}
+
+async fn repair_cover(
+    state: &ImageStore,
+    key: &str,
+    stale_tag: String,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> AppResult<()> {
+    let target = resolve_target_descriptor(state, key).await?;
+    let cfg = load_config(state).await?;
+    let action = CoverAction::Repair { stale_tag };
+    let current = emby_db::repo::images::get_owner_image_path_and_tag(
+        &state.db,
+        target.kind.owner_type(),
+        target.target_id,
+        "Primary",
+        0,
+    )
+    .await?;
+    if action
+        .skip_status(&cfg, key, current.as_ref().map(|(_, tag)| tag.as_str()))
+        .is_some()
+    {
+        return Ok(());
+    }
+    // A viewer can lose the target itself. In that case a denied read
+    // must not replace a still-safe cover for the remaining audience.
+    if let Some(ids) = cfg
+        .targets
+        .get(key)
+        .and_then(|entry| entry.last_generated_entity_ids.as_deref())
+    {
+        let shared = target
+            .cover_source()
+            .plan(&state.db, CoverAudience::Shared)
+            .await?;
+        if shared.permits_contributors(&state.db, ids).await? {
+            return Ok(());
+        }
+    }
+    let resolved = cfg.resolve_target(target.kind, target.target_id, &target.name);
+    if let Some(rendered) = render_with_permit(state, &target, resolved, 0, None, permit).await? {
+        apply_rendered_cover(state, &target, rendered, action).await?;
+    }
+    Ok(())
 }
 
 fn merge_override_params_into_target_config(

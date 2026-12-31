@@ -177,7 +177,7 @@ pub async fn require_image_owner_access(
     principal: AccessPrincipal,
     is_admin: bool,
     id: i64,
-) -> AppResult<ImageOwner> {
+) -> AppResult<ImageRead> {
     let kind = resolve_media_resource_kind_cached(&state.resources, id).await?;
     require_image_owner_access_for_kind(state, principal, is_admin, id, kind).await
 }
@@ -293,7 +293,42 @@ async fn require_collection_image_access(
     Err(not_found())
 }
 
+/// Carry the principal through to the actual slot lookup. A concurrent
+/// replacement must not inherit a decision made for another image tag.
+#[derive(Clone, Copy)]
+pub struct ImageRead {
+    owner: ImageOwner,
+    principal: AccessPrincipal,
+}
+
+impl std::ops::Deref for ImageRead {
+    type Target = ImageOwner;
+    fn deref(&self) -> &ImageOwner {
+        &self.owner
+    }
+}
+
+impl From<ImageOwner> for ImageRead {
+    fn from(owner: ImageOwner) -> Self {
+        Self {
+            owner,
+            principal: AccessPrincipal::AnonymousImage,
+        }
+    }
+}
+
 pub async fn require_image_owner_access_for_kind(
+    state: &Artwork,
+    principal: AccessPrincipal,
+    is_admin: bool,
+    id: i64,
+    kind: Option<emby_core::state::MediaResourceKind>,
+) -> AppResult<ImageRead> {
+    let owner = authorize_owner(state, principal, is_admin, id, kind).await?;
+    Ok(ImageRead { owner, principal })
+}
+
+async fn authorize_owner(
     state: &Artwork,
     principal: AccessPrincipal,
     is_admin: bool,
@@ -630,15 +665,34 @@ impl Artwork {
     }
     pub async fn owner_image(
         &self,
-        owner: ImageOwner,
+        read: impl Into<ImageRead>,
         kind: &str,
         index: i32,
     ) -> AppResult<Option<StoredImage>> {
-        Ok(
-            images::get_owner_image(&self.db, owner.storage_type, owner.storage_id, kind, index)
-                .await?
-                .map(Into::into),
-        )
+        use crate::cover_generator::{CoverTargetKind, check_cover_delivery};
+        use emby_catalog::covers::CoverAudience;
+
+        let read = read.into();
+        let row =
+            images::get_owner_image(&self.db, read.storage_type, read.storage_id, kind, index)
+                .await?;
+        if let Some(image) = &row
+            && image.image_index == 0
+            && image.image_type.eq_ignore_ascii_case("Primary")
+        {
+            let target = match read.storage_type {
+                "Library" => CoverTargetKind::Library,
+                "Collection" => CoverTargetKind::Collection,
+                _ => return Ok(row.map(Into::into)),
+            };
+            let audience = match read.principal {
+                AccessPrincipal::User(id) => CoverAudience::Viewer(id),
+                AccessPrincipal::UnboundAdminApiKey => CoverAudience::Administrator,
+                AccessPrincipal::AnonymousImage => CoverAudience::Anonymous,
+            };
+            check_cover_delivery(&self.store, target, read.storage_id, image, audience).await?;
+        }
+        Ok(row.map(Into::into))
     }
     pub async fn version(
         &self,
@@ -652,14 +706,49 @@ impl Artwork {
                 .map(Into::into),
         )
     }
-    pub async fn list(&self, owner: ImageOwner) -> AppResult<Vec<StoredImage>> {
-        Ok(
-            images::list_owner_images_ordered(&self.db, owner.storage_type, owner.storage_id)
-                .await?
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        )
+    pub async fn list(&self, read: impl Into<ImageRead>) -> AppResult<Vec<StoredImage>> {
+        use crate::cover_generator::{CoverTargetKind, check_cover_delivery};
+        use emby_catalog::covers::CoverAudience;
+
+        let read = read.into();
+        let rows =
+            images::list_owner_images_ordered(&self.db, read.storage_type, read.storage_id).await?;
+        let target = match read.storage_type {
+            "Library" => Some(CoverTargetKind::Library),
+            "Collection" => Some(CoverTargetKind::Collection),
+            _ => None,
+        };
+        let audience = match read.principal {
+            AccessPrincipal::User(id) => CoverAudience::Viewer(id),
+            AccessPrincipal::UnboundAdminApiKey => CoverAudience::Administrator,
+            AccessPrincipal::AnonymousImage => CoverAudience::Anonymous,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(target_kind) = target
+                && row.image_index == 0
+                && row.image_type.eq_ignore_ascii_case("Primary")
+            {
+                match check_cover_delivery(
+                    &self.store,
+                    target_kind,
+                    read.storage_id,
+                    &row,
+                    audience,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    // Suppress only an unavailable/stale/legacy generated Primary
+                    // cover without turning `/Items/{id}/Images` into HTTP 404 or
+                    // hiding Backdrop/Logo/Thumb rows.
+                    Err(AppError::NotFound(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            out.push(row.into());
+        }
+        Ok(out)
     }
     pub async fn prune_missing(&self, owner: ImageOwner, missing: &[StoredImage]) {
         let paths = missing.iter().map(|row| (row.id, row.path.clone()));

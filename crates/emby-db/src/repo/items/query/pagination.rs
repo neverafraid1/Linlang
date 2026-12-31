@@ -265,10 +265,7 @@ impl QueryPlan<'_> {
                 .and_where(Expr::cust("ep.type = 'Episode'"))
                 .and_where(Expr::col(("ep", "tv_parent_id")).equals(("media_items", "id")))
                 .and_where(Expr::cust("ep.primary_version_id IS NOT NULL"))
-                .cond_where(seaorm_visibility_condition(
-                    "ep",
-                    filters::visibility(self.q),
-                ));
+                .cond_where(filters::query_visibility_condition("ep", self.q));
             select.join_lateral(
                 JoinType::LeftJoin,
                 dates,
@@ -670,6 +667,7 @@ fn build_bounded_pool_stage1_query(q: &ItemQuery, vr: &VirtualLibraryQuery) -> I
         parental_rating_limit: q.parental_rating_limit,
         policy_blocked_tags: q.policy_blocked_tags.clone(),
         policy_tag_blocking_mode_inclusive: q.policy_tag_blocking_mode_inclusive,
+        policy_extra_inclusive_tag_allowlists: q.policy_extra_inclusive_tag_allowlists.clone(),
         policy_block_unrated: q.policy_block_unrated,
         user_id: q.user_id,
         enable_pinyin_sort: q.enable_pinyin_sort,
@@ -1279,6 +1277,7 @@ pub(super) fn can_use_latest_series_reverse_scan(
         || q.parent_index_number.is_some()
         || q.is_folder.is_some()
         || filters::visibility(q).is_restricted()
+        || !q.policy_extra_inclusive_tag_allowlists.is_empty()
     {
         return None;
     }

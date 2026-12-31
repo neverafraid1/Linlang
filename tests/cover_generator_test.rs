@@ -372,6 +372,258 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
     let _ = emby_db::repo::libraries::delete(&pool, vlib_id).await;
     let _ = emby_db::repo::libraries::delete(&pool, phys_lib).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+
+    // The audience query sees all active accounts. Keep these disjoint
+    // grants and deliberately corrupt policy isolated from other PG tests.
+    crate::common::with_isolated_app(|app, pool| async move {
+        if let Err(error) = shared_cover_safety(&app, &pool).await {
+            panic!("shared cover regression failed: {error:#}");
+        }
+    })
+    .await;
+}
+
+async fn generated_tag(app: &TestApp, token: &str, key: &str) -> anyhow::Result<String> {
+    let result: Value = app
+        .post_auth("/Linlang/CoverGenerator/Generate", token)
+        .json(&json!({"TargetKey":key, "SaveConfig":false}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(result["ImageTag"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing tag"))?
+        .to_owned())
+}
+
+async fn cover_movie(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+    library: i64,
+    name: &str,
+) -> anyhow::Result<i64> {
+    let mut movie = empty_media_insert(name.into(), "Movie", library);
+    movie.provider_ids = json!({"Tmdb": "810001"});
+    movie.tags = json!(["restricted"]);
+    movie.community_rating = Some(8.9);
+    let version = emby_db::repo::items::insert(pool, &movie).await?;
+    app.post_auth(&format!("/Items/{version}/Images/Primary"), admin)
+        .body(MOVIE_POSTER_PNG_B64)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(version)
+}
+
+async fn shared_cover_safety(app: &TestApp, pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    use emby_app::cover_generator::{
+        CoverSelectionMode, collect_target_posters, load_config, resolve_target_descriptor,
+    };
+    use emby_db::repo::{collections, items, users};
+
+    let (_, admin, _) = app.create_and_login_user(pool, "cover-admin", true).await;
+    let (alice, token, _) = app.create_and_login_user(pool, "cover-alice", false).await;
+    let (bob, _, _) = app.create_and_login_user(pool, "cover-bob", false).await;
+    let a = insert_test_library(pool, "Library A", "movies").await;
+    let b = insert_test_library(pool, "Library B", "movies").await;
+    // Seed B's copy first. A collection containing that canonical title
+    // must select A's later copy when the owner cannot access B.
+    let second = cover_movie(app, pool, &admin, b, "B").await?;
+    let first = cover_movie(app, pool, &admin, a, "A").await?;
+    let contents = items::content_ids_for_versions(pool, &[first, second]).await?;
+    assert_eq!(contents[&first], contents[&second]);
+    let entity = items::entity_id_for_version(pool, first)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing entity"))?;
+    let grant = |id: i64| json!({"EnableAllFolders":false,"EnabledFolders":[id.to_string()]});
+    users::update_policy(pool, alice, &grant(a)).await?;
+    users::update_policy(pool, bob, &grant(b)).await?;
+
+    let store = app.state.image_store();
+    let key = format!("library:{a}");
+    let endpoint = format!("/Items/{a}/Images/Primary");
+    let tag = generated_tag(app, &admin, &key).await?;
+    let mut unrelated = grant(b);
+    unrelated["BlockUnratedItems"] = json!(["Movie"]);
+    unrelated["BlockedTags"] = json!(["restricted"]);
+    users::update_policy(pool, bob, &unrelated).await?;
+    assert_eq!(generated_tag(app, &admin, &key).await?, tag);
+    let cfg = load_config(&store).await?;
+    assert_eq!(
+        cfg.targets[&key].last_generated_entity_ids,
+        Some(vec![entity])
+    );
+    assert_eq!(app.get_auth(&endpoint, &token).send().await?.status(), 200);
+    assert_eq!(app.get(&endpoint).send().await?.status(), 404);
+
+    let select = async |target: &str, pin: i64, excluded: &[i64]| {
+        let descriptor = resolve_target_descriptor(&store, target).await?;
+        collect_target_posters(
+            &store,
+            &descriptor,
+            CoverSelectionMode::TopRated,
+            &[pin],
+            excluded,
+            true,
+            1,
+            1,
+        )
+        .await
+    };
+    // A full pin list used to bypass candidate selection completely.
+    assert!(select(&key, second, &[first]).await?.is_empty());
+    let private =
+        collections::insert_with_items(pool, "Owned", Some(alice), &[first, second], false).await?;
+    let owned = format!("collection:{private}");
+    assert_eq!(select(&owned, first, &[]).await?.len(), 1);
+    let private_tag = generated_tag(app, &admin, &owned).await?;
+    assert!(!private_tag.is_empty());
+    assert_eq!(
+        load_config(&store).await?.targets[&owned].last_generated_entity_ids,
+        Some(vec![entity])
+    );
+    assert_eq!(
+        app.get(&format!("/Items/{private}/Images/Primary"))
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    assert!(select(&owned, second, &[first]).await?.is_empty());
+    let public = collections::insert_with_items(pool, "Public", None, &[first], false).await?;
+    let shared = format!("collection:{public}");
+    // Bob cannot see the tagged title, so is outside the public audience.
+    assert_eq!(select(&shared, first, &[]).await?.len(), 1);
+    users::update_policy(pool, bob, &grant(b)).await?;
+    // With two visible copies in disjoint libraries, neither entity is
+    // permitted to everyone entitled to the public collection.
+    assert!(select(&shared, first, &[]).await?.is_empty());
+
+    let (system, _) = emby_db::repo::libraries::ensure_system_boxsets_library(pool).await?;
+    let system = system.ok_or_else(|| anyhow::anyhow!("missing system boxsets"))?;
+    assert!(
+        select(&format!("library:{}", system.id), first, &[])
+            .await?
+            .is_empty()
+    );
+    let custom = insert_test_library(pool, "Curated", "boxsets").await;
+    let mut custom_scope = grant(a);
+    custom_scope["EnabledFolders"] = json!([a.to_string(), custom.to_string()]);
+    custom_scope["BlockUnratedItems"] = json!(["Series"]);
+    users::update_policy(pool, alice, &custom_scope).await?;
+    // Only Alice receives this BoxSet view. A Series-only block still
+    // allows its unrated Movie member.
+    assert_eq!(
+        select(&format!("library:{custom}"), first, &[])
+            .await?
+            .len(),
+        1
+    );
+    users::update_policy(pool, alice, &grant(a)).await?;
+
+    let virtual_target: Value = app
+        .post_auth("/Linlang/VirtualLibraries", &admin)
+        .json(
+            &json!({"Name":"Virtual", "CollectionType":"movies", "Config":{
+                "SourceLibraryIds":[a.to_string()], "MinCommunityRating":8.0
+            }}),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let virtual_id = virtual_target["Id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing library id"))?;
+    let virtual_key = format!("library:{virtual_id}");
+    assert_eq!(select(&virtual_key, first, &[]).await?.len(), 1);
+    users::update_policy(pool, bob, &grant(virtual_id.parse()?)).await?;
+    assert!(select(&virtual_key, first, &[]).await?.is_empty());
+    users::update_policy(pool, bob, &grant(b)).await?;
+
+    let videos = insert_test_library(pool, "Fallback", "homevideos").await;
+    let video = items::insert(pool, &empty_media_insert("Home".into(), "Video", videos)).await?;
+    app.post_auth(&format!("/Items/{video}/Images/Backdrop"), &admin)
+        .body(MOVIE_POSTER_PNG_B64)
+        .send()
+        .await?
+        .error_for_status()?;
+    let video_key = format!("library:{videos}");
+    let mut video_scope = grant(videos);
+    video_scope["BlockUnratedItems"] = json!(["Movie"]);
+    users::update_policy(pool, bob, &video_scope).await?;
+    // An out-of-folder pin forces the actual Video fallback query.
+    assert_eq!(select(&video_key, first, &[]).await?.len(), 1);
+    video_scope["BlockUnratedItems"] = json!(["Other"]);
+    users::update_policy(pool, bob, &video_scope).await?;
+    assert!(select(&video_key, video, &[]).await?.is_empty());
+    users::update_policy(pool, bob, &grant(b)).await?;
+
+    let mut restricted = grant(a);
+    restricted["BlockedTags"] = json!(["restricted"]);
+    users::update_policy(pool, alice, &restricted).await?;
+    assert!(select(&owned, first, &[]).await?.is_empty());
+    assert!(select(&key, first, &[]).await?.is_empty());
+    // Warmed validators must not turn a stale image into a 304.
+    let stale = app
+        .get_auth(&endpoint, &token)
+        .header(reqwest::header::IF_NONE_MATCH, format!("\"{tag}\""))
+        .send()
+        .await?;
+    assert_eq!(stale.status(), 404);
+    // Single generation and an admitted background repair serialize by
+    // target. Explicit generation also covers a saturated render budget.
+    assert_ne!(generated_tag(app, &admin, &key).await?, tag);
+    let repaired = load_config(&store).await?;
+    assert_eq!(
+        repaired.targets[&key].last_generated_entity_ids,
+        Some(vec![])
+    );
+    assert_eq!(app.get(&endpoint).send().await?.status(), 200);
+
+    // A manual replacement is independent of the old generated evidence.
+    app.post_auth(&endpoint, &admin)
+        .body(MANUAL_COVER_PNG_B64)
+        .send()
+        .await?
+        .error_for_status()?;
+    let manual = app
+        .get_auth(&endpoint, &token)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    assert_eq!(
+        app.get(&endpoint)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?,
+        manual
+    );
+    restricted["BlockUnratedItems"] = json!(["invalid-category"]);
+    users::update_policy(pool, alice, &restricted).await?;
+    assert!(matches!(
+        select(&key, first, &[]).await,
+        Err(emby_app::AppError::ValidationError(_))
+    ));
+    assert_eq!(select(&format!("library:{b}"), second, &[]).await?.len(), 1);
+    assert_eq!(
+        app.get(&endpoint)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?,
+        manual
+    );
+    Ok(())
 }
 
 #[tokio::test]

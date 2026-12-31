@@ -184,6 +184,11 @@ pub struct ItemQuery {
     /// an inclusive policy only permits matching tags.
     pub policy_blocked_tags: Option<Vec<String>>,
     pub policy_tag_blocking_mode_inclusive: bool,
+    /// Additional independent inclusive tag allowlists intersected with the
+    /// primary policy (used by shared cover audience intersections so both
+    /// exclusive blocklists and multiple inclusive allowlists push down into
+    /// one SQL query).
+    pub policy_extra_inclusive_tag_allowlists: Vec<Vec<String>>,
     /// User-policy unrated item categories blocked when an item has no effective rating.
     pub policy_block_unrated: crate::repo::BlockedUnratedItems,
     /// Restrict items to those premiering on or after this instant.

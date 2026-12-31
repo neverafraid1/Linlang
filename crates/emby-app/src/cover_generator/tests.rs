@@ -43,6 +43,9 @@ fn cover_patch_requires_a_valid_object_and_preserves_omitted_targets() -> AppRes
         r#"{"Targets":{"library:7":{"Ttile":"Keep"}}}"#,
         r#"{"Targets":{"library:7":{"Title":"Keep"},"library:7":{}}}"#,
         r#"{"Targets":{"library:7":[]}}"#,
+        r#"{"Targets":{"library:7":{"LastGeneratedEntityIds":[1]}}}"#,
+        r#"{"Targets":{"library:7":{"LastGeneratedTag":"abc","LastGeneratedEntityIds":[0]}}}"#,
+        r#"{"Targets":{"library:7":{"LastGeneratedTag":"abc","LastGeneratedEntityIds":[2,2]}}}"#,
         r#"{"Targets":{"library:7":{"PinnedItemIds":[1,-1]}}}"#,
         r#"{"Targets":{"library:7":{"PinnedItemIds":[1],"ExcludedItemIds":[1]}}}"#,
         r#"{"Targets":{"library:7":{"Font":"custom:../bad.ttf"}}}"#,
@@ -493,6 +496,7 @@ fn title_only_edit_save_config_preserves_subtitle_parity() -> AppResult<()> {
         generate.saved_overrides.as_ref(),
         "gen-tag-1".to_string(),
         "2026-12-31T00:00:00Z".to_string(),
+        vec![34],
     );
     let serialized = encode_config(&saved_cfg)?;
     let reloaded = parse_persisted_config(Some(&serialized))?;
@@ -529,6 +533,7 @@ fn title_only_edit_save_config_preserves_subtitle_parity() -> AppResult<()> {
         clear_preview.saved_overrides.as_ref(),
         "gen-tag-2".to_string(),
         "2026-12-31T00:01:00Z".to_string(),
+        vec![],
     );
     let clear_reloaded = parse_persisted_config(Some(&encode_config(&clear_saved)?))?;
     let clear_batch = prepare_effective_render_config(
@@ -543,6 +548,55 @@ fn title_only_edit_save_config_preserves_subtitle_parity() -> AppResult<()> {
         clear_batch.resolved.subtitle,
         clear_preview.resolved.subtitle
     );
+    Ok(())
+}
+
+#[test]
+fn two_step_generate_derives_subtitle_from_bounded_target_name() -> AppResult<()> {
+    let kind = CoverTargetKind::Library;
+    let key = "library:42";
+    for (name, expected) in [
+        ("华语电影".to_owned(), "CHINESE MOVIES"),
+        (
+            format!("{}电影", "甲".repeat(MAX_TITLE_LEN)),
+            "MEDIA LIBRARY",
+        ),
+    ] {
+        let mut cfg = CoverGeneratorConfig::default();
+        let entry = cfg.targets.entry(key.to_owned()).or_default();
+        entry.title = Some("OLD TITLE".into());
+        entry.subtitle = Some("FROZEN".into());
+        let mut ov = empty_cover_override(key);
+        ov.title = Some("ABC".into());
+        let resolve = |cfg: &CoverGeneratorConfig, ov: Option<&CoverOverrideParams>| {
+            prepare_effective_render_config(cfg, kind, 42, &name, ov).resolved
+        };
+        assert_eq!(resolve(&cfg, Some(&ov)).subtitle, "FROZEN");
+        ov.subtitle = Some(String::new());
+        let preview = resolve(&cfg, Some(&ov));
+        assert_eq!(preview.subtitle, expected);
+        // The actual dialog PATCH clears with null, then generates with
+        // SaveConfig=false and an explicit empty string.
+        apply_target_config_patch(
+            cfg.targets.entry(key.into()).or_default(),
+            CoverTargetConfigPatchDto {
+                title: Some(ov.title.clone()),
+                subtitle: Some(None),
+                ..Default::default()
+            },
+        )?;
+        let saved = parse_persisted_config(Some(&encode_config(&cfg)?))?;
+        assert_eq!(resolve(&saved, Some(&ov)), preview);
+        assert_eq!(resolve(&saved, None), preview);
+        assert_eq!(
+            build_target_summary(&saved, kind, 42, name.clone(), None, false, None)
+                .default_subtitle,
+            expected
+        );
+        ov.title = Some("NEW TITLE".into());
+        ov.subtitle = None;
+        assert_eq!(resolve(&saved, Some(&ov)).subtitle, expected);
+    }
     Ok(())
 }
 
@@ -653,9 +707,12 @@ async fn bounded_candidate_pagination_caps_page_growth_and_preserves_pins_and_ra
                         break;
                     }
                     if readable.contains(&id) {
-                        posters.push(CoverPosterInput {
-                            bytes: vec![id as u8],
-                            is_backdrop: false,
+                        posters.push(SelectedPoster {
+                            entity_id: id,
+                            input: CoverPosterInput {
+                                bytes: vec![id as u8],
+                                is_backdrop: false,
+                            },
                         });
                     }
                 }
@@ -665,7 +722,7 @@ async fn bounded_candidate_pagination_caps_page_growth_and_preserves_pins_and_ra
     )
     .await?
     .unwrap();
-    let ranked_ids: Vec<u8> = ranked.iter().map(|p| p.bytes[0]).collect();
+    let ranked_ids: Vec<u8> = ranked.iter().map(|p| p.input.bytes[0]).collect();
     assert_eq!(ranked_ids, vec![100, 1, 5, 7]);
     Ok(())
 }
@@ -709,9 +766,12 @@ async fn bounded_candidate_pagination_preserves_random_seed_and_stops_on_cancel(
                     if posters.len() >= 4 {
                         break;
                     }
-                    posters.push(CoverPosterInput {
-                        bytes: vec![id as u8],
-                        is_backdrop: false,
+                    posters.push(SelectedPoster {
+                        entity_id: id,
+                        input: CoverPosterInput {
+                            bytes: vec![id as u8],
+                            is_backdrop: false,
+                        },
                     });
                 }
                 Ok(Some(posters))
@@ -723,7 +783,7 @@ async fn bounded_candidate_pagination_preserves_random_seed_and_stops_on_cancel(
     assert_eq!(
         random_posters
             .iter()
-            .map(|p| p.bytes[0])
+            .map(|p| p.input.bytes[0])
             .collect::<Vec<_>>(),
         expected_first_four
     );
@@ -841,11 +901,19 @@ async fn concurrent_candidate_prefetch_returns_results_in_original_order() {
     .await
     .unwrap();
     assert!(completed);
-    let ordered: Vec<String> = posters
+    let ordered: Vec<_> = posters
         .into_iter()
-        .map(|p| String::from_utf8(p.bytes).unwrap())
+        .map(|p| (p.entity_id, p.input.bytes))
         .collect();
-    assert_eq!(ordered, vec!["p1", "p2", "p3", "p4"]);
+    assert_eq!(
+        ordered,
+        [
+            (1, b"p1".to_vec()),
+            (2, b"p2".to_vec()),
+            (3, b"p3".to_vec()),
+            (4, b"p4".to_vec())
+        ]
+    );
 }
 
 #[tokio::test]
@@ -913,16 +981,16 @@ async fn concurrent_candidate_prefetch_preserves_hero_backdrop_order() {
     .await
     .unwrap();
     assert!(hero_completed);
-    let hero_summary: Vec<(String, bool)> = hero_posters
+    let hero_summary: Vec<_> = hero_posters
         .into_iter()
-        .map(|p| (String::from_utf8(p.bytes).unwrap(), p.is_backdrop))
+        .map(|p| (p.entity_id, p.input.bytes, p.input.is_backdrop))
         .collect();
     assert_eq!(
         hero_summary,
-        vec![
-            ("B1".to_string(), true),
-            ("P2".to_string(), false),
-            ("P3".to_string(), false),
+        [
+            (1, b"B1".to_vec(), true),
+            (2, b"P2".to_vec(), false),
+            (3, b"P3".to_vec(), false),
         ]
     );
 }

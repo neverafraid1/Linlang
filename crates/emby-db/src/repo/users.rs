@@ -997,6 +997,38 @@ pub async fn get_policy_and_library_scopes(
     Ok(Some((policy, ids.into_iter().zip(flags).collect())))
 }
 
+/// Keep the grant fields in the same snapshot as the policy. Folder IDs
+/// accept both Emby strings and numbers and are decoded by the catalog.
+pub struct CoverUserPolicy {
+    pub user_id: Uuid,
+    pub policy: JsonValue,
+}
+
+impl CoverUserPolicy {
+    pub fn enabled_folders(&self) -> Option<&JsonValue> {
+        self.policy.get("EnabledFolders")
+    }
+}
+
+pub async fn list_active_non_admin_cover_policies(pool: &PgPool) -> DbResult<Vec<CoverUserPolicy>> {
+    let rows = Users::find()
+        .select_only()
+        .columns([Column::Id, Column::Policy])
+        .filter(active_user())
+        // Only a literal boolean true establishes an administrator exemption.
+        .filter(Expr::cust(
+            "policy->'IsAdministrator' IS DISTINCT FROM 'true'::jsonb",
+        ))
+        .into_tuple::<(Uuid, JsonValue)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(user_id, policy)| CoverUserPolicy { user_id, policy })
+        .collect())
+}
+
 pub async fn list_active_policies(pool: &PgPool) -> DbResult<Vec<JsonValue>> {
     Users::find()
         .select_only()

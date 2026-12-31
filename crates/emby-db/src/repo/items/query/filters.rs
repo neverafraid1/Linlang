@@ -372,6 +372,24 @@ pub(in crate::repo::items) fn visibility(q: &ItemQuery) -> VisibilityPolicy<'_> 
     }
 }
 
+pub(in crate::repo::items) fn query_visibility_condition(
+    alias: &'static str,
+    q: &ItemQuery,
+) -> Condition {
+    let mut cond = Condition::all().add(seaorm_visibility_condition(alias, visibility(q)));
+    for allowlist in &q.policy_extra_inclusive_tag_allowlists {
+        cond = cond.add(seaorm_visibility_condition(
+            alias,
+            VisibilityPolicy {
+                blocked_tags: Some(allowlist.as_slice()),
+                tag_blocking_mode_inclusive: true,
+                ..Default::default()
+            },
+        ));
+    }
+    cond
+}
+
 fn item(column: impl sea_orm::sea_query::IntoIden) -> Expr {
     Expr::col(("media_items", column))
 }
@@ -1092,7 +1110,7 @@ pub(super) fn build_item_where_condition(plan: &QueryPlan<'_>) -> Condition {
             lower(q.tags.as_deref().unwrap_or_default()),
             lower(q.exclude_tags.as_deref().unwrap_or_default()),
         ))
-        .add(seaorm_visibility_condition("media_items", visibility(q)))
+        .add(query_visibility_condition("media_items", q))
 }
 
 fn external_ids(parsed: ParsedExternalIds) -> Option<Expr> {

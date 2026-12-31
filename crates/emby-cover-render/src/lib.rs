@@ -53,7 +53,7 @@ pub fn render_cover(
     fonts: &LoadedCoverFonts,
 ) -> Result<RenderedCover, CoverRenderError> {
     let (width, height) = spec.aspect_ratio.dimensions();
-    let decoded_posters = decode_poster_inputs(posters, spec.template);
+    let (decoded_posters, decoded_poster_indices) = decode_poster_inputs(posters, spec.template);
 
     let base_rgb = match spec.color_mode {
         CoverColorMode::Custom => parse_hex_color(&spec.bg_color).unwrap_or(DEFAULT_BG_RGB),
@@ -87,14 +87,16 @@ pub fn render_cover(
         width,
         height,
         palette_hex,
+        decoded_poster_indices,
     })
 }
 
 fn decode_poster_inputs(
     inputs: &[CoverPosterInput],
     template: CoverTemplate,
-) -> Vec<templates::DecodedPoster> {
+) -> (Vec<templates::DecodedPoster>, Vec<usize>) {
     let mut decoded = Vec::with_capacity(inputs.len().min(MAX_DECODED_POSTERS));
+    let mut decoded_indices = Vec::with_capacity(inputs.len().min(MAX_DECODED_POSTERS));
     let mut resizer = Resizer::new();
     for (idx, item) in inputs.iter().take(MAX_DECODED_POSTERS).enumerate() {
         if item.bytes.is_empty() || item.bytes.len() > MAX_POSTER_INPUT_BYTES {
@@ -119,13 +121,14 @@ fn decode_poster_inputs(
                     image: bounded,
                     is_backdrop: item.is_backdrop,
                 });
+                decoded_indices.push(idx);
             }
             Err(err) => {
                 warn!(error = %err, "Skipping unreadable poster bytes during cover generation");
             }
         }
     }
-    decoded
+    (decoded, decoded_indices)
 }
 
 fn fit_within_max_edge(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
@@ -504,17 +507,21 @@ mod tests {
         let rejected = [oversized, poster(8193, 16), poster(16, 8193)];
         let spec = sample_spec("华", "MOVIES");
         let fonts = synthetic_fonts(&spec);
-        assert!(decode_poster_inputs(&rejected, spec.template).is_empty());
+        let (empty_decoded, empty_indices) = decode_poster_inputs(&rejected, spec.template);
+        assert!(empty_decoded.is_empty());
+        assert!(empty_indices.is_empty());
         let rendered = render_cover(&spec, &rejected, &fonts).unwrap();
         assert_eq!(rendered.palette_hex, DEFAULT_COVER_BG_COLOR);
+        assert!(rendered.decoded_poster_indices.is_empty());
 
         let mut posters = vec![poster(32, 32); 13];
         posters[0] = poster(8192, 16);
         posters[1] = poster(16, 2048);
         posters[2] = poster(2048, 16);
         posters[2].is_backdrop = true;
-        let decoded = decode_poster_inputs(&posters, CoverTemplate::HeroBackdrop);
+        let (decoded, indices) = decode_poster_inputs(&posters, CoverTemplate::HeroBackdrop);
         assert_eq!(decoded.len(), 12);
+        assert_eq!(indices, (0..12).collect::<Vec<_>>());
         assert_eq!(decoded[0].image.width(), 1920);
         assert_eq!(decoded[1].image.height(), 1024);
         assert_eq!(decoded[2].image.width(), 1920);

@@ -23,10 +23,10 @@ pub(crate) async fn list_item_images(
     {
         return list_person_images(&state, auth.user_id, &id).await;
     }
-    let owner =
+    let read =
         require_image_owner_access(&state.assets, auth.principal(), auth.is_admin, request_id)
             .await?;
-    let rows = listed_owner_images(&state, owner).await?;
+    let rows = listed_owner_images(&state, read).await?;
     let items: Vec<Value> = futures_util::stream::iter(rows)
         .map(|image| {
             let state = &state;
@@ -35,7 +35,7 @@ pub(crate) async fn list_item_images(
         .buffered(8)
         .collect()
         .await;
-    if items.is_empty() && owner.storage_type == "Library" {
+    if items.is_empty() && read.storage_type == "Library" {
         Ok(Json(vec![json!({
             "ImageType": "Primary",
             "Path": format!("/Items/{request_id}/Images/Primary"),
@@ -79,9 +79,9 @@ impl ListedImage {
 
 async fn inspect_owner_images(
     state: &ArtworkRoutes,
-    owner: ImageOwner,
+    read: emby_app::artwork::assets::ImageRead,
 ) -> ApiResult<(Vec<ListedImage>, Vec<ImageRow>)> {
-    let rows = state.assets.list(owner).await?;
+    let rows = state.assets.list(read).await?;
     let mut listed = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
     for row in rows {
@@ -103,17 +103,17 @@ async fn inspect_owner_images(
 
 async fn listed_owner_images(
     state: &ArtworkRoutes,
-    owner: ImageOwner,
+    read: emby_app::artwork::assets::ImageRead,
 ) -> ApiResult<Vec<ListedImage>> {
-    let (listed, missing) = inspect_owner_images(state, owner).await?;
+    let (listed, missing) = inspect_owner_images(state, read).await?;
     if missing.is_empty() {
         return Ok(listed);
     }
 
-    state.assets.prune_missing(owner, &missing).await;
+    state.assets.prune_missing(*read, &missing).await;
     // Deletion compacts indexes. Even a failed comparison can mean another
     // request already deleted or replaced the row, so read one final snapshot.
-    let (current, _) = inspect_owner_images(state, owner).await?;
+    let (current, _) = inspect_owner_images(state, read).await?;
     Ok(current)
 }
 

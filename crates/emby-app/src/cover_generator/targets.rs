@@ -95,7 +95,7 @@ pub(super) fn build_target_summary(
     let has_primary_image = current_image_tag.is_some();
     let has_manual_cover = cfg.is_manual_cover(&target_key, current_image_tag.as_deref());
     let is_generated_cover = has_primary_image && !has_manual_cover;
-    let default_subtitle = default_english_subtitle_for_kind(&name, kind);
+    let default_subtitle = default_target_subtitle(&name, kind);
 
     CoverTargetSummary {
         target_key,

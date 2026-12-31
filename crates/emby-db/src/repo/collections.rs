@@ -41,10 +41,7 @@ use crate::{
         user_data_key::{
             ResolvedMediaRef, resolve_media_refs_locked_orm, resolve_version_content_ids_locked_orm,
         },
-        visibility::{
-            VisibilityPolicy, inherited_official_rating_sql, normalize_policy_tags,
-            seaorm_visibility_condition,
-        },
+        visibility::{VisibilityPolicy, normalize_policy_tags, seaorm_visibility_condition},
     },
 };
 
@@ -924,27 +921,29 @@ pub(crate) async fn delete_locked_orm(tx: &DatabaseTransaction, id: i64) -> DbRe
 pub struct PublicCollectionSampleScope<'a> {
     pub allowed_library_ids: Option<&'a [i64]>,
     pub max_parental_rating: Option<i32>,
-    pub exclude_unrated: bool,
+    pub block_unrated: crate::repo::BlockedUnratedItems,
     pub blocked_tags: &'a [String],
     pub inclusive_tag_allowlists: &'a [Vec<String>],
 }
 
 fn sample_entity(scope: &PublicCollectionSampleScope<'_>) -> SelectStatement {
     let mut entity = member_entity();
+    constrain_cover_entity(&mut entity, scope);
+    entity
+}
+
+fn constrain_cover_entity(entity: &mut SelectStatement, scope: &PublicCollectionSampleScope<'_>) {
     entity.cond_where(seaorm_visibility_condition(
         "media_entities",
         VisibilityPolicy {
             parental_rating_limit: scope.max_parental_rating,
             blocked_tags: Some(scope.blocked_tags),
             tag_blocking_mode_inclusive: false,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+            block_unrated: scope.block_unrated,
         },
     ));
     if let Some(ids) = scope.allowed_library_ids {
         entity.and_where(col_in_scope(EntCol::LibraryId, ids.iter().copied()));
-    }
-    if scope.exclude_unrated {
-        entity.and_where(Expr::cust(inherited_official_rating_sql("media_entities")).is_not_null());
     }
     for allow in scope.inclusive_tag_allowlists {
         entity.cond_where(seaorm_visibility_condition(
@@ -956,7 +955,87 @@ fn sample_entity(scope: &PublicCollectionSampleScope<'_>) -> SelectStatement {
             },
         ));
     }
-    entity
+}
+
+/// Public collection recipients must have at least one visible committed
+/// member. This uses the same selected-source guard as representative selection.
+pub async fn has_visible_cover_member(
+    pool: &PgPool,
+    collection_id: i64,
+    scope: &PublicCollectionSampleScope<'_>,
+) -> DbResult<bool> {
+    CollectionItems::find()
+        .filter(ItemCol::CollectionId.eq(collection_id))
+        .filter(Expr::exists(sample_entity(scope)))
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+/// A pin or persisted contributor identifies an exact entity, not just content
+/// that might also be present in a different library.
+pub enum CoverMembership<'a> {
+    Physical,
+    VirtualRule(&'a crate::repo::items::ItemQuery),
+    Ranked,
+    Collection(i64),
+    PublicCollections,
+}
+
+pub async fn eligible_cover_entities(
+    pool: &PgPool,
+    ids: &[i64],
+    scope: &PublicCollectionSampleScope<'_>,
+    membership: CoverMembership<'_>,
+) -> DbResult<Vec<i64>> {
+    if ids.is_empty() || scope.allowed_library_ids.is_some_and(<[i64]>::is_empty) {
+        return Ok(Vec::new());
+    }
+    let mut query = Query::select();
+    query
+        .column(EntCol::Id)
+        .from(MediaEntities)
+        .and_where(col_in_scope(EntCol::Id, ids.iter().copied()))
+        .and_where(EntCol::PrimaryVersionId.is_not_null());
+    constrain_cover_entity(&mut query, scope);
+    match membership {
+        CoverMembership::Physical => {
+            query.and_where(EntCol::Type.is_in(["Movie", "Series", "Video", "MusicVideo"]));
+        }
+        CoverMembership::VirtualRule(rule) => {
+            query.and_where(
+                Expr::col(EntCol::Id).in_subquery(rule.unbounded_virtual_entity_subquery()),
+            );
+        }
+        // The catalog supplies only exact IDs from the already capped pool.
+        CoverMembership::Ranked => {
+            query.and_where(EntCol::Type.is_in(["Movie", "Series"]));
+        }
+        CoverMembership::Collection(_) | CoverMembership::PublicCollections => {
+            let mut member = Query::select();
+            member
+                .expr(Expr::cust("1"))
+                .from(CollectionItems)
+                .and_where(
+                    Expr::col((CollectionItems, ItemCol::ContentId))
+                        .equals((MediaEntities, EntCol::ContentId)),
+                )
+                .and_where(external_source_scope_guard());
+            if let CoverMembership::Collection(id) = membership {
+                member.and_where(ItemCol::CollectionId.eq(id));
+            } else {
+                member
+                    .inner_join(
+                        Collections,
+                        Expr::col((Collections, Col::Id))
+                            .equals((CollectionItems, ItemCol::CollectionId)),
+                    )
+                    .and_where(Col::UserId.is_null());
+            }
+            query.and_where(Expr::exists(member));
+        }
+    }
+    fetch_values(&orm_db(pool), &query).await
 }
 
 #[derive(FromQueryResult)]
@@ -1011,7 +1090,29 @@ pub async fn cover_entity_ids(
     offset: usize,
     limit: usize,
 ) -> DbResult<Vec<Option<i64>>> {
-    let mut entity = member_entity();
+    scoped_cover_entity_ids(
+        pool,
+        collection_id,
+        excluded_versions,
+        order,
+        offset,
+        limit,
+        &PublicCollectionSampleScope::default(),
+    )
+    .await
+}
+
+pub async fn scoped_cover_entity_ids(
+    pool: &PgPool,
+    collection_id: i64,
+    excluded_versions: &[i64],
+    order: CoverOrder,
+    offset: usize,
+    limit: usize,
+    scope: &PublicCollectionSampleScope<'_>,
+) -> DbResult<Vec<Option<i64>>> {
+    // Filter copies inside LATERAL, before ORDER BY date_created, id LIMIT 1.
+    let mut entity = sample_entity(scope);
     entity.column(EntCol::Id);
     let mut query = Query::select();
     query

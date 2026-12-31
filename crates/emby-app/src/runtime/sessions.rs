@@ -1,4 +1,148 @@
 use super::*;
+use std::collections::HashSet;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicUsize;
+
+pub const MAX_GLOBAL_WS_CONNECTIONS: usize = 1024;
+pub const MAX_USER_WS_CONNECTIONS: usize = 32;
+pub const MAX_LOG_STREAM_CONNECTIONS: usize = 8;
+pub const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+pub const WS_IDLE_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsConnectionKind {
+    Session,
+    LogStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsAdmissionError {
+    ShuttingDown,
+    GlobalLimitReached,
+    UserLimitReached,
+    LogStreamLimitReached,
+}
+
+/// Tracks inbound peer activity (`Text`, `Binary`, `Ping`, `Pong`) using
+/// monotonic Tokio time so half-open WebSocket connections time out reliably.
+#[derive(Debug, Clone, Copy)]
+pub struct WsLiveness {
+    last_peer_activity: tokio::time::Instant,
+    timeout: Duration,
+}
+
+impl WsLiveness {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            last_peer_activity: tokio::time::Instant::now(),
+            timeout,
+        }
+    }
+
+    pub fn record_activity(&mut self) {
+        self.last_peer_activity = tokio::time::Instant::now();
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.last_peer_activity.elapsed() >= self.timeout
+    }
+}
+
+struct WsRuntimeLimits {
+    shutting_down: bool,
+    global: usize,
+    log_streams: usize,
+    per_user: HashMap<Uuid, usize>,
+}
+
+struct WsRuntimeState {
+    limits: StdMutex<WsRuntimeLimits>,
+    ws_shutdown: watch::Sender<bool>,
+    active_ws_count: AtomicUsize,
+    ws_drained_notify: Notify,
+}
+
+impl Default for WsRuntimeState {
+    fn default() -> Self {
+        Self {
+            limits: StdMutex::new(WsRuntimeLimits {
+                shutting_down: false,
+                global: 0,
+                log_streams: 0,
+                per_user: HashMap::new(),
+            }),
+            ws_shutdown: watch::channel(false).0,
+            active_ws_count: AtomicUsize::new(0),
+            ws_drained_notify: Notify::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SessionRuntimeCoordinator {
+    token_loads: emby_core::concurrency::KeyedAsyncLocks<([u8; 32], String)>,
+    ws: WsRuntimeState,
+}
+
+/// RAII admission and registration guard for a live WebSocket connection.
+/// Dropping the guard unregisters its `ws_connections` entry (if still active),
+/// releases its global/per-user/log-stream admission quota, and notifies
+/// `shutdown_websockets` when the last connection drains.
+pub struct WsAdmissionPermit {
+    registry: SessionRegistry,
+    user_id: Uuid,
+    kind: WsConnectionKind,
+    registration: Option<(String, u64)>,
+}
+
+impl WsAdmissionPermit {
+    /// Register the admitted socket in `ws_connections`. Returns `None` if
+    /// graceful shutdown started between HTTP admission and socket upgrade.
+    pub fn register(
+        &mut self,
+        routing_key: String,
+        auth: &crate::authentication::AuthenticatedUser,
+        device_id: &str,
+    ) -> Option<broadcast::Receiver<String>> {
+        let ws = &self.registry.token_loads.ws;
+        let limits = ws.limits.lock().unwrap_or_else(|e| e.into_inner());
+        if limits.shutting_down {
+            return None;
+        }
+        let (connection_id, rx) =
+            self.registry
+                .register_ws_connection(routing_key.clone(), auth, device_id);
+        drop(limits);
+        self.registration = Some((routing_key, connection_id));
+        Some(rx)
+    }
+}
+
+impl Drop for WsAdmissionPermit {
+    fn drop(&mut self) {
+        if let Some((routing_key, connection_id)) = self.registration.take() {
+            self.registry
+                .unregister_ws_connection(&routing_key, connection_id);
+        }
+        let ws = &self.registry.token_loads.ws;
+        {
+            let mut limits = ws.limits.lock().unwrap_or_else(|e| e.into_inner());
+            limits.global = limits.global.saturating_sub(1);
+            if self.kind == WsConnectionKind::LogStream {
+                limits.log_streams = limits.log_streams.saturating_sub(1);
+            }
+            if let Some(count) = limits.per_user.get_mut(&self.user_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    limits.per_user.remove(&self.user_id);
+                }
+            }
+        }
+        if ws.active_ws_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            ws.ws_drained_notify.notify_waiters();
+        }
+    }
+}
 
 pub(super) struct TimedSession {
     pub(super) session: SessionCache,
@@ -10,7 +154,7 @@ pub struct SessionRegistry {
     pub(crate) streams: crate::streaming::StreamSlots,
     pub(super) sessions: Arc<DashMap<String, TimedSession>>,
     pub(super) api_key_sessions: Arc<DashMap<(String, String), TimedSession>>,
-    pub(super) token_loads: Arc<emby_core::concurrency::KeyedAsyncLocks<([u8; 32], String)>>,
+    pub(super) token_loads: Arc<SessionRuntimeCoordinator>,
 
     /// Monotonic epoch bumped at the start of any authorization or device-ban
     /// invalidation so racing cache fills never publish stale policy/device state.
@@ -54,11 +198,87 @@ impl SessionRegistry {
         device_id: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
         self.token_loads
+            .token_loads
             .lock_owned((
                 Sha256::digest(token.as_bytes()).into(),
                 device_id.to_owned(),
             ))
             .await
+    }
+
+    /// Admit a new WebSocket connection before HTTP 101 upgrade, enforcing
+    /// shutdown state plus global, per-user, and log-stream concurrency caps.
+    pub fn try_admit_ws_connection(
+        &self,
+        user_id: Uuid,
+        kind: WsConnectionKind,
+    ) -> Result<WsAdmissionPermit, WsAdmissionError> {
+        let ws = &self.token_loads.ws;
+        let mut limits = ws.limits.lock().unwrap_or_else(|e| e.into_inner());
+        if limits.shutting_down {
+            return Err(WsAdmissionError::ShuttingDown);
+        }
+        if limits.global >= MAX_GLOBAL_WS_CONNECTIONS {
+            return Err(WsAdmissionError::GlobalLimitReached);
+        }
+        if kind == WsConnectionKind::LogStream && limits.log_streams >= MAX_LOG_STREAM_CONNECTIONS {
+            return Err(WsAdmissionError::LogStreamLimitReached);
+        }
+        let user_count = limits.per_user.get(&user_id).copied().unwrap_or(0);
+        if user_count >= MAX_USER_WS_CONNECTIONS {
+            return Err(WsAdmissionError::UserLimitReached);
+        }
+        limits.global += 1;
+        if kind == WsConnectionKind::LogStream {
+            limits.log_streams += 1;
+        }
+        limits.per_user.insert(user_id, user_count + 1);
+        ws.active_ws_count.fetch_add(1, Ordering::AcqRel);
+        drop(limits);
+        Ok(WsAdmissionPermit {
+            registry: self.clone(),
+            user_id,
+            kind,
+            registration: None,
+        })
+    }
+
+    pub fn is_ws_shutting_down(&self) -> bool {
+        *self.token_loads.ws.ws_shutdown.borrow()
+    }
+
+    pub fn active_ws_count(&self) -> usize {
+        self.token_loads.ws.active_ws_count.load(Ordering::Acquire)
+    }
+
+    /// Reject new WebSocket upgrades, close every registered socket channel so
+    /// active tasks send RFC 6455 Close frames and exit, and wait up to `timeout`
+    /// for all admitted WebSocket guards to drop. Returns remaining active count.
+    pub async fn shutdown_websockets(&self, timeout: Duration) -> usize {
+        let ws = &self.token_loads.ws;
+        {
+            let mut limits = ws.limits.lock().unwrap_or_else(|e| e.into_inner());
+            limits.shutting_down = true;
+        }
+        ws.ws_shutdown.send_replace(true);
+        self.ws_connections.clear();
+        let drain = async {
+            loop {
+                let notified = ws.ws_drained_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ws.active_ws_count.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(timeout, drain).await;
+        ws.active_ws_count.load(Ordering::Acquire)
+    }
+
+    pub fn evict_session_streams(&self, user_id: Uuid, session_id: &str) {
+        self.streams.evict_session(user_id, session_id);
     }
 
     /// The database revocation may omit stale local tokens. Retain only the
@@ -72,6 +292,7 @@ impl SessionRegistry {
             },
             |conn| conn.user_id == user_id && keep_session_id != Some(conn.session_id.as_str()),
         );
+        self.streams.evict_user_except(user_id, keep_session_id);
     }
 
     /// The session and its expiry are always published and evicted together.
@@ -190,12 +411,46 @@ impl SessionRegistry {
     }
 
     pub async fn remove_cached_session(&self, token: &str) {
+        let _ = self.remove_cached_session_returning_ids(token).await;
+    }
+
+    /// Evict cached credentials, live WebSockets, and active stream/download
+    /// permits associated with `token`, returning every observed session ID so
+    /// callers can also cancel transcodes and evict session capability caches.
+    pub async fn remove_cached_session_returning_ids(&self, token: &str) -> Vec<String> {
         self.advance_auth_cache_epoch();
-        self.sessions.remove(token);
-        self.api_key_sessions.retain(|(key, _), _| key != token);
+        let mut session_ids = HashSet::new();
+        if let Some((_, entry)) = self.sessions.remove(token)
+            && !entry.session.session_id.is_empty()
+        {
+            session_ids.insert(entry.session.session_id);
+        }
+        self.api_key_sessions.retain(|(key, _), entry| {
+            if key == token {
+                if !entry.session.session_id.is_empty() {
+                    session_ids.insert(entry.session.session_id.clone());
+                }
+                return false;
+            }
+            true
+        });
         let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        self.ws_connections
-            .retain(|_, conn| conn.token_hash != token_hash);
+        self.ws_connections.retain(|_, conn| {
+            if conn.token_hash == token_hash {
+                if !conn.session_id.is_empty() {
+                    session_ids.insert(conn.session_id.clone());
+                }
+                return false;
+            }
+            true
+        });
+        for sid in self.streams.evict_token_hash(&token_hash) {
+            session_ids.insert(sid);
+        }
+        for sid in &session_ids {
+            self.streams.evict_session_id(sid);
+        }
+        session_ids.into_iter().collect()
     }
 
     // An upgrade registers its receiver before revalidating the token. By the
@@ -205,13 +460,37 @@ impl SessionRegistry {
         &self,
         revoked: impl Fn(&SessionCache, &str) -> bool,
         close: impl Fn(&WsSessionConnection) -> bool,
-    ) {
+    ) -> Vec<String> {
         self.advance_auth_cache_epoch();
-        self.sessions
-            .retain(|_, entry| !revoked(&entry.session, &entry.session.device_id));
-        self.api_key_sessions
-            .retain(|(_, lookup_id), entry| !revoked(&entry.session, lookup_id));
-        self.ws_connections.retain(|_, conn| !close(conn));
+        let mut evicted_ids = HashSet::new();
+        self.sessions.retain(|_, entry| {
+            if revoked(&entry.session, &entry.session.device_id) {
+                if !entry.session.session_id.is_empty() {
+                    evicted_ids.insert(entry.session.session_id.clone());
+                }
+                return false;
+            }
+            true
+        });
+        self.api_key_sessions.retain(|(_, lookup_id), entry| {
+            if revoked(&entry.session, lookup_id) {
+                if !entry.session.session_id.is_empty() {
+                    evicted_ids.insert(entry.session.session_id.clone());
+                }
+                return false;
+            }
+            true
+        });
+        self.ws_connections.retain(|_, conn| {
+            if close(conn) {
+                if !conn.session_id.is_empty() {
+                    evicted_ids.insert(conn.session_id.clone());
+                }
+                return false;
+            }
+            true
+        });
+        evicted_ids.into_iter().collect()
     }
 
     /// Session inactivity is settled in PostgreSQL before local eviction.
@@ -219,12 +498,12 @@ impl SessionRegistry {
         if session_ids.is_empty() {
             return;
         }
-        let id_set: std::collections::HashSet<&str> =
-            session_ids.iter().map(String::as_str).collect();
+        let id_set: HashSet<&str> = session_ids.iter().map(String::as_str).collect();
         self.revoke_sessions(
             |session, _| id_set.contains(session.session_id.as_str()),
             |conn| id_set.contains(conn.session_id.as_str()),
         );
+        self.streams.evict_session_ids(&id_set);
     }
 
     fn clear_local(&self) {
@@ -233,6 +512,7 @@ impl SessionRegistry {
         self.api_key_sessions.clear();
         self.ws_connections.clear();
         self.device_disabled.clear();
+        self.streams.clear();
     }
 
     pub async fn refresh_cached_user_name(&self, user_id: Uuid, user_name: &str) {
@@ -251,10 +531,20 @@ impl SessionRegistry {
     }
 
     pub fn remove_cached_device_sessions(&self, device_id: &str) {
-        self.revoke_sessions(
+        let _ = self.remove_cached_device_sessions_returning_ids(device_id);
+    }
+
+    pub fn remove_cached_device_sessions_returning_ids(&self, device_id: &str) -> Vec<String> {
+        let evicted = self.revoke_sessions(
             |session, lookup| session.device_id == device_id || lookup == device_id,
             |conn| conn.session_device_id == device_id || conn.device_id == device_id,
         );
+        self.streams.evict_device(device_id);
+        if !evicted.is_empty() {
+            let id_set: HashSet<&str> = evicted.iter().map(String::as_str).collect();
+            self.streams.evict_session_ids(&id_set);
+        }
+        evicted
     }
 
     pub fn remove_cached_user_sessions(&self, user_id: Uuid) {
@@ -262,6 +552,7 @@ impl SessionRegistry {
             |session, _| session.user_id == user_id,
             |conn| conn.user_id == user_id,
         );
+        self.streams.evict_user(user_id);
     }
 
     pub async fn cached_device_disabled(&self, device_id: &str) -> Option<bool> {
@@ -360,41 +651,245 @@ impl CacheInvalidation {
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn revocation_removes_credentials_before_visiting_registered_sockets() {
-    use super::tests::{socket_auth, test_state};
-    let cache = test_state().session_cache;
-    let user = Uuid::new_v4();
-    let auth = socket_auth(user, "sid", "phone");
-    let mut session = SessionCache {
-        session_id: auth.session_id.clone(),
-        user_id: user,
-        user_name: None,
-        device_id: auth.device_id.clone(),
-        is_admin: true,
-        is_api_key: false,
-        client_name: None,
-        device_name: None,
-    };
-    cache
-        .cache_session(auth.token.clone(), session.clone())
-        .await;
-    session.is_api_key = true;
-    cache
-        .cache_api_key_session("key".into(), "tv".into(), session)
-        .await;
-    let (_, mut rx) = cache.register_ws_connection("sid".into(), &auth, "phone");
-    cache.revoke_sessions(
-        |_, _| true,
-        |_| {
-            // A connection registering after this point rechecks against PostgreSQL.
-            assert!(cache.sessions.is_empty());
-            assert!(cache.api_key_sessions.is_empty());
-            true
-        },
-    );
-    assert!(matches!(
-        rx.try_recv(),
-        Err(broadcast::error::TryRecvError::Closed)
-    ));
+mod ws_and_revocation_tests {
+    use super::*;
+    use crate::runtime::tests::{socket_auth, test_state};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    #[tokio::test]
+    async fn revocation_removes_credentials_before_visiting_registered_sockets() {
+        let cache = test_state().session_cache;
+        let user = Uuid::new_v4();
+        let auth = socket_auth(user, "sid", "phone");
+        let mut session = SessionCache {
+            session_id: auth.session_id.clone(),
+            user_id: user,
+            user_name: None,
+            device_id: auth.device_id.clone(),
+            is_admin: true,
+            is_api_key: false,
+            client_name: None,
+            device_name: None,
+        };
+        cache
+            .cache_session(auth.token.clone(), session.clone())
+            .await;
+        session.is_api_key = true;
+        cache
+            .cache_api_key_session("key".into(), "tv".into(), session)
+            .await;
+        let (_, mut rx) = cache.register_ws_connection("sid".into(), &auth, "phone");
+        cache.revoke_sessions(
+            |_, _| true,
+            |_| {
+                // A connection registering after this point rechecks against PostgreSQL.
+                assert!(cache.sessions.is_empty());
+                assert!(cache.api_key_sessions.is_empty());
+                true
+            },
+        );
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn session_revocations_abort_active_streams_while_cache_expiry_preserves_them() {
+        let state = test_state();
+        let cache = &state.session_cache;
+        let delivery = state.delivery(
+            Arc::new(emby_playback::direct_link::DirectLinkService::new()),
+            emby_clouddrive::CloudDriveService::new(emby_clouddrive::CloudDriveConfig::default()),
+        );
+        let user = Uuid::new_v4();
+        let auth_a = socket_auth(user, "s-a", "dev-a");
+        let auth_b = socket_auth(user, "s-b", "dev-b");
+
+        let mut permit_a = delivery
+            .reserve_download_transfer(&auth_a, 1)
+            .unwrap()
+            .unwrap();
+        let mut permit_b = delivery
+            .reserve_download_transfer(&auth_b, 2)
+            .unwrap()
+            .unwrap();
+        assert!(permit_a.deliver());
+        assert!(permit_b.deliver());
+
+        // Expiring a local session cache entry must NOT sever live transfers.
+        cache.sessions.insert(
+            auth_a.token.clone(),
+            TimedSession {
+                session: SessionCache {
+                    session_id: auth_a.session_id.clone(),
+                    user_id: user,
+                    user_name: None,
+                    device_id: auth_a.device_id.clone(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+                expires_at: Instant::now(),
+            },
+        );
+        assert!(cache.cached_session(&auth_a.token).await.is_none());
+        assert!(permit_a.deliver());
+
+        // Explicit token revocation aborts matching transfer immediately, even after cache expiry.
+        let evicted = cache
+            .remove_cached_session_returning_ids(&auth_a.token)
+            .await;
+        assert_eq!(evicted, vec!["s-a"]);
+        assert!(!permit_a.deliver());
+        assert!(permit_b.deliver());
+
+        // Device revocation aborts remaining matching device transfer.
+        cache.remove_cached_device_sessions("dev-b");
+        assert!(!permit_b.deliver());
+    }
+
+    #[tokio::test]
+    async fn ws_admission_enforces_user_log_stream_and_global_limits_and_releases_on_drop() {
+        let cache = test_state().session_cache;
+        let user = Uuid::new_v4();
+
+        // Log-stream cap (8).
+        let mut log_permits = Vec::new();
+        for _ in 0..MAX_LOG_STREAM_CONNECTIONS {
+            log_permits.push(
+                cache
+                    .try_admit_ws_connection(user, WsConnectionKind::LogStream)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            cache
+                .try_admit_ws_connection(user, WsConnectionKind::LogStream)
+                .err(),
+            Some(WsAdmissionError::LogStreamLimitReached)
+        );
+        log_permits.pop();
+        let reopened = cache
+            .try_admit_ws_connection(user, WsConnectionKind::LogStream)
+            .unwrap();
+        drop(reopened);
+        drop(log_permits);
+        assert_eq!(cache.active_ws_count(), 0);
+
+        // Per-user cap (32).
+        let mut user_permits = Vec::new();
+        for _ in 0..MAX_USER_WS_CONNECTIONS {
+            user_permits.push(
+                cache
+                    .try_admit_ws_connection(user, WsConnectionKind::Session)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            cache
+                .try_admit_ws_connection(user, WsConnectionKind::Session)
+                .err(),
+            Some(WsAdmissionError::UserLimitReached)
+        );
+        drop(user_permits);
+        assert_eq!(cache.active_ws_count(), 0);
+
+        // Global cap (1024) across multiple users.
+        let mut global_permits = Vec::with_capacity(MAX_GLOBAL_WS_CONNECTIONS);
+        let users_needed = MAX_GLOBAL_WS_CONNECTIONS / MAX_USER_WS_CONNECTIONS;
+        for _ in 0..users_needed {
+            let uid = Uuid::new_v4();
+            for _ in 0..MAX_USER_WS_CONNECTIONS {
+                global_permits.push(
+                    cache
+                        .try_admit_ws_connection(uid, WsConnectionKind::Session)
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(cache.active_ws_count(), MAX_GLOBAL_WS_CONNECTIONS);
+        assert_eq!(
+            cache
+                .try_admit_ws_connection(Uuid::new_v4(), WsConnectionKind::Session)
+                .err(),
+            Some(WsAdmissionError::GlobalLimitReached)
+        );
+        global_permits.pop();
+        assert!(
+            cache
+                .try_admit_ws_connection(Uuid::new_v4(), WsConnectionKind::Session)
+                .is_ok()
+        );
+        drop(global_permits);
+        assert_eq!(cache.active_ws_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ws_liveness_resets_on_activity_and_expires_after_timeout() {
+        let mut liveness = WsLiveness::new(WS_IDLE_LIVENESS_TIMEOUT);
+        assert!(!liveness.is_expired());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!liveness.is_expired());
+        liveness.record_activity();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(
+            !liveness.is_expired(),
+            "activity/Pong must reset the liveness deadline"
+        );
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(
+            liveness.is_expired(),
+            "unresponsive peer must expire after 90s without activity"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_websockets_closes_active_channels_rejects_new_upgrades_and_drains() {
+        let cache = test_state().session_cache;
+        let user = Uuid::new_v4();
+        let auth_a = socket_auth(user, "s1", "dev1");
+        let auth_b = socket_auth(user, "s2", "dev2");
+
+        let mut permit_a = cache
+            .try_admit_ws_connection(user, WsConnectionKind::Session)
+            .unwrap();
+        let mut rx_a = permit_a.register("s1".into(), &auth_a, "dev1").unwrap();
+        let mut permit_b = cache
+            .try_admit_ws_connection(user, WsConnectionKind::LogStream)
+            .unwrap();
+        let mut rx_b = permit_b
+            .register("log-stream:s2:1".into(), &auth_b, "dev2")
+            .unwrap();
+        assert_eq!(cache.active_ws_count(), 2);
+
+        let shutdown_cache = cache.clone();
+        let worker_a = tokio::spawn(async move {
+            let _permit = permit_a;
+            assert!(matches!(
+                rx_a.recv().await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed)
+            ));
+        });
+        let worker_b = tokio::spawn(async move {
+            let _permit = permit_b;
+            assert!(matches!(
+                rx_b.recv().await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed)
+            ));
+        });
+
+        let remaining = shutdown_cache
+            .shutdown_websockets(Duration::from_secs(3))
+            .await;
+        assert_eq!(remaining, 0);
+        assert!(cache.is_ws_shutting_down());
+        assert_eq!(cache.active_ws_count(), 0);
+        assert_eq!(
+            cache
+                .try_admit_ws_connection(user, WsConnectionKind::Session)
+                .err(),
+            Some(WsAdmissionError::ShuttingDown)
+        );
+        worker_a.await.unwrap();
+        worker_b.await.unwrap();
+    }
 }

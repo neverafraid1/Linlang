@@ -28,6 +28,7 @@ pub struct ServiceWiring<'a> {
     server_control_tx: Option<watch::Sender<ServerControl>>,
     pub logging: LogControl,
     pub playback: Arc<emby_playback::PlaybackRuntime>,
+    pub session_updates: Arc<SessionUpdates>,
     remote: crate::artwork::remote::RemoteImages,
     pub browse: crate::browse::Browse,
     password_verification_gate: Arc<DynamicGate>,
@@ -51,6 +52,7 @@ impl<'a> ServiceWiring<'a> {
             server_control_tx: None,
             logging: LogControl::default(),
             playback: Arc::default(),
+            session_updates: Arc::new(SessionUpdates::default()),
             remote: app.remote_images(),
             browse: app.browse(),
             password_verification_gate: Arc::new(DynamicGate::new(
@@ -104,7 +106,7 @@ impl<'a> ServiceWiring<'a> {
     }
     pub fn finish(self) -> HttpServices {
         let app = self.app;
-        let updates = Arc::new(SessionUpdates::default());
+        let updates = self.session_updates;
         let delivery = app.delivery(self.direct_link, self.clouddrive.clone());
         let encoders = app.encoder_service();
         let branding = app.branding();
@@ -127,6 +129,7 @@ impl<'a> ServiceWiring<'a> {
         );
         let users = app.users(
             updates.clone(),
+            tm.clone(),
             self.password_verification_gate,
             Arc::new(LoginRateLimiter::default()),
             self.scrobble.clone(),
@@ -140,6 +143,7 @@ impl<'a> ServiceWiring<'a> {
             sessions: app.sessions(updates.clone()),
             resources: app.resources(),
             accounts: app.accounts(),
+            auth_keys: app.auth_keys(updates.clone(), tm.clone()),
             libraries: app.library_admin(),
             deletion: app.content_deletion(),
             artwork: app.artwork(self.remote.clone()),
@@ -190,6 +194,7 @@ pub struct HttpServices {
     pub sessions: crate::sessions::projection::Sessions,
     pub resources: crate::resource_ids::ResourceLookup,
     pub accounts: crate::authentication::Accounts,
+    pub auth_keys: crate::authentication::keys::AuthKeys,
     pub libraries: crate::library_admin::LibraryAdmin,
     pub deletion: crate::media_cleanup::ContentDeletion,
     pub artwork: crate::artwork::assets::Artwork,

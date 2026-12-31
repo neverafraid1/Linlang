@@ -1,8 +1,8 @@
 //! Build the player/queue change without touching storage on ordinary heartbeats.
 use super::*;
 use crate::sessions::{
-    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, PLAYER_STATE_KEY, session_state_object,
-    session_state_object_mut,
+    CURRENT_PLAYLIST_ITEM_ID_KEY, MAX_PLAY_QUEUE_ID_LEN, MAX_PLAY_QUEUE_ITEMS,
+    PLAY_QUEUE_STATE_KEY, PLAYER_STATE_KEY, session_state_object, session_state_object_mut,
 };
 use serde_json::{Map, Value, json};
 
@@ -89,7 +89,8 @@ impl<'a> PlayerUpdate<'a> {
         let playlist_item_id = report
             .playlist_item_id
             .as_deref()
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .map(|value| clamp_str(value, MAX_PLAY_QUEUE_ID_LEN));
         let player = player_fields(report);
         if kind != PlaybackReportKind::Start
             && queue.is_none()
@@ -223,6 +224,24 @@ pub struct PlayQueueUpdate {
     pub playlist_length: Option<i32>,
 }
 
+fn clamp_str(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn clamp_queue_token(value: String) -> String {
+    if value.len() <= MAX_PLAY_QUEUE_ID_LEN {
+        return value;
+    }
+    clamp_str(&value, MAX_PLAY_QUEUE_ID_LEN).to_owned()
+}
+
 pub(super) fn play_queue_from_report(
     report: &PlaybackProgressInfo,
     include_current_item: bool,
@@ -233,20 +252,31 @@ pub(super) fn play_queue_from_report(
     // happens to match the number of valid entries.
     let positional = (report.playlist_item_ids.len() == report.now_playing_queue.len())
         .then_some(&report.playlist_item_ids);
-    for (index, entry) in report.now_playing_queue.iter().enumerate() {
+    for (index, entry) in report
+        .now_playing_queue
+        .iter()
+        .enumerate()
+        .take(MAX_PLAY_QUEUE_ITEMS)
+    {
         let Some(item_id) = queue_item_id_to_string(&entry.id) else {
             continue;
         };
-        item_ids.push(item_id);
+        item_ids.push(clamp_queue_token(item_id));
         let playlist_id = entry
             .playlist_item_id
             .as_ref()
             .filter(|id| !id.trim().is_empty())
             .or_else(|| positional.and_then(|ids| ids.get(index)));
-        playlist_item_ids.push(playlist_id.cloned().unwrap_or_default());
+        playlist_item_ids.push(clamp_queue_token(playlist_id.cloned().unwrap_or_default()));
     }
     if report.now_playing_queue.is_empty() {
-        playlist_item_ids = report.playlist_item_ids.clone();
+        playlist_item_ids = report
+            .playlist_item_ids
+            .iter()
+            .take(MAX_PLAY_QUEUE_ITEMS)
+            .cloned()
+            .map(clamp_queue_token)
+            .collect();
     }
     if item_ids.is_empty()
         && include_current_item
@@ -254,7 +284,7 @@ pub(super) fn play_queue_from_report(
         && report.playlist_length.is_none()
         && let Some(item_id) = report.item_id.as_deref().filter(|value| !value.is_empty())
     {
-        item_ids.push(item_id.to_owned());
+        item_ids.push(clamp_str(item_id, MAX_PLAY_QUEUE_ID_LEN).to_owned());
     }
     if item_ids.is_empty()
         && playlist_item_ids.is_empty()
@@ -299,4 +329,33 @@ pub(super) fn write_play_queue_runtime(
         queue.insert("PlaylistLength".into(), json!(length.max(count)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emby_dto::session::QueueItem;
+
+    #[test]
+    fn play_queue_from_report_caps_items_and_clamps_long_ids() {
+        let oversized_id = "é".repeat(MAX_PLAY_QUEUE_ID_LEN);
+        let report = PlaybackProgressInfo {
+            now_playing_queue: (0..MAX_PLAY_QUEUE_ITEMS + 250)
+                .map(|idx| QueueItem {
+                    id: if idx == 0 {
+                        json!(oversized_id.clone())
+                    } else {
+                        json!(42)
+                    },
+                    playlist_item_id: Some(format!("p-{idx}")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let queue = play_queue_from_report(&report, true).unwrap();
+        assert_eq!(queue.item_ids.len(), MAX_PLAY_QUEUE_ITEMS);
+        assert_eq!(queue.playlist_item_ids.len(), MAX_PLAY_QUEUE_ITEMS);
+        assert!(queue.item_ids[0].len() <= MAX_PLAY_QUEUE_ID_LEN);
+        assert!(queue.item_ids[0].is_char_boundary(queue.item_ids[0].len()));
+    }
 }

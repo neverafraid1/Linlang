@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub struct Users {
     pub accounts: Accounts,
     updates: Arc<SessionUpdates>,
+    transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
     password_gate: Arc<DynamicGate>,
     login_rate_limiter: Arc<LoginRateLimiter>,
     data_dir: std::path::PathBuf,
@@ -43,6 +44,7 @@ impl crate::runtime::ServiceFactory {
     pub fn users(
         &self,
         updates: Arc<SessionUpdates>,
+        transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
         password_gate: Arc<DynamicGate>,
         login_rate_limiter: Arc<LoginRateLimiter>,
         scrobble: Arc<ScrobbleState>,
@@ -51,6 +53,7 @@ impl crate::runtime::ServiceFactory {
         Users {
             accounts: self.accounts(),
             updates,
+            transcode_manager,
             password_gate,
             login_rate_limiter,
             data_dir: self.config.data_dir.clone(),
@@ -88,8 +91,8 @@ pub async fn delete_avatar(
     Ok(())
 }
 
-pub async fn public_users(state: Users) -> AppResult<Vec<Value>> {
-    let rows = emby_db::repo::users::get_public(&state.accounts.db).await?;
+pub async fn public_users(state: Users, is_lan: bool) -> AppResult<Vec<Value>> {
+    let rows = emby_db::repo::users::get_public(&state.accounts.db, is_lan).await?;
     let ids: Vec<_> = rows.iter().map(|user| user.id).collect();
     let images = user_primary_images(&state, &ids).await?;
     Ok(rows
@@ -175,6 +178,13 @@ async fn evict_revoked_sessions(
         .session_cache
         .evict_user_sessions_except(user_id, Some(keep_session_id))
         .await;
+    state
+        .updates
+        .evict_sessions_capabilities(&revoked_session_ids);
+    state.transcode_manager.cancel_by_user_except_session(
+        user_id,
+        (!keep_session_id.is_empty()).then_some(keep_session_id),
+    );
     state.updates.invalidate();
 }
 
@@ -188,14 +198,49 @@ pub async fn get(state: Users, uid: Uuid, user_id: String) -> AppResult<Value> {
     Ok(user)
 }
 
+/// Enforce that only administrators can rename users, while allowing Emby
+/// clients that echo an unchanged `UserDto.Name` when saving configuration.
+fn resolve_user_rename<'a>(
+    is_admin: bool,
+    requested: Option<&'a str>,
+    current_name: Option<&str>,
+) -> AppResult<Option<&'a str>> {
+    let Some(raw) = requested else {
+        return Ok(None);
+    };
+    let trimmed = user_name(raw)?;
+    if is_admin {
+        return Ok(Some(trimmed));
+    }
+    match current_name {
+        Some(existing) if existing == trimmed => Ok(None),
+        _ => Err(AppError::Forbidden(
+            "Only administrators can rename users".into(),
+        )),
+    }
+}
+
 pub async fn update(
     state: Users,
     uid: Uuid,
     user_id: String,
+    is_admin: bool,
     name: Option<String>,
     configuration: Value,
 ) -> AppResult<()> {
-    let new_name = name.as_deref().map(user_name).transpose()?;
+    let new_name = if let Some(requested) = name.as_deref() {
+        let trimmed = user_name(requested)?;
+        if is_admin {
+            Some(trimmed)
+        } else {
+            let current_name = emby_db::repo::users::get_name_by_id(&state.accounts.db, uid)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
+            resolve_user_rename(false, Some(trimmed), Some(&current_name))?
+        }
+    } else {
+        None
+    };
     if !update_configuration(
         &state.accounts,
         uid,
@@ -268,11 +313,13 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
 }
 
 async fn evict_cached_user_sessions(state: &Users, user_id: Uuid) {
+    state.updates.clear_session_capabilities();
     state.updates.invalidate();
     state
         .accounts
         .invalidate_user_authorization_cache(user_id)
         .await;
+    state.transcode_manager.cancel_by_user(user_id);
 }
 
 #[derive(Deserialize, Default)]
@@ -627,21 +674,57 @@ pub async fn set_typed_setting(
 }
 
 #[cfg(test)]
-#[test]
-fn access_schedule_whole_hours_use_embys_integer_json_representation()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut policy: Value = serde_json::from_value(json!({
-        "AccessSchedules": [
-            { "DayOfWeek": "Everyday", "StartHour": 0.0, "EndHour": 1.0 },
-            { "DayOfWeek": "Monday", "StartHour": 1.5, "EndHour": 23.99 }
-        ]
-    }))?;
+mod tests {
+    use super::*;
 
-    normalize_access_schedule_hours(policy.as_object_mut().ok_or("policy")?);
+    #[test]
+    fn access_schedule_whole_hours_use_embys_integer_json_representation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut policy: Value = serde_json::from_value(json!({
+            "AccessSchedules": [
+                { "DayOfWeek": "Everyday", "StartHour": 0.0, "EndHour": 1.0 },
+                { "DayOfWeek": "Monday", "StartHour": 1.5, "EndHour": 23.99 }
+            ]
+        }))?;
 
-    assert_eq!(policy["AccessSchedules"][0]["StartHour"], json!(0));
-    assert_eq!(policy["AccessSchedules"][0]["EndHour"], json!(1));
-    assert_eq!(policy["AccessSchedules"][1]["StartHour"], json!(1.5));
-    assert_eq!(policy["AccessSchedules"][1]["EndHour"], json!(23.99));
-    Ok(())
+        normalize_access_schedule_hours(policy.as_object_mut().ok_or("policy")?);
+
+        assert_eq!(policy["AccessSchedules"][0]["StartHour"], json!(0));
+        assert_eq!(policy["AccessSchedules"][0]["EndHour"], json!(1));
+        assert_eq!(policy["AccessSchedules"][1]["StartHour"], json!(1.5));
+        assert_eq!(policy["AccessSchedules"][1]["EndHour"], json!(23.99));
+        Ok(())
+    }
+
+    #[test]
+    fn non_admin_user_update_allows_unchanged_name_and_blocks_rename() {
+        assert_eq!(
+            resolve_user_rename(false, None, Some("alice")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_user_rename(false, Some("alice"), Some("alice")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_user_rename(false, Some("  alice  "), Some("alice")).unwrap(),
+            None
+        );
+        assert!(matches!(
+            resolve_user_rename(false, Some("Alice"), Some("alice")),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            resolve_user_rename(false, Some("admin"), Some("alice")),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            resolve_user_rename(false, Some("   "), Some("alice")),
+            Err(AppError::ValidationError(_))
+        ));
+        assert_eq!(
+            resolve_user_rename(true, Some("  bob  "), Some("alice")).unwrap(),
+            Some("bob")
+        );
+    }
 }

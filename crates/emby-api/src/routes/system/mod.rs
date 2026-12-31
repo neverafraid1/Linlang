@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::access::{is_in_endpoint_network, network_settings, resolve_client_ip_with_networks};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::state::{ServerControl, WsConnectionGuard};
+use crate::state::ServerControl;
 use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct SystemRoutes {

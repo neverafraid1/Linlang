@@ -1,7 +1,7 @@
 //! HLS startup and playlist readiness for new and reused sessions.
 use super::{
-    HlsRequestMetadata, HlsSessionHandle, MediaResult, ProcessOutcome, TranscodeManager,
-    TranscodeParams,
+    HlsRequestMetadata, HlsSessionHandle, HlsStartTarget, MediaResult, ProcessOutcome,
+    TranscodeManager, TranscodeParams,
 };
 pub use emby_core::hls::PlaylistOutcome;
 
@@ -84,43 +84,43 @@ impl TranscodeManager {
         request_meta: HlsRequestMetadata,
         allow_hw_fallback: bool,
     ) -> MediaResult<PlaylistOutcome> {
+        self.start_hls_playlist_for(
+            params,
+            HlsStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
+            request_meta,
+            allow_hw_fallback,
+        )
+        .await
+    }
+
+    pub async fn start_hls_playlist_for(
+        &self,
+        params: TranscodeParams,
+        target: HlsStartTarget,
+        request_meta: HlsRequestMetadata,
+        allow_hw_fallback: bool,
+    ) -> MediaResult<PlaylistOutcome> {
         let retry = allow_hw_fallback && params.hw_accel.is_some();
         if !retry {
             return Ok(self
-                .start_hls(
-                    params,
-                    session_id,
-                    device_id,
-                    item_id,
-                    user_id,
-                    request_meta,
-                )
+                .start_hls_for(params, target, request_meta)
                 .await?
                 .playlist(false)
                 .await);
         }
         let handle = self
-            .start_hls(
-                params.clone(),
-                session_id.clone(),
-                device_id.clone(),
-                item_id.clone(),
-                user_id.clone(),
-                request_meta.clone(),
-            )
+            .start_hls_for(params.clone(), target.clone(), request_meta.clone())
             .await?;
         let fallback_target = handle.fallback_target();
         match handle.playlist(true).await {
             PlaylistOutcome::HardwareFailed => Ok(self
-                .start_hls_software_fallback_for(
-                    params,
-                    session_id,
-                    device_id,
-                    item_id,
-                    user_id,
-                    request_meta,
-                    fallback_target,
-                )
+                .start_hls_software_fallback_target(params, target, request_meta, fallback_target)
                 .await?
                 .playlist(false)
                 .await),

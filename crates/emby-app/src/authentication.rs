@@ -15,6 +15,16 @@ use emby_db::{
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
+/// Explicit caller identity distinguishing authenticated users, unbound
+/// administrator API keys, and unauthenticated image requests without
+/// overloading `Uuid::nil()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessPrincipal {
+    User(Uuid),
+    UnboundAdminApiKey,
+    AnonymousImage,
+}
+
 /// Information about the authenticated user, injected into request extensions.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
@@ -29,6 +39,20 @@ pub struct AuthenticatedUser {
 }
 
 impl AuthenticatedUser {
+    pub fn principal(&self) -> AccessPrincipal {
+        if !self.user_id.is_nil() {
+            AccessPrincipal::User(self.user_id)
+        } else if self.is_api_key && self.is_admin {
+            AccessPrincipal::UnboundAdminApiKey
+        } else {
+            AccessPrincipal::AnonymousImage
+        }
+    }
+
+    pub fn is_anonymous_image(&self) -> bool {
+        matches!(self.principal(), AccessPrincipal::AnonymousImage)
+    }
+
     /// Authoritative transcode ownership identity derived strictly from the
     /// authenticated session/token (never from untrusted query `?DeviceId=`).
     /// Device-less API keys (`is_api_key && device_id == "unknown"`) bind
@@ -162,6 +186,7 @@ pub enum LoginError {
     DisabledUser,
     DisabledDevice,
     DeviceDenied,
+    RemoteAccessDenied,
     Service(AppError),
 }
 
@@ -216,6 +241,7 @@ pub async fn authenticate(
     identity: LoginIdentity,
     password: String,
     device: &LoginDeviceInfo,
+    is_lan: bool,
     permit: DynamicGatePermit,
     mut check_account: impl FnMut(&str) -> Result<(), Duration>,
 ) -> Result<Login, LoginError> {
@@ -245,13 +271,14 @@ pub async fn authenticate(
             row
         }
     };
-    let result = verify_and_issue(state, &account, password, device, permit).await;
+    let result = verify_and_issue(state, &account, password, device, is_lan, permit).await;
     if matches!(
         result,
         Err(LoginError::InvalidPassword
             | LoginError::DisabledUser
             | LoginError::DisabledDevice
-            | LoginError::DeviceDenied)
+            | LoginError::DeviceDenied
+            | LoginError::RemoteAccessDenied)
     ) {
         device.emit(
             state,
@@ -286,12 +313,16 @@ fn validate_login(
     user: &UserRow,
     verified: &UserRow,
     device: &LoginDeviceInfo,
+    is_lan: bool,
 ) -> Result<(), LoginError> {
     if user.password_hash != verified.password_hash {
         return Err(LoginError::InvalidPassword);
     }
     if user.is_disabled {
         return Err(LoginError::DisabledUser);
+    }
+    if !is_lan && !emby_catalog::user_policy::enable_remote_access(&user.policy)? {
+        return Err(LoginError::RemoteAccessDenied);
     }
     if !user_policy_allows_device(&user.policy, &device.device_id) {
         return Err(LoginError::DeviceDenied);
@@ -304,6 +335,7 @@ async fn verify_and_issue(
     account: &UserRow,
     password: String,
     device: &LoginDeviceInfo,
+    is_lan: bool,
     permit: DynamicGatePermit,
 ) -> Result<Login, LoginError> {
     if account.is_disabled {
@@ -332,7 +364,7 @@ async fn verify_and_issue(
     let mut user = user_repo::lock_for_login(&tx, account.id)
         .await?
         .ok_or(LoginError::InvalidPassword)?;
-    validate_login(&user, account, device)?;
+    validate_login(&user, account, device, is_lan)?;
     let initialized = initialize_provider(&mut user.policy)?;
     let logged_in_at =
         user_repo::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;
@@ -435,5 +467,82 @@ mod tests {
         let mut malformed = serde_json::json!([]);
         assert!(initialize_provider(&mut malformed).is_err());
         assert_eq!(malformed, serde_json::json!([]));
+    }
+
+    #[test]
+    fn principal_distinguishes_user_unbound_admin_key_and_anonymous_image() {
+        let uid = Uuid::new_v4();
+        let base = AuthenticatedUser {
+            user_id: uid,
+            user_name: Some("alice".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "dev".into(),
+            client_name: None,
+            token: "tok".into(),
+            session_id: "sid".into(),
+        };
+        assert_eq!(base.principal(), AccessPrincipal::User(uid));
+        assert!(!base.is_anonymous_image());
+
+        let unbound_admin_key = AuthenticatedUser {
+            user_id: Uuid::nil(),
+            is_admin: true,
+            is_api_key: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            unbound_admin_key.principal(),
+            AccessPrincipal::UnboundAdminApiKey
+        );
+        assert!(!unbound_admin_key.is_anonymous_image());
+
+        let anonymous = AuthenticatedUser {
+            user_id: Uuid::nil(),
+            is_admin: false,
+            is_api_key: false,
+            ..base
+        };
+        assert_eq!(anonymous.principal(), AccessPrincipal::AnonymousImage);
+        assert!(anonymous.is_anonymous_image());
+    }
+
+    #[test]
+    fn validate_login_enforces_user_remote_access_only_on_wan_and_fails_closed() {
+        let now = chrono::Utc::now();
+        let mk_user = |policy: Value| UserRow {
+            id: Uuid::new_v4(),
+            name: "alice".into(),
+            password_hash: "hash".into(),
+            is_disabled: false,
+            policy,
+            configuration: serde_json::json!({}),
+            created_at: now,
+            last_login_at: None,
+            last_activity_at: None,
+        };
+        let device = LoginDeviceInfo {
+            device_id: "dev-1".into(),
+            device_name: None,
+            client_name: None,
+            version: None,
+            remote_end_point: Some("203.0.113.5".into()),
+        };
+
+        let lan_only = mk_user(serde_json::json!({ "EnableRemoteAccess": false }));
+        assert!(validate_login(&lan_only, &lan_only, &device, true).is_ok());
+        assert!(matches!(
+            validate_login(&lan_only, &lan_only, &device, false),
+            Err(LoginError::RemoteAccessDenied)
+        ));
+
+        let default_user = mk_user(serde_json::json!({}));
+        assert!(validate_login(&default_user, &default_user, &device, false).is_ok());
+
+        let corrupt = mk_user(serde_json::json!({ "EnableRemoteAccess": "yes" }));
+        assert!(matches!(
+            validate_login(&corrupt, &corrupt, &device, false),
+            Err(LoginError::Service(_))
+        ));
     }
 }

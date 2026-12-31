@@ -88,6 +88,48 @@ pub async fn delete_by_key(pool: &PgPool, key: &str) -> DbResult<u64> {
     Ok(res.rows_affected)
 }
 
+/// Lock the API key row and its dependent `sessions` rows in canonical
+/// parent -> child (`sessions ORDER BY id ASC`) order, delete the key
+/// (cascading its sessions), and return the deleted session IDs.
+/// Returns `Ok(None)` if the key did not exist.
+pub async fn delete_by_key_tx(
+    tx: &crate::DbTransaction,
+    key: &str,
+) -> DbResult<Option<Vec<String>>> {
+    let conn = tx.conn();
+    let Some(key_id) = ApiKeys::find_by_id(key)
+        .select_only()
+        .column(Column::Id)
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .one(conn)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(None);
+    };
+    let session_ids = crate::entities::sessions::Entity::find()
+        .select_only()
+        .column(crate::entities::sessions::Column::Id)
+        .filter(crate::entities::sessions::Column::ApiKeyId.eq(key_id))
+        .order_by_asc(crate::entities::sessions::Column::Id)
+        .lock_exclusive()
+        .into_tuple::<String>()
+        .all(conn)
+        .await
+        .map_err(orm_err)?;
+    let deleted = ApiKeys::delete_many()
+        .filter(Column::Id.eq(key_id))
+        .filter(Column::Key.eq(key))
+        .exec(conn)
+        .await
+        .map_err(orm_err)?;
+    if deleted.rows_affected == 0 {
+        return Ok(None);
+    }
+    Ok(Some(session_ids))
+}
+
 /// The Emby route accepts either the token or the numeric ID. Resolve a
 /// numeric reference before deletion so cache eviction has the real token
 /// even if the database connection fails during commit.

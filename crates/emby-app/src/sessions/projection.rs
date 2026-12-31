@@ -1,8 +1,9 @@
 //! Session and play queue projection for HTTP, WebSocket and remote control.
 use super::{
-    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, SESSION_STATE_KEY, SessionAction,
-    SessionActor, SessionDetails, SessionUpdates, additional_user_ids, additional_users_contains,
-    session_player_state, session_state_object, stable_numeric_id,
+    CURRENT_PLAYLIST_ITEM_ID_KEY, MAX_PLAY_QUEUE_ID_LEN, MAX_PLAY_QUEUE_ITEMS,
+    PLAY_QUEUE_STATE_KEY, SESSION_STATE_KEY, SessionAction, SessionActor, SessionDetails,
+    SessionUpdates, additional_user_ids, additional_users_contains, session_player_state,
+    session_state_object, stable_numeric_id,
 };
 use crate::{
     AppError, AppResult,
@@ -84,7 +85,6 @@ impl Sessions {
         device: Option<&str>,
         controllable_by: Option<&str>,
     ) -> AppResult<Vec<Value>> {
-        let viewer = actor.user_id;
         let Ok(controllable_by) = controllable_by.map(Uuid::parse_str).transpose() else {
             return Ok(Vec::new());
         };
@@ -95,7 +95,7 @@ impl Sessions {
             });
         }
 
-        session_rows_to_emby_json(self, rows, Some(viewer), controllable_by).await
+        session_rows_to_emby_json(self, rows, Some(actor), controllable_by).await
     }
     pub async fn queue(
         &self,
@@ -114,6 +114,7 @@ impl Sessions {
                 let queue = &row.capabilities[SESSION_STATE_KEY][PLAY_QUEUE_STATE_KEY];
                 queue_entries(queue, row.now_playing_item_id)
             })
+            .take(MAX_PLAY_QUEUE_ITEMS)
             .collect();
         let mut item_ids: Vec<_> = entries.iter().map(|(id, _)| *id).collect();
         item_ids.sort_unstable();
@@ -178,15 +179,31 @@ fn json_string_vec(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+fn truncate_play_queue_id(value: String) -> String {
+    if value.len() <= MAX_PLAY_QUEUE_ID_LEN {
+        return value;
+    }
+    let mut end = MAX_PLAY_QUEUE_ID_LEN;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
 /// Unlike capability lists, playlist IDs are positional. Empty slots must
 /// survive parsing, JSON storage and reading the queue back.
 pub fn playlist_id_slots(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::Array(ids)) => ids
             .iter()
-            .map(|id| json_string(Some(id)).unwrap_or_default())
+            .take(MAX_PLAY_QUEUE_ITEMS)
+            .map(|id| truncate_play_queue_id(json_string(Some(id)).unwrap_or_default()))
             .collect(),
-        Some(Value::String(ids)) => ids.split(',').map(|id| id.trim().to_owned()).collect(),
+        Some(Value::String(ids)) => ids
+            .split(',')
+            .take(MAX_PLAY_QUEUE_ITEMS)
+            .map(|id| truncate_play_queue_id(id.trim().to_owned()))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -213,6 +230,7 @@ fn queue_slots(queue: &Value) -> impl Iterator<Item = &Value> {
         .into_iter()
         .flatten()
         .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
+        .take(MAX_PLAY_QUEUE_ITEMS)
 }
 
 fn queue_summary(queue: &Value, current: Option<i64>) -> (i32, i32) {
@@ -395,16 +413,25 @@ pub(crate) fn session_row_to_emby_json(
     session
 }
 
+pub(crate) fn redact_session_for_viewer(
+    actor: &SessionActor<'_>,
+    row: &mut emby_db::models::SessionRow,
+) {
+    if !actor.can_view_endpoint(row) {
+        row.remote_end_point = None;
+    }
+}
+
 async fn session_rows_to_emby_json(
     state: &Sessions,
     rows: Vec<emby_db::models::SessionRow>,
-    viewer: Option<Uuid>,
+    viewer: Option<SessionActor<'_>>,
     controllable_by: Option<Uuid>,
 ) -> AppResult<Vec<Value>> {
     let details = SessionDetails::load(
         &state.db,
         &rows,
-        viewer.map(|id| (&state.authorization, id)),
+        viewer.map(|actor| (&state.authorization, actor.user_id)),
         &state.server_id,
     )
     .await?;
@@ -413,7 +440,10 @@ async fn session_rows_to_emby_json(
     }
     Ok(rows
         .into_iter()
-        .map(|row| {
+        .map(|mut row| {
+            if let Some(actor) = viewer {
+                redact_session_for_viewer(&actor, &mut row);
+            }
             let user_name = row
                 .user_id
                 .and_then(|id| details.user_names.get(&id))
@@ -472,5 +502,87 @@ mod tests {
         assert_eq!(queue_summary(&Value::Null, None), (0, 0));
         queue["ItemIds"] = json!(["unknown"]);
         assert_eq!(queue_entries(&queue, Some(42)).next(), None);
+    }
+
+    #[test]
+    fn oversized_stored_play_queue_is_capped_at_max_items() {
+        let oversized_ids: Vec<i64> = vec![42; MAX_PLAY_QUEUE_ITEMS + 500];
+        let oversized_playlist_ids: Vec<String> = (0..MAX_PLAY_QUEUE_ITEMS + 500)
+            .map(|idx| format!("entry-{idx}"))
+            .collect();
+        let queue = json!({
+            "ItemIds": oversized_ids,
+            "PlaylistItemIds": oversized_playlist_ids,
+        });
+        assert_eq!(queue_slots(&queue).count(), MAX_PLAY_QUEUE_ITEMS);
+        assert_eq!(queue_entries(&queue, None).count(), MAX_PLAY_QUEUE_ITEMS);
+        assert_eq!(
+            playlist_id_slots(queue.get("PlaylistItemIds")).len(),
+            MAX_PLAY_QUEUE_ITEMS
+        );
+    }
+
+    #[test]
+    fn redact_session_for_viewer_hides_owner_endpoint_from_additional_users() {
+        let owner = Uuid::new_v4();
+        let guest = Uuid::new_v4();
+        let admin = Uuid::new_v4();
+        let base_row = emby_db::models::SessionRow {
+            id: "owner-session".into(),
+            user_id: Some(owner),
+            device_id: "dev-1".into(),
+            device_name: Some("TV".into()),
+            client_name: Some("Emby".into()),
+            client_version: Some("1.0".into()),
+            app_version: Some("1.0".into()),
+            remote_end_point: Some("10.0.0.42".into()),
+            is_active: true,
+            last_activity_date: chrono::Utc::now(),
+            now_playing_item_id: None,
+            now_playing_position_ticks: None,
+            capabilities: json!({
+                SESSION_STATE_KEY: {
+                    super::super::ADDITIONAL_USERS_STATE_KEY: [
+                        {"UserId": guest.simple().to_string()}
+                    ]
+                }
+            }),
+            created_at: chrono::Utc::now(),
+        };
+
+        let guest_actor = SessionActor {
+            user_id: guest,
+            session_id: "guest-session",
+            is_admin: false,
+        };
+        let mut guest_row = base_row.clone();
+        redact_session_for_viewer(&guest_actor, &mut guest_row);
+        let guest_json = session_row_to_emby_json(
+            "srv",
+            guest_row,
+            "owner",
+            &std::collections::HashMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(guest_json["RemoteEndPoint"], "");
+
+        let owner_actor = SessionActor {
+            user_id: owner,
+            session_id: "owner-other-session",
+            is_admin: false,
+        };
+        let mut owner_row = base_row.clone();
+        redact_session_for_viewer(&owner_actor, &mut owner_row);
+        assert_eq!(owner_row.remote_end_point.as_deref(), Some("10.0.0.42"));
+
+        let admin_actor = SessionActor {
+            user_id: admin,
+            session_id: "admin-session",
+            is_admin: true,
+        };
+        let mut admin_row = base_row;
+        redact_session_for_viewer(&admin_actor, &mut admin_row);
+        assert_eq!(admin_row.remote_end_point.as_deref(), Some("10.0.0.42"));
     }
 }

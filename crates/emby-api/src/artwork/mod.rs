@@ -25,7 +25,7 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::access::can_access_library;
-use crate::middleware::auth::AuthenticatedUser;
+use crate::middleware::auth::{AccessPrincipal, AuthenticatedUser};
 use crate::state::ArtworkRoutes;
 use emby_app::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,

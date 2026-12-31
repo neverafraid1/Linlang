@@ -34,6 +34,17 @@ pub fn remote_client_bitrate_limit(policy: &Value) -> DbResult<u64> {
         })
 }
 
+/// Missing means allowed (`true`). A malformed value (including explicit `null`
+/// or non-boolean types) fails closed.
+pub fn enable_remote_access(policy: &Value) -> DbResult<bool> {
+    let Some(obj) = policy.as_object() else {
+        return Err(DbError::ValidationError(
+            "Invalid user policy: expected JSON object".into(),
+        ));
+    };
+    parse_optional_bool(obj, "EnableRemoteAccess", true)
+}
+
 /// Strictly validated, immutable view of a persisted Emby `UserPolicy` JSONB document.
 ///
 /// Follows Fail-Closed discipline: absent fields take their Emby protocol
@@ -47,6 +58,8 @@ pub struct ParsedUserPolicy {
     pub is_administrator: bool,
     pub is_disabled: bool,
     pub is_hidden: bool,
+    pub is_hidden_remotely: bool,
+    pub enable_remote_access: bool,
     pub enable_all_devices: bool,
     pub enabled_devices: Vec<String>,
     pub enable_all_folders: bool,
@@ -224,6 +237,8 @@ impl ParsedUserPolicy {
         let is_administrator = parse_optional_bool(obj, "IsAdministrator", false)?;
         let is_disabled = parse_optional_bool(obj, "IsDisabled", false)?;
         let is_hidden = parse_optional_bool(obj, "IsHidden", false)?;
+        let is_hidden_remotely = parse_optional_bool(obj, "IsHiddenRemotely", true)?;
+        let enable_remote_access = parse_optional_bool(obj, "EnableRemoteAccess", true)?;
         let enable_all_devices = parse_optional_bool(obj, "EnableAllDevices", true)?;
         let enabled_devices = parse_enabled_devices(obj)?;
         let enable_all_folders = parse_optional_bool(obj, "EnableAllFolders", true)?;
@@ -254,6 +269,8 @@ impl ParsedUserPolicy {
             is_administrator,
             is_disabled,
             is_hidden,
+            is_hidden_remotely,
+            enable_remote_access,
             enable_all_devices,
             enabled_devices,
             enable_all_folders,
@@ -457,7 +474,21 @@ mod tests {
         // Missing fields get defaults; null MaxParentalRating means unrestricted.
         let empty = ParsedUserPolicy::parse(&json!({})).unwrap();
         assert!(!empty.is_administrator);
+        assert!(empty.is_hidden_remotely);
+        assert!(empty.enable_remote_access);
         assert!(empty.enable_all_folders);
+        assert!(enable_remote_access(&json!({})).unwrap());
+        let remote_overrides = ParsedUserPolicy::parse(&json!({
+            "IsHiddenRemotely": false,
+            "EnableRemoteAccess": false,
+        }))
+        .unwrap();
+        assert!(!remote_overrides.is_hidden_remotely);
+        assert!(!remote_overrides.enable_remote_access);
+        assert!(!enable_remote_access(&json!({"EnableRemoteAccess": false})).unwrap());
+        assert!(enable_remote_access(&json!({"EnableRemoteAccess": null})).is_err());
+        assert!(enable_remote_access(&json!({"EnableRemoteAccess": "true"})).is_err());
+        assert!(enable_remote_access(&json!([])).is_err());
         assert_eq!(empty.effective_parental_rating_limit(), None);
         assert_eq!(empty.effective_block_unrated(), BlockedUnratedItems::NONE);
         assert!(empty.allows("EnableMediaPlayback"));
@@ -485,6 +516,10 @@ mod tests {
             json!({"IsAdministrator": null}),
             json!({"IsDisabled": null}),
             json!({"IsHidden": null}),
+            json!({"IsHiddenRemotely": null}),
+            json!({"IsHiddenRemotely": "false"}),
+            json!({"EnableRemoteAccess": null}),
+            json!({"EnableRemoteAccess": "true"}),
             json!({"EnableAllDevices": null}),
             json!({"EnabledDevices": null}),
             json!({"EnabledDevices": "phone"}),

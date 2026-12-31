@@ -24,7 +24,8 @@ pub(crate) async fn list_item_images(
         return list_person_images(&state, auth.user_id, &id).await;
     }
     let owner =
-        require_image_owner_access(&state.assets, auth.user_id, auth.is_admin, request_id).await?;
+        require_image_owner_access(&state.assets, auth.principal(), auth.is_admin, request_id)
+            .await?;
     let rows = listed_owner_images(&state, owner).await?;
     let mut items = Vec::with_capacity(rows.len());
     for image in rows {
@@ -169,7 +170,7 @@ pub(crate) async fn serve_item_image(
     }
     serve_image(
         &state,
-        auth.user_id,
+        auth.principal(),
         auth.is_admin,
         &path.id,
         &path.image_type,
@@ -184,7 +185,7 @@ pub(crate) async fn serve_item_image(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_image(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     is_admin: bool,
     id: &str,
     image_type: &str,
@@ -195,14 +196,21 @@ pub(super) async fn serve_image(
 ) -> Response {
     let q = q.normalized();
     let Some(item_id) = parse_media_id(id) else {
-        return serve_unresolved_item_image(state, user_id, id, include_body, &q, request_headers)
-            .await;
+        return serve_unresolved_item_image(
+            state,
+            principal,
+            id,
+            include_body,
+            &q,
+            request_headers,
+        )
+        .await;
     };
     let kind = match resolve_media_resource_kind_cached(&state.assets.resources, item_id).await {
         Ok(Some(MediaResourceKind::Person)) => {
             return serve_unresolved_item_image(
                 state,
-                user_id,
+                principal,
                 id,
                 include_body,
                 &q,
@@ -214,7 +222,7 @@ pub(super) async fn serve_image(
             let canonical_type = canonical_image_type(image_type);
             if let Some(response) = serve_external_list_item_image(
                 state,
-                user_id,
+                principal,
                 is_admin,
                 item_id,
                 &canonical_type,
@@ -229,7 +237,7 @@ pub(super) async fn serve_image(
             }
             return serve_unresolved_item_image(
                 state,
-                user_id,
+                principal,
                 id,
                 include_body,
                 &q,
@@ -240,7 +248,7 @@ pub(super) async fn serve_image(
         Ok(None) => {
             return serve_unresolved_item_image(
                 state,
-                user_id,
+                principal,
                 id,
                 include_body,
                 &q,
@@ -255,7 +263,7 @@ pub(super) async fn serve_image(
     let image_type = canonical_image_type(image_type);
     let request = ItemImageRequest {
         state,
-        user_id,
+        principal,
         is_admin,
         q: &q,
         request_headers,
@@ -275,7 +283,7 @@ pub(super) async fn serve_image(
 
 struct ItemImageRequest<'a> {
     state: &'a ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     is_admin: bool,
     q: &'a ImageQuery,
     request_headers: &'a HeaderMap,
@@ -283,6 +291,13 @@ struct ItemImageRequest<'a> {
 }
 
 impl ItemImageRequest<'_> {
+    fn user_id(&self) -> Uuid {
+        match self.principal {
+            AccessPrincipal::User(user_id) => user_id,
+            AccessPrincipal::UnboundAdminApiKey | AccessPrincipal::AnonymousImage => Uuid::nil(),
+        }
+    }
+
     async fn serve_media_version(
         &self,
         item_id: i64,
@@ -316,37 +331,40 @@ impl ItemImageRequest<'_> {
             }
             target
         };
-        if self.user_id.is_nil() {
-            if !can_access_library(
-                self.state.assets.catalog_access(),
-                self.user_id,
-                target.library_id,
-            )
-            .await
-            .map_err(emby_app::AppError::from)?
-            {
-                return Err(not_found());
+        match self.principal {
+            AccessPrincipal::User(user_id) => {
+                let access = crate::access::UserAccessContext::load(
+                    self.state.assets.catalog_access(),
+                    user_id,
+                )
+                .await
+                .map_err(emby_app::AppError::from)?;
+                if !access.can_view_item_fields(
+                    target.library_id,
+                    &target.item_type,
+                    target.official_rating.as_deref(),
+                    &target.tags,
+                ) {
+                    return Err(not_found());
+                }
             }
-        } else {
-            let access = crate::access::UserAccessContext::load(
-                self.state.assets.catalog_access(),
-                self.user_id,
-            )
-            .await
-            .map_err(emby_app::AppError::from)?;
-            if !access.can_view_item_fields(
-                target.library_id,
-                &target.item_type,
-                target.official_rating.as_deref(),
-                &target.tags,
-            ) {
-                return Err(not_found());
+            AccessPrincipal::UnboundAdminApiKey | AccessPrincipal::AnonymousImage => {
+                if !can_access_library(
+                    self.state.assets.catalog_access(),
+                    Uuid::nil(),
+                    target.library_id,
+                )
+                .await
+                .map_err(emby_app::AppError::from)?
+                {
+                    return Err(not_found());
+                }
             }
         }
         if image_type.eq_ignore_ascii_case("Chapter")
             && let Some(response) = serve_chapter_image(
                 self.state,
-                self.user_id,
+                self.user_id(),
                 item_id,
                 index,
                 self.q,
@@ -383,7 +401,7 @@ impl ItemImageRequest<'_> {
     ) -> ApiResult<Response> {
         let owner = require_image_owner_access_for_kind(
             &self.state.assets,
-            self.user_id,
+            self.principal,
             self.is_admin,
             item_id,
             Some(kind),
@@ -405,7 +423,7 @@ impl ItemImageRequest<'_> {
             }
             return Ok(fallback_library_image_response(
                 self.state,
-                self.user_id,
+                self.user_id(),
                 owner.storage_id,
                 self.include_body,
                 self.q,
@@ -425,7 +443,7 @@ impl ItemImageRequest<'_> {
     async fn serve_row(&self, owner_type: &'static str, img: &ImageRow) -> Option<Response> {
         match serve_stored_image_row(
             self.state,
-            self.user_id,
+            self.user_id(),
             img,
             self.q,
             self.request_headers,
@@ -435,16 +453,18 @@ impl ItemImageRequest<'_> {
         {
             StoredImageOutcome::Served(response) => Some(response),
             StoredImageOutcome::Missing => {
-                self.state
-                    .assets
-                    .prune_missing(
-                        ImageOwner {
-                            storage_type: owner_type,
-                            storage_id: img.item_id,
-                        },
-                        std::slice::from_ref(img),
-                    )
-                    .await;
+                if !matches!(self.principal, AccessPrincipal::AnonymousImage) {
+                    self.state
+                        .assets
+                        .prune_missing(
+                            ImageOwner {
+                                storage_type: owner_type,
+                                storage_id: img.item_id,
+                            },
+                            std::slice::from_ref(img),
+                        )
+                        .await;
+                }
                 None
             }
         }
@@ -454,7 +474,7 @@ impl ItemImageRequest<'_> {
 #[allow(clippy::too_many_arguments)]
 async fn serve_external_list_item_image(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     is_admin: bool,
     item_id: i64,
     image_type: &str,
@@ -465,7 +485,7 @@ async fn serve_external_list_item_image(
 ) -> Option<Response> {
     let (remote_url, tag) = match state
         .assets
-        .external(user_id, is_admin, item_id, image_type, index)
+        .external(principal, is_admin, item_id, image_type, index)
         .await
     {
         Ok(ExternalArtwork::Unknown) => return None,
@@ -505,12 +525,16 @@ async fn serve_external_list_item_image(
 
 pub(super) async fn serve_unresolved_item_image(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     id: &str,
     include_body: bool,
     q: &ImageQuery,
     request_headers: &HeaderMap,
 ) -> Response {
+    let user_id = match principal {
+        AccessPrincipal::User(uid) => uid,
+        AccessPrincipal::UnboundAdminApiKey | AccessPrincipal::AnonymousImage => Uuid::nil(),
+    };
     let record = match find_person_record_for_user(state.assets.catalog_access(), user_id, id).await
     {
         Ok(Some(record)) => record,
@@ -519,9 +543,19 @@ pub(super) async fn serve_unresolved_item_image(
             return crate::ApiError::from(emby_app::AppError::from(error)).into_response();
         }
     };
-    let response =
-        serve_person_image(state, user_id, record, include_body, q, request_headers).await;
-    if response.status() == StatusCode::NOT_FOUND {
+    let response = serve_person_image(
+        state,
+        user_id,
+        principal,
+        record,
+        include_body,
+        q,
+        request_headers,
+    )
+    .await;
+    if response.status() == StatusCode::NOT_FOUND
+        && !matches!(principal, AccessPrincipal::AnonymousImage)
+    {
         return unresolved_item_image_response(id, include_body);
     }
     response

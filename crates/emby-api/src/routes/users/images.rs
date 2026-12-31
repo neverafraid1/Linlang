@@ -8,13 +8,14 @@ use crate::artwork::{
 pub(super) async fn get_user_image(
     method: axum::http::Method,
     State(state): State<Users>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
     Query(query): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     serve_user_image(
         &state,
+        &auth,
         &user_id_str,
         &image_type,
         0,
@@ -28,13 +29,14 @@ pub(super) async fn get_user_image(
 pub(super) async fn get_user_image_by_index(
     method: axum::http::Method,
     State(state): State<Users>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
     Query(query): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     serve_user_image(
         &state,
+        &auth,
         &user_id_str,
         &image_type,
         index,
@@ -45,8 +47,10 @@ pub(super) async fn get_user_image_by_index(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_user_image(
     state: &Users,
+    auth: &AuthenticatedUser,
     user_id_str: &str,
     image_type: &str,
     index: i32,
@@ -58,6 +62,9 @@ pub(super) async fn serve_user_image(
         Ok(u) => u,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid user ID").into_response(),
     };
+    if let Err(error) = require_user_scope(auth, uid, "access") {
+        return error.into_response();
+    }
     let (user_name, row) = match users::avatar(state, uid, image_type, index).await {
         Ok(Some(data)) => data,
         Ok(None) => return user_image_not_found_response(user_id_str, image_type),
@@ -122,18 +129,16 @@ pub(super) async fn upload_user_image(
     State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
-    body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    save_user_image(&state, &auth, &user_id_str, &image_type, 0, body).await
+    save_user_image(&state, &auth, &user_id_str, &image_type, 0).await
 }
 
 pub(super) async fn upload_user_image_by_index(
     State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
-    body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    save_user_image(&state, &auth, &user_id_str, &image_type, index, body).await
+    save_user_image(&state, &auth, &user_id_str, &image_type, index).await
 }
 
 pub(super) async fn save_user_image(
@@ -142,7 +147,6 @@ pub(super) async fn save_user_image(
     user_id_str: &str,
     image_type: &str,
     index: i32,
-    body: axum::body::Bytes,
 ) -> ApiResult<StatusCode> {
     let uid = parse_user_uuid(user_id_str)?;
     if !auth.is_admin && auth.user_id != uid {
@@ -157,7 +161,7 @@ pub(super) async fn save_user_image(
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id_str} not found")))?;
     // Emby 4.9 accepts this compatibility upload but does not expose a user image
     // through the corresponding GET route, including for the user's own session.
-    let _ = (state, image_type, index, body);
+    let _ = (state, image_type, index);
 
     Ok(StatusCode::NO_CONTENT)
 }

@@ -2,6 +2,7 @@
 use super::remote::RemoteImages;
 use crate::{
     AppError, AppResult,
+    authentication::AccessPrincipal,
     image_store::{
         ImageDimensions, ImageStore, ImageStoreContext, format_from_content_type,
         remove_unreferenced_image_paths,
@@ -173,23 +174,138 @@ pub fn parse_image_owner_id(id: &str) -> AppResult<i64> {
 
 pub async fn require_image_owner_access(
     state: &Artwork,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     is_admin: bool,
     id: i64,
 ) -> AppResult<ImageOwner> {
     let kind = resolve_media_resource_kind_cached(&state.resources, id).await?;
-    require_image_owner_access_for_kind(state, user_id, is_admin, id, kind).await
+    require_image_owner_access_for_kind(state, principal, is_admin, id, kind).await
+}
+
+fn collection_cover_access_decision(
+    principal: AccessPrincipal,
+    is_admin: bool,
+    owner_user_id: Option<Uuid>,
+) -> Option<bool> {
+    match principal {
+        AccessPrincipal::UnboundAdminApiKey => Some(true),
+        // Anonymous image requests must NEVER read private user collection covers.
+        AccessPrincipal::AnonymousImage => Some(owner_user_id.is_none()),
+        AccessPrincipal::User(uid) => {
+            if is_admin || owner_user_id == Some(uid) {
+                Some(true)
+            } else if owner_user_id.is_some() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+async fn require_collection_image_access(
+    state: &Artwork,
+    principal: AccessPrincipal,
+    is_admin: bool,
+    id: i64,
+) -> AppResult<ImageOwner> {
+    let pool = &state.db;
+    let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+    let collection = emby_db::repo::collections::get_by_id(pool, id)
+        .await?
+        .ok_or_else(not_found)?;
+    match collection_cover_access_decision(principal, is_admin, collection.user_id) {
+        Some(true) => {
+            return Ok(ImageOwner {
+                storage_type: "Collection",
+                storage_id: id,
+            });
+        }
+        Some(false) => return Err(not_found()),
+        None => {}
+    }
+    let AccessPrincipal::User(user_id) = principal else {
+        return Err(not_found());
+    };
+    let access =
+        emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
+    if access.is_admin {
+        return Ok(ImageOwner {
+            storage_type: "Collection",
+            storage_id: id,
+        });
+    }
+    if access.visible_library_ids.is_empty() {
+        return Err(not_found());
+    }
+    if let Some(ext_list) =
+        emby_db::repo::external_lists::get_by_target_collection_id(pool, id).await?
+    {
+        if emby_catalog::charts::external_collection_scope(
+            pool,
+            user_id,
+            is_admin,
+            &collection,
+            ext_list.source_library_ids.as_deref(),
+            &access,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(ImageOwner {
+                storage_type: "Collection",
+                storage_id: id,
+            });
+        }
+        return Err(not_found());
+    }
+    let browse = emby_db::repo::collections::browse_page(
+        pool,
+        &emby_db::repo::collections::CollectionBrowseQuery {
+            viewer_user_id: user_id,
+            is_admin: false,
+            visible_library_ids: &access.visible_library_ids,
+            policy: access.visibility_policy(),
+            collection_ids: &[id],
+            requested_item_ids: &[],
+            exclude_tokens: &[],
+            include_user_data: false,
+            is_favorite: None,
+            search_term: None,
+            enable_chinese_search: false,
+            enable_pinyin_sort: false,
+            name_starts_with: None,
+            name_starts_with_or_greater: None,
+            name_less_than: None,
+            sort_by: None,
+            sort_order: None,
+            start_index: 0,
+            limit: Some(0),
+        },
+    )
+    .await?;
+    if browse.total_count > 0 {
+        return Ok(ImageOwner {
+            storage_type: "Collection",
+            storage_id: id,
+        });
+    }
+    Err(not_found())
 }
 
 pub async fn require_image_owner_access_for_kind(
     state: &Artwork,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     is_admin: bool,
     id: i64,
     kind: Option<emby_core::state::MediaResourceKind>,
 ) -> AppResult<ImageOwner> {
     let pool = &state.db;
     let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
+    let access_uid = match principal {
+        AccessPrincipal::User(uid) => uid,
+        AccessPrincipal::UnboundAdminApiKey | AccessPrincipal::AnonymousImage => Uuid::nil(),
+    };
     match kind {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
             let item = emby_db::repo::items::get_by_id_projected(
@@ -199,12 +315,10 @@ pub async fn require_image_owner_access_for_kind(
             )
             .await?
             .ok_or_else(not_found)?;
-            let allowed = if user_id.is_nil() {
-                can_access_library(state.catalog_access(), user_id, item.library_id).await?
-            } else {
-                match emby_catalog::access::require_item_row_access(
+            let allowed = match principal {
+                AccessPrincipal::User(uid) => match emby_catalog::access::require_item_row_access(
                     state.catalog_access(),
-                    user_id,
+                    uid,
                     &item,
                 )
                 .await
@@ -212,6 +326,9 @@ pub async fn require_image_owner_access_for_kind(
                     Ok(()) => true,
                     Err(emby_db::DbError::NotFound(_)) => false,
                     Err(error) => return Err(error.into()),
+                },
+                AccessPrincipal::UnboundAdminApiKey | AccessPrincipal::AnonymousImage => {
+                    can_access_library(state.catalog_access(), Uuid::nil(), item.library_id).await?
                 }
             };
             if allowed {
@@ -224,7 +341,7 @@ pub async fn require_image_owner_access_for_kind(
             }
         }
         Some(emby_core::state::MediaResourceKind::Library) => {
-            if can_access_library(state.catalog_access(), user_id, id).await? {
+            if can_access_library(state.catalog_access(), access_uid, id).await? {
                 Ok(ImageOwner {
                     storage_type: "Library",
                     storage_id: id,
@@ -234,85 +351,10 @@ pub async fn require_image_owner_access_for_kind(
             }
         }
         Some(emby_core::state::MediaResourceKind::Collection) => {
-            let collection = emby_db::repo::collections::get_by_id(pool, id)
-                .await?
-                .ok_or_else(not_found)?;
-            if is_admin || user_id.is_nil() || collection.user_id == Some(user_id) {
-                return Ok(ImageOwner {
-                    storage_type: "Collection",
-                    storage_id: id,
-                });
-            }
-            if collection.user_id.is_none() {
-                let access =
-                    emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id)
-                        .await?;
-                if access.is_admin {
-                    return Ok(ImageOwner {
-                        storage_type: "Collection",
-                        storage_id: id,
-                    });
-                }
-                if access.visible_library_ids.is_empty() {
-                    return Err(not_found());
-                }
-                if let Some(ext_list) =
-                    emby_db::repo::external_lists::get_by_target_collection_id(pool, id).await?
-                {
-                    if emby_catalog::charts::external_collection_scope(
-                        pool,
-                        user_id,
-                        is_admin,
-                        &collection,
-                        ext_list.source_library_ids.as_deref(),
-                        &access,
-                    )
-                    .await?
-                    .is_some()
-                    {
-                        return Ok(ImageOwner {
-                            storage_type: "Collection",
-                            storage_id: id,
-                        });
-                    }
-                    return Err(not_found());
-                }
-                let browse = emby_db::repo::collections::browse_page(
-                    pool,
-                    &emby_db::repo::collections::CollectionBrowseQuery {
-                        viewer_user_id: user_id,
-                        is_admin: false,
-                        visible_library_ids: &access.visible_library_ids,
-                        policy: access.visibility_policy(),
-                        collection_ids: &[id],
-                        requested_item_ids: &[],
-                        exclude_tokens: &[],
-                        include_user_data: false,
-                        is_favorite: None,
-                        search_term: None,
-                        enable_chinese_search: false,
-                        enable_pinyin_sort: false,
-                        name_starts_with: None,
-                        name_starts_with_or_greater: None,
-                        name_less_than: None,
-                        sort_by: None,
-                        sort_order: None,
-                        start_index: 0,
-                        limit: Some(0),
-                    },
-                )
-                .await?;
-                if browse.total_count > 0 {
-                    return Ok(ImageOwner {
-                        storage_type: "Collection",
-                        storage_id: id,
-                    });
-                }
-            }
-            Err(not_found())
+            require_collection_image_access(state, principal, is_admin, id).await
         }
         Some(emby_core::state::MediaResourceKind::Genre) => {
-            emby_catalog::taxonomy::visible_genre_by_id(state.catalog_access(), user_id, id)
+            emby_catalog::taxonomy::visible_genre_by_id(state.catalog_access(), access_uid, id)
                 .await?
                 .ok_or_else(not_found)?;
             Ok(ImageOwner {
@@ -554,12 +596,19 @@ impl Artwork {
     }
     pub async fn external(
         &self,
-        user: Uuid,
+        principal: AccessPrincipal,
         admin: bool,
         id: i64,
         kind: &str,
         index: i32,
     ) -> AppResult<ExternalArtwork> {
+        let user = match principal {
+            // Never proxy outbound remote images or probe restricted external lists
+            // on unauthenticated image requests.
+            AccessPrincipal::AnonymousImage => return Ok(ExternalArtwork::Missing),
+            AccessPrincipal::UnboundAdminApiKey => Uuid::nil(),
+            AccessPrincipal::User(uid) => uid,
+        };
         let Some((item, list)) =
             emby_db::repo::external_lists::get_item_by_id(&self.db, id).await?
         else {
@@ -651,4 +700,60 @@ pub async fn read_dimensions(path: PathBuf) -> Result<(u32, u32), image::ImageEr
     })
     .await
     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_image_principal_cannot_access_private_collection_covers() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        assert_eq!(
+            collection_cover_access_decision(AccessPrincipal::AnonymousImage, false, Some(owner)),
+            Some(false)
+        );
+        assert_eq!(
+            collection_cover_access_decision(AccessPrincipal::AnonymousImage, false, None),
+            Some(true)
+        );
+        assert_eq!(
+            collection_cover_access_decision(
+                AccessPrincipal::UnboundAdminApiKey,
+                true,
+                Some(owner),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            collection_cover_access_decision(AccessPrincipal::User(owner), false, Some(owner)),
+            Some(true)
+        );
+        assert_eq!(
+            collection_cover_access_decision(AccessPrincipal::User(other), false, Some(owner)),
+            Some(false)
+        );
+        assert_eq!(
+            collection_cover_access_decision(AccessPrincipal::User(other), true, Some(owner)),
+            Some(true)
+        );
+        assert_eq!(
+            collection_cover_access_decision(AccessPrincipal::User(other), false, None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_image_principal_never_proxies_external_list_artwork() {
+        let state = crate::runtime::tests::test_state();
+        state.db.close().await;
+        let artwork = state.artwork(state.remote_images());
+        let outcome = artwork
+            .external(AccessPrincipal::AnonymousImage, false, 42, "Primary", 0)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ExternalArtwork::Missing));
+    }
 }

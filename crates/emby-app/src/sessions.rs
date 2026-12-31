@@ -99,6 +99,8 @@ pub const PLAY_QUEUE_STATE_KEY: &str = "PlayQueue";
 pub const ADDITIONAL_USERS_STATE_KEY: &str = "AdditionalUsers";
 pub const PLAYER_STATE_KEY: &str = "PlayerState";
 pub const CURRENT_PLAYLIST_ITEM_ID_KEY: &str = "CurrentPlaylistItemId";
+pub const MAX_PLAY_QUEUE_ITEMS: usize = 2_000;
+pub const MAX_PLAY_QUEUE_ID_LEN: usize = 128;
 
 pub fn stable_numeric_id(value: &str) -> i64 {
     use std::collections::hash_map::DefaultHasher;
@@ -213,6 +215,20 @@ impl SessionUpdates {
         }
         self.session_capabilities
             .insert(session_id.to_string(), capabilities);
+    }
+
+    pub fn evict_session_capabilities(&self, session_id: &str) {
+        self.session_capabilities.remove(session_id);
+    }
+
+    pub fn evict_sessions_capabilities(&self, session_ids: &[String]) {
+        for session_id in session_ids {
+            self.session_capabilities.remove(session_id);
+        }
+    }
+
+    pub fn clear_session_capabilities(&self) {
+        self.session_capabilities.clear();
     }
 
     pub fn invalidate(&self) {
@@ -340,5 +356,34 @@ mod snapshot_tests {
         assert!(updates.retire_if_idle());
         assert!(updates.subscribe().1.is_some());
         Ok(())
+    }
+
+    #[test]
+    fn evicting_session_capabilities_removes_stale_cached_state() {
+        let updates = super::SessionUpdates::default();
+        updates.cache_session_capabilities(
+            "sess-a",
+            std::sync::Arc::new(serde_json::json!({"SupportsMediaControl": true})),
+        );
+        updates.cache_session_capabilities(
+            "sess-b",
+            std::sync::Arc::new(serde_json::json!({"SupportsMediaControl": false})),
+        );
+        updates.cache_session_capabilities(
+            "sess-c",
+            std::sync::Arc::new(serde_json::json!({"SupportsSync": true})),
+        );
+
+        updates.evict_session_capabilities("sess-a");
+        assert!(updates.cached_session_capabilities("sess-a").is_none());
+        assert!(updates.cached_session_capabilities("sess-b").is_some());
+        assert!(updates.cached_session_capabilities("sess-c").is_some());
+
+        updates.evict_sessions_capabilities(&["sess-b".to_string()]);
+        assert!(updates.cached_session_capabilities("sess-b").is_none());
+        assert!(updates.cached_session_capabilities("sess-c").is_some());
+
+        updates.clear_session_capabilities();
+        assert!(updates.cached_session_capabilities("sess-c").is_none());
     }
 }

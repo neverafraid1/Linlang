@@ -102,10 +102,14 @@ pub(super) async fn serve_item_file(
         .play_path()
         .ok_or_else(|| ApiError::NotFound("Item has no file path".into()))?;
 
-    let permit = if method == Method::GET && !enforce_download_policy {
-        state
-            .delivery
-            .reserve_stream(&auth, &permissions, row.id, None)?
+    let permit = if method == Method::GET {
+        if enforce_download_policy {
+            state.delivery.reserve_download_transfer(&auth, row.id)?
+        } else {
+            state
+                .delivery
+                .reserve_stream(&auth, &permissions, row.id, None)?
+        }
     } else {
         None
     };

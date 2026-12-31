@@ -64,7 +64,7 @@ pub(super) async fn delete_api_key(
     Path(key): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    keys::delete(&state.accounts, &key).await?;
+    keys::delete(&state.auth_keys, &key).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

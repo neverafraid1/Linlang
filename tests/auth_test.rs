@@ -249,7 +249,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
         .unwrap();
     assert!(disabled_row.is_disabled);
     assert!(
-        !emby_db::repo::users::get_public(&pool)
+        !emby_db::repo::users::get_public(&pool, true)
             .await
             .unwrap()
             .iter()
@@ -874,7 +874,7 @@ async fn assert_one_device_load_for_cold_requests(app: &TestApp, key: &str, devi
     assert_eq!(loads.get(), 1);
 }
 
-async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
+async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool, admin_token: &str) {
     let name = "login-audit";
     let device = "login-audit-device";
     let policy = serde_json::json!({ "EnableAllDevices": true });
@@ -936,15 +936,35 @@ async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
         .await
         .unwrap()
         .unwrap();
-    for path in [
-        "/Sessions/Capabilities?PlayableMediaTypes=Video&SupportedCommands=Pause&SupportsMediaControl=true",
-        &format!("/Sessions/{sid}/Users/{}", guest.id),
-    ] {
-        assert_eq!(
-            app.post_auth(path, &token).send().await.unwrap().status(),
-            204
-        );
-    }
+    assert_eq!(
+        app.post_auth(
+            "/Sessions/Capabilities?PlayableMediaTypes=Video&SupportedCommands=Pause&SupportsMediaControl=true",
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        204
+    );
+    let add_user_path = format!("/Sessions/{sid}/Users/{}", guest.id);
+    // Non-admins cannot attach arbitrary users (or admins) to a session (M1-P1-6).
+    assert_eq!(
+        app.post_auth(&add_user_path, &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        app.post_auth(&add_user_path, admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
     let library = crate::common::insert_test_library(pool, "Relogin", "movies").await;
     let mut movie = crate::common::empty_media_insert("Relogin".into(), "Movie", library);
     movie.path = Some("/media/relogin.mkv".into());
@@ -1097,7 +1117,7 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
             let admin_id = login["User"]["Id"].as_str().unwrap().to_string();
 
             assert_user_directory(&app, &pool, &admin_token).await;
-            assert_login_audits_atomic(&app, &pool).await;
+            assert_login_audits_atomic(&app, &pool, &admin_token).await;
             // Create a non-admin member and an unbound admin API key
             let member: serde_json::Value = app
                 .post("/Users/New")

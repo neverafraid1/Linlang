@@ -45,6 +45,7 @@ pub(super) async fn list_person_images(
 pub(crate) async fn serve_person_image(
     state: &ArtworkRoutes,
     user_id: Uuid,
+    principal: AccessPrincipal,
     mut record: emby_catalog::people::PersonRecord,
     include_body: bool,
     q: &ImageQuery,
@@ -53,6 +54,7 @@ pub(crate) async fn serve_person_image(
     let Some(person_id) = record.person.public_id.clone() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let allow_remote_and_writes = !matches!(principal, AccessPrincipal::AnonymousImage);
     // Only a concurrent portrait change needs a second read. Pin the selected
     // identity even when the original route used a historical credit name.
     for attempt in 0..2 {
@@ -82,11 +84,20 @@ pub(crate) async fn serve_person_image(
                 LocalImageOutcome::Unavailable(error) => {
                     return image_unavailable_response(path, "portrait_read", &error);
                 }
+                LocalImageOutcome::Missing if !allow_remote_and_writes => {
+                    return (StatusCode::NOT_FOUND, "Image not found").into_response();
+                }
                 LocalImageOutcome::Missing if record.image_url.is_none() => {
                     clear_missing_portrait(&state.assets, &record).await;
                 }
                 LocalImageOutcome::Missing => {}
             }
+        }
+        // Unauthenticated image requests may read already-cached local portraits
+        // but must never trigger outbound remote fetches, placeholder disk
+        // writes, or database mutations.
+        if !allow_remote_and_writes {
+            return (StatusCode::NOT_FOUND, "Image not found").into_response();
         }
 
         let Some(image_url) = record.image_url else {

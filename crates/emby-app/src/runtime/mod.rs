@@ -97,6 +97,8 @@ pub struct RuntimeConfig {
     pub client_network: Option<ClientNetworkConfig>,
     /// 全局公网播放码率上限（bits/sec；None 表示尚未加载，Some(Ok(0)) 表示不限制，Some(Err(_)) 表示持久化配置损坏需 fail-closed）
     pub remote_client_bitrate_limit: Option<emby_core::DomainResult<u64>>,
+    /// 全局远程访问开关（None 表示尚未加载，Some(Ok(true)) 默认允许，Some(Err(_)) 表示持久化配置损坏需 fail-closed）
+    pub enable_remote_access: Option<emby_core::DomainResult<bool>>,
     /// 是否启用局域网 UDP 7359 自动发现
     pub discovery_enabled: bool,
     /// 局域网自动发现通告地址（留空时按路由表自动推导本机局域网 IP + 端口）
@@ -147,6 +149,7 @@ impl Default for RuntimeConfig {
             enable_on_the_fly_attachment_extraction: false,
             client_network: None,
             remote_client_bitrate_limit: None,
+            enable_remote_access: None,
             discovery_enabled: true,
             discovery_advertise_url: None,
             delete_settings_ready: false,
@@ -156,6 +159,19 @@ impl Default for RuntimeConfig {
             playback_track_preferences: Ok(PlaybackTrackPreferences::default()),
             tmdb_api_base_override: None,
         }
+    }
+}
+
+impl SessionRegistry {
+    /// Evict all cached sessions and terminate live WebSocket connections
+    /// (for example when global `EnableRemoteAccess` is disabled so existing
+    /// remote sessions and sockets cannot linger).
+    pub fn evict_all_cached_sessions_and_sockets(&self) {
+        self.advance_auth_cache_epoch();
+        self.sessions.clear();
+        self.api_key_sessions.clear();
+        self.ws_connections.clear();
+        self.streams.clear();
     }
 }
 

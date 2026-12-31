@@ -23,7 +23,7 @@ use emby_app::runtime::ServiceFactory;
 use serde_json::json;
 use tracing::debug;
 
-pub use emby_app::authentication::AuthenticatedUser;
+pub use emby_app::authentication::{AccessPrincipal, AuthenticatedUser};
 /// Parsed Emby authorization header fields.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EmbyAuthHeader {
@@ -131,6 +131,35 @@ fn is_public(path: &str) -> bool {
     })
 }
 
+fn is_websocket_path(path: &str) -> bool {
+    let stripped = strip_emby_prefix(path);
+    stripped.eq_ignore_ascii_case("/socket")
+        || stripped.eq_ignore_ascii_case("/embywebsocket")
+        || stripped.eq_ignore_ascii_case("/hub")
+}
+
+fn websocket_query_device_id(uri: &axum::http::Uri) -> Option<String> {
+    if !is_websocket_path(uri.path()) {
+        return None;
+    }
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && (k.eq_ignore_ascii_case("deviceid") || k.eq_ignore_ascii_case("device_id"))
+            && !v.is_empty()
+        {
+            let decoded = urlencoding::decode(v)
+                .map(|value| value.into_owned())
+                .unwrap_or_else(|_| v.to_string());
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn is_image_request_without_auth_allowed(req: &Request<Body>) -> bool {
     let method = req.method();
     if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
@@ -138,12 +167,36 @@ fn is_image_request_without_auth_allowed(req: &Request<Body>) -> bool {
     }
 
     let path = strip_emby_prefix(req.uri().path());
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.len() < 4
+        || segments.iter().any(|segment| segment.is_empty())
+        || !segments[2].eq_ignore_ascii_case("Images")
+    {
+        return false;
+    }
 
-    (path.starts_with("/Items/")
-        || path.starts_with("/Genres/")
-        || path.starts_with("/Studios/")
-        || path.starts_with("/Persons/"))
-        && path.contains("/Images/")
+    let root = segments[0];
+    if root.eq_ignore_ascii_case("Items") {
+        match segments.len() {
+            4 => true,
+            5 | 11 | 12 => segments[4].parse::<i32>().is_ok(),
+            _ => false,
+        }
+    } else if root.eq_ignore_ascii_case("Genres")
+        || root.eq_ignore_ascii_case("Studios")
+        || root.eq_ignore_ascii_case("Persons")
+    {
+        match segments.len() {
+            4 => true,
+            5 => segments[4].parse::<i32>().is_ok(),
+            _ => false,
+        }
+    } else {
+        false
+    }
 }
 
 /// Parse the `X-Emby-Authorization` header value.
@@ -270,16 +323,21 @@ fn request_token(req: &Request<Body>, header: &ParsedHeader) -> Option<String> {
 /// forwarding headers or allocating full device metadata.
 #[cfg(test)]
 fn extract_request_device_id(req: &Request<Body>) -> Option<String> {
-    request_device_id(req.headers(), &Default::default())
+    request_device_id(req.uri(), req.headers(), &Default::default())
 }
 
-fn request_device_id(headers: &HeaderMap, header: &ParsedHeader) -> Option<String> {
+fn request_device_id(
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    header: &ParsedHeader,
+) -> Option<String> {
     header
         .get_or_init(|| parse_emby_auth_headers(headers))
         .device_id
         .clone()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]))
+        .or_else(|| websocket_query_device_id(uri))
 }
 
 /// Extract device info from Emby auth headers and lightweight client headers.
@@ -293,6 +351,7 @@ fn extract_device_info(req: &Request<Body>, is_behind_proxy: bool) -> RequestDev
         is_behind_proxy,
         &[],
         parse_emby_auth_headers(req.headers()),
+        websocket_query_device_id(req.uri()),
     )
 }
 
@@ -302,6 +361,7 @@ fn extract_device_info_with_networks(
     is_behind_proxy: bool,
     local_networks: &[String],
     parsed: EmbyAuthHeader,
+    query_device_id: Option<String>,
 ) -> RequestDeviceInfo {
     let header_device_id = header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
     let header_client = header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
@@ -325,6 +385,7 @@ fn extract_device_info_with_networks(
         || parsed.device.is_some()
         || parsed.version.is_some()
         || header_device_id.is_some()
+        || query_device_id.is_some()
         || header_client.is_some()
         || header_device_name.is_some()
         || header_version.is_some();
@@ -334,6 +395,7 @@ fn extract_device_info_with_networks(
             .device_id
             .filter(|v| !v.trim().is_empty())
             .or(header_device_id)
+            .or(query_device_id)
             .unwrap_or_else(|| "unknown".into()),
         client_name: parsed.client.or(header_client),
         device_name: parsed.device.or(header_device_name),
@@ -366,6 +428,54 @@ fn disabled_user_response() -> Response {
         .into_response()
 }
 
+fn remote_access_disabled_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error_code": "Forbidden",
+            "message": "Remote access is disabled."
+        })),
+    )
+        .into_response()
+}
+
+async fn remote_access_denial(
+    state: &Accounts,
+    headers: &HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+    user_id: Option<uuid::Uuid>,
+) -> Option<Response> {
+    let global_cached_on = state.cached_remote_access_enabled().await == Some(true);
+    let user_cached_on = match user_id {
+        Some(uid) => state.cached_user_remote_access_enabled(uid).await == Some(true),
+        None => true,
+    };
+    if global_cached_on && user_cached_on {
+        return None;
+    }
+    let (_, is_lan) =
+        match crate::access::resolve_client_network_checked(state, headers, peer_ip).await {
+            Ok(network) => network,
+            Err(error) => return Some(error.into_response()),
+        };
+    if is_lan {
+        return None;
+    }
+    match state.remote_access_enabled().await {
+        Ok(true) => {}
+        Ok(false) => return Some(remote_access_disabled_response()),
+        Err(error) => return Some(ApiError::from(error).into_response()),
+    }
+    if let Some(uid) = user_id {
+        match state.user_remote_access_enabled(uid).await {
+            Ok(true) => {}
+            Ok(false) => return Some(remote_access_disabled_response()),
+            Err(error) => return Some(ApiError::from(error).into_response()),
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 use emby_app::authentication::user_policy_allows_device;
 
@@ -392,12 +502,22 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
     // Extract token
     let parsed = ParsedHeader::new();
     let token = match request_token(&req, &parsed) {
         Some(t) => t,
         None => {
             if is_image_request_without_auth_allowed(&req) {
+                if let Some(denied) =
+                    remote_access_denial(&state, req.headers(), peer_ip, None).await
+                {
+                    return denied;
+                }
                 req.extensions_mut().insert(AuthenticatedUser {
                     user_id: uuid::Uuid::nil(),
                     user_name: None,
@@ -416,21 +536,25 @@ pub async fn auth_middleware(
 
     tracing::debug!(%path, "auth_middleware: authenticating request");
 
+    let uri = req.uri();
     let headers = req.headers();
-    let peer_ip = req
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip());
     let result = state
         .authenticate_token(
             &token,
-            || request_device_id(headers, &parsed),
+            || request_device_id(uri, headers, &parsed),
             |proxy, networks| {
                 let auth = parsed
                     .get()
                     .cloned()
                     .unwrap_or_else(|| parse_emby_auth_headers(headers));
-                extract_device_info_with_networks(headers, peer_ip, proxy, networks, auth)
+                extract_device_info_with_networks(
+                    headers,
+                    peer_ip,
+                    proxy,
+                    networks,
+                    auth,
+                    websocket_query_device_id(uri),
+                )
             },
         )
         .await;
@@ -453,6 +577,11 @@ pub async fn auth_middleware(
                 .into_response();
         }
     };
+    if let Some(denied) =
+        remote_access_denial(&state, req.headers(), peer_ip, Some(session.user_id)).await
+    {
+        return denied;
+    }
     req.extensions_mut().insert(AuthenticatedUser {
         user_id: session.user_id,
         user_name: session.user_name,
@@ -727,5 +856,234 @@ mod tests {
             &json!({ "EnableAllDevices": false, "EnabledDevices": ["living-room"] }),
             "unknown"
         ));
+    }
+
+    #[test]
+    fn image_without_auth_uses_strict_route_shapes_and_blocks_subtitle_bypass() {
+        for allowed in [
+            "/Items/42/Images/Primary",
+            "/Items/42/Images/Backdrop/0",
+            "/Items/42/Images/Primary/0/tag123/jpg/300/450/0/0",
+            "/Items/42/Images/Primary/0/tag123/jpg/300/450/0/0/50",
+            "/Genres/Action/Images/Primary",
+            "/Genres/Action/Images/Primary/0",
+            "/Studios/Pixar/Images/Primary",
+            "/Studios/Pixar/Images/Primary/0",
+            "/Persons/Actor/Images/Primary",
+            "/Persons/Actor/Images/Primary/0",
+            "/emby/Items/42/Images/Primary/0",
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(allowed)
+                .body(Body::empty())
+                .unwrap();
+            assert!(
+                is_image_request_without_auth_allowed(&req),
+                "expected allowed image route: {allowed}"
+            );
+        }
+
+        for rejected in [
+            "/Items/42/Images/Subtitles/0/Stream.vtt",
+            "/Items/42/Images/Subtitles/0/1000/Stream.vtt",
+            "/emby/Items/42/Images/Subtitles/0/Stream.vtt",
+            "/Items/42/Images",
+            "/Items/42/Images/Primary/not-an-index",
+            "/Items/42/Images/Primary/0/Delete",
+            "/Items//Images/Primary",
+            "/Genres/Action/Images/Primary/0/extra",
+            "/Users/123/Images/Primary",
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(rejected)
+                .body(Body::empty())
+                .unwrap();
+            assert!(
+                !is_image_request_without_auth_allowed(&req),
+                "expected auth-required route: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn websocket_paths_fallback_to_query_device_id_while_non_ws_paths_ignore_it() {
+        let ws_req = Request::builder()
+            .uri("/socket?api_key=k&deviceId=devA")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_request_device_id(&ws_req).as_deref(), Some("devA"));
+        assert_eq!(extract_device_info(&ws_req, false).device_id, "devA");
+
+        let emby_ws_req = Request::builder()
+            .uri("/emby/embywebsocket?api_key=k&device_id=devB")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_device_id(&emby_ws_req).as_deref(),
+            Some("devB")
+        );
+
+        let hub_req = Request::builder()
+            .uri("/hub?DeviceId=devC")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_request_device_id(&hub_req).as_deref(), Some("devC"));
+
+        // Explicit header DeviceId still takes precedence over query ?deviceId=.
+        let header_wins = Request::builder()
+            .uri("/socket?api_key=k&deviceId=query-dev")
+            .header("X-Emby-Device-Id", "header-dev")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_request_device_id(&header_wins).as_deref(),
+            Some("header-dev")
+        );
+
+        // Non-WS endpoints MUST ignore untrusted query ?deviceId=.
+        for non_ws in [
+            "/Items?api_key=k&deviceId=devA",
+            "/Videos/42/stream?api_key=k&deviceId=devA",
+        ] {
+            let req = Request::builder().uri(non_ws).body(Body::empty()).unwrap();
+            assert_eq!(extract_request_device_id(&req), None, "{non_ws}");
+            assert_eq!(extract_device_info(&req, false).device_id, "unknown");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_enforces_server_wide_and_per_user_remote_access_on_wan_only() {
+        use axum::{Router, middleware, routing::get};
+        use emby_app::runtime::{ClientNetworkConfig, SessionCache};
+        use emby_core::config::AppConfig;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 2,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "remote-access-test".into(),
+            web_dir: None,
+        };
+        let state = ServiceFactory::isolated(config).unwrap();
+        state.db.close().await;
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+
+        let user_id = uuid::Uuid::new_v4();
+        state
+            .session_cache
+            .cache_device_disabled("dev-1".into(), false)
+            .await;
+        state
+            .session_cache
+            .cache_session(
+                "tok-1".into(),
+                SessionCache {
+                    session_id: "sess-1".into(),
+                    user_id,
+                    user_name: Some("alice".into()),
+                    device_id: "dev-1".into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+            )
+            .await;
+        state
+            .authorization
+            .cache_user_policy(user_id, json!({ "EnableRemoteAccess": true }))
+            .await;
+
+        let app = Router::new()
+            .route("/Items", get(|| async { StatusCode::OK }))
+            .route("/socket", get(|| async { StatusCode::OK }))
+            .route(
+                "/Items/{id}/Images/{image_type}",
+                get(|| async { StatusCode::OK }),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.accounts(),
+                auth_middleware,
+            ));
+
+        let send = |uri: &str, token: Option<&str>, peer: SocketAddr| {
+            let app = app.clone();
+            let mut builder = Request::builder().uri(uri);
+            if let Some(tok) = token {
+                builder = builder.header("X-Emby-Token", tok);
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+
+        let lan: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let wan: SocketAddr = "203.0.113.5:54321".parse().unwrap();
+
+        // Both global & user enabled -> WAN & LAN allowed.
+        assert_eq!(send("/Items", Some("tok-1"), wan).await, StatusCode::OK);
+        assert_eq!(send("/socket", Some("tok-1"), wan).await, StatusCode::OK);
+
+        // Per-user EnableRemoteAccess=false -> WAN 403, LAN 200.
+        state
+            .authorization
+            .cache_user_policy(user_id, json!({ "EnableRemoteAccess": false }))
+            .await;
+        assert_eq!(
+            send("/Items", Some("tok-1"), wan).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("/socket", Some("tok-1"), wan).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(send("/Items", Some("tok-1"), lan).await, StatusCode::OK);
+
+        // Server-wide EnableRemoteAccess=false -> WAN 403 (even with user=true), LAN 200.
+        state
+            .authorization
+            .cache_user_policy(user_id, json!({ "EnableRemoteAccess": true }))
+            .await;
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(false));
+        assert_eq!(
+            send("/Items", Some("tok-1"), wan).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("/socket", Some("tok-1"), wan).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("/Items/42/Images/Primary", None, wan).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(send("/Items", Some("tok-1"), lan).await, StatusCode::OK);
+        assert_eq!(
+            send("/Items/42/Images/Primary", None, lan).await,
+            StatusCode::OK
+        );
+
+        // Corrupt server-wide EnableRemoteAccess fails closed on WAN (500), allows LAN (200).
+        state.runtime_config.write().await.enable_remote_access = Some(Err(
+            emby_core::DomainError::InvalidConfiguration("corrupt".into()),
+        ));
+        assert_eq!(
+            send("/Items", Some("tok-1"), wan).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(send("/Items", Some("tok-1"), lan).await, StatusCode::OK);
     }
 }

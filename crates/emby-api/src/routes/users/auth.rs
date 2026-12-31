@@ -126,13 +126,13 @@ async fn resolve_login_client(
     state: &Users,
     headers: &HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-) -> ApiResult<(Option<String>, Option<IpAddr>)> {
+) -> ApiResult<(Option<String>, Option<IpAddr>, bool)> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     let (client_ip, is_lan) =
         crate::access::resolve_client_network_checked(&state.accounts, headers, peer_ip).await?;
     let remote_end_point = client_ip.map(|ip| ip.to_string());
     let rate_limit_ip = client_ip.filter(|_| !is_lan);
-    Ok((remote_end_point, rate_limit_ip))
+    Ok((remote_end_point, rate_limit_ip, is_lan))
 }
 
 fn login_error(error: LoginError, id: Option<&str>) -> ApiError {
@@ -152,6 +152,9 @@ fn login_error(error: LoginError, id: Option<&str>) -> ApiError {
             status: StatusCode::FORBIDDEN,
             message: DEVICE_ACCESS_DENIED_MESSAGE.into(),
         },
+        LoginError::RemoteAccessDenied => {
+            ApiError::Forbidden("Remote access is disabled for this user".into())
+        }
     }
 }
 
@@ -173,10 +176,14 @@ async fn authenticate(
             LoginIdentity::Name(username.to_owned())
         }
     };
-    let (remote, rate_limit_ip) = resolve_login_client(&state, &headers, connect_info).await?;
+    let (remote, rate_limit_ip, is_lan) =
+        resolve_login_client(&state, &headers, connect_info).await?;
+    if !is_lan && !state.accounts.remote_access_enabled().await? {
+        return Err(ApiError::Forbidden("Remote access is disabled".into()));
+    }
     let device = login_device_info(&headers, &query, remote);
     let password = body.pw.or(body.password).unwrap_or_default();
-    users::login(state, identity, password, device, rate_limit_ip)
+    users::login(state, identity, password, device, rate_limit_ip, is_lan)
         .await
         .map(Json)
         .map_err(|error| login_error(error, user_id.as_deref()))

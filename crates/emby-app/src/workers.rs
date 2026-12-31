@@ -128,9 +128,25 @@ async fn next_maintenance_tick(
     }
 }
 
+async fn evict_timed_out_sessions(
+    sessions: &crate::runtime::SessionRegistry,
+    session_updates: &crate::sessions::SessionUpdates,
+    transcode_manager: &emby_media::transcode::TranscodeManager,
+    ids: &[String],
+) {
+    sessions.evict_cached_sessions_by_ids(ids).await;
+    for session_id in ids {
+        transcode_manager.cancel_by_auth_session(session_id);
+    }
+    session_updates.evict_sessions_capabilities(ids);
+    session_updates.invalidate();
+}
+
 pub fn spawn_session_maintenance_worker(
     clean_pool: emby_db::PgPool,
     sessions: crate::runtime::SessionRegistry,
+    session_updates: Arc<crate::sessions::SessionUpdates>,
+    transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
     playback: Arc<emby_playback::PlaybackRuntime>,
     active: impl Fn() -> bool + Send + 'static,
     mut session_shutdown_rx: watch::Receiver<bool>,
@@ -175,7 +191,13 @@ pub fn spawn_session_maintenance_worker(
                 match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff).await {
                     Ok(ids) if !ids.is_empty() => {
                         let n = ids.len();
-                        sessions.evict_cached_sessions_by_ids(&ids).await;
+                        evict_timed_out_sessions(
+                            &sessions,
+                            &session_updates,
+                            &transcode_manager,
+                            &ids,
+                        )
+                        .await;
                         info!("Timed out {n} inactive sessions");
                     }
                     Err(e) => warn!("Session timeout failed: {e}"),
@@ -1803,5 +1825,99 @@ mod tests {
         assert!(!orphan.exists());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn evict_timed_out_sessions_clears_cache_streams_ws_and_capabilities() {
+        use crate::{authentication::AuthenticatedUser, runtime::SessionCache};
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let factory = crate::runtime::tests::test_state();
+        let sessions = factory.session_cache.clone();
+        let updates = Arc::new(crate::sessions::SessionUpdates::default());
+        let transcode_manager = Arc::new(emby_media::transcode::TranscodeManager::new(
+            "ffmpeg",
+            std::env::temp_dir(),
+        ));
+        let user_id = uuid::Uuid::new_v4();
+
+        for (tok, sid, dev) in [
+            ("tok-expired", "sid-expired", "dev-1"),
+            ("tok-active", "sid-active", "dev-2"),
+        ] {
+            sessions
+                .cache_session(
+                    tok.into(),
+                    SessionCache {
+                        session_id: sid.into(),
+                        user_id,
+                        user_name: None,
+                        device_id: dev.into(),
+                        is_admin: false,
+                        is_api_key: false,
+                        client_name: None,
+                        device_name: None,
+                    },
+                )
+                .await;
+            updates.cache_session_capabilities(
+                sid,
+                Arc::new(serde_json::json!({"SupportsMediaControl": true})),
+            );
+        }
+
+        let auth_expired = AuthenticatedUser {
+            user_id,
+            user_name: None,
+            device_id: "dev-1".into(),
+            token: "tok-expired".into(),
+            is_admin: false,
+            is_api_key: false,
+            client_name: None,
+            session_id: "sid-expired".into(),
+        };
+        let auth_active = AuthenticatedUser {
+            device_id: "dev-2".into(),
+            token: "tok-active".into(),
+            session_id: "sid-active".into(),
+            ..auth_expired.clone()
+        };
+        let mut ws_expired = sessions
+            .register_ws_connection("sid-expired".into(), &auth_expired, "dev-1")
+            .1;
+        let mut ws_active = sessions
+            .register_ws_connection("sid-active".into(), &auth_active, "dev-2")
+            .1;
+        let mut stream_expired = sessions
+            .streams
+            .reserve(&auth_expired, 0, 1, None)
+            .unwrap()
+            .unwrap();
+        let mut stream_active = sessions
+            .streams
+            .reserve(&auth_active, 0, 1, None)
+            .unwrap()
+            .unwrap();
+        assert!(stream_expired.deliver());
+        assert!(stream_active.deliver());
+
+        evict_timed_out_sessions(
+            &sessions,
+            &updates,
+            &transcode_manager,
+            &["sid-expired".to_string()],
+        )
+        .await;
+
+        assert!(sessions.cached_session("tok-expired").await.is_none());
+        assert_eq!(ws_expired.try_recv(), Err(TryRecvError::Closed));
+        assert!(!stream_expired.deliver());
+        assert!(updates.cached_session_capabilities("sid-expired").is_none());
+        assert_eq!(updates.generation(), 1);
+
+        assert!(sessions.cached_session("tok-active").await.is_some());
+        assert_eq!(ws_active.try_recv(), Err(TryRecvError::Empty));
+        assert!(stream_active.deliver());
+        assert!(updates.cached_session_capabilities("sid-active").is_some());
     }
 }

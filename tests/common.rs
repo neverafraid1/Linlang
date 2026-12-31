@@ -380,9 +380,12 @@ impl TestApp {
             // The listener can outlive the TestApp handle. Clean up when the
             // server exits or the test runtime drops the task.
             let _test_data = test_data;
-            axum::serve(listener, service.into_make_service())
-                .await
-                .expect("Test server failed");
+            axum::serve(
+                listener,
+                service.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("Test server failed");
         });
 
         let client = reqwest::Client::builder()

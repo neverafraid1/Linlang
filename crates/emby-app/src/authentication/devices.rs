@@ -144,28 +144,47 @@ pub async fn change(state: Devices, id: String, action: DeviceChange) -> AppResu
                 }
                 DeviceChange::Delete => {
                     let tx = emby_db::begin_tx(&state.db).await?;
-                    if !devices::delete_tx(&tx, &device).await? {
+                    let Some(deleted_session_ids) =
+                        devices::delete_returning_session_ids_tx(&tx, &device).await?
+                    else {
                         tx.rollback().await?;
                         return Ok(false);
-                    }
-                    finish_delete(&state, &device.id, tx.commit().await).await
+                    };
+                    finish_delete(&state, &device.id, &deleted_session_ids, tx.commit().await).await
                 }
             }
         })
         .await
 }
 
-// A lost COMMIT acknowledgement must not leave credentials or sockets live.
-// This is reached only after deleting the exact registration and its sessions.
+// A lost COMMIT acknowledgement must not leave credentials, streams, transcodes,
+// cached capabilities, or sockets live. This is reached only after deleting the
+// exact registration and its sessions.
 async fn finish_delete(
     state: &Devices,
     reported_id: &str,
+    deleted_session_ids: &[String],
     commit: emby_db::DbResult<()>,
 ) -> AppResult<bool> {
-    state
+    let mut revoked_ids = state
         .session_cache
-        .remove_cached_device_sessions(reported_id);
+        .remove_cached_device_sessions_returning_ids(reported_id);
+    if !deleted_session_ids.is_empty() {
+        state
+            .session_cache
+            .evict_cached_sessions_by_ids(deleted_session_ids)
+            .await;
+        for sid in deleted_session_ids {
+            if !revoked_ids.iter().any(|existing| existing == sid) {
+                revoked_ids.push(sid.clone());
+            }
+        }
+    }
     state.transcode_manager.cancel_by_device(reported_id);
+    for sid in &revoked_ids {
+        state.transcode_manager.cancel_by_auth_session(sid);
+    }
+    state.updates.evict_sessions_capabilities(&revoked_ids);
     state
         .session_cache
         .remove_cached_device_disabled(reported_id)
@@ -222,23 +241,43 @@ async fn lost_delete_ack_revokes_only_the_resolved_device_and_preserves_the_erro
             )
             .await;
     }
-    let socket = |id: &str| {
-        let auth = AuthenticatedUser {
-            user_id,
-            user_name: None,
-            device_id: id.into(),
-            token: id.into(),
-            is_admin: false,
-            is_api_key: false,
-            client_name: None,
-            session_id: id.into(),
-        };
-        cache.register_ws_connection(id.into(), &auth, id).1
+    let make_auth = |id: &str| AuthenticatedUser {
+        user_id,
+        user_name: None,
+        device_id: id.into(),
+        token: id.into(),
+        is_admin: false,
+        is_api_key: false,
+        client_name: None,
+        session_id: id.into(),
     };
-    let mut tv = socket("tv");
-    let mut phone = socket("phone");
+    let tv_auth = make_auth("tv");
+    let phone_auth = make_auth("phone");
+    let mut tv = cache.register_ws_connection("tv".into(), &tv_auth, "tv").1;
+    let mut phone = cache
+        .register_ws_connection("phone".into(), &phone_auth, "phone")
+        .1;
+    let mut tv_stream = cache
+        .streams
+        .reserve(&tv_auth, 0, 10, None)
+        .unwrap()
+        .unwrap();
+    let mut phone_stream = cache
+        .streams
+        .reserve(&phone_auth, 0, 10, None)
+        .unwrap()
+        .unwrap();
+    assert!(tv_stream.deliver());
+    assert!(phone_stream.deliver());
+    state
+        .updates
+        .cache_session_capabilities("tv", Arc::new(json!({"SupportsMediaControl": true})));
+    state
+        .updates
+        .cache_session_capabilities("phone", Arc::new(json!({"SupportsMediaControl": true})));
+
     let failure = emby_db::DbError::IoError(std::io::ErrorKind::ConnectionReset.into());
-    let result = finish_delete(&state, "tv", Err(failure)).await;
+    let result = finish_delete(&state, "tv", &["tv".to_string()], Err(failure)).await;
     assert!(matches!(
         result,
         Err(crate::AppError::IoError(e)) if e.kind() == std::io::ErrorKind::ConnectionReset
@@ -246,8 +285,12 @@ async fn lost_delete_ack_revokes_only_the_resolved_device_and_preserves_the_erro
     assert!(cache.cached_session("tv").await.is_none());
     assert_eq!(cache.cached_device_disabled("tv").await, None);
     assert_eq!(tv.try_recv(), Err(TryRecvError::Closed));
+    assert!(!tv_stream.deliver());
+    assert!(state.updates.cached_session_capabilities("tv").is_none());
     assert!(cache.cached_session("phone").await.is_some());
     assert_eq!(cache.cached_device_disabled("phone").await, Some(false));
     assert_eq!(phone.try_recv(), Err(TryRecvError::Empty));
+    assert!(phone_stream.deliver());
+    assert!(state.updates.cached_session_capabilities("phone").is_some());
     assert_eq!(state.updates.generation(), 1);
 }

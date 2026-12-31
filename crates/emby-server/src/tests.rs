@@ -2591,10 +2591,62 @@ async fn shutdown_stops_task_admission_before_signalling_producers() -> anyhow::
         let _ = receiver_closed.await;
         wiring.service.begin_shutdown(Duration::ZERO).await
     };
-    let shutdown = begin_server_shutdown(&wiring.service, &task_shutdown_tx, drain, async {});
+    let shutdown =
+        begin_server_shutdown(&wiring.service, &task_shutdown_tx, drain, async {}, async {
+        });
     tokio::time::timeout(Duration::from_secs(1), shutdown).await?;
     let observed_stopping = observer.await??;
     assert!(observed_stopping);
+    Ok(())
+}
+
+#[tokio::test]
+async fn begin_server_shutdown_drains_active_websockets_concurrently() -> anyhow::Result<()> {
+    let state = shutdown_test_state()?;
+    let wiring = linlang_server::wiring::build_task_wiring(state.task_context());
+    let (task_shutdown_tx, _task_shutdown_rx) = watch::channel(false);
+    let user_id = uuid::Uuid::new_v4();
+    let auth = emby_app::authentication::AuthenticatedUser {
+        user_id,
+        user_name: Some("admin".into()),
+        is_admin: true,
+        is_api_key: false,
+        device_id: "tv-1".into(),
+        client_name: Some("Emby".into()),
+        token: "tok-1".into(),
+        session_id: "sid-1".into(),
+    };
+    let mut permit = state
+        .session_cache
+        .try_admit_ws_connection(user_id, emby_app::runtime::WsConnectionKind::Session)
+        .expect("ws connection admitted before shutdown");
+    let mut rx = permit
+        .register(auth.session_id.clone(), &auth, &auth.device_id)
+        .expect("ws connection registered before shutdown");
+    let socket_task = tokio::spawn(async move {
+        let _permit = permit;
+        let _ = rx.recv().await;
+    });
+
+    let ws_cache = state.session_cache.clone();
+    begin_server_shutdown(
+        &wiring.service,
+        &task_shutdown_tx,
+        async {},
+        async {},
+        async move {
+            assert_eq!(
+                ws_cache
+                    .shutdown_websockets(WS_SHUTDOWN_DRAIN_TIMEOUT)
+                    .await,
+                0
+            );
+        },
+    )
+    .await;
+    assert!(state.session_cache.is_ws_shutting_down());
+    assert_eq!(state.session_cache.active_ws_count(), 0);
+    socket_task.await?;
     Ok(())
 }
 
@@ -2625,7 +2677,13 @@ async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
         assert!(release_rx.await.is_ok());
     };
     let before = tokio::time::Instant::now();
-    let begin = begin_server_shutdown(&wiring.service, &task_shutdown_tx, cancel_drain, async {});
+    let begin = begin_server_shutdown(
+        &wiring.service,
+        &task_shutdown_tx,
+        cancel_drain,
+        async {},
+        async {},
+    );
     let (started, ()) = tokio::join!(begin, async {
         assert!(cancel_entered.await.is_ok());
         tokio::time::advance(cancel_timeout).await;

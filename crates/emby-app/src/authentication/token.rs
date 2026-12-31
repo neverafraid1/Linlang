@@ -2,6 +2,9 @@
 use super::{Accounts, AuthenticatedUser, SessionCache, user_policy_allows_device};
 use crate::{AppError, AppResult};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::net::IpAddr;
+use std::sync::Arc;
 use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct RequestDeviceInfo {
@@ -14,22 +17,62 @@ pub struct RequestDeviceInfo {
     pub has_client_endpoint: bool,
 }
 
-fn fnv1a64(seed: u64, input: &[u8]) -> u64 {
-    let mut hash = seed;
-    for byte in input {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
+fn merge_request_device_defaults(
+    request_device: &mut RequestDeviceInfo,
+    key: Option<&emby_db::models::ApiKeyRow>,
+    stored: Option<&emby_db::repo::sessions::TokenSession>,
+) {
+    if let Some(api_key) = key {
+        if request_device.device_id == "unknown"
+            && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
+        {
+            request_device.device_id = reported_device_id.to_string();
+        }
+        if request_device.client_name.is_none() {
+            request_device.client_name = Some(api_key.name.clone());
+        }
+        if request_device.device_name.is_none() {
+            request_device.device_name = api_key.device_name.clone();
+        }
+        if request_device.version.is_none() {
+            request_device.version = Some(api_key.app_version.clone());
+        }
+        if request_device.remote_end_point.is_none() && !api_key.ip_address.is_empty() {
+            request_device.remote_end_point = Some(api_key.ip_address.clone());
+        }
+    } else if let Some(session_row) = stored {
+        request_device.device_id = session_row.device_id.clone();
+        if request_device.client_name.is_none() {
+            request_device.client_name = session_row.client_name.clone();
+        }
+        if request_device.device_name.is_none() {
+            request_device.device_name = session_row.device_name.clone();
+        }
+        if request_device.version.is_none() {
+            request_device.version = session_row
+                .app_version
+                .clone()
+                .or_else(|| session_row.client_version.clone());
+        }
+        if request_device.remote_end_point.is_none() {
+            request_device.remote_end_point = session_row.remote_end_point.clone();
+        }
     }
-    hash
 }
 
-// Use the key row and device as the identity, keeping password logins on
-// the same device separate from API key sessions.
-fn api_key_session_id(key_id: i64, device_id: &str) -> String {
-    let input = format!("linlang-api-key-device:{key_id}:{device_id}");
-    let first = fnv1a64(0xcbf2_9ce4_8422_2325, input.as_bytes());
-    let second = fnv1a64(0xaf63_bd4c_8601_b7df, input.as_bytes());
-    format!("{first:016x}{second:016x}")
+/// Derive a deterministic, offline-unguessable session ID per `(api_key, device_id)`,
+/// keyed by the secret API key value alongside `key_id` and `device_id` with
+/// length-prefixed framing to eliminate delimiter ambiguity.
+fn api_key_session_id(key_id: i64, key_secret: &str, device_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"linlang-api-key-device-v2:");
+    hasher.update(key_id.to_be_bytes());
+    hasher.update((key_secret.len() as u64).to_be_bytes());
+    hasher.update(key_secret.as_bytes());
+    hasher.update((device_id.len() as u64).to_be_bytes());
+    hasher.update(device_id.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
 }
 
 pub async fn device_is_disabled(state: &Accounts, device_id: &str) -> AppResult<bool> {
@@ -194,42 +237,7 @@ impl Accounts {
         let network = self.network_settings().await?;
         let mut request_device = device(network.is_behind_proxy, &network.local_networks);
         let raw_req_device_id = request_device.device_id.clone();
-        if let Some(api_key) = &key {
-            if request_device.device_id == "unknown"
-                && let Some(reported_device_id) = api_key.reported_device_id.as_deref()
-            {
-                request_device.device_id = reported_device_id.to_string();
-            }
-            if request_device.client_name.is_none() {
-                request_device.client_name = Some(api_key.name.clone());
-            }
-            if request_device.device_name.is_none() {
-                request_device.device_name = api_key.device_name.clone();
-            }
-            if request_device.version.is_none() {
-                request_device.version = Some(api_key.app_version.clone());
-            }
-            if request_device.remote_end_point.is_none() && !api_key.ip_address.is_empty() {
-                request_device.remote_end_point = Some(api_key.ip_address.clone());
-            }
-        } else if let Some(session_row) = &stored {
-            request_device.device_id = session_row.device_id.clone();
-            if request_device.client_name.is_none() {
-                request_device.client_name = session_row.client_name.clone();
-            }
-            if request_device.device_name.is_none() {
-                request_device.device_name = session_row.device_name.clone();
-            }
-            if request_device.version.is_none() {
-                request_device.version = session_row
-                    .app_version
-                    .clone()
-                    .or_else(|| session_row.client_version.clone());
-            }
-            if request_device.remote_end_point.is_none() {
-                request_device.remote_end_point = session_row.remote_end_point.clone();
-            }
-        }
+        merge_request_device_defaults(&mut request_device, key.as_ref(), stored.as_ref());
         let allowed = user
             .as_ref()
             .is_none_or(|u| user_policy_allows_device(&u.policy, &request_device.device_id));
@@ -243,6 +251,11 @@ impl Accounts {
             return Err(TokenError::Invalid);
         }
         let user_id = owner.unwrap_or_else(Uuid::nil);
+        if let Some(profile) = user.as_ref() {
+            self.authorization
+                .cache_user_policy_if_current(user_id, profile.policy.clone(), epoch)
+                .await;
+        }
         let user_name = user.map(|u| u.name);
         upsert_device_info(self, user_id, user_name.as_deref(), &request_device).await?;
         let mut session = if let Some(row) = stored {
@@ -259,7 +272,7 @@ impl Accounts {
             }
         } else {
             let key = key.as_ref().ok_or(TokenError::Invalid)?;
-            let session_id = api_key_session_id(key.id, &request_device.device_id);
+            let session_id = api_key_session_id(key.id, &key.key, &request_device.device_id);
             if request_device.device_id != "unknown" {
                 emby_db::repo::sessions::upsert_api_key_session(
                     &self.db,
@@ -329,6 +342,43 @@ impl Accounts {
             .remote_client_bitrate_limit(&self.db)
             .await
     }
+
+    pub async fn cached_remote_access_enabled(&self) -> Option<bool> {
+        self.runtime_config.cached_enable_remote_access().await
+    }
+
+    pub async fn remote_access_enabled(&self) -> AppResult<bool> {
+        self.runtime_config.enable_remote_access(&self.db).await
+    }
+
+    pub async fn cached_user_remote_access_enabled(&self, user_id: Uuid) -> Option<bool> {
+        if user_id.is_nil() {
+            return Some(true);
+        }
+        self.authorization
+            .cached_parsed_policy(user_id)
+            .await
+            .map(|policy| policy.enable_remote_access)
+    }
+
+    pub async fn user_remote_access_enabled(&self, user_id: Uuid) -> AppResult<bool> {
+        if user_id.is_nil() {
+            return Ok(true);
+        }
+        if let Some(policy) = self.authorization.cached_parsed_policy(user_id).await {
+            return Ok(policy.enable_remote_access);
+        }
+        let epoch = self.authorization.auth_cache_epoch();
+        let Some(raw) = emby_db::repo::users::get_policy(&self.db, user_id).await? else {
+            return Ok(false);
+        };
+        let parsed = Arc::new(emby_catalog::user_policy::ParsedUserPolicy::parse(&raw)?);
+        let enabled = parsed.enable_remote_access;
+        self.authorization
+            .cache_parsed_policy_if_current(user_id, parsed, epoch)
+            .await;
+        Ok(enabled)
+    }
 }
 
 impl Accounts {
@@ -338,57 +388,163 @@ impl Accounts {
         auth: &AuthenticatedUser,
         device_id: &str,
     ) -> AppResult<bool> {
-        let token = &auth.token;
-        let user_id = auth.user_id;
-        if token.is_empty()
+        self.socket_active_inner(auth, device_id, None).await
+    }
+
+    /// Revalidate the identity with explicit LAN/WAN classification for the
+    /// WebSocket connection, enforcing server-wide and per-user `EnableRemoteAccess`.
+    pub async fn socket_active_for_network(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        is_lan: bool,
+    ) -> AppResult<bool> {
+        self.socket_active_inner(auth, device_id, Some(is_lan))
+            .await
+    }
+
+    async fn socket_remote_access_allowed(
+        &self,
+        known_is_lan: Option<bool>,
+        user_remote_ok: bool,
+        session_remote_ip: Option<IpAddr>,
+    ) -> AppResult<bool> {
+        if known_is_lan == Some(true) {
+            return Ok(true);
+        }
+        let global_remote_ok = self.remote_access_enabled().await?;
+        if global_remote_ok && user_remote_ok {
+            return Ok(true);
+        }
+        if known_is_lan == Some(false) {
+            return Ok(false);
+        }
+        let network = self.network_settings().await?;
+        Ok(network.is_local_ip(session_remote_ip))
+    }
+
+    async fn socket_active_inner(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        known_is_lan: Option<bool>,
+    ) -> AppResult<bool> {
+        if auth.token.is_empty()
             || device_is_disabled(self, device_id).await?
             || (device_id != auth.device_id && device_is_disabled(self, &auth.device_id).await?)
         {
             return Ok(false);
         }
+        if known_is_lan == Some(false)
+            && (!self.remote_access_enabled().await?
+                || !self.user_remote_access_enabled(auth.user_id).await?)
+        {
+            return Ok(false);
+        }
+        if let Some(active) = self
+            .socket_active_from_cache(auth, device_id, known_is_lan)
+            .await
+        {
+            return Ok(active);
+        }
+        self.socket_active_from_db(auth, device_id, known_is_lan)
+            .await
+    }
+
+    async fn socket_active_from_cache(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        known_is_lan: Option<bool>,
+    ) -> Option<bool> {
         let cached = if auth.is_api_key {
             self.session_cache
-                .cached_api_key_session(token, device_id)
+                .cached_api_key_session(&auth.token, device_id)
                 .await
         } else {
-            self.session_cache.cached_session(token).await
+            self.session_cache.cached_session(&auth.token).await
         };
-        if let Some(cached) = cached.filter(|entry| entry.device_id == device_id) {
-            return Ok(cached.user_id == user_id
+        let cached = cached.filter(|entry| entry.device_id == device_id)?;
+        if known_is_lan.is_none()
+            && matches!(
+                self.runtime_config.read().await.enable_remote_access,
+                Some(Err(_))
+            )
+        {
+            return Some(false);
+        }
+        Some(
+            cached.user_id == auth.user_id
                 && cached.is_admin == auth.is_admin
                 && cached.is_api_key == auth.is_api_key
-                && (auth.is_api_key || cached.session_id == auth.session_id));
-        }
+                && (auth.is_api_key || cached.session_id == auth.session_id),
+        )
+    }
 
-        let session;
-        let allowed_device = if auth.is_api_key {
-            let Some(key) = emby_db::repo::api_keys::get_by_key(&self.db, token).await? else {
-                return Ok(false);
-            };
-            if key.user_id.unwrap_or_else(Uuid::nil) != user_id {
-                return Ok(false);
-            }
-            device_id
-        } else {
-            let Some(row) = emby_db::repo::sessions::get_by_token(&self.db, token).await? else {
-                return Ok(false);
-            };
-            if !row.is_active || row.id != auth.session_id || row.user_id != Some(user_id) {
-                return Ok(false);
-            }
-            session = row;
-            &session.device_id
+    async fn socket_active_from_db(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        known_is_lan: Option<bool>,
+    ) -> AppResult<bool> {
+        let user_id = auth.user_id;
+        let Some((allowed_device, session_remote_ip)) =
+            self.load_socket_session_from_db(auth, device_id).await?
+        else {
+            return Ok(false);
         };
         if user_id.is_nil() {
-            return Ok(auth.is_api_key && auth.is_admin);
+            if !(auth.is_api_key && auth.is_admin) {
+                return Ok(false);
+            }
+            return self
+                .socket_remote_access_allowed(known_is_lan, true, session_remote_ip)
+                .await;
         }
-        let policy = emby_db::repo::users::get_policy(&self.db, user_id).await?;
-        Ok(policy.is_some_and(|policy| {
-            !emby_db::repo::users::policy_is_disabled_flag(&policy)
-                && super::is_admin(&policy) == auth.is_admin
-                && user_policy_allows_device(&policy, allowed_device)
-                && user_policy_allows_device(&policy, device_id)
-        }))
+        let Some(policy) = emby_db::repo::users::get_policy(&self.db, user_id).await? else {
+            return Ok(false);
+        };
+        let identity_ok = !emby_db::repo::users::policy_is_disabled_flag(&policy)
+            && super::is_admin(&policy) == auth.is_admin
+            && user_policy_allows_device(&policy, &allowed_device)
+            && user_policy_allows_device(&policy, device_id);
+        if !identity_ok {
+            return Ok(false);
+        }
+        let user_remote_ok = emby_catalog::user_policy::enable_remote_access(&policy)?;
+        self.socket_remote_access_allowed(known_is_lan, user_remote_ok, session_remote_ip)
+            .await
+    }
+
+    async fn load_socket_session_from_db(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+    ) -> AppResult<Option<(String, Option<IpAddr>)>> {
+        if auth.is_api_key {
+            let Some(key) = emby_db::repo::api_keys::get_by_key(&self.db, &auth.token).await?
+            else {
+                return Ok(None);
+            };
+            if key.user_id.unwrap_or_else(Uuid::nil) != auth.user_id {
+                return Ok(None);
+            }
+            let ip = (!key.ip_address.is_empty())
+                .then(|| key.ip_address.parse::<IpAddr>().ok())
+                .flatten();
+            return Ok(Some((device_id.to_owned(), ip)));
+        }
+        let Some(row) = emby_db::repo::sessions::get_by_token(&self.db, &auth.token).await? else {
+            return Ok(None);
+        };
+        if !row.is_active || row.id != auth.session_id || row.user_id != Some(auth.user_id) {
+            return Ok(None);
+        }
+        let ip = row
+            .remote_end_point
+            .as_deref()
+            .and_then(|value| value.parse::<IpAddr>().ok());
+        Ok(Some((row.device_id, ip)))
     }
 }
 
@@ -441,5 +597,122 @@ mod tests {
                 assert_eq!(result.unwrap().session_id, session.session_id);
             }
         }
+    }
+
+    #[test]
+    fn api_key_session_id_is_deterministic_keyed_sha256_and_frame_safe() {
+        let a = api_key_session_id(1, "secret-key-a", "device-1");
+        let a_repeat = api_key_session_id(1, "secret-key-a", "device-1");
+        assert_eq!(a, a_repeat);
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        // Different secret key material, key ID, or device ID must yield distinct IDs.
+        assert_ne!(a, api_key_session_id(1, "secret-key-b", "device-1"));
+        assert_ne!(a, api_key_session_id(2, "secret-key-a", "device-1"));
+        assert_ne!(a, api_key_session_id(1, "secret-key-a", "device-2"));
+
+        // Length-prefixed framing prevents delimiter ambiguity.
+        assert_ne!(
+            api_key_session_id(1, "a:b", "c"),
+            api_key_session_id(1, "a", "b:c")
+        );
+    }
+
+    #[tokio::test]
+    async fn socket_active_for_network_enforces_global_and_user_remote_access_flags() {
+        let state = crate::runtime::tests::test_state();
+        let accounts = state.accounts();
+        accounts.db.close().await;
+        let user_id = Uuid::new_v4();
+        let auth = AuthenticatedUser {
+            user_id,
+            user_name: Some("alice".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "phone".into(),
+            client_name: None,
+            token: "tok-1".into(),
+            session_id: "sess-1".into(),
+        };
+        accounts
+            .session_cache
+            .cache_device_disabled("phone".into(), false)
+            .await;
+        accounts
+            .session_cache
+            .cache_session(
+                "tok-1".into(),
+                SessionCache {
+                    session_id: "sess-1".into(),
+                    user_id,
+                    user_name: Some("alice".into()),
+                    device_id: "phone".into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+            )
+            .await;
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+        state
+            .authorization
+            .cache_user_policy(user_id, json!({ "EnableRemoteAccess": true }))
+            .await;
+        assert!(
+            accounts
+                .socket_active_for_network(&auth, "phone", false)
+                .await
+                .unwrap()
+        );
+
+        // User-level EnableRemoteAccess=false blocks WAN while keeping LAN active.
+        state
+            .authorization
+            .cache_user_policy(user_id, json!({ "EnableRemoteAccess": false }))
+            .await;
+        assert!(
+            !accounts
+                .socket_active_for_network(&auth, "phone", false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            accounts
+                .socket_active_for_network(&auth, "phone", true)
+                .await
+                .unwrap()
+        );
+
+        // Server-wide EnableRemoteAccess=false blocks WAN while keeping LAN active.
+        state
+            .authorization
+            .cache_user_policy(user_id, json!({ "EnableRemoteAccess": true }))
+            .await;
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(false));
+        assert!(
+            !accounts
+                .socket_active_for_network(&auth, "phone", false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            accounts
+                .socket_active_for_network(&auth, "phone", true)
+                .await
+                .unwrap()
+        );
+
+        // Corrupt server-wide EnableRemoteAccess fails closed on WAN.
+        state.runtime_config.write().await.enable_remote_access = Some(Err(
+            emby_core::DomainError::InvalidConfiguration("corrupt".into()),
+        ));
+        assert!(
+            accounts
+                .socket_active_for_network(&auth, "phone", false)
+                .await
+                .is_err()
+        );
     }
 }

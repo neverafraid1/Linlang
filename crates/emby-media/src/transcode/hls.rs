@@ -11,17 +11,29 @@ impl TranscodeManager {
         user_id: String,
         request_meta: HlsRequestMetadata,
     ) -> MediaResult<HlsSessionHandle> {
-        self.start_hls_inner(
+        self.start_hls_for(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
+            HlsStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
             request_meta,
-            false,
-            None,
         )
         .await
+    }
+
+    /// Start an HLS transcode bound to an authenticated session ID.
+    pub async fn start_hls_for(
+        &self,
+        params: TranscodeParams,
+        target: HlsStartTarget,
+        request_meta: HlsRequestMetadata,
+    ) -> MediaResult<HlsSessionHandle> {
+        self.start_hls_inner(params, target, request_meta, false, None)
+            .await
     }
 
     /// Start a single-attempt software fallback HLS transcode after a hardware
@@ -41,10 +53,13 @@ impl TranscodeManager {
         params.hw_gpu_scale = None;
         self.start_hls_inner(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
+            HlsStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
             request_meta,
             true,
             None,
@@ -57,7 +72,7 @@ impl TranscodeManager {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_hls_software_fallback_for(
         &self,
-        mut params: TranscodeParams,
+        params: TranscodeParams,
         session_id: String,
         device_id: String,
         item_id: String,
@@ -65,43 +80,50 @@ impl TranscodeManager {
         request_meta: HlsRequestMetadata,
         expected: HlsFallbackTarget,
     ) -> MediaResult<HlsSessionHandle> {
-        params.hw_accel = None;
-        params.hw_gpu_scale = None;
-        self.start_hls_inner(
+        self.start_hls_software_fallback_target(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
+            HlsStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
             request_meta,
-            true,
-            Some(expected),
+            expected,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Verified single-attempt software fallback bound to an authenticated session ID.
+    pub async fn start_hls_software_fallback_target(
+        &self,
+        mut params: TranscodeParams,
+        target: HlsStartTarget,
+        request_meta: HlsRequestMetadata,
+        expected: HlsFallbackTarget,
+    ) -> MediaResult<HlsSessionHandle> {
+        params.hw_accel = None;
+        params.hw_gpu_scale = None;
+        self.start_hls_inner(params, target, request_meta, true, Some(expected))
+            .await
+    }
+
     pub(super) async fn start_hls_inner(
         &self,
         params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: String,
+        target: HlsStartTarget,
         request_meta: HlsRequestMetadata,
         fell_back_to_software: bool,
         expected_fallback: Option<HlsFallbackTarget>,
     ) -> MediaResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
         let _launch = self.try_begin_launch()?;
-        let session_lock = self.session_locks.lock_for(session_id.clone());
+        let session_lock = self.session_locks.lock_for(target.session_id.clone());
         let _gate = session_lock.lock().await;
         self.start_hls_locked(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
+            target,
             request_meta,
             fell_back_to_software,
             expected_fallback,
@@ -180,18 +202,21 @@ impl TranscodeManager {
         Some(existing.playlist_path.clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_hls_locked(
         &self,
         params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: String,
+        target: HlsStartTarget,
         request_meta: HlsRequestMetadata,
         fell_back_to_software: bool,
         expected_fallback: Option<HlsFallbackTarget>,
     ) -> MediaResult<HlsSessionHandle> {
+        let HlsStartTarget {
+            session_id,
+            auth_session_id,
+            device_id,
+            item_id,
+            user_id,
+        } = target;
         if self.is_shutting_down() {
             return Err(MediaError::ServiceUnavailable(
                 "Server is shutting down; new transcodes are not accepted".into(),
@@ -289,8 +314,13 @@ impl TranscodeManager {
                 "Server is shutting down; HLS transcode cancelled".into(),
             ));
         }
-        let access =
-            HlsAccessContext::new(device_id.clone(), item_id.clone(), user_id, request_meta);
+        let access = HlsAccessContext::with_auth_session(
+            auth_session_id.clone(),
+            device_id.clone(),
+            item_id.clone(),
+            user_id,
+            request_meta,
+        );
         self.hls_outputs.insert(
             storage_id.clone(),
             HlsOutputInfo {
@@ -328,6 +358,7 @@ impl TranscodeManager {
             "HLS",
             TranscodeTaskInfo {
                 session_id: session_id.clone(),
+                auth_session_id,
                 user_id: parsed_user_id,
                 device_id,
                 item_id,

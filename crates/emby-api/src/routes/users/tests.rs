@@ -120,3 +120,114 @@ fn full_configuration_updates_cannot_undo_library_display_preferences() {
     assert_eq!(preserved["DisplayPreferences"]["home"], "grid");
     assert_eq!(preserved["EnableNextEpisodeAutoPlay"], false);
 }
+
+#[tokio::test]
+async fn cross_user_avatar_reads_and_uploads_reject_before_db_or_body_buffering()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        extract::DefaultBodyLimit,
+        http::{Method, Request},
+    };
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir()?;
+    let factory = crate::test_state(root.path());
+    factory.db.close().await;
+    let users = factory.isolated_wiring().finish().users;
+    let own_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+    let auth = AuthenticatedUser {
+        user_id: own_id,
+        user_name: Some("viewer".into()),
+        is_admin: false,
+        is_api_key: false,
+        device_id: "dev".into(),
+        client_name: None,
+        token: "tok".into(),
+        session_id: "sid".into(),
+    };
+    let app = router()
+        .with_state(users)
+        .layer(Extension(auth))
+        .layer(DefaultBodyLimit::max(4));
+
+    // Cross-user GET/HEAD must return 403 before touching the closed DB.
+    for (method, path) in [
+        (Method::GET, format!("/Users/{other_id}/Images/Primary")),
+        (Method::HEAD, format!("/Users/{other_id}/Images/Primary/0")),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(&path)
+            .body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // Cross-user POST with a body exceeding DefaultBodyLimit must return 403 (not 413),
+    // proving the compatibility stub no longer buffers discarded bytes.
+    let upload = Request::post(format!("/Users/{other_id}/Images/Primary"))
+        .body(Body::from(vec![b'x'; 128]))?;
+    let resp = app.oneshot(upload).await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wan_public_users_and_login_enforce_global_remote_access_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        extract::ConnectInfo,
+        http::{Request, header},
+    };
+    use emby_app::runtime::ClientNetworkConfig;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir()?;
+    let factory = crate::test_state(root.path());
+    factory.db.close().await;
+    factory.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+    factory.runtime_config.write().await.enable_remote_access = Some(Ok(false));
+    let users = factory.isolated_wiring().finish().users;
+    let app = router().with_state(users);
+
+    let wan: SocketAddr = "203.0.113.5:55555".parse()?;
+
+    let mut public_req = Request::get("/Users/Public").body(Body::empty())?;
+    public_req.extensions_mut().insert(ConnectInfo(wan));
+    assert_eq!(
+        app.clone().oneshot(public_req).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut login_req = Request::post("/Users/AuthenticateByName")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"Username":"alice","Pw":"secret"}"#))?;
+    login_req.extensions_mut().insert(ConnectInfo(wan));
+    assert_eq!(
+        app.clone().oneshot(login_req).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Corrupt persisted enable_remote_access must fail closed (500), never default to true.
+    factory.runtime_config.write().await.enable_remote_access = Some(Err(
+        emby_core::DomainError::InvalidConfiguration("corrupt".into()),
+    ));
+    let mut corrupt_public = Request::get("/Users/Public").body(Body::empty())?;
+    corrupt_public.extensions_mut().insert(ConnectInfo(wan));
+    assert_eq!(
+        app.clone().oneshot(corrupt_public).await?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    let mut corrupt_login = Request::post("/Users/AuthenticateByName")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"Username":"alice","Pw":"secret"}"#))?;
+    corrupt_login.extensions_mut().insert(ConnectInfo(wan));
+    assert_eq!(
+        app.oneshot(corrupt_login).await?.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    Ok(())
+}

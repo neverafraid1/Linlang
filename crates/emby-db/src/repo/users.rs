@@ -185,27 +185,33 @@ query_result! {
     struct PublicUserPartial;
 }
 
-pub async fn get_public(pool: &PgPool) -> DbResult<Vec<PublicUser>> {
-    filtered_users(&UserFilter {
+pub async fn get_public(pool: &PgPool, is_lan: bool) -> DbResult<Vec<PublicUser>> {
+    let mut query = filtered_users(&UserFilter {
         is_disabled: Some(false),
         is_hidden: Some(false),
         ..Default::default()
-    })
-    .select_only()
-    .columns([
-        Column::Id,
-        Column::Name,
-        Column::CreatedAt,
-        Column::LastLoginAt,
-        Column::LastActivityAt,
-    ])
-    .column_as(Column::PasswordHash.ne(""), "has_password")
-    .order_by_asc(Column::Name)
-    .into_model::<PublicUserPartial>()
-    .all(&orm_db(pool))
-    .await
-    .map(|rows| rows.into_iter().map(Into::into).collect())
-    .map_err(orm_err)
+    });
+    if !is_lan {
+        query = query.filter(Expr::cust(
+            "COALESCE(policy->'IsHiddenRemotely', 'true'::jsonb) = 'false'::jsonb",
+        ));
+    }
+    query
+        .select_only()
+        .columns([
+            Column::Id,
+            Column::Name,
+            Column::CreatedAt,
+            Column::LastLoginAt,
+            Column::LastActivityAt,
+        ])
+        .column_as(Column::PasswordHash.ne(""), "has_password")
+        .order_by_asc(Column::Name)
+        .into_model::<PublicUserPartial>()
+        .all(&orm_db(pool))
+        .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
+        .map_err(orm_err)
 }
 
 pub async fn query(pool: &PgPool, filter: &UserFilter) -> DbResult<super::PagedResult<UserRow>> {

@@ -11,7 +11,7 @@ use axum::{
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
 
-use crate::access::require_admin;
+use crate::access::AdminUser;
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::clouddrive::admin::{CloudDriveAdmin, NotifyFolderOutcome};
 pub fn router() -> Router<CloudDriveAdmin> {
@@ -174,27 +174,24 @@ async fn playback_direct(
 
 async fn get_config(
     State(state): State<CloudDriveAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
-    require_admin(&auth)?;
     Ok(Json(state.config(None).await?))
 }
 
 async fn post_config(
     State(state): State<CloudDriveAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
-    require_admin(&auth)?;
     Ok(Json(state.config(Some(patch)).await?))
 }
 
 async fn test_connection(
     State(state): State<CloudDriveAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     body: Bytes,
 ) -> ApiResult<Json<CloudDriveTestResult>> {
-    require_admin(&auth)?;
     Ok(Json(state.test(&body).await?))
 }
 

@@ -10,22 +10,39 @@ pub async fn login(
     password: String,
     device: LoginDeviceInfo,
     rate_limit_ip: Option<std::net::IpAddr>,
+    is_lan: bool,
 ) -> Result<Value, LoginError> {
+    let initial_account_key = match &identity {
+        LoginIdentity::Name(name) => name.to_lowercase(),
+        LoginIdentity::Id(id, _) => id.simple().to_string(),
+    };
+    let mut attempt_guard = match rate_limit_ip {
+        Some(ip) => Some(
+            LoginRateLimiter::try_acquire(&state.login_rate_limiter, ip, &initial_account_key)
+                .map_err(LoginError::Limited)?,
+        ),
+        None => None,
+    };
     let permit = state.password_gate.acquire().await;
     state.accounts.jobs.clone().run_owned(async move {
-        let mut account_key = String::new();
         let result = authentication::authenticate(
-            &state.accounts, identity, password, &device, permit,
-            |key| {
-                key.clone_into(&mut account_key);
-                rate_limit_ip.map_or(Ok(()), |ip| state.login_rate_limiter.check(ip, key))
+            &state.accounts,
+            identity,
+            password,
+            &device,
+            is_lan,
+            permit,
+            |key| match attempt_guard.as_mut() {
+                Some(guard) => guard.bind_account(key),
+                None => Ok(()),
             },
-        ).await;
-        if let Some(ip) = rate_limit_ip {
+        )
+        .await;
+        if let Some(guard) = attempt_guard {
             match &result {
-                Ok(_) => state.login_rate_limiter.record_success(ip, &account_key),
-                Err(LoginError::Service(_) | LoginError::Limited(_)) => {}
-                Err(_) => state.login_rate_limiter.record_failure(ip, &account_key),
+                Ok(_) => guard.record_success(),
+                Err(LoginError::Service(_) | LoginError::Limited(_)) => drop(guard),
+                Err(_) => guard.record_failure(),
             }
         }
         let login = result?;
@@ -83,21 +100,81 @@ pub async fn logout(state: Users, auth: crate::authentication::AuthenticatedUser
         .run_owned(async move {
             let result =
                 emby_db::repo::sessions::logout_by_access_token(&state.accounts.db, &token).await;
-            state.updates.invalidate();
+            let evicted_ids = state
+                .accounts
+                .session_cache
+                .remove_cached_session_returning_ids(&token)
+                .await;
             state
                 .accounts
                 .session_cache
-                .remove_cached_session(&token)
-                .await;
+                .streams
+                .evict_session(auth.user_id, &auth.session_id);
+            state.updates.evict_session_capabilities(&auth.session_id);
+            state.updates.evict_sessions_capabilities(&evicted_ids);
+            state.updates.invalidate();
+            if !auth.session_id.is_empty() {
+                state
+                    .transcode_manager
+                    .cancel_by_auth_session(&auth.session_id);
+            }
+            for sid in evicted_ids {
+                if sid != auth.session_id {
+                    state.transcode_manager.cancel_by_auth_session(&sid);
+                }
+            }
             result?;
-            state.accounts.session_cache.streams.report(
-                auth.user_id,
-                &auth.session_id,
-                None,
-                None,
-                true,
-            );
             Ok(())
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn locked_out_login_rejects_before_acquiring_password_gate() {
+        let factory = crate::runtime::tests::test_state();
+        factory.db.close().await;
+        let password_gate = Arc::new(DynamicGate::new(1));
+        let limiter = Arc::new(LoginRateLimiter::default());
+        let users = factory.users(
+            Arc::new(SessionUpdates::default()),
+            Arc::new(emby_media::transcode::TranscodeManager::new(
+                "ffmpeg",
+                factory.config.cache_dir.join("transcodes"),
+            )),
+            Arc::clone(&password_gate),
+            Arc::clone(&limiter),
+            Arc::new(ScrobbleState::new()),
+            Arc::new(factory.webhooks()),
+        );
+        let wan_ip: std::net::IpAddr = "203.0.113.50".parse().unwrap();
+        for _ in 0..5 {
+            limiter.record_failure(wan_ip, "alice");
+        }
+        // Exhaust the sole password verification permit so any attempt to acquire
+        // `password_gate` before rate-limit rejection would return `Poll::Pending`.
+        let _held_permit = password_gate.acquire().await;
+        let device = LoginDeviceInfo {
+            device_id: "dev-1".into(),
+            device_name: None,
+            client_name: None,
+            version: None,
+            remote_end_point: Some(wan_ip.to_string()),
+        };
+        let mut fut = std::pin::pin!(login(
+            users,
+            LoginIdentity::Name("Alice".into()),
+            "wrong".into(),
+            device,
+            Some(wan_ip),
+            false,
+        ));
+        assert!(matches!(
+            futures_util::poll!(&mut fut),
+            std::task::Poll::Ready(Err(LoginError::Limited(_)))
+        ));
+    }
 }

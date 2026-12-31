@@ -131,15 +131,82 @@ pub fn require_admin(auth: &AuthenticatedUser) -> ApiResult<()> {
     emby_app::authentication::require_admin(auth).map_err(Into::into)
 }
 
-fn parse_forwarded_ip_list<'a>(
-    candidates: impl IntoIterator<Item = &'a str>,
+/// Request-parts extractor that verifies administrator access before Axum reads
+/// or buffers any request body (`Bytes`, `Json`, `Multipart`).
+pub(crate) struct AdminUser(pub AuthenticatedUser);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let Some(auth) = parts.extensions.get::<AuthenticatedUser>().cloned() else {
+            return Err(ApiError::Unauthorized(
+                "Access token is invalid or expired.".into(),
+            ));
+        };
+        require_admin(&auth)?;
+        Ok(Self(auth))
+    }
+}
+
+fn parse_ip_header_bytes(
+    headers: &HeaderMap,
+    header_name: &str,
     local_networks: &[String],
-) -> Option<IpAddr> {
-    let parsed: Vec<IpAddr> = candidates
-        .into_iter()
-        .filter_map(parse_forwarded_ip_token)
-        .collect();
-    select_client_ip_from_chain(&parsed, local_networks)
+) -> (bool, Option<IpAddr>) {
+    let mut present = false;
+    let mut parsed = Vec::new();
+    for value in headers.get_all(header_name) {
+        present = true;
+        for raw_token in value.as_bytes().split(|&b| b == b',') {
+            let trimmed = raw_token.trim_ascii();
+            if let Ok(token) = std::str::from_utf8(trimmed)
+                && let Some(ip) = parse_forwarded_ip_token(token)
+            {
+                parsed.push(ip);
+            }
+        }
+    }
+    (
+        present,
+        select_client_ip_from_chain(&parsed, local_networks),
+    )
+}
+
+fn parse_rfc7239_forwarded_bytes(
+    headers: &HeaderMap,
+    local_networks: &[String],
+) -> (bool, Option<IpAddr>) {
+    let mut present = false;
+    let mut parsed = Vec::new();
+    for value in headers.get_all("Forwarded") {
+        present = true;
+        for element in value.as_bytes().split(|&b| b == b',') {
+            for part in element.split(|&b| b == b';') {
+                let trimmed = part.trim_ascii();
+                let Some(eq_pos) = trimmed.iter().position(|&b| b == b'=') else {
+                    continue;
+                };
+                let key = trimmed[..eq_pos].trim_ascii();
+                if !key.eq_ignore_ascii_case(b"for") {
+                    continue;
+                }
+                let raw_val = trimmed[eq_pos + 1..].trim_ascii();
+                if let Ok(val) = std::str::from_utf8(raw_val)
+                    && let Some(ip) = parse_forwarded_ip_token(val)
+                {
+                    parsed.push(ip);
+                }
+            }
+        }
+    }
+    (
+        present,
+        select_client_ip_from_chain(&parsed, local_networks),
+    )
 }
 
 fn parse_forwarded_ip_token(value: &str) -> Option<IpAddr> {
@@ -183,50 +250,63 @@ pub(crate) fn resolve_client_ip(
     resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &[])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedClientNetwork {
+    pub ip: Option<IpAddr>,
+    pub is_lan: bool,
+}
+
 /// Resolves the client IP while refusing forwarded headers from untrusted WAN
 /// peers (`peer_ip` must be `None` for in-process callers or match built-in
 /// loopback/LAN/CGNAT or configured `local_networks`).
+///
+/// Fail-Closed: when `is_behind_proxy` is enabled and the peer is a trusted
+/// proxy, any present-but-unparseable `X-Forwarded-For` / `Forwarded` /
+/// `X-Real-IP` / `X-Client-IP` header returns `None` (classified non-LAN)
+/// instead of falling through to spoofable headers or the proxy's LAN `peer_ip`.
 pub(crate) fn resolve_client_ip_with_networks(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     is_behind_proxy: bool,
     local_networks: &[String],
 ) -> Option<IpAddr> {
-    if is_behind_proxy {
-        let peer_is_trusted_proxy = match peer_ip {
-            None => true,
-            Some(peer) => is_in_local_network(Some(peer), local_networks),
-        };
-        if !peer_is_trusted_proxy {
-            return peer_ip;
-        }
-        for header_name in ["X-Forwarded-For", "X-Real-IP", "X-Client-IP"] {
-            let candidates = headers
-                .get_all(header_name)
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(','));
-            if let Some(ip) = parse_forwarded_ip_list(candidates, local_networks) {
-                return Some(ip);
-            }
-        }
-        let forwarded_ips: Vec<IpAddr> = headers
-            .get_all("Forwarded")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|forwarded| forwarded.split(','))
-            .flat_map(|element| element.split(';'))
-            .filter_map(|part| {
-                let (key, value) = part.trim().split_once('=')?;
-                key.eq_ignore_ascii_case("for")
-                    .then(|| parse_forwarded_ip_token(value))?
-            })
-            .collect();
-        if let Some(ip) = select_client_ip_from_chain(&forwarded_ips, local_networks) {
-            return Some(ip);
+    if !is_behind_proxy {
+        return peer_ip;
+    }
+    let peer_is_trusted_proxy = match peer_ip {
+        None => true,
+        Some(peer) => is_in_local_network(Some(peer), local_networks),
+    };
+    if !peer_is_trusted_proxy {
+        return peer_ip;
+    }
+    let (xff_present, xff_ip) = parse_ip_header_bytes(headers, "X-Forwarded-For", local_networks);
+    if xff_present {
+        return xff_ip;
+    }
+    let (fwd_present, fwd_ip) = parse_rfc7239_forwarded_bytes(headers, local_networks);
+    if fwd_present {
+        return fwd_ip;
+    }
+    for header_name in ["X-Real-IP", "X-Client-IP"] {
+        let (present, ip) = parse_ip_header_bytes(headers, header_name, local_networks);
+        if present {
+            return ip;
         }
     }
     peer_ip
+}
+
+pub(crate) fn resolve_client_network_with_networks(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    is_behind_proxy: bool,
+    local_networks: &[String],
+) -> ResolvedClientNetwork {
+    let ip = resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, local_networks)
+        .map(|addr| addr.to_canonical());
+    let is_lan = is_in_local_network(ip, local_networks);
+    ResolvedClientNetwork { ip, is_lan }
 }
 
 pub(crate) async fn network_settings(state: &Accounts) -> ApiResult<(bool, Vec<String>)> {
@@ -264,10 +344,9 @@ pub(crate) async fn resolve_client_network_checked(
     peer_ip: Option<IpAddr>,
 ) -> ApiResult<(Option<IpAddr>, bool)> {
     let (is_behind_proxy, local_networks) = network_settings(state).await?;
-    let client_ip =
-        resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
-            .map(|ip| ip.to_canonical());
-    Ok((client_ip, is_in_local_network(client_ip, &local_networks)))
+    let resolved =
+        resolve_client_network_with_networks(headers, peer_ip, is_behind_proxy, &local_networks);
+    Ok((resolved.ip, resolved.is_lan))
 }
 
 /// Fail-closed effective remote bitrate cap (bps) shared across streaming and
@@ -525,9 +604,24 @@ mod tests {
     fn proxy_fallbacks_preserve_header_order_and_address_family() -> Result<(), AddrParseError> {
         let mut headers = HeaderMap::new();
         let peer = Some(IpAddr::from([10, 0, 0, 1]));
+
+        // Fail-closed: an unparseable X-Forwarded-For from a trusted proxy must
+        // NOT fall back to the proxy's LAN peer or spoofable X-Client-IP.
         headers.insert("x-forwarded-for", HeaderValue::from_static("unknown"));
-        assert_eq!(resolve_client_ip(&headers, peer, true), peer);
+        assert_eq!(resolve_client_ip(&headers, peer, true), None);
+        assert_eq!(
+            resolve_client_network_with_networks(&headers, peer, true, &[]),
+            ResolvedClientNetwork {
+                ip: None,
+                is_lan: false,
+            }
+        );
         headers.insert("x-client-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(resolve_client_ip(&headers, peer, true), None);
+
+        // When X-Forwarded-For / Forwarded are absent, preserve X-Real-IP > X-Client-IP
+        // precedence and IPv4-mapped IPv6 address family.
+        headers.remove("x-forwarded-for");
         assert_eq!(
             resolve_client_ip(&headers, peer, true),
             Some(IpAddr::from([198, 51, 100, 7]))
@@ -537,6 +631,127 @@ mod tests {
             resolve_client_ip(&headers, peer, true),
             Some("::ffff:192.168.1.50".parse()?)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn obs_text_and_malformed_forwarding_headers_fail_closed_and_preserve_proxy_hops()
+    -> Result<(), Box<dyn Error>> {
+        let peer = Some(IpAddr::from([127, 0, 0, 1]));
+
+        // Non-ASCII obs-text byte in leftmost client-supplied token must NOT discard
+        // the proxy-appended right-hand public IP.
+        let mut xff_obs = HeaderMap::new();
+        xff_obs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\x80, 203.0.113.5")?,
+        );
+        assert_eq!(
+            resolve_client_network_with_networks(&xff_obs, peer, true, &[]),
+            ResolvedClientNetwork {
+                ip: Some(IpAddr::from([203, 0, 113, 5])),
+                is_lan: false,
+            }
+        );
+
+        // Non-ASCII-only X-Forwarded-For plus spoofed X-Client-IP must fail closed as non-LAN.
+        let mut xff_spoof = HeaderMap::new();
+        xff_spoof.insert("x-forwarded-for", HeaderValue::from_bytes(b"\x80")?);
+        xff_spoof.insert("x-client-ip", HeaderValue::from_static("127.0.0.1"));
+        assert_eq!(
+            resolve_client_network_with_networks(&xff_spoof, peer, true, &[]),
+            ResolvedClientNetwork {
+                ip: None,
+                is_lan: false,
+            }
+        );
+
+        // RFC 7239 Forwarded with non-ASCII obs-text in left element preserves right-hand WAN IP.
+        let mut fwd_obs = HeaderMap::new();
+        fwd_obs.insert(
+            "forwarded",
+            HeaderValue::from_bytes(b"for=\"\x80\", for=198.51.100.7")?,
+        );
+        assert_eq!(
+            resolve_client_network_with_networks(&fwd_obs, peer, true, &[]),
+            ResolvedClientNetwork {
+                ip: Some(IpAddr::from([198, 51, 100, 7])),
+                is_lan: false,
+            }
+        );
+
+        // Malformed Forwarded header alone fails closed instead of falling through to X-Client-IP.
+        let mut fwd_spoof = HeaderMap::new();
+        fwd_spoof.insert("forwarded", HeaderValue::from_bytes(b"for=\"\x80\"")?);
+        fwd_spoof.insert("x-client-ip", HeaderValue::from_static("127.0.0.1"));
+        assert_eq!(
+            resolve_client_network_with_networks(&fwd_spoof, peer, true, &[]),
+            ResolvedClientNetwork {
+                ip: None,
+                is_lan: false,
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_user_extractor_rejects_non_admin_before_reading_body()
+    -> Result<(), Box<dyn Error>> {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            extract::DefaultBodyLimit,
+            http::Request,
+            routing::post,
+        };
+        use tower::ServiceExt;
+
+        async fn upload(_admin: AdminUser, body: Bytes) -> StatusCode {
+            let _ = body;
+            StatusCode::OK
+        }
+
+        let app = Router::new()
+            .route("/upload", post(upload))
+            .layer(DefaultBodyLimit::max(4));
+
+        let non_admin = AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            user_name: Some("viewer".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "dev".into(),
+            client_name: None,
+            token: "tok".into(),
+            session_id: "sid".into(),
+        };
+        // Body exceeds DefaultBodyLimit (100 > 4); if `Bytes` ran first it would return 413.
+        let mut req = Request::post("/upload").body(Body::from(vec![b'x'; 100]))?;
+        req.extensions_mut().insert(non_admin.clone());
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Missing auth extension rejects with 401 before buffering body.
+        let unauth = Request::post("/upload").body(Body::from(vec![b'x'; 100]))?;
+        assert_eq!(
+            app.clone().oneshot(unauth).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Admin passes `AdminUser`, then `Bytes` enforces body limit (413 for 100 bytes, 200 for 4 bytes).
+        let admin = AuthenticatedUser {
+            is_admin: true,
+            ..non_admin
+        };
+        let mut admin_big = Request::post("/upload").body(Body::from(vec![b'x'; 100]))?;
+        admin_big.extensions_mut().insert(admin.clone());
+        assert_eq!(
+            app.clone().oneshot(admin_big).await?.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let mut admin_small = Request::post("/upload").body(Body::from(vec![b'x'; 4]))?;
+        admin_small.extensions_mut().insert(admin);
+        assert_eq!(app.oneshot(admin_small).await?.status(), StatusCode::OK);
         Ok(())
     }
 

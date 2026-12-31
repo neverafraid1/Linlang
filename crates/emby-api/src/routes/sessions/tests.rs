@@ -313,3 +313,63 @@ fn user_data_patch_distinguishes_missing_invalid_and_zero() {
         ));
     }
 }
+
+#[test]
+fn oversized_now_playing_queue_is_capped_and_preserves_mismatch_guard() {
+    let cap = emby_app::sessions::MAX_PLAY_QUEUE_ITEMS;
+    let queue_items: Vec<Value> = (0..cap + 100).map(|_| json!(42)).collect();
+    let matching_ids: Vec<String> = (0..cap + 100).map(|idx| format!("slot-{idx}")).collect();
+    let mismatched_ids: Vec<String> = (0..cap + 105).map(|idx| format!("slot-{idx}")).collect();
+
+    let matched = playback_report_from_value(json!({
+        "NowPlayingQueue": queue_items,
+        "PlaylistItemIds": matching_ids,
+    }));
+    assert_eq!(matched.now_playing_queue.len(), cap);
+    assert_eq!(matched.playlist_item_ids.len(), cap);
+    assert_eq!(matched.playlist_item_ids[0], "slot-0");
+
+    let mismatched = playback_report_from_value(json!({
+        "NowPlayingQueue": queue_items,
+        "PlaylistItemIds": mismatched_ids,
+    }));
+    assert_eq!(mismatched.now_playing_queue.len(), cap);
+    assert!(mismatched.playlist_item_ids.is_empty());
+}
+
+#[tokio::test]
+async fn session_write_routes_enforce_64kib_body_limit() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let services = crate::test_state(root.path()).isolated_wiring().finish();
+    let app = router().with_state(SessionRoutes {
+        sessions: services.sessions,
+        accounts: services.accounts,
+        auth_keys: services.auth_keys,
+        playback: services.playback,
+        resources: services.resources,
+    });
+    let auth = test_auth(Uuid::new_v4(), false);
+    let oversized = format!(
+        "{{\"Pad\":\"{}\"}}",
+        "x".repeat(SESSION_WRITE_BODY_LIMIT + 1024)
+    );
+
+    for path in ["/Sessions/Capabilities/Full", "/Sessions/Playing"] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(oversized.clone()))
+            .unwrap();
+        request.extensions_mut().insert(auth.clone());
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "oversized body must be rejected for {path}"
+        );
+    }
+}

@@ -73,6 +73,7 @@ pub struct Configuration {
     db: emby_db::PgPool,
     config: Arc<emby_core::config::AppConfig>,
     runtime_config: Arc<RuntimeConfigStore>,
+    session_cache: crate::runtime::SessionRegistry,
     media_cache: emby_catalog::MediaReadCache,
     branding: crate::branding::Branding,
     jobs: JobRuntime,
@@ -88,6 +89,7 @@ impl crate::runtime::ServiceFactory {
             db: self.db.clone(),
             config: self.config.clone(),
             runtime_config: self.runtime_config.clone(),
+            session_cache: self.session_cache.clone(),
             media_cache: self.media_cache.clone(),
             branding,
             jobs: self.jobs.clone(),
@@ -507,14 +509,19 @@ async fn commit_configuration(
         emby_db::repo::settings::apply_batch(pool, &updates).await?;
         None
     };
-    {
+    let remote_access_disabled = {
         let mut rt = state.runtime_config.write().await;
+        let was_enabled = !matches!(rt.enable_remote_access, Some(Ok(false)));
         if let Some(prefs) = tracks {
             rt.playback_track_preferences = Ok(prefs);
         }
         for (key, value) in updates {
             rt.apply_setting(key, value)?;
         }
+        was_enabled && matches!(rt.enable_remote_access, Some(Ok(false)))
+    };
+    if remote_access_disabled {
+        state.session_cache.evict_all_cached_sessions_and_sockets();
     }
     if let Some(preference) = hardware {
         state

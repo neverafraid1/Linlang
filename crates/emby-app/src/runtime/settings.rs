@@ -58,6 +58,34 @@ impl RuntimeConfigStore {
         self.write().await.remote_client_bitrate_limit = Some(parsed.clone());
         Ok(parsed?)
     }
+
+    /// Returns the cached valid global `enable_remote_access` flag if already
+    /// loaded without error. Returns `None` when unloaded OR corrupt so callers
+    /// fall through to fail-closed loading.
+    pub async fn cached_enable_remote_access(&self) -> Option<bool> {
+        match self.read().await.enable_remote_access {
+            Some(Ok(enabled)) => Some(enabled),
+            _ => None,
+        }
+    }
+
+    /// Fail-closed global `enable_remote_access` loader.
+    /// - `Some(Ok(enabled))`: returns cached validated value (`true` when missing)
+    /// - `Some(Err(err))`: returns persisted configuration error (never degrades to `true`)
+    /// - `None`: loads from PostgreSQL under update serialization lock and caches the result
+    pub async fn enable_remote_access(&self, db: &emby_db::PgPool) -> crate::AppResult<bool> {
+        if let Some(cached) = self.read().await.enable_remote_access.clone() {
+            return Ok(cached?);
+        }
+        let _update = self.lock_updates().await;
+        if let Some(cached) = self.read().await.enable_remote_access.clone() {
+            return Ok(cached?);
+        }
+        let raw = emby_db::repo::settings::get(db, "enable_remote_access").await?;
+        let parsed = persisted_flag("enable_remote_access", raw.as_deref(), true);
+        self.write().await.enable_remote_access = Some(parsed.clone());
+        Ok(parsed?)
+    }
 }
 
 impl std::ops::Deref for RuntimeConfigStore {
@@ -176,6 +204,58 @@ impl ClientNetworkConfig {
                 .collect(),
         })
     }
+
+    pub fn is_local_ip(&self, ip: Option<std::net::IpAddr>) -> bool {
+        ip.map(|addr| addr.to_canonical()).is_some_and(|addr| {
+            is_local_network_address(addr)
+                || self
+                    .local_networks
+                    .iter()
+                    .any(|network| ip_matches_local_network(addr, network))
+        })
+    }
+}
+
+fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+fn is_local_network_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || is_cgnat_ipv4(ip)
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+    }
+}
+
+fn ip_matches_local_network(ip: std::net::IpAddr, configured: &str) -> bool {
+    use std::net::IpAddr;
+    let (network, prefix) = configured.split_once('/').unwrap_or((configured, ""));
+    let Ok(network) = network.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let ip = match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V6(net)) if net.to_ipv4_mapped().is_some() => {
+            IpAddr::V6(ip.to_ipv6_mapped())
+        }
+        _ => ip,
+    };
+    if prefix.is_empty() {
+        return ip == network;
+    }
+    let Ok(prefix) = prefix.parse::<u32>() else {
+        return false;
+    };
+    let common_bits = match (ip, network) {
+        (IpAddr::V4(ip), IpAddr::V4(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
+        (IpAddr::V6(ip), IpAddr::V6(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
+        _ => return false,
+    };
+    prefix <= common_bits
 }
 
 impl RuntimeConfig {
@@ -185,6 +265,7 @@ impl RuntimeConfig {
         for (key, value) in settings {
             if key != "hardware_acceleration"
                 && key != "remote_client_bitrate_limit"
+                && key != "enable_remote_access"
                 && !ScanDeleteSettings::KEYS.contains(&key.as_str())
                 && let Err(error) = self.apply_setting(key, Some(value))
             {
@@ -205,6 +286,16 @@ impl RuntimeConfig {
             invalid.get_or_insert_with(|| error.clone());
         }
         self.remote_client_bitrate_limit = Some(remote_limit);
+        let remote_access = persisted_flag(
+            "enable_remote_access",
+            settings.get("enable_remote_access").map(String::as_str),
+            true,
+        );
+        if let Err(ref error) = remote_access {
+            tracing::error!(%error, "Cannot load persisted enable_remote_access");
+            invalid.get_or_insert_with(|| error.clone());
+        }
+        self.enable_remote_access = Some(remote_access);
         // A complete snapshot also resolves the legacy hardware toggle and
         // combines all three network keys. A patch may contain only one.
         match emby_core::config::resolved_hardware_acceleration_setting(settings) {
@@ -269,6 +360,11 @@ impl RuntimeConfig {
             "remote_client_bitrate_limit" => {
                 let parsed = persisted_remote_bitrate_limit(value);
                 self.remote_client_bitrate_limit = Some(parsed.clone());
+                parsed?;
+            }
+            "enable_remote_access" => {
+                let parsed = persisted_flag(key, value, true);
+                self.enable_remote_access = Some(parsed.clone());
                 parsed?;
             }
             "discovery_enabled" => self.discovery_enabled = persisted_flag(key, value, true)?,
@@ -484,6 +580,55 @@ mod tests {
             rt.remote_client_bitrate_limit,
             Some(Ok(2_000_000))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn enable_remote_access_parses_strictly_and_fails_closed_when_corrupt() -> DomainResult<()> {
+        let mut rt = RuntimeConfig::default();
+        assert!(rt.enable_remote_access.is_none());
+
+        rt.load_settings(&HashMap::new())?;
+        assert!(matches!(rt.enable_remote_access, Some(Ok(true))));
+
+        rt.apply_setting("enable_remote_access", Some("false"))?;
+        assert!(matches!(rt.enable_remote_access, Some(Ok(false))));
+        rt.apply_setting("enable_remote_access", None)?;
+        assert!(matches!(rt.enable_remote_access, Some(Ok(true))));
+
+        for bad in ["yes", "0", "1", ""] {
+            assert!(rt.apply_setting("enable_remote_access", Some(bad)).is_err());
+            assert!(
+                matches!(rt.enable_remote_access, Some(Err(_))),
+                "corrupt patch must preserve Some(Err) instead of degrading to true: {bad}"
+            );
+            let mut loaded = RuntimeConfig::default();
+            let stored = HashMap::from([("enable_remote_access".into(), bad.into())]);
+            assert!(loaded.load_settings(&stored).is_err());
+            assert!(
+                matches!(loaded.enable_remote_access, Some(Err(_))),
+                "corrupt startup snapshot must preserve Some(Err): {bad}"
+            );
+        }
+
+        rt.apply_setting("enable_remote_access", Some("true"))?;
+        assert!(matches!(rt.enable_remote_access, Some(Ok(true))));
+        Ok(())
+    }
+
+    #[test]
+    fn client_network_is_local_ip_matches_builtin_and_configured_ranges()
+    -> Result<(), std::net::AddrParseError> {
+        let config = ClientNetworkConfig {
+            is_behind_proxy: false,
+            local_networks: vec!["203.0.113.0/24".into()],
+        };
+        assert!(config.is_local_ip(Some("127.0.0.1".parse()?)));
+        assert!(config.is_local_ip(Some("::ffff:192.168.1.50".parse()?)));
+        assert!(config.is_local_ip(Some("100.64.0.1".parse()?)));
+        assert!(config.is_local_ip(Some("203.0.113.42".parse()?)));
+        assert!(!config.is_local_ip(Some("198.51.100.7".parse()?)));
+        assert!(!config.is_local_ip(None));
         Ok(())
     }
 }

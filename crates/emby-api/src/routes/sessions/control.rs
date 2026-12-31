@@ -271,6 +271,7 @@ pub(super) fn parse_queue_items(value: Option<&Value>) -> Vec<QueueItem> {
     };
     items
         .iter()
+        .take(emby_app::sessions::MAX_PLAY_QUEUE_ITEMS)
         // Keep one slot per input entry until positional IDs have been matched.
         .map(|item| QueueItem {
             id: if item.is_object() {
@@ -286,13 +287,30 @@ pub(super) fn parse_queue_items(value: Option<&Value>) -> Vec<QueueItem> {
         .collect()
 }
 
+fn raw_playlist_id_count(value: Option<&Value>) -> usize {
+    match value {
+        Some(Value::Array(ids)) => ids.len(),
+        Some(Value::String(ids)) => ids.split(',').count(),
+        _ => 0,
+    }
+}
+
 pub(super) fn playback_report_from_value(value: Value) -> PlaybackProgressInfo {
     if !value.is_object() {
         return PlaybackProgressInfo::default();
     }
+    let raw_queue = json_field(&value, "NowPlayingQueue");
+    let raw_queue_len = raw_queue.and_then(Value::as_array).map_or(0, Vec::len);
+    let raw_playlist_ids = json_field(&value, "PlaylistItemIds");
+    let playlist_item_ids =
+        if raw_queue_len > 0 && raw_playlist_id_count(raw_playlist_ids) != raw_queue_len {
+            Vec::new()
+        } else {
+            playlist_id_slots(raw_playlist_ids)
+        };
     PlaybackProgressInfo {
         can_seek: json_bool(json_field(&value, "CanSeek")),
-        now_playing_queue: parse_queue_items(json_field(&value, "NowPlayingQueue")),
+        now_playing_queue: parse_queue_items(raw_queue),
         playlist_item_id: json_string(json_field(&value, "PlaylistItemId")),
         item_id: json_string(json_field(&value, "ItemId")),
         session_id: json_string(json_field(&value, "SessionId")),
@@ -316,7 +334,7 @@ pub(super) fn playback_report_from_value(value: Value) -> PlaybackProgressInfo {
         shuffle: json_bool(json_field(&value, "Shuffle")),
         subtitle_offset: json_i32(json_field(&value, "SubtitleOffset")),
         playback_rate: json_f64(json_field(&value, "PlaybackRate")),
-        playlist_item_ids: playlist_id_slots(json_field(&value, "PlaylistItemIds")),
+        playlist_item_ids,
         playlist_index: json_i32(json_field(&value, "PlaylistIndex")),
         playlist_length: json_i32(json_field(&value, "PlaylistLength")),
         event_name: json_string(json_field(&value, "EventName"))
@@ -391,11 +409,11 @@ pub(super) async fn update_full_capabilities(
     State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<CapabilitiesQuery>,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
     let session_id = canonical_session_id(q.id.as_deref().unwrap_or(&auth.session_id));
 
-    let body = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
+    let body = Value::Object(parse_optional_json_object(body)?);
     apply_session_action(&state, &auth, &session_id, SessionAction::Replace(body)).await
 }
 

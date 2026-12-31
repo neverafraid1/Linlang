@@ -40,7 +40,7 @@ impl HlsSegments {
             emby_catalog::access::MediaPermissions::load(self.catalog_access(), auth.user_id)
                 .await?;
         let limit = permissions.stream_limit()?;
-        if limit == 0 {
+        if limit == 0 && auth.session_id.is_empty() {
             return Ok(None);
         }
         let owner = self

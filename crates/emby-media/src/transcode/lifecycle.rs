@@ -13,6 +13,35 @@ impl ShutdownReport {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct StopFilter<'a> {
+    pub(super) play_session_id: Option<&'a str>,
+    pub(super) auth_session_id: Option<&'a str>,
+    pub(super) exclude_auth_session_id: Option<&'a str>,
+    pub(super) user_id: Option<Uuid>,
+    pub(super) device_id: Option<&'a str>,
+}
+
+impl StopFilter<'_> {
+    fn matches(
+        &self,
+        play_session: &str,
+        auth_session: &str,
+        owner_uid: Option<Uuid>,
+        device: &str,
+    ) -> bool {
+        self.play_session_id.is_none_or(|id| id == play_session)
+            && self
+                .auth_session_id
+                .is_none_or(|id| !auth_session.is_empty() && id == auth_session)
+            && self
+                .exclude_auth_session_id
+                .is_none_or(|keep| auth_session != keep)
+            && self.device_id.is_none_or(|id| id == device)
+            && self.user_id.is_none_or(|uid| owner_uid == Some(uid))
+    }
+}
+
 impl TranscodeManager {
     /// Cancel a transcode session by session ID.
     pub fn cancel(&self, session_id: &str) -> bool {
@@ -25,32 +54,33 @@ impl TranscodeManager {
 
     /// Stop a transcode only when it belongs to `(user_id, device_id)`.
     pub async fn stop_for_caller(&self, session_id: &str, user_id: Uuid, device_id: &str) -> bool {
-        self.stop_matching(Some(session_id), Some(user_id), Some(device_id))
-            .await
+        self.stop_matching(StopFilter {
+            play_session_id: Some(session_id),
+            user_id: Some(user_id),
+            device_id: Some(device_id),
+            ..Default::default()
+        })
+        .await
     }
 
-    pub(super) fn stop_snapshot(
-        &self,
-        session_id: Option<&str>,
-        user_id: Option<Uuid>,
-        device_id: Option<&str>,
-    ) -> HashMap<String, StopTargets> {
+    pub(super) fn stop_snapshot(&self, filter: StopFilter<'_>) -> HashMap<String, StopTargets> {
         let _registration = self.lock_registry();
-        let matches = |session: &str, owner_uid: Option<Uuid>, device: &str| {
-            session_id.is_none_or(|id| id == session)
-                && device_id.is_none_or(|id| id == device)
-                && user_id.is_none_or(|uid| owner_uid == Some(uid))
-        };
         let mut snapshot = HashMap::<String, StopTargets>::new();
         for task in self.active_tasks.iter() {
-            if matches(task.key(), task.user_id, &task.device_id) {
+            if filter.matches(
+                task.key(),
+                &task.auth_session_id,
+                task.user_id,
+                &task.device_id,
+            ) {
                 let targets = snapshot.entry(task.key().clone()).or_default();
                 targets.active_generation = Some(task.generation);
             }
         }
         for reservation in self.progressive_fallbacks.iter() {
-            if matches(
+            if filter.matches(
                 reservation.key(),
+                &reservation.auth_session_id,
                 reservation.user_id,
                 &reservation.device_id,
             ) {
@@ -60,7 +90,12 @@ impl TranscodeManager {
         }
         for output in self.hls_outputs.iter() {
             let owner_uid = Uuid::parse_str(&output.access.user_id).ok();
-            if matches(&output.session_id, owner_uid, &output.access.device_id) {
+            if filter.matches(
+                &output.session_id,
+                &output.access.auth_session_id,
+                owner_uid,
+                &output.access.device_id,
+            ) {
                 let targets = snapshot.entry(output.session_id.clone()).or_default();
                 targets.outputs.push(HlsOutputTarget {
                     storage_id: output.key().clone(),
@@ -72,15 +107,10 @@ impl TranscodeManager {
         snapshot
     }
 
-    pub(super) async fn stop_matching(
-        &self,
-        session_id: Option<&str>,
-        user_id: Option<Uuid>,
-        device_id: Option<&str>,
-    ) -> bool {
+    pub(super) async fn stop_matching(&self, filter: StopFilter<'_>) -> bool {
         // Capture every session before waiting for the first lock or child.
         // A replacement published during either wait belongs to a later start.
-        let snapshot = self.stop_snapshot(session_id, user_id, device_id);
+        let snapshot = self.stop_snapshot(filter);
         let stopped = !snapshot.is_empty();
         for (id, targets) in snapshot {
             let session_lock = self.session_locks.lock_for(id.clone());
@@ -303,10 +333,8 @@ impl TranscodeManager {
         })
     }
 
-    /// Cancel all active transcodes and remove tracked HLS sessions and output
-    /// directories for a device once their owning processes confirm exit.
-    pub fn cancel_by_device(&self, device_id: &str) {
-        let snapshot = self.stop_snapshot(None, None, Some(device_id));
+    fn cancel_matching(&self, filter: StopFilter<'_>) {
+        let snapshot = self.stop_snapshot(filter);
         if snapshot.is_empty() {
             return;
         }
@@ -352,23 +380,76 @@ impl TranscodeManager {
         }
     }
 
+    /// Cancel all active transcodes and remove tracked HLS sessions and output
+    /// directories for a device once their owning processes confirm exit.
+    pub fn cancel_by_device(&self, device_id: &str) {
+        self.cancel_matching(StopFilter {
+            device_id: Some(device_id),
+            ..Default::default()
+        });
+    }
+
+    /// Cancel all active transcodes, pending fallbacks, and HLS outputs owned
+    /// by a specific authenticated session ID (`auth.session_id`).
+    pub fn cancel_by_auth_session(&self, auth_session_id: &str) {
+        if auth_session_id.is_empty() {
+            return;
+        }
+        self.cancel_matching(StopFilter {
+            auth_session_id: Some(auth_session_id),
+            ..Default::default()
+        });
+    }
+
+    /// Cancel all active transcodes, pending fallbacks, and HLS outputs owned
+    /// by `user_id`.
+    pub fn cancel_by_user(&self, user_id: Uuid) {
+        self.cancel_matching(StopFilter {
+            user_id: Some(user_id),
+            ..Default::default()
+        });
+    }
+
+    /// Cancel all active transcodes, pending fallbacks, and HLS outputs owned
+    /// by `user_id`, optionally sparing `keep_auth_session_id`.
+    pub fn cancel_by_user_except_session(&self, user_id: Uuid, keep_auth_session_id: Option<&str>) {
+        let exclude_auth_session_id = keep_auth_session_id.filter(|id| !id.is_empty());
+        self.cancel_matching(StopFilter {
+            user_id: Some(user_id),
+            exclude_auth_session_id,
+            ..Default::default()
+        });
+    }
+
     /// Cancel every active transcode and remove all tracked HLS output
     /// directories owned by `device_id`.
     pub async fn stop_all_for_device(&self, device_id: &str) {
-        self.stop_matching(None, None, Some(device_id)).await;
+        self.stop_matching(StopFilter {
+            device_id: Some(device_id),
+            ..Default::default()
+        })
+        .await;
     }
 
     /// Cancel every active transcode and remove all tracked HLS output
     /// directories owned specifically by `(user_id, device_id)`.
     pub async fn stop_all_for_caller_device(&self, user_id: Uuid, device_id: &str) {
-        self.stop_matching(None, Some(user_id), Some(device_id))
-            .await;
+        self.stop_matching(StopFilter {
+            user_id: Some(user_id),
+            device_id: Some(device_id),
+            ..Default::default()
+        })
+        .await;
     }
 
     /// Stop the session and clean up its HLS outputs in one operation. Used
     /// for administrator cancellation where there is no device restriction.
     pub async fn cleanup_hls(&self, session_id: &str) {
-        self.stop_matching(Some(session_id), None, None).await;
+        self.stop_matching(StopFilter {
+            play_session_id: Some(session_id),
+            ..Default::default()
+        })
+        .await;
     }
 
     /// Remove HLS directories left by a previous server process.

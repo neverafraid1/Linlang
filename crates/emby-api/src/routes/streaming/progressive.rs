@@ -474,6 +474,7 @@ async fn serve_transcoded_stream(
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let target = StreamTarget {
         session_id,
+        auth_session_id: auth.session_id.clone(),
         device_id: device.to_owned(),
         item_id,
         user_id: auth.user_id,

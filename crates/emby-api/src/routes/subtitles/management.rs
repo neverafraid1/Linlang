@@ -69,13 +69,12 @@ fn decode_uploaded_subtitle(
 
 pub(super) async fn upload_subtitle(
     State(state): State<SubtitleState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    crate::access::AdminUser(auth): crate::access::AdminUser,
     Path(id): Path<String>,
     Query(q): Query<SubtitleSourceQuery>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let item_id =
         parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     let (subtitle, source) = decode_uploaded_subtitle(&headers, body)?;

@@ -80,6 +80,7 @@ async fn get_person_image(
     serve_person_image(
         &state,
         person.user_id,
+        auth.principal(),
         person.record,
         method != Method::HEAD,
         &q.normalized(),
@@ -138,7 +139,10 @@ async fn get_genre_image(
 
     // An upload can reuse both the slot and the row ID. Only prune the exact
     // path observed missing, and leave any replacement's metadata untouched.
-    state.assets.prune_missing(owner, &[img]).await;
+    // Never mutate persisted metadata from unauthenticated image reads.
+    if !auth.is_anonymous_image() {
+        state.assets.prune_missing(owner, &[img]).await;
+    }
     missing_genre_image_response(name, &image_type, include_body)
 }
 

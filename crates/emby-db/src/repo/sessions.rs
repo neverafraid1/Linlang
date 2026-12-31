@@ -661,16 +661,19 @@ pub async fn logout_by_access_token(pool: &PgPool, token: &str) -> DbResult<()> 
     Ok(())
 }
 
-pub(super) async fn delete_for_device_tx(tx: &DatabaseTransaction, device: &str) -> DbResult<()> {
+pub(super) async fn delete_for_device_tx(
+    tx: &DatabaseTransaction,
+    device: &str,
+) -> DbResult<Vec<String>> {
     let ids = lock_sessions(tx, SessionAction::DeleteDevice(device)).await?;
     if !ids.is_empty() {
         Sessions::delete_many()
-            .filter(col_eq_any(Column::Id, ids))
+            .filter(col_eq_any(Column::Id, ids.clone()))
             .exec(tx)
             .await
             .map_err(orm_err)?;
     }
-    Ok(())
+    Ok(ids)
 }
 
 /// Caller holds the user row. Policy changes and password revocations use

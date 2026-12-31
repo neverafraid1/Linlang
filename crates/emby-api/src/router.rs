@@ -155,6 +155,7 @@ fn build_api_routes(state: HttpServices) -> Router {
             routes::sessions::router().with_state(routes::sessions::SessionRoutes {
                 sessions: state.sessions.clone(),
                 accounts: state.accounts.clone(),
+                auth_keys: state.auth_keys,
                 resources: state.resources,
                 playback: state.playback,
             }),

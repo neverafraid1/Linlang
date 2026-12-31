@@ -7,7 +7,10 @@ mod segments;
 use crate::runtime::RuntimeConfigStore;
 use emby_media::{
     MediaError, MediaResult,
-    transcode::{HlsRequestMetadata, HlsSessionHandle, PlaylistOutcome, TranscodeManager},
+    transcode::{
+        HlsRequestMetadata, HlsSessionHandle, HlsStartTarget, PlaylistOutcome, StreamStartTarget,
+        TranscodeManager,
+    },
 };
 pub use emby_media::{
     command::TranscodeParams,
@@ -72,6 +75,7 @@ pub fn denied_transcode_feature(
 
 pub struct StreamTarget {
     pub session_id: String,
+    pub auth_session_id: String,
     pub device_id: String,
     pub item_id: i64,
     pub user_id: uuid::Uuid,
@@ -183,12 +187,15 @@ impl StreamExecution {
     ) -> emby_media::MediaResult<emby_media::transcode::DirectTranscodeStream> {
         let retry = self.retry_hardware(params.hw_accel.is_some()).await;
         self.transcode_manager
-            .start_progressive(
+            .start_progressive_for(
                 params,
-                target.session_id,
-                target.device_id,
-                target.item_id.to_string(),
-                Some(target.user_id),
+                StreamStartTarget {
+                    session_id: target.session_id,
+                    auth_session_id: target.auth_session_id,
+                    device_id: target.device_id,
+                    item_id: target.item_id.to_string(),
+                    user_id: Some(target.user_id),
+                },
                 retry,
             )
             .await
@@ -213,38 +220,23 @@ impl StreamExecution {
         meta: HlsRequestMetadata,
         fallback_target: Option<HlsFallbackTarget>,
     ) -> emby_media::MediaResult<PlaylistOutcome> {
-        let StreamTarget {
-            session_id,
-            device_id,
-            item_id,
-            user_id,
-        } = target;
+        let hls_target = HlsStartTarget {
+            session_id: target.session_id,
+            auth_session_id: target.auth_session_id,
+            device_id: target.device_id,
+            item_id: target.item_id.to_string(),
+            user_id: target.user_id.to_string(),
+        };
         if let Some(expected) = fallback_target {
             let handle = self
                 .transcode_manager
-                .start_hls_software_fallback_for(
-                    params,
-                    session_id,
-                    device_id,
-                    item_id.to_string(),
-                    user_id.to_string(),
-                    meta,
-                    expected,
-                )
+                .start_hls_software_fallback_target(params, hls_target, meta, expected)
                 .await?;
             return Ok(handle.playlist(false).await);
         }
         let retry = self.retry_hardware(params.hw_accel.is_some()).await;
         self.transcode_manager
-            .start_hls_playlist(
-                params,
-                session_id,
-                device_id,
-                item_id.to_string(),
-                user_id.to_string(),
-                meta,
-                retry,
-            )
+            .start_hls_playlist_for(params, hls_target, meta, retry)
             .await
     }
 }

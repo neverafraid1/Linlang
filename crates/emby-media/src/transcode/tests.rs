@@ -13,6 +13,7 @@ fn test_plan(copy_audio: bool) -> PlaybackPlan {
 fn test_task(session_id: &str) -> TranscodeTaskInfo {
     TranscodeTaskInfo {
         session_id: session_id.to_string(),
+        auth_session_id: String::new(),
         user_id: None,
         device_id: "test-device".to_string(),
         item_id: "test-item".to_string(),

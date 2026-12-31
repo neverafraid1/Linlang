@@ -119,7 +119,11 @@ async fn assert_stop_preserves_replacement(task: TranscodeTaskInfo, hls_generati
         outcome_tx.send(ProcessOutcome::Cancelled).unwrap();
     };
     let (stopped, ()) = tokio::join!(
-        manager.stop_matching(Some(session), None, Some("test-device")),
+        manager.stop_matching(crate::transcode::lifecycle::StopFilter {
+            play_session_id: Some(session),
+            device_id: Some("test-device"),
+            ..Default::default()
+        }),
         replace
     );
     assert!(stopped);
@@ -319,6 +323,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
         "ps-b".into(),
         TranscodeTaskInfo {
             session_id: "ps-b".into(),
+            auth_session_id: String::new(),
             user_id: None,
             device_id: "device-b".into(),
             item_id: "item-2".into(),
@@ -1084,5 +1089,138 @@ async fn hls_epoch_refresh_matches_logical_input_separately_from_canonical_execu
             2,
         ),
         "logical catalog play_path must match logical_input for epoch refresh"
+    );
+}
+
+#[tokio::test]
+async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precisely() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::with_max_concurrent(blocking_ffmpeg(), dir.path(), 8);
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+
+    // Two distinct auth sessions of user_a on the SAME device + one session of user_b.
+    let mut s_a1 = manager
+        .start_stream_for(
+            TranscodeParams::default(),
+            StreamStartTarget {
+                session_id: "ps-a1".into(),
+                auth_session_id: "auth-a1".into(),
+                device_id: "shared-tv".into(),
+                item_id: "10".into(),
+                user_id: Some(user_a),
+            },
+        )
+        .await
+        .unwrap();
+    let mut s_a2 = manager
+        .start_stream_for(
+            TranscodeParams::default(),
+            StreamStartTarget {
+                session_id: "ps-a2".into(),
+                auth_session_id: "auth-a2".into(),
+                device_id: "shared-tv".into(),
+                item_id: "11".into(),
+                user_id: Some(user_a),
+            },
+        )
+        .await
+        .unwrap();
+    let mut hls_a1 = manager
+        .start_hls_for(
+            TranscodeParams::default(),
+            HlsStartTarget {
+                session_id: "hls-a1".into(),
+                auth_session_id: "auth-a1".into(),
+                device_id: "shared-tv".into(),
+                item_id: "12".into(),
+                user_id: user_a.to_string(),
+            },
+            HlsRequestMetadata::default(),
+        )
+        .await
+        .unwrap();
+    let mut s_b1 = manager
+        .start_stream_for(
+            TranscodeParams::default(),
+            StreamStartTarget {
+                session_id: "ps-b1".into(),
+                auth_session_id: "auth-b1".into(),
+                device_id: "phone".into(),
+                item_id: "13".into(),
+                user_id: Some(user_b),
+            },
+        )
+        .await
+        .unwrap();
+    // Register a pending progressive fallback reservation for auth-a1 too.
+    manager.progressive_fallbacks.insert(
+        "fb-a1".into(),
+        ProgressiveFallbackReservation {
+            generation: Uuid::new_v4(),
+            auth_session_id: "auth-a1".into(),
+            user_id: Some(user_a),
+            device_id: "shared-tv".into(),
+        },
+    );
+
+    // Empty auth_session_id must be a safe no-op.
+    manager.cancel_by_auth_session("");
+    assert!(manager.active_tasks.contains_key("ps-a1"));
+
+    // Cancelling auth-a1 must stop ps-a1, hls-a1, and fb-a1 while sparing auth-a2 & user_b.
+    manager.cancel_by_auth_session("auth-a1");
+    assert_eq!(
+        s_a1.wait_for_outcome(Duration::from_secs(3)).await,
+        ProcessOutcome::Cancelled
+    );
+    assert!(
+        hls_a1
+            .outcome_rx
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
+    assert_eq!(*hls_a1.outcome_rx.borrow(), ProcessOutcome::Cancelled);
+    assert!(!manager.progressive_fallbacks.contains_key("fb-a1"));
+    assert!(!manager.hls_sessions.contains_key("hls-a1"));
+    assert!(manager.active_tasks.contains_key("ps-a2"));
+    assert!(manager.active_tasks.contains_key("ps-b1"));
+
+    // Start a third auth session for user_a, then cancel all user_a sessions EXCEPT auth-a2.
+    let mut s_a3 = manager
+        .start_stream_for(
+            TranscodeParams::default(),
+            StreamStartTarget {
+                session_id: "ps-a3".into(),
+                auth_session_id: "auth-a3".into(),
+                device_id: "ipad".into(),
+                item_id: "14".into(),
+                user_id: Some(user_a),
+            },
+        )
+        .await
+        .unwrap();
+    manager.cancel_by_user_except_session(user_a, Some("auth-a2"));
+    assert_eq!(
+        s_a3.wait_for_outcome(Duration::from_secs(3)).await,
+        ProcessOutcome::Cancelled
+    );
+    assert!(manager.active_tasks.contains_key("ps-a2"));
+    assert!(manager.active_tasks.contains_key("ps-b1"));
+
+    // Cancelling user_a stops auth-a2 while still sparing user_b.
+    manager.cancel_by_user(user_a);
+    assert_eq!(
+        s_a2.wait_for_outcome(Duration::from_secs(3)).await,
+        ProcessOutcome::Cancelled
+    );
+    assert!(manager.active_tasks.contains_key("ps-b1"));
+
+    // Clean up user_b.
+    manager.cancel_by_user(user_b);
+    assert_eq!(
+        s_b1.wait_for_outcome(Duration::from_secs(3)).await,
+        ProcessOutcome::Cancelled
     );
 }

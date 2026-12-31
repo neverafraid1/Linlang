@@ -6,8 +6,18 @@ use emby_app::user_helpers::{ConfigurationUpdate, update_configuration};
 use std::net::{IpAddr, SocketAddr};
 use users::{ChangePasswordBody, ForgotPasswordBody, ForgotPasswordPinBody};
 
-pub(super) async fn get_public_users(State(state): State<Users>) -> ApiResult<impl IntoResponse> {
-    Ok(Json(users::public_users(state).await?))
+pub(super) async fn get_public_users(
+    State(state): State<Users>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> ApiResult<impl IntoResponse> {
+    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let (_, is_lan) =
+        crate::access::resolve_client_network_checked(&state.accounts, &headers, peer_ip).await?;
+    if !is_lan && !state.accounts.remote_access_enabled().await? {
+        return Err(ApiError::Forbidden("Remote access is disabled".into()));
+    }
+    Ok(Json(users::public_users(state, is_lan).await?))
 }
 
 pub(super) async fn get_users(
@@ -172,7 +182,7 @@ pub(super) async fn update_user(
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Object reference not set to an instance of an object.".into(),
     })?;
-    users::update(state, uid, user_id, body.name, configuration).await?;
+    users::update(state, uid, user_id, auth.is_admin, body.name, configuration).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

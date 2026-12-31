@@ -706,6 +706,8 @@ async fn main() {
     let sessions = spawn_session_maintenance_worker(
         pool.clone(),
         app_state.session_cache.clone(),
+        wiring.session_updates.clone(),
+        wiring.transcode_manager.clone(),
         wiring.playback.clone(),
         wiring.playback_activity(),
         worker_shutdown_rx.clone(),
@@ -760,6 +762,19 @@ async fn main() {
             &task_shutdown_tx,
             task_service.begin_shutdown(cancel_timeout),
             transcode_manager.shutdown_all(),
+            async {
+                let remaining = app_state
+                    .session_cache
+                    .shutdown_websockets(WS_SHUTDOWN_DRAIN_TIMEOUT)
+                    .await;
+                if remaining > 0 {
+                    warn!(
+                        remaining,
+                        timeout_secs = WS_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                        "Timed out waiting for active WebSocket connections to drain during shutdown"
+                    );
+                }
+            },
         )
         .await
     });
@@ -808,12 +823,14 @@ async fn main() {
 const TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn begin_server_shutdown(
     tasks: &emby_app::tasks::TaskService,
     task_shutdown_tx: &watch::Sender<bool>,
     cancel_drain: impl Future,
     shutdown_media: impl Future,
+    shutdown_websockets: impl Future,
 ) -> tokio::time::Instant {
     let started = tokio::time::Instant::now();
     // The supervisor can drop the receiver as soon as either stop signal fires.
@@ -824,7 +841,8 @@ async fn begin_server_shutdown(
             cancel_drain.await;
             TaskSupervisor::settle_queued(tasks);
         },
-        shutdown_media
+        shutdown_media,
+        shutdown_websockets,
     );
     started
 }

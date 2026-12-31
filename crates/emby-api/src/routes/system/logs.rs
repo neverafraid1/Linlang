@@ -173,14 +173,18 @@ pub(super) async fn stream_log_lines(
     // Subscribe before checking the file and use only one live source.
     let log_rx = state.log_broadcast_tx.subscribe();
     open_log_file(&state, &auth, &name).await?;
+    let permit = state
+        .session_cache
+        .try_admit_ws_connection(auth.user_id, emby_app::runtime::WsConnectionKind::LogStream)
+        .map_err(crate::state::ws_admission_error)?;
     // tracing_appender::rolling::daily names files by UTC date, not mtime.
     let active = name == "linlangserver.log"
         || name
             == chrono::Utc::now()
                 .format("linlangserver.log.%Y-%m-%d")
                 .to_string();
-    Ok(ws
-        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, active))
+    Ok(crate::state::configure_ws_upgrade(ws)
+        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, active, permit))
         .into_response())
 }
 
@@ -195,7 +199,50 @@ async fn send_log_lines(socket: &mut WebSocket, lines: Vec<String>) -> bool {
     let Ok(payload) = serde_json::to_string(&payload) else {
         return true;
     };
-    socket.send(Message::Text(payload.into())).await.is_ok()
+    crate::state::send_ws_message(socket, Message::Text(payload.into())).await
+}
+
+async fn handle_log_stream_client_msg(
+    socket: &mut WebSocket,
+    liveness: &mut emby_app::runtime::WsLiveness,
+    message: Option<Result<Message, axum::Error>>,
+) -> bool {
+    match message {
+        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
+        Some(Ok(Message::Ping(payload))) => {
+            liveness.record_activity();
+            crate::state::send_ws_message(socket, Message::Pong(payload)).await
+        }
+        Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Pong(_))) => {
+            liveness.record_activity();
+            true
+        }
+    }
+}
+
+async fn forward_log_stream_event(
+    socket: &mut WebSocket,
+    log_rx: &mut tokio::sync::broadcast::Receiver<String>,
+    received: Result<String, tokio::sync::broadcast::error::RecvError>,
+) -> bool {
+    match received {
+        Ok(first_line) => {
+            // Drain any immediately queued lines into one WebSocket frame.
+            let mut lines = vec![first_line];
+            while lines.len() < 64 {
+                match log_rx.try_recv() {
+                    Ok(line) => lines.push(line),
+                    Err(_) => break,
+                }
+            }
+            send_log_lines(socket, lines).await
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+            let notice = format!("[linlang] log stream lagged; skipped {skipped} lines");
+            send_log_lines(socket, vec![notice]).await
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => false,
+    }
 }
 
 async fn stream_log_file(
@@ -204,65 +251,55 @@ async fn stream_log_file(
     auth: AuthenticatedUser,
     mut log_rx: tokio::sync::broadcast::Receiver<String>,
     is_active_log: bool,
+    mut permit: emby_app::runtime::WsAdmissionPermit,
 ) {
     let session_key = format!("log-stream:{}:{}", auth.session_id, uuid::Uuid::new_v4());
-    let (connection_id, mut revocation_rx) =
-        state
-            .session_cache
-            .register_ws_connection(session_key.clone(), &auth, &auth.device_id);
-    let _guard = WsConnectionGuard::new(state.session_cache.clone(), session_key, connection_id);
+    let Some(mut revocation_rx) = permit.register(session_key, &auth, &auth.device_id) else {
+        crate::state::send_ws_close(&mut socket).await;
+        return;
+    };
 
     if !crate::access::is_ws_auth_still_active(&state.accounts, &auth, &auth.device_id).await {
-        let _ = socket.send(Message::Close(None)).await;
+        crate::state::send_ws_close(&mut socket).await;
         return;
     }
 
-    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(30));
+    let mut liveness =
+        emby_app::runtime::WsLiveness::new(emby_app::runtime::WS_IDLE_LIVENESS_TIMEOUT);
+    let mut ping_interval = tokio::time::interval(emby_app::runtime::WS_PING_INTERVAL);
     ping_interval.tick().await;
 
     loop {
         tokio::select! {
-            message = socket.recv() => match message {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
+            message = socket.recv() => {
+                if !handle_log_stream_client_msg(&mut socket, &mut liveness, message).await {
+                    break;
                 }
-                Some(Ok(_)) => {}
-            },
+            }
             revoked = revocation_rx.recv() => {
                 if matches!(revoked, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                    let _ = socket.send(Message::Close(None)).await;
+                    crate::state::send_ws_close(&mut socket).await;
                     break;
                 }
             }
             _ = ping_interval.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if liveness.is_expired() {
+                    crate::state::send_ws_close(&mut socket).await;
+                    break;
+                }
+                if !crate::state::send_ws_message(
+                    &mut socket,
+                    Message::Ping(axum::body::Bytes::new()),
+                )
+                .await
+                {
                     break;
                 }
             }
-            received = log_rx.recv(), if is_active_log => match received {
-                Ok(first_line) => {
-                    // Drain any immediately queued lines into one WebSocket frame.
-                    let mut lines = vec![first_line];
-                    while lines.len() < 64 {
-                        match log_rx.try_recv() {
-                            Ok(line) => lines.push(line),
-                            Err(_) => break,
-                        }
-                    }
-                    if !send_log_lines(&mut socket, lines).await {
-                        break;
-                    }
+            received = log_rx.recv(), if is_active_log => {
+                if !forward_log_stream_event(&mut socket, &mut log_rx, received).await {
+                    break;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let notice = format!("[linlang] log stream lagged; skipped {skipped} lines");
-                    if !send_log_lines(&mut socket, vec![notice]).await {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     }

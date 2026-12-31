@@ -86,31 +86,47 @@ impl TranscodeManager {
         item_id: String,
         user_id: Option<Uuid>,
     ) -> MediaResult<DirectTranscodeStream> {
-        self.start_stream_tracked(
+        self.start_stream_for(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
-            ProgressiveFallbackMode::None,
+            StreamStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
         )
         .await
-        .map(|(stream, _, _)| stream)
+    }
+
+    /// Start a direct stream transcode bound to an authenticated session ID.
+    pub async fn start_stream_for(
+        &self,
+        params: TranscodeParams,
+        target: StreamStartTarget,
+    ) -> MediaResult<DirectTranscodeStream> {
+        self.start_stream_tracked(params, target, ProgressiveFallbackMode::None)
+            .await
+            .map(|(stream, _, _)| stream)
     }
 
     async fn start_stream_tracked(
         &self,
         params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: Option<Uuid>,
+        target: StreamStartTarget,
         fallback_mode: ProgressiveFallbackMode,
     ) -> MediaResult<(
         DirectTranscodeStream,
         Uuid,
         Option<ProgressiveFallbackGuard<'_>>,
     )> {
+        let StreamStartTarget {
+            session_id,
+            auth_session_id,
+            device_id,
+            item_id,
+            user_id,
+        } = target;
         let _launch = self.try_begin_launch()?;
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
@@ -188,6 +204,7 @@ impl TranscodeManager {
                     session_id.clone(),
                     ProgressiveFallbackReservation {
                         generation,
+                        auth_session_id: auth_session_id.clone(),
                         user_id,
                         device_id: device_id.clone(),
                     },
@@ -204,6 +221,7 @@ impl TranscodeManager {
             "stream",
             TranscodeTaskInfo {
                 session_id,
+                auth_session_id,
                 user_id,
                 device_id,
                 item_id,
@@ -261,16 +279,28 @@ impl TranscodeManager {
         user_id: Option<Uuid>,
         allow_hw_fallback: bool,
     ) -> MediaResult<DirectTranscodeStream> {
-        self.start_progressive_inner(
+        self.start_progressive_for(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
+            StreamStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
             allow_hw_fallback,
-            None,
         )
         .await
+    }
+
+    pub async fn start_progressive_for(
+        &self,
+        params: TranscodeParams,
+        target: StreamStartTarget,
+        allow_hw_fallback: bool,
+    ) -> MediaResult<DirectTranscodeStream> {
+        self.start_progressive_inner(params, target, allow_hw_fallback, None)
+            .await
     }
 
     #[cfg(test)]
@@ -288,24 +318,23 @@ impl TranscodeManager {
     ) -> MediaResult<DirectTranscodeStream> {
         self.start_progressive_inner(
             params,
-            session_id,
-            device_id,
-            item_id,
-            user_id,
+            StreamStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
             allow_hw_fallback,
             Some((before_fallback, resume_fallback)),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn start_progressive_inner(
         &self,
         params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: Option<Uuid>,
+        target: StreamStartTarget,
         allow_hw_fallback: bool,
         fallback_hook: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> MediaResult<DirectTranscodeStream> {
@@ -316,14 +345,7 @@ impl TranscodeManager {
             ProgressiveFallbackMode::None
         };
         let (mut stream, generation, _fallback_guard) = self
-            .start_stream_tracked(
-                params.clone(),
-                session_id.clone(),
-                device_id.clone(),
-                item_id.clone(),
-                user_id,
-                initial_mode,
-            )
+            .start_stream_tracked(params.clone(), target.clone(), initial_mode)
             .await?;
 
         match await_first_non_empty_chunk(&mut stream, PROGRESSIVE_FIRST_CHUNK_TIMEOUT).await {
@@ -333,8 +355,8 @@ impl TranscodeManager {
                 hardware_fallback_eligible: true,
             }) if can_retry_hw => {
                 warn!(
-                    %session_id,
-                    %item_id,
+                    session_id = %target.session_id,
+                    item_id = %target.item_id,
                     hw_accel = ?params.hw_accel,
                     %reason,
                     "Hardware transcode failed before first byte, retrying in software"
@@ -353,10 +375,7 @@ impl TranscodeManager {
                 let (mut sw_stream, _, _) = self
                     .start_stream_tracked(
                         software,
-                        session_id,
-                        device_id,
-                        item_id,
-                        user_id,
+                        target,
                         ProgressiveFallbackMode::ConsumeHwFallback(generation),
                     )
                     .await?;

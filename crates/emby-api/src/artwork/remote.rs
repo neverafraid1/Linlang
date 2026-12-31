@@ -1,15 +1,14 @@
 use super::*;
-use crate::access::require_admin;
+use crate::access::{AdminUser, require_admin};
 
 async fn save_uploaded_image(
     state: &ArtworkRoutes,
-    auth: &AuthenticatedUser,
+    _admin: &AdminUser,
     id: &str,
     image_type: &str,
     index: Option<i32>,
     body: axum::body::Bytes,
 ) -> ApiResult<StatusCode> {
-    require_admin(auth)?;
     let body = decode_uploaded_image_body(body)?;
     state
         .assets
@@ -39,20 +38,20 @@ async fn delete_owned_image(
 
 pub(crate) async fn upload_image(
     State(state): State<ArtworkRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    admin: AdminUser,
     Path((id, image_type)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    save_uploaded_image(&state, &auth, &id, &image_type, None, body).await
+    save_uploaded_image(&state, &admin, &id, &image_type, None, body).await
 }
 
 pub(crate) async fn upload_image_by_index(
     State(state): State<ArtworkRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    admin: AdminUser,
     Path((id, image_type, index)): Path<(String, String, i32)>,
     body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    save_uploaded_image(&state, &auth, &id, &image_type, Some(index), body).await
+    save_uploaded_image(&state, &admin, &id, &image_type, Some(index), body).await
 }
 
 pub(crate) async fn delete_image(

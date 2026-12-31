@@ -374,6 +374,7 @@ async fn start_or_preview_hls_playlist(
 
     let target = StreamTarget {
         session_id,
+        auth_session_id: auth.session_id.clone(),
         device_id,
         item_id,
         user_id: auth.user_id,

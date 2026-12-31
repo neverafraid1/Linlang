@@ -982,3 +982,149 @@ fn proxied_remote_image_rejects_svg_html_and_sets_nosniff_for_raster_images() {
     assert_eq!(canonical_image_type("LOGO"), "Logo");
     assert_eq!(canonical_image_type("backdrop"), "Backdrop");
 }
+
+#[tokio::test]
+async fn non_admin_upload_image_rejects_with_403_before_buffering_body() {
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let app = crate::routes::images::router().with_state(state);
+    let non_admin = AuthenticatedUser {
+        user_id: Uuid::new_v4(),
+        user_name: Some("viewer".into()),
+        is_admin: false,
+        is_api_key: false,
+        device_id: "dev-viewer".into(),
+        client_name: None,
+        token: "tok-viewer".into(),
+        session_id: "sess-viewer".into(),
+    };
+
+    for uri in ["/Items/1/Images/Primary", "/Items/1/Images/Primary/0"] {
+        let body = Body::from_stream(futures_util::stream::poll_fn(
+            |_cx| -> std::task::Poll<Option<Result<bytes::Bytes, std::io::Error>>> {
+                panic!("non-admin upload request body must not be polled or buffered");
+            },
+        ));
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .body(body)
+            .unwrap();
+        req.extensions_mut().insert(non_admin.clone());
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn anonymous_person_image_serves_cached_local_file_and_blocks_remote_fetch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let headers = HeaderMap::new();
+    let query = ImageQuery::default();
+
+    let remote_only = emby_catalog::people::PersonRecord {
+        person: emby_dto::base_item::BaseItemPerson {
+            name: Some("Actor".into()),
+            id: Some("actor-remote".into()),
+            public_id: Some("42".into()),
+            primary_image_tag: None,
+            ..Default::default()
+        },
+        image_url: Some("http://127.0.0.1:1/should-never-fetch.jpg".into()),
+        image_path: None,
+        provider_ids: None,
+        overview: None,
+        external_urls: Vec::new(),
+        premiere_date: None,
+        production_locations: Vec::new(),
+        date_created: None,
+        date_modified: None,
+    };
+    let resp = serve_person_image(
+        &state,
+        Uuid::nil(),
+        AccessPrincipal::AnonymousImage,
+        remote_only,
+        true,
+        &query,
+        &headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let missing_local = emby_catalog::people::PersonRecord {
+        person: emby_dto::base_item::BaseItemPerson {
+            name: Some("Actor".into()),
+            id: Some("actor-missing".into()),
+            public_id: Some("43".into()),
+            primary_image_tag: Some("stale-tag".into()),
+            ..Default::default()
+        },
+        image_url: None,
+        image_path: Some(
+            root.path()
+                .join("missing.jpg")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        provider_ids: None,
+        overview: None,
+        external_urls: Vec::new(),
+        premiere_date: None,
+        production_locations: Vec::new(),
+        date_created: None,
+        date_modified: None,
+    };
+    let resp = serve_person_image(
+        &state,
+        Uuid::nil(),
+        AccessPrincipal::AnonymousImage,
+        missing_local,
+        true,
+        &query,
+        &headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let local_bytes = test_jpeg(16, 16);
+    let local_path = root.path().join("cached-actor.jpg");
+    tokio::fs::write(&local_path, &local_bytes).await.unwrap();
+    let cached_local = emby_catalog::people::PersonRecord {
+        person: emby_dto::base_item::BaseItemPerson {
+            name: Some("Actor".into()),
+            id: Some("actor-cached".into()),
+            public_id: Some("44".into()),
+            primary_image_tag: Some("cached-tag".into()),
+            ..Default::default()
+        },
+        image_url: Some("http://127.0.0.1:1/should-never-fetch.jpg".into()),
+        image_path: Some(local_path.to_string_lossy().into_owned()),
+        provider_ids: None,
+        overview: None,
+        external_urls: Vec::new(),
+        premiere_date: None,
+        production_locations: Vec::new(),
+        date_created: None,
+        date_modified: None,
+    };
+    let resp = serve_person_image(
+        &state,
+        Uuid::nil(),
+        AccessPrincipal::AnonymousImage,
+        cached_local,
+        true,
+        &query,
+        &headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let served = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(served.as_ref(), local_bytes.as_slice());
+}

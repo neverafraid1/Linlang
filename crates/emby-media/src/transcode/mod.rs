@@ -89,10 +89,31 @@ pub struct HlsFallbackTarget {
     pub(crate) storage_id: String,
 }
 
+/// Authenticated session and device identity for starting a direct/progressive transcode.
+#[derive(Debug, Clone)]
+pub struct StreamStartTarget {
+    pub session_id: String,
+    pub auth_session_id: String,
+    pub device_id: String,
+    pub item_id: String,
+    pub user_id: Option<Uuid>,
+}
+
+/// Authenticated session and device identity for starting an HLS transcode.
+#[derive(Debug, Clone)]
+pub struct HlsStartTarget {
+    pub session_id: String,
+    pub auth_session_id: String,
+    pub device_id: String,
+    pub item_id: String,
+    pub user_id: String,
+}
+
 /// Metadata about an active transcode task.
 #[derive(Debug, Clone)]
 pub struct TranscodeTaskInfo {
     pub session_id: String,
+    pub auth_session_id: String,
     pub user_id: Option<Uuid>,
     pub device_id: String,
     pub item_id: String,
@@ -121,6 +142,7 @@ struct ProcessControl {
 #[derive(Debug, Clone)]
 struct ProgressiveFallbackReservation {
     generation: Uuid,
+    auth_session_id: String,
     user_id: Option<Uuid>,
     device_id: String,
 }
@@ -199,6 +221,7 @@ impl<'a> HlsSegmentName<'a> {
 }
 
 struct HlsAccessContext {
+    auth_session_id: String,
     device_id: String,
     item_id: String,
     user_id: String,
@@ -209,13 +232,25 @@ struct HlsAccessContext {
 }
 
 impl HlsAccessContext {
+    #[cfg(all(test, unix))]
     fn new(
         device_id: String,
         item_id: String,
         user_id: String,
         meta: HlsRequestMetadata,
     ) -> Arc<Self> {
+        Self::with_auth_session(String::new(), device_id, item_id, user_id, meta)
+    }
+
+    fn with_auth_session(
+        auth_session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: String,
+        meta: HlsRequestMetadata,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            auth_session_id,
             device_id,
             item_id,
             user_id,
@@ -581,7 +616,11 @@ impl TranscodeManager {
         device_id: &str,
         preserve_fallback: Option<Uuid>,
     ) -> MediaResult<DynamicGatePermit> {
-        let mut snapshot = self.stop_snapshot(Some(session_id), None, Some(device_id));
+        let mut snapshot = self.stop_snapshot(lifecycle::StopFilter {
+            play_session_id: Some(session_id),
+            device_id: Some(device_id),
+            ..Default::default()
+        });
         let Some(mut targets) = snapshot.remove(session_id) else {
             return self.acquire_transcode_slot();
         };

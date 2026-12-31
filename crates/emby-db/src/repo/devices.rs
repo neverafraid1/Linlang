@@ -89,6 +89,15 @@ pub async fn rename(pool: &PgPool, internal_id: i64, name: Option<String>) -> Db
 
 /// Remove sessions only if the resolved registration was actually deleted.
 pub async fn delete_tx(tx: &crate::DbTransaction, device: &DeviceRow) -> DbResult<bool> {
+    Ok(delete_returning_session_ids_tx(tx, device).await?.is_some())
+}
+
+/// Remove the exact device registration and its sessions, returning the deleted
+/// session IDs so callers can evict capabilities caches and active transcodes.
+pub async fn delete_returning_session_ids_tx(
+    tx: &crate::DbTransaction,
+    device: &DeviceRow,
+) -> DbResult<Option<Vec<String>>> {
     let deleted = Devices::delete_many()
         .filter(Column::InternalId.eq(device.internal_id))
         .filter(Column::Id.eq(&device.id))
@@ -96,10 +105,10 @@ pub async fn delete_tx(tx: &crate::DbTransaction, device: &DeviceRow) -> DbResul
         .await
         .map_err(orm_err)?;
     if deleted.rows_affected == 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    super::sessions::delete_for_device_tx(tx.conn(), &device.id).await?;
-    Ok(true)
+    let session_ids = super::sessions::delete_for_device_tx(tx.conn(), &device.id).await?;
+    Ok(Some(session_ids))
 }
 
 pub async fn internal_id_by_reported_id(

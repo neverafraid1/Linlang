@@ -7,6 +7,7 @@ use emby_core::library_options::{
     effective_library_options, is_tv_collection_type, library_option_bool, physical_library_roots,
 };
 use emby_core::settings::EnhancementConfig;
+use emby_core::state::{PathProtectionGuard, PathProtectionRegistry};
 use emby_db::{
     models::LibraryRow,
     repo::{items, libraries},
@@ -202,6 +203,32 @@ async fn acquire_scan_lock_cancelable<'a>(
     }
 }
 
+fn scan_mount(
+    state: &IndexingService,
+    supplied: Option<&SharedMountProtection>,
+) -> SharedMountProtection {
+    supplied.cloned().unwrap_or_else(|| {
+        Arc::new(std::sync::Mutex::new(MountProtectionState {
+            path_protection: state.indexing.path_protection.clone(),
+            ..MountProtectionState::default()
+        }))
+    })
+}
+
+/// Bind new mounts before the watcher publishes any handles. Keep an existing
+/// caller's live registrations and all mount health and delete-budget state.
+pub(super) fn bind_mount_paths(
+    state: &IndexingService,
+    protection: &SharedMountProtection,
+) -> PathProtectionRegistry {
+    with_mount_protection(protection, |mount| {
+        if mount.path_protection.is_empty() {
+            mount.path_protection = state.indexing.path_protection.clone();
+        }
+        mount.path_protection()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_library_scan_outcome(
     state: &IndexingService,
@@ -239,9 +266,7 @@ pub(super) async fn run_library_scan_outcome(
 
     // 读取运行时配置
     let rt = state.runtime_config.read().await.clone();
-    let protection = mount_protection
-        .cloned()
-        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(MountProtectionState::new())));
+    let protection = scan_mount(state, mount_protection);
     run_library_scan_targets(targets, is_global, &cancel_rx, |target_id| {
         let cancel_rx = &cancel_rx;
         let changed_sidecars = &changed_sidecars;
@@ -388,6 +413,7 @@ impl LibraryScan {
         changed_sidecars: HashSet<PathBuf>,
         protection: &SharedMountProtection,
     ) -> anyhow::Result<Self> {
+        bind_mount_paths(state, protection);
         let scan_start_generation =
             with_mount_protection(protection, |guard| guard.delete_breaker.generation(lib.id));
         let opts = &effective_options;
@@ -445,6 +471,25 @@ impl LibraryScan {
         })
     }
 
+    // An independently populated mount cannot discard its own guards. Add
+    // only uncovered endpoints for the duration of each catalog phase, as
+    // non-sources so they cannot advance the watcher's rename handoff.
+    fn protect_archive_paths(&self) -> Option<PathProtectionGuard> {
+        let registry = &self.state.indexing.path_protection;
+        let id = self.lib.id;
+        let paths = registry.protected_paths_for_library(id);
+        if paths.is_empty() {
+            return None;
+        }
+        let mount = bind_mount_paths(&self.state, &self.protection);
+        let extra: Vec<_> = paths
+            .into_iter()
+            .flatten()
+            .filter(|path| !mount.is_protected(id, path))
+            .collect();
+        (!extra.is_empty()).then(|| mount.protect_rename(Some(id), [], extra))
+    }
+
     fn indexer(&self) -> LibraryIndexer<'_> {
         LibraryIndexer {
             managed_subtitles_dir: &self.managed_subtitles_dir,
@@ -467,6 +512,7 @@ impl LibraryScan {
         &self,
         scan_targets: Vec<ScanTarget>,
     ) -> anyhow::Result<ScanIngestion<Planner<'_>>> {
+        let _archive = self.protect_archive_paths();
         self.indexer()
             .discover(
                 scan_targets,
@@ -612,6 +658,7 @@ impl LibraryScan {
             // A retry or an administrative update may have changed the limits.
             let limits = self.state.runtime_config.read().await.delete_limits();
             if let Some(limits) = limits {
+                let _archive = self.protect_archive_paths();
                 // Reconciliation checks the mounts itself. A failed absence probe
                 // records backoff and returns an incomplete pass, not a second probe.
                 return self

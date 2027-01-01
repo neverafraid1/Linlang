@@ -1,11 +1,28 @@
 use super::{Deserialize, TmdbCastMember, TmdbCrewMember, TmdbResults};
 
+#[derive(Deserialize)]
+pub(super) struct TmdbWorkSearchItem {
+    #[serde(flatten)]
+    pub(super) item: super::TmdbSearchItem,
+    #[serde(default)]
+    pub(super) genre_ids: Vec<i32>,
+    pub(super) original_language: Option<String>,
+    #[serde(default)]
+    pub(super) origin_country: Vec<String>,
+    pub(super) vote_average: Option<f32>,
+    pub(super) backdrop_path: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 pub(super) struct TmdbDetail {
+    pub(super) id: Option<i64>,
     pub(super) title: Option<String>,
     pub(super) name: Option<String>,
     pub(super) original_title: Option<String>,
     pub(super) original_name: Option<String>,
+    pub(super) original_language: Option<String>,
+    pub(super) origin_country: Option<Vec<String>>,
+    pub(super) backdrop_path: Option<String>,
     pub(super) overview: Option<String>,
     pub(super) biography: Option<String>,
     pub(super) tagline: Option<String>,
@@ -42,7 +59,7 @@ pub(super) struct TmdbBelongsToCollection {
 }
 #[derive(Deserialize)]
 pub(super) struct TmdbGenre {
-    pub(super) id: i64,
+    pub(super) id: i32,
     pub(super) name: String,
 }
 #[derive(Deserialize)]
@@ -51,6 +68,8 @@ pub(super) struct TmdbCompany {
 }
 #[derive(Deserialize)]
 pub(super) struct TmdbCountry {
+    pub(super) iso_3166_1: Option<String>,
+    #[serde(default)]
     pub(super) name: String,
 }
 #[derive(Deserialize, Default)]

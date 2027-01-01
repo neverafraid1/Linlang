@@ -11,6 +11,7 @@ struct CloudEvents {
     db: emby_db::PgPool,
     indexing: IndexingState,
     shutdown: watch::Receiver<bool>,
+    last_archive_warning: Option<Instant>,
 }
 use crate::library_helpers::{
     decode_library_paths, libraries_for_media_path, validate_library_root_paths,
@@ -33,6 +34,38 @@ struct RetryChange {
     change: CloudFsChange,
     attempts: u8,
     retry_at: Instant,
+}
+
+impl CloudEvents {
+    fn new(db: emby_db::PgPool, indexing: IndexingState, shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            db,
+            indexing,
+            shutdown,
+            last_archive_warning: None,
+        }
+    }
+
+    fn forward_archive_change(&mut self, change: &CloudFsChange) {
+        let Some(tx) = &self.indexing.archive_cloud_events_tx else {
+            return;
+        };
+        if change.kind == CloudFsChangeKind::Delete {
+            return;
+        }
+        let reason = match tx.try_send(change.clone()) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => "full",
+            Err(mpsc::error::TrySendError::Closed(_)) => "closed",
+        };
+        if self
+            .last_archive_warning
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.last_archive_warning = Some(Instant::now());
+            warn!(reason, kind = ?change.kind, "Dropping CloudDrive2 archive notification");
+        }
+    }
 }
 
 pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
@@ -178,11 +211,7 @@ pub fn start_clouddrive_bridge(
     let mut config_reload = service.subscribe_config_reload();
     let monitor_handle = service.start_monitor(change_tx, shutdown_rx.clone());
     let mut roots_cache = CloudRootsCache::new(indexing.subscribe_cloud_roots());
-    let bridge = CloudEvents {
-        db,
-        indexing,
-        shutdown: shutdown_rx.clone(),
-    };
+    let mut bridge = CloudEvents::new(db, indexing, shutdown_rx.clone());
 
     tokio::spawn(async move {
         let mut retry_interval = tokio::time::interval(BRIDGE_RETRY_INTERVAL);
@@ -205,13 +234,13 @@ pub fn start_clouddrive_bridge(
                     let (due, deferred): (VecDeque<_>, _) = retries.drain(..)
                         .partition(|item| item.retry_at <= now);
                     retries = deferred;
-                    dispatch_batch(&bridge, &mut roots_cache, due.into_iter().map(|item| (item.change, item.attempts)), &mut retries).await;
+                    dispatch_batch(&mut bridge, &mut roots_cache, due.into_iter().map(|item| (item.change, item.attempts)), &mut retries).await;
                 }
                 count = change_rx.recv_many(&mut changes, MAX_BRIDGE_RETRY_EVENTS) => {
                     if count == 0 {
                         break;
                     }
-                    dispatch_batch(&bridge, &mut roots_cache, changes.drain(..).map(|change| (change, 0)), &mut retries).await;
+                    dispatch_batch(&mut bridge, &mut roots_cache, changes.drain(..).map(|change| (change, 0)), &mut retries).await;
                 }
             }
         }
@@ -386,13 +415,20 @@ impl CloudRootsCache {
 }
 
 async fn dispatch_batch(
-    bridge: &CloudEvents,
+    bridge: &mut CloudEvents,
     roots_cache: &mut CloudRootsCache,
     changes: impl IntoIterator<Item = (CloudFsChange, u8)>,
     retries: &mut VecDeque<RetryChange>,
 ) {
     let relevant: Vec<(CloudFsChange, u8)> = changes
         .into_iter()
+        // Staging can be outside every library. Tap each original push once,
+        // before scanner-specific filtering, root I/O and library-only retries.
+        .inspect(|(change, attempts)| {
+            if *attempts == 0 {
+                bridge.forward_archive_change(change);
+            }
+        })
         .filter(|(change, _)| is_relevant_cloud_change(change))
         .collect();
     if relevant.is_empty() {
@@ -574,6 +610,97 @@ mod tests {
 
     use super::*;
 
+    fn cloud_create(path: &str) -> CloudFsChange {
+        CloudFsChange {
+            kind: CloudFsChangeKind::Create,
+            is_directory: false,
+            server_paths: vec![path.into()],
+            new_server_paths: vec![],
+            rename_pairs: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_changes_reach_archive_once_before_library_filtering() -> anyhow::Result<()> {
+        let mut state = crate::runtime::tests::test_state();
+        let (fs_tx, fs) = mpsc::channel(4);
+        let (archive_tx, mut archive) = mpsc::channel(4);
+        state.indexing.fs_event_tx = fs_tx;
+        state.indexing.archive_cloud_events_tx = Some(archive_tx);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut bridge = CloudEvents::new(state.db, state.indexing, shutdown);
+        let mut cache = CloudRootsCache::new(bridge.indexing.subscribe_cloud_roots());
+        cache
+            .get_or_load(|| async { Ok(vec![(1, serde_json::json!(["/movies"]))]) })
+            .await?;
+        let create = cloud_create("/staging/a.mkv");
+        let mut rename = cloud_create("/staging/a.part");
+        rename.kind = CloudFsChangeKind::Rename;
+        rename.new_server_paths.push("/staging/b.mkv".into());
+        rename
+            .rename_pairs
+            .push(("/staging/a.part".into(), "/staging/b.mkv".into()));
+        let mut delete = create.clone();
+        delete.kind = CloudFsChangeKind::Delete;
+        let directory = CloudFsChange {
+            is_directory: true,
+            ..cloud_create("/staging/disc")
+        };
+        dispatch_batch(
+            &mut bridge,
+            &mut cache,
+            [
+                (create.clone(), 0),
+                (rename.clone(), 0),
+                (directory.clone(), 0),
+                (delete, 0),
+                (rename.clone(), 1),
+            ],
+            &mut VecDeque::new(),
+        )
+        .await;
+        assert_eq!(archive.try_recv()?, create);
+        assert_eq!(archive.try_recv()?, rename);
+        assert_eq!(archive.try_recv()?, directory);
+        assert!(archive.is_empty());
+        assert!(fs.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_or_closed_archive_channel_cannot_delay_library_refresh() -> anyhow::Result<()> {
+        let mut state = crate::runtime::tests::test_state();
+        let (fs_tx, mut fs) = mpsc::channel(1);
+        let (archive_tx, mut archive) = mpsc::channel(1);
+        let queued = cloud_create("/staging/queued.mkv");
+        archive_tx.try_send(queued.clone())?;
+        state.indexing.fs_event_tx = fs_tx;
+        state.indexing.archive_cloud_events_tx = Some(archive_tx);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut bridge = CloudEvents::new(state.db, state.indexing, shutdown);
+        let mut cache = CloudRootsCache::new(bridge.indexing.subscribe_cloud_roots());
+        cache
+            .get_or_load(|| async { Ok(vec![(1, serde_json::json!(["/movies"]))]) })
+            .await?;
+        for path in ["/movies/a.mkv", "/movies/b.mkv"] {
+            let mut retries = VecDeque::new();
+            let batch = dispatch_batch(
+                &mut bridge,
+                &mut cache,
+                [(cloud_create(path), 0)],
+                &mut retries,
+            );
+            assert!(futures_util::poll!(std::pin::pin!(batch)).is_ready());
+            let event = fs.try_recv()?;
+            assert_eq!(event.library_id, Some(1));
+            assert_eq!(event.path, Path::new(path));
+            assert!(matches!(event.kind, FsEventKind::Created));
+            archive.close();
+        }
+        assert_eq!(archive.try_recv()?, queued);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn blocked_prefetch_allows_exact_file_events_and_cancels_independently() {
         let (stop, shutdown) = watch::channel(false);
@@ -591,11 +718,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(3);
         state.indexing.fs_event_tx = tx;
         let (_events_stop, events_shutdown) = watch::channel(false);
-        let bridge = CloudEvents {
-            db: state.db,
-            indexing: state.indexing,
-            shutdown: events_shutdown,
-        };
+        let bridge = CloudEvents::new(state.db, state.indexing, events_shutdown);
         let paths = ["/movies/m.nfo", "/movies/m-poster.jpg", "/movies/m.mkv"];
         let change = CloudFsChange {
             kind: CloudFsChangeKind::Create,
@@ -625,11 +748,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         state.indexing.fs_event_tx = tx;
         let (_stop, shutdown) = watch::channel(false);
-        let bridge = CloudEvents {
-            db: state.db,
-            indexing: state.indexing,
-            shutdown,
-        };
+        let bridge = CloudEvents::new(state.db, state.indexing, shutdown);
         let roots = CloudRoots::decode(vec![
             (1, serde_json::json!(["/bad", null])),
             (2, serde_json::json!(["/movies"])),

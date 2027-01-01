@@ -225,6 +225,10 @@ pub struct ResourceBudget {
 #[derive(Clone)]
 pub struct IndexingState {
     pub cloud: Option<Arc<emby_clouddrive::CloudDriveService>>,
+    /// Shared by archive moves, watcher pairing, discovery and reconciliation.
+    pub path_protection: emby_core::state::PathProtectionRegistry,
+    /// Optional bounded tap for original CD2 arrivals, attached before bridge startup.
+    pub archive_cloud_events_tx: Option<mpsc::Sender<emby_clouddrive::CloudFsChange>>,
     pub(crate) deletion_locks: Arc<emby_core::concurrency::KeyedAsyncLocks<std::path::PathBuf>>,
     /// A migration invokes its own index-only scan and then writes source
     /// metadata. Normal enrichment must not race those writes.
@@ -398,6 +402,8 @@ impl ServiceFactory {
             },
             indexing: IndexingState {
                 cloud: None,
+                path_protection: emby_core::state::PathProtectionRegistry::new(),
+                archive_cloud_events_tx: None,
                 deletion_locks: Arc::default(),
                 active_library_imports: Arc::new(DashMap::new()),
                 recently_deleted_paths: Arc::new(DashMap::new()),

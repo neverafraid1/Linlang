@@ -766,6 +766,18 @@ pub struct MetadataSearchResult {
     pub provider_ids: HashMap<String, String>,
 }
 
+/// Movie/series evidence for pre-ingestion decisions. Keep the raw provider
+/// values separate from localized names and from the manual search DTO.
+#[derive(Debug, Clone, Default)]
+pub struct WorkSearchResult {
+    pub hit: MetadataSearchResult,
+    pub genre_ids: Vec<i32>,
+    pub original_language: Option<String>,
+    pub origin_countries: Vec<String>,
+    pub vote_average: Option<f32>,
+    pub backdrop_url: Option<String>,
+}
+
 pub(crate) fn provider_id_ci<'a>(ids: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     ids.iter().find_map(|(name, id)| {
         let id = id.trim();
@@ -820,6 +832,9 @@ pub struct MetadataResult {
 
     // Classification
     pub genres: Vec<String>,
+    pub genre_ids: Vec<i32>,
+    pub original_language: Option<String>,
+    pub origin_countries: Vec<String>,
     pub tags: Vec<String>,
     pub studios: Vec<String>,
     pub production_locations: Vec<String>,
@@ -838,6 +853,7 @@ pub struct MetadataResult {
 
     /// A person portrait or an episode still supplied with the metadata.
     pub primary_image_url: Option<String>,
+    pub backdrop_url: Option<String>,
 
     // Season-specific
     pub season_number: Option<i32>,
@@ -946,6 +962,45 @@ pub trait MetadataProvider: Send + Sync {
         _language: Option<&str>,
     ) -> ProviderResult<Vec<EpisodeCatalogEntry>> {
         Ok(Vec::new())
+    }
+}
+
+/// Work-level search retains classification evidence even for tied candidates
+/// that should not cause a fan-out of additional detail requests.
+#[async_trait]
+pub trait WorkProvider: MetadataProvider {
+    async fn search_works(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<WorkSearchResult>> {
+        Ok(self
+            .search(query)
+            .await?
+            .into_iter()
+            .map(|hit| WorkSearchResult {
+                hit,
+                ..Default::default()
+            })
+            .collect())
+    }
+}
+
+impl WorkProvider for crate::tvdb::TvdbProvider {}
+
+/// A borrowed view of the providers with movie and series IDs. It shares
+/// the configured clients, rate limits, cancellation and response caches.
+#[derive(Default)]
+pub struct ProviderRegistry<'a> {
+    pub tmdb: Option<&'a dyn WorkProvider>,
+    pub tvdb: Option<&'a dyn WorkProvider>,
+}
+
+impl<'a> From<&'a ProviderBundle> for ProviderRegistry<'a> {
+    fn from(bundle: &'a ProviderBundle) -> Self {
+        Self {
+            tmdb: bundle.tmdb.as_deref().map(|p| p as &dyn WorkProvider),
+            tvdb: bundle.tvdb.as_deref().map(|p| p as &dyn WorkProvider),
+        }
     }
 }
 

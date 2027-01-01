@@ -48,7 +48,7 @@ use crate::runtime::{
 use crate::workers::{DeletedMediaEvent, start_deleted_media_refresher};
 use emby_core::concurrency::wait_for_shutdown;
 use emby_core::state::{DebouncedFsEvent, FsEvent};
-use emby_library::mount::{SharedMountProtection, with_mount_protection};
+use emby_library::mount::SharedMountProtection;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -188,7 +188,7 @@ pub async fn start_fs_watcher(
         mpsc::channel::<DeletedMediaEvent>(fs_event_buffer.max(1));
     let deleted_media_handle = start_deleted_media_refresher(deleted_media_rx, app_state.clone());
 
-    let path_protection = with_mount_protection(&mount_protection, |g| g.path_protection());
+    let path_protection = scan::bind_mount_paths(&app_state, &mount_protection);
     let path_protection_for_debounce = path_protection.clone();
     let mut debounce_shutdown = shutdown_rx.clone();
     let mut jobs_shutdown = app_state.jobs.subscribe_job_shutdown();

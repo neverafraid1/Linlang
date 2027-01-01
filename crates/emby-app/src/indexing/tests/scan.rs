@@ -159,3 +159,105 @@ async fn global_scan_summary_preserves_incomplete_and_hard_failures() {
     assert!(summary.contains("Library 11: incomplete traversal"));
     assert!(summary.contains("Library 12: database offline"));
 }
+
+async fn movie_scan(
+    state: &IndexingService,
+    root: &std::path::Path,
+    mount: Option<&SharedMountProtection>,
+) -> anyhow::Result<LibraryScan> {
+    state.runtime_config.write().await.delete_settings_ready = true;
+    let runtime = state.runtime_config.read().await.clone();
+    let library = LibraryRow {
+        id: 41,
+        name: "Movies".into(),
+        r#type: "Movies".into(),
+        kind: "physical".into(),
+        external_list_id: None,
+        paths: serde_json::json!([root]),
+        options: serde_json::json!({}),
+        created_at: chrono::Utc::now(),
+        last_scan_at: None,
+    };
+    let protection = scan_mount(state, mount);
+    LibraryScan::new(
+        state,
+        library,
+        vec![root.to_owned()],
+        serde_json::json!({}),
+        &runtime,
+        true,
+        None,
+        false,
+        HashSet::new(),
+        &protection,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn scan_without_mount_observes_live_archive_guards_for_ingestion_and_reconcile()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state = crate::runtime::tests::test_state();
+    let scan = movie_scan(&state.indexer(), temp.path(), None).await?;
+    let incoming = temp.path().join("New Film (2025).mkv");
+    let missing = temp.path().join("Old Film (2025).mkv");
+    tokio::fs::write(&incoming, b"video").await?;
+    let guard =
+        state
+            .indexing
+            .path_protection
+            .protect_pair(Some(41), missing.clone(), incoming.clone());
+
+    // Discovery counts the protected path for inventory, without reaching
+    // the lazy (unconnected) test pool to look up or write a media version.
+    let result = scan
+        .discover(vec![ScanTarget::RecursiveDir(temp.path().into())])
+        .await?;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.scanned_paths, [incoming.to_string_lossy()]);
+    assert_eq!(result.changes.inserted, 0);
+    // Both the missing-page pass and the final pre-delete check use this list.
+    let protected = || {
+        scan.indexer()
+            .pending_renames()
+            .iter()
+            .any(|p| p.covers(&missing))
+    };
+    assert!(protected());
+    drop(guard);
+    assert!(!protected());
+    Ok(())
+}
+
+#[tokio::test]
+async fn supplied_mount_keeps_its_guards_alongside_archive_protection() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state = crate::runtime::tests::test_state();
+    let mount = SharedMountProtection::default();
+    let caller = with_mount_protection(&mount, |g| g.path_protection());
+    let old = temp.path().join("old.mkv");
+    let new = temp.path().join("new.mkv");
+    let _caller_guard = caller.protect_path(None, old.clone());
+    let _archive_guard = state
+        .indexing
+        .path_protection
+        .protect_path(Some(41), new.clone());
+    let scan = movie_scan(&state.indexer(), temp.path(), Some(&mount)).await?;
+    assert!(Arc::ptr_eq(&mount, &scan.protection));
+    tokio::fs::write(&old, b"video").await?;
+    tokio::fs::write(&new, b"video").await?;
+    let inventory = scan
+        .discover(vec![ScanTarget::RecursiveDir(temp.path().into())])
+        .await?;
+    assert_eq!(inventory.scanned_paths.len(), 2);
+    assert_eq!(inventory.changes.inserted, 0);
+    let phase = scan.protect_archive_paths();
+    let moves = scan.indexer().pending_renames();
+    assert!(moves.iter().any(|p| p.covers(&old)));
+    assert!(moves.iter().any(|p| p.covers(&new)));
+    drop(phase);
+    assert!(caller.is_protected(41, &old));
+    assert!(!caller.is_protected(41, &new));
+    Ok(())
+}

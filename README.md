@@ -67,13 +67,15 @@ services:
       - "8096:8096"
     environment:
       <<: [*common-env, *db-auth]
-      POSTGRES_HOST: db
+      # 默认走同机本地 Unix Socket（仅限 app 与 db 在同一台机器时可用；跨机请改为 db 或数据库 IP/域名）
+      POSTGRES_HOST: "${POSTGRES_HOST:-%2Fvar%2Frun%2Fpostgresql}"
       MEDIA_CACHE_MEMORY_MB: ${MEDIA_CACHE_MEMORY_MB:-64}
       MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
       # 如需限制磁盘上的缩略图，取消下一行注释并按 MiB 设置上限
       # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
     volumes:
       - /path/to/your/media:/media:ro   # 宿主机媒体目录（只读挂载；网盘挂载建议改为 :ro,rslave）
+      - linlang-postgres19-socket:/var/run/postgresql   # 同机本地 Unix Socket 共享卷；跨机部署时移除
       - type: bind
         source: "${LINLANG_DATA_PATH:-./data}"
         target: /data
@@ -99,8 +101,9 @@ services:
       <<: [*common-env, *db-auth]
     volumes:
       - linlang-postgres19-data:/var/lib/postgresql
+      - linlang-postgres19-socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB && pg_isready -h /var/run/postgresql -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -109,7 +112,10 @@ services:
 
 volumes:
   linlang-postgres19-data:
+  linlang-postgres19-socket:
 ```
+
+> **本地 Unix Socket 仅限同机部署**：模板默认通过共享卷 `linlang-postgres19-socket` 让 `app` 与 `db` 走本地 Unix Socket（`POSTGRES_HOST="%2Fvar%2Frun%2Fpostgresql"`），免去同机 TCP 协议栈开销。**如果 Linlang 与 PostgreSQL 不在同一台机器上（跨机部署或连接外部数据库），无法使用本地 Socket**，必须将 `POSTGRES_HOST` 改为数据库主机名/IP（如 `db` 或 `192.168.x.x`），并移除 `linlang-postgres19-socket` 卷挂载。
 
 单实例可供多用户同时访问，默认使用 PostgreSQL 和进程内缓存。媒体缓存默认总量 64 MiB、单项 512 KiB，同时受条目数限制。渲染缩略图的磁盘空间可另设上限，详见[缓存配置](docs/guide/deployment.md#缓存与持久化图片)。
 

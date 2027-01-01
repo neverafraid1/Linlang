@@ -35,13 +35,15 @@ services:
       - "8096:8096"
     environment:
       <<: [*common-env, *db-auth]
-      POSTGRES_HOST: db
+      # 默认走同机本地 Unix Socket（仅限 app 与 db 在同一台机器时可用；跨机请改为 db 或数据库 IP/域名）
+      POSTGRES_HOST: "${POSTGRES_HOST:-%2Fvar%2Frun%2Fpostgresql}"
       MEDIA_CACHE_MEMORY_MB: ${MEDIA_CACHE_MEMORY_MB:-64}
       MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
       # 如需限制磁盘上的缩略图，取消下一行注释并按 MiB 设置上限
       # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
     volumes:
       - /path/to/your/media:/media:ro
+      - linlang-postgres19-socket:/var/run/postgresql
       - type: bind
         source: "${LINLANG_DATA_PATH:-./data}"
         target: /data
@@ -66,8 +68,9 @@ services:
       <<: [*common-env, *db-auth]
     volumes:
       - linlang-postgres19-data:/var/lib/postgresql
+      - linlang-postgres19-socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB && pg_isready -h /var/run/postgresql -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -76,7 +79,10 @@ services:
 
 volumes:
   linlang-postgres19-data:
+  linlang-postgres19-socket:
 ```
+
+> **本地 Unix Socket 适用范围**：上述模板默认让 `app` 与 `db` 通过共享卷 `linlang-postgres19-socket` 经 `/var/run/postgresql` 本地 Socket 通信。**该方式仅适用于 Linlang 与 PostgreSQL 运行在同一台宿主机上的场景**；如果数据库部署在另一台机器或使用外部托管 PostgreSQL，**无法使用本地 Socket**，请将 `POSTGRES_HOST` 设为数据库主机名/IP（同 Compose 走 TCP 时为 `db`）并移除 `linlang-postgres19-socket` 卷挂载。
 
 首次部署时，在 Compose 所在目录创建应用数据目录，再启动服务。以下命令使用 Linux 镜像默认 UID/GID。使用自定义路径或 `user` 时，按实际值替换目录、属主和属组。已有部署请先看下方的[目录切换说明](#切换应用数据目录)。
 
@@ -92,7 +98,7 @@ docker compose up -d
 | `POSTGRES_USER` | PostgreSQL 用户名 | `linlang` |
 | `POSTGRES_PASSWORD` | PostgreSQL 密码（必填） | — |
 | `POSTGRES_DB` | PostgreSQL 数据库名 | `linlang` |
-| `POSTGRES_HOST` | 数据库主机名 | `db` |
+| `POSTGRES_HOST` | 数据库连接地址：主机名/IP（TCP），或 URL 编码后的本地 Unix Socket 目录（如 `%2Fvar%2Frun%2Fpostgresql`，**仅限同机且共享 socket 卷**；跨机无法使用） | Compose 模板默认 `%2Fvar%2Frun%2Fpostgresql`（应用代码默认 `db`） |
 | `LINLANG_DATA_PATH` | Compose 绑定到 `/data` 的宿主机目录，可在 `.env` 中指定绝对路径 | `./data` |
 | `SERVER_PORT` | 容器内服务监听端口 | `8096` |
 | `TZ` | 容器时区 | `Asia/Shanghai` |
@@ -119,6 +125,7 @@ docker compose up -d
 
 - **`/data`** 默认绑定到 Compose 文件旁的 `./data`。NAS 可设置 `LINLANG_DATA_PATH=/volume1/docker/linlang/data`。请为图片预留足够空间，保留 `config/server-id` 和数据库引用的图片，不要整体清空 `cache` 目录。Compose 不自动创建挂载目录。启动时检查数据库在 `cache/images`、`cache/emby-import-images` 和 `images` 下的原图引用。通常只检查一个文件。若首个样本缺失，会在挂载目录中分批核实其他原图。存在引用但所有文件都无法匹配时会拒绝启动，请核对数据卷或补齐原图后重启。此检查用于识别错误挂载，不能证明所有文件完整。
 - **`linlang-postgres19-data`**：存放全部媒体库索引、元数据、用户与播放记录，同样需要持久保留。
+- **`linlang-postgres19-socket`**：同机部署时由 `app` 与 `db` 共享的 `/var/run/postgresql` 卷，用于本地 Unix Socket 通信（不要加 `:ro`，连接 Unix Socket 需要写权限）。若 `app` 与 PostgreSQL 不在同一台机器上则不可用，直接移除该卷并改用 TCP 主机名/IP 连接。
 - **媒体目录**：默认建议只读挂载（`:ro`）；如需在客户端删除媒体或允许 Linlang 往媒体目录回写 NFO 文件，再改为读写挂载。
 - **CloudDrive2 / Rclone 等网盘挂载目录**：建议在卷挂载参数中添加 `:ro,rslave`（例如 `/path/to/CloudNAS:/CloudNAS:ro,rslave`），确保宿主机网盘重新挂载后容器内能立即感知，不必重启容器。
 - **`ulimits.nofile`**：如果宿主机对容器文件描述符上限较低导致启动报错，可将 `soft` 和 `hard` 调整为 `16384`。

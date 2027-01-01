@@ -19,7 +19,10 @@ services:
     environment:
       <<: [*common-env, *db-auth]
       SERVER_PORT: ${SERVER_PORT:-8096}
-      POSTGRES_HOST: db
+      # 默认走同机本地 Unix Socket（需与 db 共享 /var/run/postgresql 卷）。
+      # 注意：仅限 app 与 db 部署在同一台机器时可用；跨机或连接外部 PostgreSQL 时无法使用本地 Socket，
+      # 请改为目标主机名/IP（如 db 或 192.168.x.x）并移除下方 linlang-postgres19-socket 挂载。
+      POSTGRES_HOST: "${POSTGRES_HOST:-%2Fvar%2Frun%2Fpostgresql}"
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
       MEDIA_CACHE_MEMORY_MB: ${MEDIA_CACHE_MEMORY_MB:-64}
       MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
@@ -27,6 +30,8 @@ services:
       # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
     volumes:
       - ${MEDIA_PATH:-./media}:/media:ro
+      # 同机本地 Unix Socket 共享目录；跨机部署时移除此挂载
+      - linlang-postgres19-socket:/var/run/postgresql
       # 启动前为容器用户创建可写目录。已有命名卷的部署请先按部署指南迁出数据。
       - type: bind
         source: "${LINLANG_DATA_PATH:-./data}"
@@ -56,8 +61,9 @@ services:
       <<: [*common-env, *db-auth]
     volumes:
       - linlang-postgres19-data:/var/lib/postgresql
+      - linlang-postgres19-socket:/var/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB && pg_isready -h /var/run/postgresql -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -66,3 +72,4 @@ services:
 
 volumes:
   linlang-postgres19-data:
+  linlang-postgres19-socket:

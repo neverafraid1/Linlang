@@ -717,15 +717,28 @@ pub struct GenericEventContext<'a> {
     pub client_name: Option<&'a str>,
 }
 
-// Imported titles and task errors can themselves contain paths. Omit a suspect
-// field as a whole rather than attempting to guess where a private path ends.
+fn looks_like_unix_path_token(word: &str) -> bool {
+    let token = word.trim_matches([
+        '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '“', '”', '‘', '’',
+        '（', '）', '【', '】', '《', '》', '，', '；', '：',
+    ]);
+    token.starts_with("~/")
+        || token
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.contains('/'))
+}
+
+// Omit the whole field if a title or task error contains a private path.
 fn display_text(raw: &str) -> Option<&str> {
     let text = raw.trim();
-    if text.is_empty() || text.contains('\\') || is_remote_url_path(text) {
+    if text.is_empty()
+        || text.contains('\\')
+        || is_remote_url_path(text)
+        || text.split_whitespace().any(looks_like_unix_path_token)
+    {
         return None;
     }
-    let has_unix_path = text.split_whitespace().any(|word| word.starts_with('/'));
-    (!has_unix_path).then_some(text)
+    Some(text)
 }
 
 fn title_with_year(name: &str, year: Option<i32>) -> String {
@@ -1275,6 +1288,48 @@ mod tests {
             let text = render_movie_card(&movie, None, 1024).text;
             assert!(!text.contains("TMDB") && !text.contains("href"));
             assert!(!text.contains("private") && !text.contains("/nas"));
+        }
+    }
+
+    #[test]
+    fn movie_card_preserves_slashes_in_display_fields() {
+        let mut movie = item();
+        movie.genres = json!(["Action / Adventure"]);
+        movie.overview = Some("评分 9.0 / 10".into());
+        for title in ["星际穿越 / Interstellar", "Fate/stay night", "/"] {
+            movie.name = title.into();
+            let text =
+                render_movie_card(&movie, Some("电影 / 4K"), TELEGRAM_CAPTION_UTF16_LIMIT).text;
+            assert!(text.contains(&format!("<b>{title} (1973)</b>")));
+            assert!(text.contains("电影 · Action / Adventure"));
+            assert!(text.contains("<blockquote expandable>评分 9.0 / 10</blockquote>"));
+            assert!(text.contains("📂 电影 / 4K"));
+        }
+    }
+
+    #[test]
+    fn movie_card_hides_paths_and_urls_in_display_fields() {
+        let mut movie = item();
+        movie.name.clear();
+        movie.overview = None;
+        movie.genres = json!([]);
+        let hidden = render_movie_card(&movie, None, TELEGRAM_CAPTION_UTF16_LIMIT);
+        for input in [
+            "/nas/movies/foo.mkv",
+            "Failed to open '/nas/secret/a.mkv'",
+            "'/volume1/media/foo.mp4'",
+            "/etc/passwd",
+            "~/movies/secret.mkv",
+            r"C:\Media\movie.mkv",
+            "https://cdn.example/secret",
+            "读取失败 【“/nas/电影/秘密.mkv”】，",
+            "Failed to open (`~/movies/secret.mkv`);",
+        ] {
+            movie.name = input.into();
+            movie.overview = Some(input.into());
+            movie.genres = json!([input]);
+            let card = render_movie_card(&movie, Some(input), TELEGRAM_CAPTION_UTF16_LIMIT);
+            assert_eq!(card, hidden, "{input}");
         }
     }
 

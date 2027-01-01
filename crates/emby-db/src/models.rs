@@ -370,7 +370,7 @@ pub struct ApiKeyRow {
 // user_notifications
 // ============================================================
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UserNotificationRow {
     pub id: Uuid,
     pub notifier_key: String,
@@ -387,6 +387,28 @@ pub struct UserNotificationRow {
     pub custom_headers: JsonValue,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for UserNotificationRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserNotificationRow")
+            .field("id", &self.id)
+            .field("notifier_key", &self.notifier_key)
+            .field("friendly_name", &self.friendly_name)
+            .field("enabled", &self.enabled)
+            .field("user_id", &self.user_id)
+            .field("user_ids", &self.user_ids)
+            .field("device_ids", &self.device_ids)
+            .field("library_ids", &self.library_ids)
+            .field("event_ids", &self.event_ids)
+            .field("is_self_notification", &self.is_self_notification)
+            .field("group_items", &self.group_items)
+            .field("options", &"[REDACTED]")
+            .field("custom_headers", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 // ============================================================
@@ -525,4 +547,67 @@ pub struct SmartCollectionRow {
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[cfg(test)]
+pub(crate) mod notification_tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn sample_row() -> UserNotificationRow {
+        let user = Uuid::from_u128(42);
+        UserNotificationRow {
+            id: Uuid::nil(),
+            notifier_key: "telegram".into(),
+            friendly_name: "Cinema".into(),
+            enabled: true,
+            user_id: Some(user),
+            user_ids: vec![user],
+            device_ids: vec!["TV".into()],
+            library_ids: vec![7],
+            event_ids: vec!["library.new".into()],
+            is_self_notification: false,
+            group_items: true,
+            options: json!({"BotToken": "123456789:private-token"}),
+            custom_headers: json!({
+                "Authorization": "Bearer private-auth",
+                "X-Secret-Header": "private-header"
+            }),
+            created_at: DateTime::UNIX_EPOCH,
+            updated_at: DateTime::UNIX_EPOCH,
+        }
+    }
+
+    pub(crate) fn assert_redacted(value: &impl std::fmt::Debug, timestamps: &[&str]) {
+        for text in [format!("{value:?}"), format!("{value:#?}")] {
+            for field in [
+                "id: 00000000-0000-0000-0000-000000000000",
+                r#"notifier_key: "telegram""#,
+                r#"friendly_name: "Cinema""#,
+                "enabled: true",
+                "user_id: Some(",
+                "user_ids: [",
+                "device_ids: [",
+                "library_ids: [",
+                "event_ids: [",
+                "is_self_notification: false",
+                "group_items: true",
+                r#"options: "[REDACTED]""#,
+                r#"custom_headers: "[REDACTED]""#,
+            ]
+            .into_iter()
+            .chain(timestamps.iter().copied())
+            {
+                assert!(text.contains(field), "missing {field}");
+            }
+            for secret in ["BotToken", "Authorization", "X-Secret-Header", "private-"] {
+                assert!(!text.contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn user_notification_row_debug_redacts_options_and_headers() {
+        assert_redacted(&sample_row(), &["created_at: ", "updated_at: "]);
+    }
 }

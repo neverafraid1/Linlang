@@ -21,7 +21,7 @@ impl WebhookService {
             None => notifications::list_all(&self.db).await?,
         };
         rows.iter()
-            .map(|row| row_to_notification_info(row, self.telegram_policy))
+            .map(|row| row_to_notification_info(row, self.telegram_policy()))
             .collect()
     }
     pub async fn save(
@@ -37,13 +37,13 @@ impl WebhookService {
                 let (entry, current) = build_save_entry(&service, actor, &body).await?;
                 if let Some(row) = current.filter(|row| unchanged(&entry, row)) {
                     service.ensure_published(&row).await?;
-                    return row_to_notification_info(&row, service.telegram_policy);
+                    return row_to_notification_info(&row, service.telegram_policy());
                 }
                 let saved = service
                     .persist_destination(entry.id, notifications::save(&service.db, &entry))
                     .await?;
                 service.publish_change(entry.id, Some(&saved)).await?;
-                row_to_notification_info(&saved, service.telegram_policy)
+                row_to_notification_info(&saved, service.telegram_policy())
             })
             .await
     }
@@ -160,9 +160,9 @@ async fn build_save_entry(
     };
     let existing = current
         .as_ref()
-        .map(|row| NotificationEndpoint::from_row_with_policy(row, state.telegram_policy))
+        .map(|row| NotificationEndpoint::from_row_with_policy(row, state.telegram_policy()))
         .transpose()?;
-    let channel = resolve_channel_save_payload(body, existing.as_ref(), state.telegram_policy)?;
+    let channel = resolve_channel_save_payload(body, existing.as_ref(), state.telegram_policy())?;
     validate_filters(body)?;
     let user_ids = parse_uuid_list(&body.user_ids, "UserIds")?;
     let library_ids = requested_libraries(&state.db, &body.library_ids)
@@ -402,7 +402,7 @@ async fn build_test_config(
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
-    NotificationEndpoint::from_row_with_policy(&synthetic_row, state.telegram_policy)
+    NotificationEndpoint::from_row_with_policy(&synthetic_row, state.telegram_policy())
 }
 
 fn resolve_custom_headers(

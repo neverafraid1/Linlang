@@ -17,7 +17,7 @@ use crate::{
     orm::{orm_db, orm_err},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SaveUserNotification {
     pub id: Uuid,
     /// None creates a new ID. Edits must match the row used to resolve secrets.
@@ -34,6 +34,27 @@ pub struct SaveUserNotification {
     pub group_items: bool,
     pub options: JsonValue,
     pub custom_headers: JsonValue,
+}
+
+impl std::fmt::Debug for SaveUserNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveUserNotification")
+            .field("id", &self.id)
+            .field("expected_updated_at", &self.expected_updated_at)
+            .field("notifier_key", &self.notifier_key)
+            .field("friendly_name", &self.friendly_name)
+            .field("enabled", &self.enabled)
+            .field("user_id", &self.user_id)
+            .field("user_ids", &self.user_ids)
+            .field("device_ids", &self.device_ids)
+            .field("library_ids", &self.library_ids)
+            .field("event_ids", &self.event_ids)
+            .field("is_self_notification", &self.is_self_notification)
+            .field("group_items", &self.group_items)
+            .field("options", &"[REDACTED]")
+            .field("custom_headers", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn model_to_row(m: Model) -> UserNotificationRow {
@@ -196,4 +217,55 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> DbResult<bool> {
         .map_err(orm_err)?;
     tx.commit().await?;
     Ok(res.rows_affected > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::notification_tests::{assert_redacted, sample_row};
+
+    #[test]
+    fn save_user_notification_debug_redacts_options_and_headers() {
+        let row = sample_row();
+        let entry = SaveUserNotification {
+            id: row.id,
+            expected_updated_at: Some(row.updated_at),
+            notifier_key: row.notifier_key,
+            friendly_name: row.friendly_name,
+            enabled: row.enabled,
+            user_id: row.user_id,
+            user_ids: row.user_ids,
+            device_ids: row.device_ids,
+            library_ids: row.library_ids,
+            event_ids: row.event_ids,
+            is_self_notification: row.is_self_notification,
+            group_items: row.group_items,
+            options: row.options,
+            custom_headers: row.custom_headers,
+        };
+        assert_redacted(&entry, &["expected_updated_at: Some("]);
+    }
+
+    #[test]
+    fn user_notification_model_debug_redacts_options_and_headers() {
+        let row = sample_row();
+        let model = Model {
+            id: row.id,
+            notifier_key: row.notifier_key,
+            friendly_name: row.friendly_name,
+            enabled: row.enabled,
+            user_id: row.user_id,
+            user_ids: row.user_ids,
+            device_ids: row.device_ids,
+            library_ids: row.library_ids,
+            event_ids: row.event_ids,
+            is_self_notification: row.is_self_notification,
+            group_items: row.group_items,
+            options: row.options,
+            custom_headers: row.custom_headers,
+            created_at: row.created_at.fixed_offset(),
+            updated_at: row.updated_at.fixed_offset(),
+        };
+        assert_redacted(&model, &["created_at: ", "updated_at: "]);
+    }
 }

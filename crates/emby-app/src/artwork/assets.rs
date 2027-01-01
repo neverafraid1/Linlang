@@ -835,12 +835,12 @@ impl Artwork {
     }
 }
 impl Artwork {
-    /// Global taxonomy and person images can be stored beside media. Only
-    /// consider libraries visible to the caller and containing this path.
+    /// Restrict global images to visible libraries and, when known, the
+    /// configured roots containing the requested path.
     async fn global_image_roots(
         &self,
         principal: AccessPrincipal,
-        path: &std::path::Path,
+        path: Option<&std::path::Path>,
     ) -> std::io::Result<Vec<PathBuf>> {
         use std::io::{Error, ErrorKind};
         let visible = match principal {
@@ -860,8 +860,33 @@ impl Artwork {
             .into_iter()
             .flat_map(|(_, paths)| paths)
             .map(PathBuf::from)
-            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .filter(|root| root.is_absolute() && path.is_none_or(|path| path.starts_with(root)))
             .collect())
+    }
+
+    fn managed_image_root(&self, path: &std::path::Path) -> Option<PathBuf> {
+        if path.starts_with(&self.cache_dir) {
+            return Some(self.cache_dir.clone());
+        }
+        let originals = self.store.data_dir().join("images");
+        path.starts_with(&originals).then_some(originals)
+    }
+
+    /// Resolve candidate roots without probing the filesystem. Callers must
+    /// still verify the file and its containment with `open_artwork` on a worker.
+    pub async fn allowed_image_roots_db_only(
+        &self,
+        stored: Option<&StoredImage>,
+        principal: AccessPrincipal,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        let Some(row) = stored else {
+            return self.global_image_roots(principal, None).await;
+        };
+        let path = std::path::Path::new(&row.path);
+        if let Some(root) = self.managed_image_root(path) {
+            return Ok(vec![root]);
+        }
+        self.sidecar_image_roots(path, row, principal).await
     }
 
     /// Managed paths need no catalog lookup. For library sidecars resolve only
@@ -872,13 +897,9 @@ impl Artwork {
         row: Option<&StoredImage>,
         principal: AccessPrincipal,
     ) -> std::io::Result<Vec<PathBuf>> {
-        use std::io::{Error, ErrorKind};
-        if path.starts_with(&self.cache_dir) {
-            return Ok(vec![self.cache_dir.clone()]);
-        }
-        let originals = self.store.data_dir().join("images");
-        if path.starts_with(&originals) {
-            return Ok(vec![originals]);
+        use std::io::ErrorKind;
+        if let Some(root) = self.managed_image_root(path) {
+            return Ok(vec![root]);
         }
         let meta = tokio::fs::symlink_metadata(path).await?;
         if meta.is_symlink() {
@@ -887,18 +908,28 @@ impl Artwork {
         if !meta.is_file() {
             return Err(ErrorKind::NotFound.into());
         }
-        let library_id = match row {
-            Some(row) if row.owner_type.as_deref() == Some("Entity") => {
-                images::artwork_library_id(&self.db, row.item_id)
-                    .await
-                    .map_err(Error::other)?
-                    .ok_or(ErrorKind::PermissionDenied)?
+        match row {
+            Some(row) => self.sidecar_image_roots(path, row, principal).await,
+            None => self.global_image_roots(principal, Some(path)).await,
+        }
+    }
+
+    async fn sidecar_image_roots(
+        &self,
+        path: &std::path::Path,
+        row: &StoredImage,
+        principal: AccessPrincipal,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        use std::io::{Error, ErrorKind};
+        let library_id = match row.owner_type.as_deref() {
+            Some("Entity") => images::artwork_library_id(&self.db, row.item_id)
+                .await
+                .map_err(Error::other)?
+                .ok_or(ErrorKind::PermissionDenied)?,
+            Some("Library") => row.item_id,
+            Some("Genre" | "Collection") => {
+                return self.global_image_roots(principal, Some(path)).await;
             }
-            Some(row) if row.owner_type.as_deref() == Some("Library") => row.item_id,
-            Some(row) if matches!(row.owner_type.as_deref(), Some("Genre" | "Collection")) => {
-                return self.global_image_roots(principal, path).await;
-            }
-            None => return self.global_image_roots(principal, path).await,
             _ => return Err(ErrorKind::PermissionDenied.into()),
         };
         let library = emby_db::repo::libraries::get_by_id(&self.db, library_id)
@@ -997,41 +1028,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anonymous_image_principal_never_proxies_external_list_artwork() {
+    async fn allowed_image_roots_db_only_skips_filesystem_probes() -> std::io::Result<()> {
+        use std::io::ErrorKind;
+
+        let state = crate::runtime::tests::test_state();
+        state.db.close().await;
+        let mut artwork = state.artwork(state.remote_images());
+        // The fixture normally shares a single cache and data directory.
+        let missing = Uuid::new_v4().to_string();
+        artwork.cache_dir = artwork.store.data_dir().join("cache");
+        let principal = AccessPrincipal::AnonymousImage;
+        let mut row = StoredImage {
+            id: 1,
+            item_id: 42,
+            owner_type: Some("Genre".into()),
+            image_type: "Primary".into(),
+            image_index: 0,
+            path: String::new(),
+            tag: String::new(),
+            width: None,
+            height: None,
+            size: None,
+            format: None,
+        };
+
+        let data = artwork.store.data_dir();
+        for root in [artwork.cache_dir.clone(), data.join("images")] {
+            row.path = root.join(&missing).to_string_lossy().into_owned();
+            let roots = artwork
+                .allowed_image_roots_db_only(Some(&row), principal)
+                .await?;
+            assert_eq!(roots, [root]);
+        }
+
+        row.path = data.join(missing).to_string_lossy().into_owned();
+        for stored in [Some(&row), None] {
+            let result = artwork.allowed_image_roots_db_only(stored, principal).await;
+            assert!(result.is_err_and(|error| error.kind() == ErrorKind::PermissionDenied));
+        }
+        for owner in ["Entity", "Library"] {
+            row.owner_type = Some(owner.into());
+            let result = artwork
+                .allowed_image_roots_db_only(Some(&row), principal)
+                .await;
+            assert!(result.is_err_and(|error| {
+                error.kind() == ErrorKind::Other
+                    && error
+                        .get_ref()
+                        .is_some_and(|err| err.is::<emby_db::DbError>())
+            }));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anonymous_image_principal_never_proxies_external_list_artwork() -> AppResult<()> {
         let state = crate::runtime::tests::test_state();
         state.db.close().await;
         let artwork = state.artwork(state.remote_images());
         let outcome = artwork
             .external(AccessPrincipal::AnonymousImage, false, 42, "Primary", 0)
-            .await
-            .unwrap();
+            .await?;
         assert!(matches!(outcome, ExternalArtwork::Missing));
+        Ok(())
     }
 
     #[tokio::test]
-    async fn cancelled_header_probe_keeps_permit_until_blocked_reader_exits() {
+    async fn cancelled_header_probe_keeps_permit_until_blocked_reader_exits() -> anyhow::Result<()>
+    {
         use std::sync::Arc;
         use std::time::Duration;
         use tokio::sync::{Semaphore, oneshot};
 
         let semaphore = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+        let permit = Arc::clone(&semaphore).acquire_owned().await?;
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
 
         let probe = tokio::spawn(read_dimensions_with_reader(permit, move || {
-            entered_tx.send(()).unwrap();
-            release_rx.blocking_recv().unwrap();
+            assert!(entered_tx.send(()).is_ok());
+            release_rx.blocking_recv().map_err(std::io::Error::other)?;
             Ok((320, 180))
         }));
 
         // Wait until the blocking reader has actually started.
-        entered_rx.await.unwrap();
+        entered_rx.await?;
         assert_eq!(semaphore.available_permits(), 0);
 
         // Cancel the async caller while the blocking reader is still blocked.
         probe.abort();
-        assert!(probe.await.unwrap_err().is_cancelled());
+        assert!(probe.await.is_err_and(|error| error.is_cancelled()));
 
         // The owned permit lives inside the blocking closure and MUST remain
         // unavailable until the reader finishes.
@@ -1040,10 +1126,8 @@ mod tests {
         tokio::pin!(next);
         assert!(futures_util::poll!(next.as_mut()).is_pending());
 
-        release_tx.send(()).unwrap();
-        let _next_permit = tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(release_tx.send(()).is_ok());
+        let _next_permit = tokio::time::timeout(Duration::from_secs(5), next).await??;
+        Ok(())
     }
 }

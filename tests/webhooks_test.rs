@@ -1,22 +1,27 @@
 //! End-to-end PostgreSQL + HTTP integration tests for Emby-compatible Webhooks
 //! and `/Notifications/*` + `/Webhooks/*` + `/Linlang/Webhooks/*` endpoints.
 
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
+use anyhow::{Context, bail, ensure};
 use axum::{
-    Router,
+    Json, Router,
     body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{Multipart, Path, State},
+    http::{HeaderMap, StatusCode, Uri},
     response::IntoResponse,
     routing::post,
 };
+use emby_core::{concurrency::lock_unpoisoned, webhook::WebhookEvent};
 use emby_db::repo::items::{self, MediaItemInsert};
 use serde_json::{Value, json};
+use tokio::{sync::mpsc, time::Instant};
 use uuid::Uuid;
 
 use crate::common::{TestApp, emby_auth_header, test_pool};
@@ -1598,4 +1603,860 @@ async fn test_webhooks_unrelated_delete_preserves_fifo_but_own_delete_stops_retr
     assert!(received.try_recv().is_err(), "deleted endpoint retried");
     handle.abort();
     other_handle.abort();
+}
+
+const TEST_BOT_TOKEN: &str = "123456789:AAH_test_token_value_1234567890";
+const MOVIE_POSTER_PNG_B64: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAAMgAAAEsAQAAAACugcETAAAAHklEQVR42u3BMQEA",
+    "AADCoPVPbQdvoAAAAAAAAADgNx54AAG94zQeAAAAAElFTkSuQmCC",
+);
+const CONFIGURED_SERVICES: &str = "/Notifications/Services/Configured";
+
+struct CapturedTelegramRequest {
+    bot_segment: String,
+    method: String,
+    fields: HashMap<String, String>,
+    photo_bytes: Option<Vec<u8>>,
+    json_body: Option<Value>,
+    received_at: Instant,
+}
+
+async fn capture_telegram_photo(
+    bot_segment: String,
+    mut form: Multipart,
+) -> anyhow::Result<CapturedTelegramRequest> {
+    let received_at = Instant::now();
+    let mut fields = HashMap::new();
+    let mut photo_bytes = None;
+    while let Some(field) = form.next_field().await? {
+        let name = field.name().context("unnamed Telegram field")?.to_owned();
+        let bytes = field.bytes().await?;
+        if name == "photo" {
+            photo_bytes = Some(bytes.to_vec());
+        } else {
+            fields.insert(name, String::from_utf8(bytes.to_vec())?);
+        }
+    }
+    Ok(CapturedTelegramRequest {
+        bot_segment,
+        method: "sendPhoto".into(),
+        fields,
+        photo_bytes,
+        json_body: None,
+        received_at,
+    })
+}
+
+type MockTelegramReply = (StatusCode, Value);
+
+fn telegram_success(message_id: i64) -> MockTelegramReply {
+    (
+        StatusCode::OK,
+        json!({"ok": true, "result": {"message_id": message_id}}),
+    )
+}
+
+#[derive(Clone)]
+struct BotResponder {
+    tx: mpsc::UnboundedSender<CapturedTelegramRequest>,
+    replies: Arc<Mutex<VecDeque<MockTelegramReply>>>,
+    send_photo_count: Arc<AtomicUsize>,
+}
+
+impl BotResponder {
+    fn respond(
+        &self,
+        request: CapturedTelegramRequest,
+    ) -> Result<(StatusCode, Json<Value>), StatusCode> {
+        if request.method == "sendPhoto" {
+            self.send_photo_count.fetch_add(1, Ordering::SeqCst);
+        }
+        let (status, body) = match lock_unpoisoned(&self.replies).pop_front() {
+            Some(reply) => reply,
+            None => telegram_success(1),
+        };
+        self.tx
+            .send(request)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok((status, Json(body)))
+    }
+}
+
+struct MockTelegram {
+    addr: SocketAddr,
+    replies: Arc<Mutex<VecDeque<MockTelegramReply>>>,
+    send_photo_count: Arc<AtomicUsize>,
+    rx: mpsc::UnboundedReceiver<CapturedTelegramRequest>,
+    handle: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl MockTelegram {
+    fn queue(&self, replies: impl IntoIterator<Item = MockTelegramReply>) {
+        lock_unpoisoned(&self.replies).extend(replies);
+    }
+}
+
+fn telegram_router(responder: BotResponder) -> Router {
+    let photo = post(
+        |State(api): State<BotResponder>, Path(bot): Path<String>, form: Multipart| async move {
+            let request = capture_telegram_photo(bot, form)
+                .await
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            api.respond(request)
+        },
+    );
+    let json = post(
+        |State(api): State<BotResponder>,
+         Path(bot_segment): Path<String>,
+         uri: Uri,
+         Json(body): Json<Value>| async move {
+            let (_, method) = uri.path().rsplit_once('/').ok_or(StatusCode::BAD_REQUEST)?;
+            api.respond(CapturedTelegramRequest {
+                bot_segment,
+                method: method.into(),
+                fields: HashMap::new(),
+                photo_bytes: None,
+                json_body: Some(body),
+                received_at: Instant::now(),
+            })
+        },
+    );
+    Router::new()
+        .route("/{bot}/sendPhoto", photo)
+        .route("/{bot}/sendMessage", json.clone())
+        .route("/{bot}/editMessageCaption", json.clone())
+        .route("/{bot}/editMessageText", json)
+        .with_state(responder)
+}
+
+async fn spawn_mock_telegram() -> anyhow::Result<MockTelegram> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let replies = Arc::new(Mutex::new(VecDeque::new()));
+    let send_photo_count = Arc::new(AtomicUsize::new(0));
+    let router = telegram_router(BotResponder {
+        tx,
+        replies: Arc::clone(&replies),
+        send_photo_count: Arc::clone(&send_photo_count),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(MockTelegram {
+        addr,
+        replies,
+        send_photo_count,
+        rx,
+        handle,
+    })
+}
+
+async fn recv_telegram(
+    rx: &mut mpsc::UnboundedReceiver<CapturedTelegramRequest>,
+    timeout_secs: u64,
+) -> anyhow::Result<CapturedTelegramRequest> {
+    let request = tokio::time::timeout(Duration::from_secs(timeout_secs), rx.recv())
+        .await
+        .context("timed out waiting for Telegram request")?
+        .context("mock Telegram server closed")?;
+    ensure!(
+        request.bot_segment == format!("bot{TEST_BOT_TOKEN}"),
+        "unexpected Telegram bot path"
+    );
+    Ok(request)
+}
+
+impl CapturedTelegramRequest {
+    fn field(&self, name: &str) -> anyhow::Result<&str> {
+        self.fields
+            .get(name)
+            .map(String::as_str)
+            .with_context(|| format!("missing Telegram field {name}"))
+    }
+
+    fn photo_caption(&self) -> anyhow::Result<&str> {
+        ensure!(self.method == "sendPhoto", "received {}", self.method);
+        let photo = self.photo_bytes.as_deref().context("missing photo part")?;
+        ensure!(photo.starts_with(&[0xFF, 0xD8]), "expected JPEG photo");
+        ensure!(self.field("chat_id")? == "123456789");
+        ensure!(self.field("parse_mode")? == "HTML");
+        self.field("caption")
+    }
+
+    fn message(&self, expected_text: &str) -> anyhow::Result<&Value> {
+        ensure!(self.method == "sendMessage", "received {}", self.method);
+        let body = self
+            .json_body
+            .as_ref()
+            .context("missing sendMessage JSON")?;
+        ensure!(body["parse_mode"] == "HTML");
+        ensure!(body["link_preview_options"]["is_disabled"] == true);
+        let text = body["text"].as_str().context("missing message text")?;
+        ensure!(
+            text.contains(expected_text),
+            "expected {expected_text} in {text}"
+        );
+        Ok(body)
+    }
+}
+
+// Check the original response before parsing, including error descriptions and unknown fields.
+async fn redacted_telegram_json(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
+    let response = request.send().await?;
+    ensure!(
+        response.status() == StatusCode::OK,
+        "HTTP {}",
+        response.status()
+    );
+    let raw = response.text().await?;
+    ensure!(!raw.contains(TEST_BOT_TOKEN), "Telegram bot token leaked");
+    ensure!(
+        !raw.contains("AAH_test_token_value"),
+        "Telegram secret leaked"
+    );
+    ensure!(!raw.contains("\"BotToken\""), "unexpected BotToken field");
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn check_telegram_token(info: &Value, has_token: bool) -> anyhow::Result<()> {
+    ensure!(info["NotifierKey"] == "telegram");
+    ensure!(info["HasBotToken"] == has_token);
+    ensure!(info.get("BotToken").is_none());
+    ensure!(info["Options"].is_object());
+    ensure!(info["Options"].get("BotToken").is_none());
+    Ok(())
+}
+
+async fn wait_for_telegram_deliveries(
+    app: &TestApp,
+    token: &str,
+    endpoint_id: &str,
+    predicate: impl Fn(&[Value]) -> bool,
+) -> anyhow::Result<Vec<Value>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let request = app.get_auth("/Linlang/Webhooks/Deliveries", token);
+        let Value::Array(mut records) = redacted_telegram_json(request).await? else {
+            bail!("expected a delivery array");
+        };
+        records.retain(|record| record["EndpointId"] == endpoint_id);
+        if predicate(&records) {
+            return Ok(records);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "missing Telegram delivery for {endpoint_id}, received {records:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+struct TelegramTest<'a> {
+    app: &'a TestApp,
+    token: String,
+    mock: MockTelegram,
+    endpoints: Vec<String>,
+    library_id: Option<i64>,
+}
+
+impl<'a> TelegramTest<'a> {
+    async fn start(app: &'a TestApp) -> anyhow::Result<Self> {
+        let (_, token) = create_admin_and_login(app, &app.state.db).await;
+        Ok(Self {
+            app,
+            token,
+            mock: spawn_mock_telegram().await?,
+            endpoints: Vec::new(),
+            library_id: None,
+        })
+    }
+
+    async fn create_endpoint(&mut self, config: Value) -> anyhow::Result<String> {
+        let request = self.app.post_auth(CONFIGURED_SERVICES, &self.token);
+        let saved = redacted_telegram_json(request.json(&config)).await?;
+        let id = saved["Id"]
+            .as_str()
+            .context("missing endpoint Id")?
+            .to_owned();
+        self.endpoints.push(id.clone());
+        if config["NotifierKey"] == "telegram" {
+            check_telegram_token(&saved, true)?;
+        }
+        Ok(id)
+    }
+
+    async fn create_library(&mut self, kind: &str) -> anyhow::Result<i64> {
+        let id = emby_db::repo::libraries::insert(
+            &self.app.state.db,
+            &format!("telegram-{kind}-{}", Uuid::new_v4().simple()),
+            kind,
+            &json!([format!("/media/{kind}")]),
+            &json!({}),
+        )
+        .await?;
+        self.library_id = Some(id);
+        Ok(id)
+    }
+
+    async fn subscribe(&mut self, library_id: i64, events: &[&str]) -> anyhow::Result<String> {
+        self.create_endpoint(json!({
+            "NotifierKey": "telegram",
+            "FriendlyName": "Telegram Library",
+            "Enabled": true,
+            "BotToken": TEST_BOT_TOKEN,
+            "GroupItems": true,
+            "LibraryIds": [library_id.to_string()],
+            "EventIds": events,
+            "Options": {
+                "ApiBaseUrl": format!("http://{}", self.mock.addr),
+                "ChatId": "123456789",
+                "ImageMode": "backdrop_first",
+                "DebounceSeconds": "5",
+                "MaxBatchSeconds": "15",
+                "EditWindowMinutes": "15",
+                "BulkDigestThreshold": "5"
+            }
+        }))
+        .await
+    }
+
+    async fn upload_artwork(&self, item_id: i64, kind: &str) -> anyhow::Result<()> {
+        let path = format!("/Items/{item_id}/Images/{kind}");
+        let response = self
+            .app
+            .post_auth(&path, &self.token)
+            .body(MOVIE_POSTER_PNG_B64)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::NO_CONTENT,
+            "upload {path} failed"
+        );
+        Ok(())
+    }
+
+    fn emit_library_new(&self, library_id: i64, item_ids: Vec<i64>) {
+        self.app
+            .state
+            .library_events()
+            .emit_webhook(WebhookEvent::LibraryNew {
+                library_id,
+                item_ids,
+            });
+    }
+
+    async fn notify_admin(&self, query: &str) -> anyhow::Result<()> {
+        let path = format!("/Notifications/Admin?{query}");
+        let response = self.app.post_auth(&path, &self.token).send().await?;
+        ensure!(response.status() == StatusCode::OK, "POST {path} failed");
+        Ok(())
+    }
+
+    async fn wait_for_library_deliveries(&self, id: &str, count: usize) -> anyhow::Result<()> {
+        let records = wait_for_telegram_deliveries(self.app, &self.token, id, |records| {
+            records.len() >= count
+        })
+        .await?;
+        ensure!(records.len() == count, "unexpected deliveries {records:?}");
+        for record in records {
+            ensure!(record["Event"] == "library.new");
+            ensure!(record["NotifierKey"] == "telegram");
+            ensure!(record["Success"] == true, "failed delivery {record}");
+            ensure!(record["StatusCode"] == 200);
+        }
+        Ok(())
+    }
+
+    async fn cleanup(self) -> anyhow::Result<()> {
+        self.mock.handle.abort();
+        for id in self.endpoints {
+            let path = format!("{CONFIGURED_SERVICES}?Id={id}");
+            let response = self.app.delete_auth(&path, &self.token).send().await?;
+            ensure!(
+                response.status() == StatusCode::NO_CONTENT,
+                "DELETE {path} failed"
+            );
+        }
+        if let Some(id) = self.library_id {
+            emby_db::repo::libraries::delete(&self.app.state.db, id).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn check_telegram_catalog(app: &TestApp, token: &str) -> anyhow::Result<()> {
+    let services = redacted_telegram_json(app.get_auth("/Notifications/Services", token)).await?;
+    let services = services.as_array().context("expected service array")?;
+    ensure!(services.iter().any(|service| service["Id"] == "webhooks"));
+    let telegram = services
+        .iter()
+        .find(|service| service["Id"] == "telegram")
+        .context("Telegram service is missing")?;
+    ensure!(telegram["PluginId"] == "f4b9e6a2-7c31-4d8e-9a52-1b6e4c8d3f01");
+
+    let path = "/Notifications/Services/Defaults?NotifierKey=telegram";
+    let defaults = redacted_telegram_json(app.get_auth(path, token)).await?;
+    check_telegram_token(&defaults, false)?;
+    for (key, expected) in [
+        ("ApiBaseUrl", "https://api.telegram.org"),
+        ("ImageMode", "backdrop_first"),
+        ("DisableNotification", "false"),
+        ("DebounceSeconds", "30"),
+        ("MaxBatchSeconds", "180"),
+        ("EditWindowMinutes", "15"),
+        ("BulkDigestThreshold", "5"),
+    ] {
+        ensure!(
+            defaults["Options"][key] == expected,
+            "wrong default for {key}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_rejected_telegram_edits(
+    app: &TestApp,
+    token: &str,
+    edit: &Value,
+    addr: SocketAddr,
+) -> anyhow::Result<()> {
+    let mut redirected = edit.clone();
+    redirected["Options"]["ApiBaseUrl"] = json!(format!("http://{addr}/proxy"));
+    let mut nested = edit.clone();
+    nested["Options"]["BotToken"] = json!(TEST_BOT_TOKEN);
+    let mut headers = edit.clone();
+    headers["CustomHeaders"] = json!({"X-Custom": "secret"});
+    for (reason, invalid) in [
+        ("changed API base", redirected),
+        ("nested BotToken", nested),
+        ("custom headers", headers),
+    ] {
+        let response = app
+            .post_auth(CONFIGURED_SERVICES, token)
+            .json(&invalid)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::BAD_REQUEST,
+            "accepted {reason}"
+        );
+    }
+    Ok(())
+}
+
+async fn edit_and_disable_telegram(test: &TelegramTest<'_>, id: &str) -> anyhow::Result<Value> {
+    let request = test.app.get_auth(CONFIGURED_SERVICES, &test.token);
+    let configured = redacted_telegram_json(request).await?;
+    let entry = configured
+        .as_array()
+        .context("expected configured services array")?
+        .iter()
+        .find(|entry| entry["Id"] == id)
+        .context("Telegram endpoint missing from configured services")?;
+    check_telegram_token(entry, true)?;
+    ensure!(entry["FriendlyName"] == "Telegram Primary");
+    ensure!(entry["Options"]["ChatId"] == "-1001234567890");
+    ensure!(entry["Options"]["ApiBaseUrl"] == format!("http://{}", test.mock.addr));
+
+    // Reuse the redacted configuration so the saved token is the only available credential.
+    let mut edit = entry.clone();
+    edit["FriendlyName"] = json!("Telegram Renamed");
+    edit["Options"]["ChatId"] = json!("-1009876543210");
+    let save = |body: &Value| {
+        test.app
+            .post_auth(CONFIGURED_SERVICES, &test.token)
+            .json(body)
+    };
+    let edited = redacted_telegram_json(save(&edit)).await?;
+    check_telegram_token(&edited, true)?;
+    ensure!(edited["Id"] == id);
+    ensure!(edited["FriendlyName"] == "Telegram Renamed");
+    ensure!(edited["Options"]["ChatId"] == "-1009876543210");
+    check_rejected_telegram_edits(test.app, &test.token, &edit, test.mock.addr).await?;
+
+    edit["Enabled"] = json!(false);
+    let disabled = redacted_telegram_json(save(&edit)).await?;
+    check_telegram_token(&disabled, true)?;
+    ensure!(disabled["Id"] == id);
+    ensure!(disabled["Enabled"] == false);
+    Ok(edit)
+}
+
+async fn check_disabled_telegram(test: &mut TelegramTest<'_>, id: &str) -> anyhow::Result<()> {
+    let disabled = edit_and_disable_telegram(test, id).await?;
+    let request = test.app.post_auth("/Linlang/Webhooks/Test", &test.token);
+    let result = redacted_telegram_json(request.json(&disabled)).await?;
+    ensure!(result["Ok"] == true);
+    ensure!(result["StatusCode"] == 200);
+
+    let sent = recv_telegram(&mut test.mock.rx, 30).await?;
+    let body = sent.message("<b>Telegram 测试通知</b>")?;
+    ensure!(body["chat_id"] == "-1009876543210");
+    let request = test
+        .app
+        .get_auth("/Linlang/Webhooks/Deliveries", &test.token);
+    let records = redacted_telegram_json(request).await?;
+    let record = records
+        .as_array()
+        .context("expected delivery array")?
+        .iter()
+        .find(|record| record["EndpointId"] == id)
+        .context("missing Telegram test delivery")?;
+    ensure!(record["NotifierKey"] == "telegram");
+    ensure!(record["TargetHost"] == "127.0.0.1");
+    ensure!(record["Event"] == "system.webhooktest");
+    ensure!(record["Success"] == true);
+    ensure!(record["StatusCode"] == 200);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_telegram_crud_secret_hygiene_and_disabled_test() -> anyhow::Result<()> {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
+    let app = TestApp::spawn_with_webhooks().await;
+    let mut test = TelegramTest::start(&app).await?;
+    let result = async {
+        check_telegram_catalog(&app, &test.token).await?;
+        let config = json!({
+            "NotifierKey": "telegram",
+            "FriendlyName": "Telegram Primary",
+            "Enabled": true,
+            "EventIds": ["library.new"],
+            "BotToken": TEST_BOT_TOKEN,
+            "Options": {
+                "ApiBaseUrl": format!("http://{}", test.mock.addr),
+                "ChatId": "-1001234567890"
+            }
+        });
+        let response = app
+            .post_auth(CONFIGURED_SERVICES, &test.token)
+            .json(&config)
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::BAD_REQUEST,
+            "loopback Telegram ApiBaseUrl must be rejected under default PublicOnly policy"
+        );
+        app.allow_loopback_telegram_for_tests();
+        let saved_id = test.create_endpoint(config).await?;
+        check_disabled_telegram(&mut test, &saved_id).await
+    }
+    .await;
+    test.cleanup().await?;
+    result
+}
+
+async fn check_telegram_photo_retry(
+    test: &mut TelegramTest<'_>,
+    lib_id: i64,
+    movie_id: i64,
+    tg_id: &str,
+) -> anyhow::Result<()> {
+    test.mock.queue([
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests",
+                "parameters": {"retry_after": 1}
+            }),
+        ),
+        telegram_success(101),
+    ]);
+    test.emit_library_new(lib_id, vec![movie_id]);
+    let first = recv_telegram(&mut test.mock.rx, 30).await?;
+    let second = recv_telegram(&mut test.mock.rx, 30).await?;
+    let caption = second.photo_caption()?;
+    ensure!(first.photo_caption()? == caption);
+    let elapsed = second.received_at.duration_since(first.received_at);
+    ensure!(
+        elapsed >= Duration::from_millis(900),
+        "retried after {elapsed:?}"
+    );
+    for expected in [
+        "Scarecrow &lt;A&amp;B&gt;",
+        "<blockquote expandable>",
+        "Two drifters &lt;cross&gt; &amp; travel.",
+        "https://www.themoviedb.org/movie/31587",
+        "<code>FD</code>",
+    ] {
+        ensure!(
+            caption.contains(expected),
+            "missing {expected} in {caption}"
+        );
+    }
+    test.wait_for_library_deliveries(tg_id, 1).await
+}
+
+async fn check_telegram_photo_fallback(
+    test: &mut TelegramTest<'_>,
+    lib_id: i64,
+    tg_id: &str,
+) -> anyhow::Result<()> {
+    let movie = MediaItemInsert {
+        library_id: lib_id,
+        item_type: "Movie".into(),
+        name: "Fallback Photo Film".into(),
+        overview: Some("Needs text fallback".into()),
+        path: Some("/media/movies/Fallback.Film.2024.1080p.WEB-DL-GRP.mkv".into()),
+        ..Default::default()
+    };
+    let movie_id = items::insert(&test.app.state.db, &movie).await?;
+    test.upload_artwork(movie_id, "Primary").await?;
+    test.mock.queue([
+        (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: IMAGE_PROCESS_FAILED"
+            }),
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"ok": false, "error_code": 429, "parameters": {"retry_after": 1}}),
+        ),
+        telegram_success(102),
+    ]);
+    test.emit_library_new(lib_id, vec![movie_id]);
+    let photo = recv_telegram(&mut test.mock.rx, 30).await?;
+    let fallback = recv_telegram(&mut test.mock.rx, 30).await?;
+    ensure!(photo.photo_caption()?.contains("Fallback Photo Film"));
+    let text = fallback.message("Fallback Photo Film")?;
+    let retry = recv_telegram(&mut test.mock.rx, 30).await?;
+    ensure!(retry.message("Fallback Photo Film")? == text);
+    test.wait_for_library_deliveries(tg_id, 2).await?;
+    ensure!(test.mock.rx.is_empty(), "extra Telegram fallback request");
+    Ok(())
+}
+
+fn is_telegram_auth_failure(record: &Value) -> bool {
+    record["Event"] == "notifications.admin"
+        && record["Success"] == false
+        && record["StatusCode"] == 401
+}
+
+async fn check_telegram_unauthorized(
+    test: &mut TelegramTest<'_>,
+    tg_id: &str,
+) -> anyhow::Result<()> {
+    let addr = test.mock.addr;
+    let description = format!("Unauthorized at http://{addr}/bot{TEST_BOT_TOKEN}/sendMessage");
+    test.mock.queue([
+        (
+            StatusCode::UNAUTHORIZED,
+            json!({"ok": false, "error_code": 401, "description": description}),
+        ),
+        telegram_success(103),
+    ]);
+    test.notify_admin("Name=AuthFail401&Description=PermanentError")
+        .await?;
+    let failed = recv_telegram(&mut test.mock.rx, 30).await?;
+    failed.message("AuthFail401")?;
+    wait_for_telegram_deliveries(test.app, &test.token, tg_id, |records| {
+        records.iter().any(is_telegram_auth_failure)
+    })
+    .await?;
+
+    // A retry would precede this sentinel in the same endpoint's FIFO.
+    test.notify_admin("Name=SentinelAfter401&Description=ConfirmNoRetry")
+        .await?;
+    let next = recv_telegram(&mut test.mock.rx, 30).await?;
+    next.message("SentinelAfter401")?;
+    let records = wait_for_telegram_deliveries(test.app, &test.token, tg_id, |records| {
+        records
+            .iter()
+            .any(|record| record["Event"] == "notifications.admin" && record["Success"] == true)
+    })
+    .await?;
+    let mut failures = records
+        .iter()
+        .filter(|record| is_telegram_auth_failure(record));
+    let failure = failures
+        .next()
+        .context("missing 401 delivery after sentinel")?;
+    ensure!(failure["NotifierKey"] == "telegram");
+    ensure!(failures.next().is_none(), "duplicate 401 delivery");
+    ensure!(test.mock.rx.is_empty(), "unexpected request after sentinel");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_telegram_movie_send_photo_and_fallback_on_400_and_429() -> anyhow::Result<()> {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
+    let app = TestApp::spawn_with_webhooks().await;
+    app.allow_loopback_telegram_for_tests();
+    let mut test = TelegramTest::start(&app).await?;
+    let result = async {
+        let lib_id = test.create_library("movies").await?;
+        let movie = MediaItemInsert {
+            library_id: lib_id,
+            item_type: "Movie".into(),
+            name: "Scarecrow <A&B>".into(),
+            overview: Some("Two drifters <cross> & travel.".into()),
+            provider_ids: json!({"Tmdb": "31587"}),
+            path: Some("/media/movies/Scarecrow (1973) - 2160p.UHD.BluRay.REMUX.DTS-FD.mkv".into()),
+            ..Default::default()
+        };
+        let movie_id = items::insert(&app.state.db, &movie).await?;
+        test.upload_artwork(movie_id, "Primary").await?;
+        let tg_id = test
+            .subscribe(lib_id, &["library.new", "notifications.admin"])
+            .await?;
+        check_telegram_photo_retry(&mut test, lib_id, movie_id, &tg_id).await?;
+        check_telegram_photo_fallback(&mut test, lib_id, &tg_id).await?;
+        check_telegram_unauthorized(&mut test, &tg_id).await
+    }
+    .await;
+    test.cleanup().await?;
+    result
+}
+
+struct TelegramSeries {
+    library_id: i64,
+    series_id: i64,
+    season_id: i64,
+}
+
+impl TelegramSeries {
+    async fn insert(pool: &emby_db::PgPool, library_id: i64) -> anyhow::Result<Self> {
+        let series = MediaItemInsert {
+            library_id,
+            item_type: "Series".into(),
+            name: "Dark".into(),
+            is_folder: true,
+            is_synthetic: true,
+            provider_ids: json!({"Tmdb": "70523"}),
+            overview: Some("A missing child sets four families on a frantic hunt.".into()),
+            ..Default::default()
+        };
+        let series_id = items::insert(pool, &series).await?;
+        let season = MediaItemInsert {
+            library_id,
+            item_type: "Season".into(),
+            name: "Season 1".into(),
+            index_number: Some(1),
+            parent_id: Some(series_id),
+            series_id: Some(series_id),
+            is_folder: true,
+            is_synthetic: true,
+            ..Default::default()
+        };
+        Ok(Self {
+            library_id,
+            series_id,
+            season_id: items::insert(pool, &season).await?,
+        })
+    }
+
+    async fn insert_episodes(
+        &self,
+        pool: &emby_db::PgPool,
+        first: i32,
+    ) -> anyhow::Result<[i64; 3]> {
+        let mut ids = [0; 3];
+        for (id, number) in ids.iter_mut().zip(first..) {
+            let episode = MediaItemInsert {
+                library_id: self.library_id,
+                item_type: "Episode".into(),
+                name: format!("S01E{number:02}"),
+                parent_id: Some(self.season_id),
+                series_id: Some(self.series_id),
+                season_id: Some(self.season_id),
+                parent_index_number: Some(1),
+                index_number: Some(number),
+                path: Some(format!("/media/tvshows/Dark/S01E{number:02}.mkv")),
+                ..Default::default()
+            };
+            *id = items::insert(pool, &episode).await?;
+        }
+        Ok(ids)
+    }
+}
+
+async fn check_telegram_series_edit(
+    test: &mut TelegramTest<'_>,
+    series: &TelegramSeries,
+    tg_id: &str,
+    barrier_receiver: &ReceiverState,
+) -> anyhow::Result<()> {
+    let pool = &test.app.state.db;
+    let [ep4, ep5, ep6] = series.insert_episodes(pool, 4).await?;
+    test.emit_library_new(series.library_id, vec![ep4, ep5, ep6]);
+
+    // The dispatcher finishes enqueuing all three episodes in Stage A before it
+    // dequeues this admin event. The edit must recheck which episodes still exist.
+    test.notify_admin("Name=StageABarrier").await?;
+    let barrier = wait_for_events(barrier_receiver, 1).await;
+    ensure!(barrier[0].payload["Title"] == "StageABarrier");
+    let deleted = items::delete(pool, ep6).await?;
+    ensure!(deleted.version_ids.contains(&ep6), "S01E06 was not deleted");
+
+    test.mock.queue([telegram_success(777)]);
+    let edit = recv_telegram(&mut test.mock.rx, 30).await?;
+    ensure!(
+        edit.method == "editMessageCaption",
+        "received {}",
+        edit.method
+    );
+    let body = edit.json_body.context("missing editMessageCaption JSON")?;
+    ensure!(body["message_id"] == 777);
+    ensure!(body["chat_id"] == "123456789");
+    ensure!(body["parse_mode"] == "HTML");
+    let caption = body["caption"].as_str().context("missing edited caption")?;
+    ensure!(
+        caption.contains("S01E01–E05"),
+        "unexpected caption {caption}"
+    );
+    ensure!(caption.contains("共 5 集"));
+    ensure!(!caption.contains("E06"));
+    test.wait_for_library_deliveries(tg_id, 2).await?;
+    ensure!(test.mock.send_photo_count.load(Ordering::SeqCst) == 1);
+    ensure!(test.mock.rx.is_empty(), "unexpected request after edit");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_telegram_series_batch_coalescing_and_in_place_edit_caption() -> anyhow::Result<()> {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
+    let app = TestApp::spawn_with_webhooks().await;
+    app.allow_loopback_telegram_for_tests();
+    let mut test = TelegramTest::start(&app).await?;
+    let (url, barrier_receiver, barrier_handle) = spawn_mock_receiver().await;
+    let result = async {
+        let lib_id = test.create_library("tvshows").await?;
+        let series = TelegramSeries::insert(&app.state.db, lib_id).await?;
+        let [ep1, ep2, ep3] = series.insert_episodes(&app.state.db, 1).await?;
+        test.upload_artwork(series.series_id, "Backdrop").await?;
+        let tg_id = test.subscribe(lib_id, &["library.new"]).await?;
+        test.create_endpoint(json!({
+            "NotifierKey": "webhooks",
+            "FriendlyName": "Stage A barrier",
+            "Enabled": true,
+            "EventIds": ["notifications.admin"],
+            "Options": {"Url": url, "EnableMultipartFormData": "false"}
+        }))
+        .await?;
+
+        test.mock.queue([telegram_success(777)]);
+        test.emit_library_new(lib_id, vec![ep1, ep2, ep3]);
+        let photo = recv_telegram(&mut test.mock.rx, 30).await?;
+        let caption = photo.photo_caption()?;
+        ensure!(
+            caption.contains("S01E01–E03"),
+            "unexpected caption {caption}"
+        );
+        ensure!(caption.contains("共 3 集"));
+
+        // The delivery record appears only after the dispatcher caches message 777.
+        test.wait_for_library_deliveries(&tg_id, 1).await?;
+        check_telegram_series_edit(&mut test, &series, &tg_id, &barrier_receiver).await
+    }
+    .await;
+    barrier_handle.abort();
+    test.cleanup().await?;
+    result
 }

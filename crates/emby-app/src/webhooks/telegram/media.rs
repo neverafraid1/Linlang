@@ -140,12 +140,11 @@ async fn resolve_local_artwork(
     if stored.path.trim().is_empty() || is_remote_url_path(&stored.path) {
         return None;
     }
-    let path = PathBuf::from(&stored.path);
     match artwork
-        .image_roots(&path, Some(&stored), AccessPrincipal::AnonymousImage)
+        .allowed_image_roots_db_only(Some(&stored), AccessPrincipal::AnonymousImage)
         .await
     {
-        Ok(roots) if !roots.is_empty() => Some((path, roots)),
+        Ok(roots) if !roots.is_empty() => Some((PathBuf::from(stored.path), roots)),
         Ok(_) => {
             tracing::warn!(
                 entity_id,

@@ -3,14 +3,16 @@ use super::NotificationEndpoint;
 use super::dispatcher::{ConfigSnapshot, WebhookDeliveryRecord};
 use super::payload::WebhookPayload;
 use super::telegram::batching::{
-    BulkDigestUnit, EditCacheKey, MAX_SERIES_BATCH_VERSION_IDS, ReadyTelegramJob, TelegramCoalescer,
+    BulkDigestUnit, EditCacheKey, MAX_SERIES_BATCH_VERSION_IDS, ReadyTelegramJob, SeriesBatchKey,
+    TelegramCoalescer,
 };
 use super::telegram::dispatch::TelegramWorkerFeedback;
-use super::telegram::rate_limit::ChatThrottle;
+use super::telegram::rate_limit::{ChatReservationGuard, ChatThrottle, reserve_chat};
 use chrono::{DateTime, Utc};
 use emby_core::webhook::WebhookEvent;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant as Deadline;
 use tracing::warn;
@@ -80,14 +82,27 @@ impl std::io::Write for LimitedJson {
 #[derive(Clone)]
 pub(super) enum DeliveryJob {
     Webhook(Arc<EncodedPayload>),
-    Telegram(TelegramDeliveryJob),
+    Telegram {
+        job: TelegramDeliveryJob,
+        force_text_only: bool,
+    },
 }
 
 impl DeliveryJob {
+    fn is_series_batch(&self) -> bool {
+        matches!(
+            self,
+            Self::Telegram {
+                job: TelegramDeliveryJob::SeriesBatch { .. },
+                ..
+            }
+        )
+    }
+
     fn byte_len(&self) -> usize {
         match self {
             Self::Webhook(body) => body.json.capacity(),
-            Self::Telegram(_) => 0,
+            Self::Telegram { job, .. } => job.estimated_bytes(),
         }
     }
 }
@@ -169,6 +184,24 @@ impl From<ReadyTelegramJob> for TelegramDeliveryJob {
 }
 
 impl TelegramDeliveryJob {
+    fn estimated_bytes(&self) -> usize {
+        let heap = match self {
+            Self::Movie { .. } | Self::SingleEpisode { .. } => 0,
+            Self::SeriesBatch { version_ids, .. } => size_of_val(version_ids.as_slice()),
+            Self::BulkDigest { units, .. } => {
+                let versions = units.iter().map(|unit| match unit {
+                    BulkDigestUnit::SeriesBatch { version_ids, .. } => {
+                        size_of_val(version_ids.as_slice())
+                    }
+                    _ => 0,
+                });
+                size_of_val(units.as_slice()) + versions.sum::<usize>()
+            }
+            Self::GenericEvent { event } => size_of::<WebhookEvent>() + event_heap_bytes(event),
+        };
+        size_of::<Self>() + heap
+    }
+
     pub(super) fn event_id(&self) -> &'static str {
         match self {
             Self::GenericEvent { event } => event.event_id(),
@@ -194,6 +227,112 @@ impl TelegramDeliveryJob {
     }
 }
 
+// Charge the allocation behind each Arc to every destination retaining it.
+fn event_heap_bytes(event: &WebhookEvent) -> usize {
+    match event {
+        WebhookEvent::LibraryNew { item_ids, .. } => item_ids.capacity() * size_of::<i64>(),
+        WebhookEvent::LibraryDeleted { items, .. } => {
+            let summaries = items.iter().map(|item| {
+                size_of_val(item)
+                    + item.name.heap_bytes()
+                    + item.item_type.heap_bytes()
+                    + item.path.heap_bytes()
+                    + item.series_name.heap_bytes()
+                    + item.provider_ids.heap_bytes()
+            });
+            summaries.sum()
+        }
+        WebhookEvent::Playback {
+            session_id,
+            device_id,
+            play_session_id,
+            media_source_id,
+            ..
+        } => {
+            session_id.heap_bytes()
+                + device_id.heap_bytes()
+                + play_session_id.heap_bytes()
+                + media_source_id.heap_bytes()
+        }
+        WebhookEvent::ItemUserData { device_id, .. } => device_id.heap_bytes(),
+        WebhookEvent::User {
+            user_name,
+            device_name,
+            client_name,
+            device_id,
+            remote_end_point,
+            ..
+        } => {
+            user_name.heap_bytes()
+                + device_name.heap_bytes()
+                + client_name.heap_bytes()
+                + device_id.heap_bytes()
+                + remote_end_point.heap_bytes()
+        }
+        WebhookEvent::ScheduledTask {
+            task_id,
+            task_name,
+            task_key,
+            error_message,
+            ..
+        } => {
+            task_id.heap_bytes()
+                + task_name.heap_bytes()
+                + task_key.heap_bytes()
+                + error_message.heap_bytes()
+        }
+        WebhookEvent::AdminNotification {
+            name,
+            description,
+            image_url,
+            url,
+            level,
+        } => {
+            name.heap_bytes()
+                + description.heap_bytes()
+                + image_url.heap_bytes()
+                + url.heap_bytes()
+                + level.heap_bytes()
+        }
+        WebhookEvent::SystemStartup => 0,
+    }
+}
+
+trait HeapBytes {
+    fn heap_bytes(&self) -> usize;
+}
+
+impl HeapBytes for String {
+    fn heap_bytes(&self) -> usize {
+        self.capacity()
+    }
+}
+
+impl<T: HeapBytes> HeapBytes for Option<T> {
+    fn heap_bytes(&self) -> usize {
+        self.as_ref().map_or(0, HeapBytes::heap_bytes)
+    }
+}
+
+impl HeapBytes for Value {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::String(text) => text.capacity(),
+            Self::Array(values) => {
+                values.capacity() * size_of::<Value>()
+                    + values.iter().map(HeapBytes::heap_bytes).sum::<usize>()
+            }
+            Self::Object(fields) => fields
+                .iter()
+                .map(|(key, value)| {
+                    size_of::<(String, Value)>() + key.capacity() + value.heap_bytes()
+                })
+                .sum(),
+            Self::Null | Self::Bool(_) | Self::Number(_) => 0,
+        }
+    }
+}
+
 struct Delivery {
     updated_at: DateTime<Utc>,
     job: DeliveryJob,
@@ -204,6 +343,7 @@ pub(super) struct Attempt {
     pub(super) record: Option<WebhookDeliveryRecord>,
     pub(super) retryable: bool,
     pub(super) cooldown: Option<Duration>,
+    pub(super) photo_permanently_rejected: bool,
     pub(super) telegram: Option<TelegramWorkerFeedback>,
 }
 
@@ -213,9 +353,42 @@ impl Attempt {
             record: None,
             retryable: false,
             cooldown: None,
+            photo_permanently_rejected: false,
             telegram: None,
         }
     }
+}
+
+enum ParkState {
+    Until {
+        updated_at: DateTime<Utc>,
+        // None represents a deadline beyond the clock range.
+        deadline: Option<Deadline>,
+    },
+    WaitingForChat {
+        updated_at: DateTime<Utc>,
+        chat_key: (String, String),
+    },
+}
+
+impl ParkState {
+    fn updated_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::Until { updated_at, .. } | Self::WaitingForChat { updated_at, .. } => *updated_at,
+        }
+    }
+
+    fn deadline(&self) -> Option<Deadline> {
+        match self {
+            Self::Until { deadline, .. } => *deadline,
+            Self::WaitingForChat { .. } => None,
+        }
+    }
+}
+
+struct TaskOwner {
+    endpoint_id: Uuid,
+    chat_key: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -223,26 +396,37 @@ struct EndpointQueue {
     items: VecDeque<Delivery>,
     bytes: usize,
     grouped: usize,
-    // None inside the tuple means an unrepresentably far future deadline.
-    parked: Option<(DateTime<Utc>, Option<Deadline>)>,
+    parked: Option<ParkState>,
 }
 
 #[derive(Default)]
 pub(super) struct Deliveries {
     endpoints: HashMap<Uuid, EndpointQueue>,
     ready: VecDeque<Uuid>,
-    owners: HashMap<tokio::task::Id, Uuid>,
+    owners: HashMap<tokio::task::Id, TaskOwner>,
     pub(super) count: usize,
     bytes: usize,
 }
 
 impl Deliveries {
+    #[cfg(test)]
+    pub(super) fn queued_jobs(&self, id: Uuid) -> impl Iterator<Item = &DeliveryJob> {
+        self.endpoints[&id]
+            .items
+            .iter()
+            .map(|delivery| &delivery.job)
+    }
+
     pub(super) fn next_ready(
         &mut self,
         snapshot: &ConfigSnapshot,
-        chat_throttle: &ChatThrottle,
+        chat_throttle: &Arc<Mutex<ChatThrottle>>,
         now: Deadline,
-    ) -> Option<(Arc<NotificationEndpoint>, DeliveryJob)> {
+    ) -> Option<(
+        Arc<NotificationEndpoint>,
+        DeliveryJob,
+        Option<ChatReservationGuard>,
+    )> {
         while let Some(id) = self.ready.pop_front() {
             let Some(q) = self.endpoints.get_mut(&id) else {
                 continue;
@@ -254,23 +438,59 @@ impl Deliveries {
                 self.advance(id);
                 continue;
             };
-            if let Some(target) = endpoint.target.as_telegram()
-                && let Some(until) = chat_throttle.check_ready(&target.canonical_chat_key(), now)
-            {
-                q.parked = Some((head.updated_at, Some(until)));
-                continue;
-            }
-            return Some((Arc::clone(endpoint), head.job.clone()));
+            let Some(target) = endpoint.target.as_telegram() else {
+                return Some((Arc::clone(endpoint), head.job.clone(), None));
+            };
+            let key = target.canonical_chat_key();
+            let updated_at = head.updated_at;
+            // A completed worker drops its guard before the dispatcher joins it.
+            // Its pacing feedback must be applied before this chat can restart.
+            let awaiting_feedback = self
+                .owners
+                .values()
+                .any(|owner| owner.chat_key.as_ref() == Some(&key));
+            q.parked = Some(match reserve_chat(chat_throttle, key.clone(), now) {
+                Ok(guard) if !awaiting_feedback => {
+                    return Some((Arc::clone(endpoint), head.job.clone(), Some(guard)));
+                }
+                Err(Some(until)) => ParkState::Until {
+                    updated_at,
+                    deadline: Some(until),
+                },
+                Ok(_) | Err(None) => ParkState::WaitingForChat {
+                    updated_at,
+                    chat_key: key,
+                },
+            });
         }
         None
     }
 
     fn is_in_flight(&self, id: Uuid) -> bool {
-        self.owners.values().any(|&owner| owner == id)
+        self.owners.values().any(|owner| owner.endpoint_id == id)
     }
 
-    pub(super) fn started(&mut self, task: tokio::task::Id, id: Uuid) {
-        self.owners.insert(task, id);
+    pub(super) fn started(
+        &mut self,
+        task: tokio::task::Id,
+        id: Uuid,
+        chat_key: Option<(String, String)>,
+    ) {
+        self.owners.insert(
+            task,
+            TaskOwner {
+                endpoint_id: id,
+                chat_key,
+            },
+        );
+    }
+
+    fn finish_owner(&mut self, task: tokio::task::Id) -> Option<Uuid> {
+        let owner = self.owners.remove(&task)?;
+        if let Some(chat_key) = owner.chat_key {
+            self.wake_chat(&chat_key);
+        }
+        Some(owner.endpoint_id)
     }
 
     pub(super) fn finish(
@@ -286,13 +506,13 @@ impl Deliveries {
                     panicked = error.is_panic(),
                     "Notification delivery worker failed"
                 );
-                if let Some(id) = self.owners.remove(&error.id()) {
+                if let Some(id) = self.finish_owner(error.id()) {
                     self.advance(id);
                 }
                 return None;
             }
         };
-        let id = self.owners.remove(&task)?;
+        let id = self.finish_owner(task)?;
         if self.park(id, snapshot, &attempt) {
             return None;
         }
@@ -316,14 +536,15 @@ impl Deliveries {
         // An in-flight head stays charged until its worker reports completion.
         // Its final send and retry checks independently consult the live map.
         self.endpoints.retain(|&id, q| {
-            let mut active = self.owners.values().any(|&owner| owner == id);
+            let mut active = self.owners.values().any(|owner| owner.endpoint_id == id);
             q.items.retain(|item| {
                 if std::mem::take(&mut active) || snapshot.live(id, item.updated_at).is_some() {
                     return true;
                 }
                 self.count -= 1;
-                self.bytes -= item.job.byte_len();
-                q.bytes -= item.job.byte_len();
+                let bytes = item.job.byte_len();
+                self.bytes -= bytes;
+                q.bytes -= bytes;
                 false
             });
             q.grouped != 0 || !q.items.is_empty() || q.parked.is_some()
@@ -333,7 +554,10 @@ impl Deliveries {
     }
 
     fn room_with_external(&self, id: Uuid, bytes: usize, ext_ep: usize, ext_global: usize) -> bool {
-        if self.count + ext_global >= MAX_GLOBAL_QUEUE || self.bytes + bytes > GLOBAL_BYTES {
+        if self.count + ext_global >= MAX_GLOBAL_QUEUE
+            || bytes > ENDPOINT_BYTES
+            || bytes > GLOBAL_BYTES - self.bytes
+        {
             return false;
         }
         match self.endpoints.get(&id) {
@@ -412,7 +636,10 @@ impl Deliveries {
         self.push_job(
             id,
             updated_at,
-            DeliveryJob::Telegram(job),
+            DeliveryJob::Telegram {
+                job,
+                force_text_only: false,
+            },
             ext_ep,
             ext_global,
         )
@@ -446,47 +673,74 @@ impl Deliveries {
         true
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Series identity, batch and shared queue budgets"
-    )]
-    pub(super) fn push_or_merge_telegram_series(
+    pub(super) fn try_merge_pending_telegram_series(
         &mut self,
         id: Uuid,
         updated_at: DateTime<Utc>,
         library_id: i64,
         series_entity_id: i64,
+        version_ids: &[i64],
+        overflow_count: usize,
+    ) -> bool {
+        // A worker owns the active head's immutable retry source.
+        let skip = usize::from(self.is_in_flight(id));
+        let Some(q) = self.endpoints.get_mut(&id) else {
+            return false;
+        };
+        let room = (ENDPOINT_BYTES - q.bytes).min(GLOBAL_BYTES - self.bytes);
+        for delivery in q.items.iter_mut().skip(skip) {
+            if delivery.updated_at != updated_at || !delivery.job.is_series_batch() {
+                continue;
+            }
+            let before = delivery.job.byte_len();
+            if let DeliveryJob::Telegram {
+                job:
+                    TelegramDeliveryJob::SeriesBatch {
+                        library_id: lib,
+                        series_entity_id: sid,
+                        version_ids: existing,
+                        overflow_count: overflow,
+                    },
+                ..
+            } = &mut delivery.job
+                && *lib == library_id
+                && *sid == series_entity_id
+            {
+                merge_versions(existing, overflow, version_ids, overflow_count, room);
+                let delta = delivery.job.byte_len() - before;
+                q.bytes += delta;
+                self.bytes += delta;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn push_or_merge_telegram_series(
+        &mut self,
+        key: SeriesBatchKey,
         version_ids: Vec<i64>,
         overflow_count: usize,
         ext_ep: usize,
         ext_global: usize,
     ) -> bool {
-        // An active head is the retry source for a worker's immutable batch.
-        let skip = usize::from(self.is_in_flight(id));
-        if let Some(q) = self.endpoints.get_mut(&id) {
-            for delivery in q.items.iter_mut().skip(skip) {
-                if delivery.updated_at == updated_at
-                    && let DeliveryJob::Telegram(TelegramDeliveryJob::SeriesBatch {
-                        library_id: lib,
-                        series_entity_id: sid,
-                        version_ids: existing,
-                        overflow_count: overflow,
-                    }) = &mut delivery.job
-                    && *lib == library_id
-                    && *sid == series_entity_id
-                {
-                    merge_versions(existing, overflow, version_ids, overflow_count);
-                    return true;
-                }
-            }
+        if self.try_merge_pending_telegram_series(
+            key.endpoint_id,
+            key.updated_at,
+            key.library_id,
+            key.series_entity_id,
+            &version_ids,
+            overflow_count,
+        ) {
+            return true;
         }
         let job = TelegramDeliveryJob::SeriesBatch {
-            library_id,
-            series_entity_id,
+            library_id: key.library_id,
+            series_entity_id: key.series_entity_id,
             version_ids,
             overflow_count,
         };
-        self.push_telegram(id, updated_at, job, ext_ep, ext_global)
+        self.push_telegram(key.endpoint_id, key.updated_at, job, ext_ep, ext_global)
     }
 
     pub(super) fn group(
@@ -532,8 +786,9 @@ impl Deliveries {
         };
         if let Some(item) = q.items.pop_front() {
             self.count -= 1;
-            self.bytes -= item.job.byte_len();
-            q.bytes -= item.job.byte_len();
+            let bytes = item.job.byte_len();
+            self.bytes -= bytes;
+            q.bytes -= bytes;
         }
         if q.parked.is_none() {
             if !q.items.is_empty() {
@@ -557,18 +812,24 @@ impl Deliveries {
         if snapshot.live(id, head.updated_at).is_none() {
             return false;
         }
-        let (retry, delay) = match head.job {
+        let (retry, delay) = match &mut head.job {
             DeliveryJob::Webhook(_) => {
                 let retry = RETRY_DELAYS.get(head.attempts).copied();
                 (retry, retry.max(attempt.cooldown))
             }
-            DeliveryJob::Telegram(_) => {
+            DeliveryJob::Telegram {
+                force_text_only, ..
+            } => {
+                *force_text_only |= attempt.photo_permanently_rejected;
                 let retry = TELEGRAM_RETRY_DELAYS.get(head.attempts).copied();
                 (retry, retry.map(|delay| attempt.cooldown.unwrap_or(delay)))
             }
         };
         if let Some(delay) = delay {
-            q.parked = Some((head.updated_at, Deadline::now().checked_add(delay)));
+            q.parked = Some(ParkState::Until {
+                updated_at: head.updated_at,
+                deadline: Deadline::now().checked_add(delay),
+            });
         }
         head.attempts += 1;
         retry.is_some()
@@ -576,17 +837,23 @@ impl Deliveries {
 
     pub(super) fn drop_pending_telegram_on_shutdown(&mut self) {
         self.endpoints.retain(|&id, q| {
-            let mut active = self.owners.values().any(|&owner| owner == id);
-            let before = q.items.len();
+            let mut active = self.owners.values().any(|owner| owner.endpoint_id == id);
+            let drop_head = !active
+                && q.items
+                    .front()
+                    .is_some_and(|head| matches!(head.job, DeliveryJob::Telegram { .. }));
             q.items.retain(|delivery| {
-                std::mem::take(&mut active) || matches!(delivery.job, DeliveryJob::Webhook(_))
+                if std::mem::take(&mut active) || matches!(delivery.job, DeliveryJob::Webhook(_)) {
+                    return true;
+                }
+                let bytes = delivery.job.byte_len();
+                self.bytes -= bytes;
+                q.bytes -= bytes;
+                self.count -= 1;
+                false
             });
-            self.count -= before - q.items.len();
-            if q.items
-                .front()
-                .is_none_or(|head| matches!(head.job, DeliveryJob::Telegram(_)))
-            {
-                q.parked = None;
+            if drop_head && q.parked.take().is_some() && !q.items.is_empty() {
+                self.ready.push_back(id);
             }
             q.grouped != 0 || !q.items.is_empty()
         });
@@ -595,21 +862,30 @@ impl Deliveries {
     }
 
     pub(super) fn next_wakeup(&self) -> Option<Deadline> {
-        self.endpoints.values().filter_map(|q| q.parked?.1).min()
+        self.endpoints
+            .values()
+            .filter_map(|q| q.parked.as_ref()?.deadline())
+            .min()
     }
 
     pub(super) fn wake_due(&mut self, now: Deadline) {
-        self.wake_if(|_, _, deadline| deadline.is_some_and(|end| end <= now));
+        self.wake_if(|_, state| state.deadline().is_some_and(|end| end <= now));
+    }
+
+    fn wake_chat(&mut self, chat_key: &(String, String)) {
+        self.wake_if(|_, state| {
+            matches!(state, ParkState::WaitingForChat { chat_key: key, .. } if key == chat_key)
+        });
     }
 
     fn retire_stale(&mut self, snapshot: &ConfigSnapshot) {
-        self.wake_if(|id, rev, _| snapshot.live(id, rev).is_none());
+        self.wake_if(|id, state| snapshot.live(id, state.updated_at()).is_none());
     }
 
-    fn wake_if(&mut self, should_wake: impl Fn(Uuid, DateTime<Utc>, Option<Deadline>) -> bool) {
+    fn wake_if(&mut self, should_wake: impl Fn(Uuid, &ParkState) -> bool) {
         self.endpoints.retain(|&id, q| {
-            if let Some((rev, end)) = q.parked
-                && should_wake(id, rev, end)
+            if let Some(state) = &q.parked
+                && should_wake(id, state)
             {
                 q.parked = None;
                 if !q.items.is_empty() {
@@ -624,13 +900,15 @@ impl Deliveries {
 fn merge_versions(
     existing: &mut Vec<i64>,
     overflow: &mut usize,
-    incoming: Vec<i64>,
+    incoming: &[i64],
     incoming_overflow: usize,
+    room_bytes: usize,
 ) {
+    let limit = MAX_SERIES_BATCH_VERSION_IDS.min(existing.len() + room_bytes / size_of::<i64>());
     let mut seen: HashSet<_> = existing.iter().copied().collect();
     *overflow = overflow.saturating_add(incoming_overflow);
-    for id in incoming.into_iter().filter(|id| seen.insert(*id)) {
-        if existing.len() < MAX_SERIES_BATCH_VERSION_IDS {
+    for id in incoming.iter().copied().filter(|id| seen.insert(*id)) {
+        if existing.len() < limit {
             existing.push(id);
         } else {
             *overflow = overflow.saturating_add(1);
@@ -782,6 +1060,7 @@ mod tests {
             telegram: None,
             retryable: true,
             cooldown: retry_after(&headers),
+            photo_permanently_rejected: false,
         };
         assert!(queues.park(id, &live, &attempt));
         assert_eq!(queues.ready.pop_front(), Some(other));
@@ -823,12 +1102,25 @@ mod tests {
         assert_eq!(queues.count, MAX_PER_ENDPOINT_QUEUE);
     }
 
+    fn series_key(endpoint_id: Uuid, updated_at: DateTime<Utc>) -> SeriesBatchKey {
+        SeriesBatchKey {
+            endpoint_id,
+            updated_at,
+            library_id: 1,
+            series_entity_id: 2,
+        }
+    }
+
     fn series_at(queues: &Deliveries, id: Uuid, index: usize) -> (&[i64], usize) {
-        let DeliveryJob::Telegram(TelegramDeliveryJob::SeriesBatch {
-            version_ids,
-            overflow_count,
+        let DeliveryJob::Telegram {
+            job:
+                TelegramDeliveryJob::SeriesBatch {
+                    version_ids,
+                    overflow_count,
+                    ..
+                },
             ..
-        }) = &queues.endpoints[&id].items[index].job
+        } = &queues.endpoints[&id].items[index].job
         else {
             panic!("expected a series batch");
         };
@@ -841,16 +1133,17 @@ mod tests {
         let id = Uuid::new_v4();
         let rev = Utc::now();
         let push = |q: &mut Deliveries, ids, overflow| {
-            q.push_or_merge_telegram_series(id, rev, 1, 2, ids, overflow, 0, 0)
+            q.push_or_merge_telegram_series(series_key(id, rev), ids, overflow, 0, 0)
         };
         assert!(push(&mut queues, vec![3, 4], 1));
         assert!(push(&mut queues, vec![4, 5, 5], 2));
         assert_eq!(series_at(&queues, id, 0), (&[3, 4, 5][..], 3));
-        assert_eq!((queues.count, queues.bytes), (1, 0));
+        let bytes = size_of::<TelegramDeliveryJob>() + 3 * size_of::<i64>();
+        assert_eq!((queues.count, queues.bytes), (1, bytes));
         assert_eq!(queues.ready.pop_front(), Some(id));
 
         let worker = tokio::spawn(std::future::ready(()));
-        queues.started(worker.id(), id);
+        queues.started(worker.id(), id, None);
         assert!(push(&mut queues, vec![6, 7], 0));
         assert!(push(&mut queues, (7..=506).collect(), 2));
         assert_eq!(queues.count, 2);
@@ -862,9 +1155,187 @@ mod tests {
         assert_eq!(overflow, 3);
         queues.drop_pending_telegram_on_shutdown();
         assert_eq!(queues.count, 1);
+        assert_eq!((queues.bytes, queues.endpoints[&id].bytes), (bytes, bytes));
         assert_eq!(series_at(&queues, id, 0), (&[3, 4, 5][..], 3));
         worker.await?;
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_photo_retries_stay_text_only_on_parked_head() {
+        let cfg = sample_config();
+        let (id, rev) = (cfg.id, cfg.updated_at);
+        let mut snapshot = ConfigSnapshot::default();
+        snapshot.endpoints.insert(id, Arc::new(cfg));
+        let mut queues = Deliveries::default();
+        assert!(queues.push_telegram(id, rev, movie_job(), 0, 0));
+        assert!(matches!(
+            queues.endpoints[&id].items[0].job,
+            DeliveryJob::Telegram {
+                force_text_only: false,
+                ..
+            }
+        ));
+        for rejected in [true, false] {
+            assert_eq!(queues.ready.pop_front(), Some(id));
+            let attempt = Attempt {
+                retryable: true,
+                cooldown: Some(Duration::from_secs(5)),
+                photo_permanently_rejected: rejected,
+                ..Attempt::skipped()
+            };
+            assert!(queues.park(id, &snapshot, &attempt));
+            assert!(matches!(
+                queues.endpoints[&id].items[0].job,
+                DeliveryJob::Telegram {
+                    force_text_only: true,
+                    ..
+                }
+            ));
+            tokio::time::advance(Duration::from_secs(5)).await;
+            queues.wake_due(Deadline::now());
+        }
+        assert_eq!(queues.ready.pop_front(), Some(id));
+    }
+
+    #[test]
+    fn telegram_bytes_balance_on_merge_advance_invalidate_and_shutdown() {
+        let id = Uuid::new_v4();
+        let rev = Utc::now();
+        let key = series_key(id, rev);
+        let mut queues = Deliveries::default();
+        for removal in 0..3 {
+            assert!(queues.push_or_merge_telegram_series(key, vec![3], 0, 0, 0));
+            let initial = size_of::<TelegramDeliveryJob>() + size_of::<i64>();
+            assert_eq!(
+                (queues.bytes, queues.endpoints[&id].bytes),
+                (initial, initial)
+            );
+            assert!(queues.try_merge_pending_telegram_series(id, rev, 1, 2, &[3, 4, 4], 2));
+            let merged = initial + size_of::<i64>();
+            assert_eq!(
+                (queues.bytes, queues.endpoints[&id].bytes),
+                (merged, merged)
+            );
+            assert_eq!(series_at(&queues, id, 0), (&[3, 4][..], 2));
+            match removal {
+                0 => {
+                    assert_eq!(queues.ready.pop_front(), Some(id));
+                    queues.advance(id);
+                }
+                1 => queues.invalidate(&ConfigSnapshot::default(), &mut HashMap::new()),
+                _ => queues.drop_pending_telegram_on_shutdown(),
+            }
+            assert_eq!((queues.count, queues.bytes), (0, 0));
+            assert!(queues.endpoints.is_empty());
+            assert!(queues.ready.is_empty());
+        }
+    }
+
+    #[test]
+    fn telegram_merge_charges_only_versions_fitting_both_byte_limits() {
+        let id = Uuid::new_v4();
+        let rev = Utc::now();
+        let key = series_key(id, rev);
+        let mut queues = Deliveries::default();
+        assert!(queues.push_or_merge_telegram_series(key, vec![1], 0, 0, 0));
+        // Fill endpoint and global budgets with shared payloads, leaving one ID slot.
+        let remaining = ENDPOINT_BYTES - queues.bytes - size_of::<i64>();
+        let pending = TelegramCoalescer::new();
+        let fill = |bytes| {
+            Arc::new(EncodedPayload {
+                event: "x".into(),
+                json: String::with_capacity(bytes),
+            })
+        };
+        queues.push(id, rev, fill(remaining), &pending);
+        assert!(queues.try_merge_pending_telegram_series(id, rev, 1, 2, &[2, 3, 3], 1));
+        assert_eq!(series_at(&queues, id, 0), (&[1, 2][..], 2));
+        assert_eq!(queues.endpoints[&id].bytes, ENDPOINT_BYTES);
+        assert!(!queues.push_telegram(id, rev, movie_job(), 0, 0));
+        let full = fill(ENDPOINT_BYTES);
+        for _ in 0..2 {
+            queues.push(Uuid::new_v4(), rev, full.clone(), &pending);
+        }
+        let other = Uuid::new_v4();
+        assert!(queues.push_or_merge_telegram_series(series_key(other, rev), vec![1], 0, 0, 0));
+        queues.push(Uuid::new_v4(), rev, fill(remaining), &pending);
+        assert!(queues.try_merge_pending_telegram_series(other, rev, 1, 2, &[2, 3], 0));
+        assert_eq!(series_at(&queues, other, 0), (&[1, 2][..], 1));
+        assert_eq!(queues.bytes, GLOBAL_BYTES);
+        assert!(!queues.push_telegram(other, rev, movie_job(), 0, 0));
+        queues.invalidate(&ConfigSnapshot::default(), &mut HashMap::new());
+        assert_eq!((queues.count, queues.bytes), (0, 0));
+    }
+
+    fn movie_job() -> TelegramDeliveryJob {
+        TelegramDeliveryJob::Movie {
+            library_id: 1,
+            entity_id: 2,
+            version_id: 3,
+        }
+    }
+
+    #[test]
+    fn oversized_generic_event_cannot_create_a_new_endpoint_queue() {
+        let event = WebhookEvent::ItemUserData {
+            kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
+            user_id: Uuid::new_v4(),
+            item_id: 1,
+            library_id: Some(1),
+            device_id: String::with_capacity(ENDPOINT_BYTES),
+            is_favorite: Some(true),
+        };
+        let job = TelegramDeliveryJob::GenericEvent {
+            event: Arc::new(event),
+        };
+        let mut queues = Deliveries::default();
+        assert!(!queues.push_telegram(Uuid::new_v4(), Utc::now(), job, 0, 0));
+        assert!(queues.endpoints.is_empty());
+        assert_eq!((queues.count, queues.bytes), (0, 0));
+    }
+
+    #[test]
+    fn provider_ids_charge_nested_json_keys_arrays_and_strings() {
+        let ids = serde_json::json!({"Tmdb": ["12345", {"other": "test"}]});
+        let containers = 2 * size_of::<(String, Value)>() + 2 * size_of::<Value>();
+        assert!(ids.heap_bytes() >= containers + "Tmdb12345othertest".len());
+    }
+
+    #[test]
+    fn telegram_estimates_digest_versions_and_shared_event_storage() {
+        let digest = TelegramDeliveryJob::BulkDigest {
+            units: vec![
+                BulkDigestUnit::Movie {
+                    library_id: 1,
+                    entity_id: 2,
+                    version_id: 3,
+                },
+                BulkDigestUnit::SeriesBatch {
+                    library_id: 1,
+                    series_entity_id: 4,
+                    version_ids: vec![5, 6, 7],
+                    overflow_count: 20,
+                },
+            ],
+            overflow_count: 0,
+            distinct_units: 2,
+        };
+        let base = size_of::<TelegramDeliveryJob>();
+        assert_eq!(
+            digest.estimated_bytes(),
+            base + 2 * size_of::<BulkDigestUnit>() + 3 * size_of::<i64>()
+        );
+        let event = TelegramDeliveryJob::GenericEvent {
+            event: Arc::new(WebhookEvent::LibraryNew {
+                library_id: 1,
+                item_ids: vec![1, 2, 3],
+            }),
+        };
+        assert_eq!(
+            event.estimated_bytes(),
+            base + size_of::<WebhookEvent>() + 3 * size_of::<i64>()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -874,7 +1345,7 @@ mod tests {
         let mut snapshot = ConfigSnapshot::default();
         snapshot.endpoints.insert(id, Arc::new(cfg));
         let mut queues = Deliveries::default();
-        assert!(queues.push_or_merge_telegram_series(id, rev, 1, 2, vec![3], 0, 0, 0));
+        assert!(queues.push_or_merge_telegram_series(series_key(id, rev), vec![3], 0, 0, 0));
         let mut attempt = Attempt {
             retryable: true,
             ..Attempt::skipped()
@@ -900,7 +1371,7 @@ mod tests {
         let rev = Utc::now();
         assert!(!queues.has_room_for_coalescer(id, MAX_PER_ENDPOINT_QUEUE, MAX_PER_ENDPOINT_QUEUE));
         assert!(!queues.has_room_for_coalescer(id, 0, MAX_GLOBAL_QUEUE));
-        assert!(queues.push_or_merge_telegram_series(id, rev, 1, 2, vec![3], 0, 0, 0));
+        assert!(queues.push_or_merge_telegram_series(series_key(id, rev), vec![3], 0, 0, 0));
         assert!(!queues.has_room_for_coalescer(id, MAX_PER_ENDPOINT_QUEUE - 1, 0));
         assert!(!queues.has_room_for_coalescer(Uuid::new_v4(), 0, MAX_GLOBAL_QUEUE - 1));
         queues.drop_pending_telegram_on_shutdown();

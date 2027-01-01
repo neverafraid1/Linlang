@@ -237,14 +237,7 @@ impl TelegramTarget {
 }
 
 pub fn telegram_outbound_policy() -> OutboundPolicy {
-    #[cfg(feature = "test-support")]
-    {
-        OutboundPolicy::AllowLoopbackForTests
-    }
-    #[cfg(not(feature = "test-support"))]
-    {
-        OutboundPolicy::PublicOnly
-    }
+    OutboundPolicy::PublicOnly
 }
 
 pub fn validate_bot_token(raw: &str) -> AppResult<String> {
@@ -452,6 +445,11 @@ mod tests {
 
     const TOKEN: &str = "123456789:AAH_valid_token_string_123456";
     const PUBLIC: OutboundPolicy = OutboundPolicy::PublicOnly;
+
+    #[test]
+    fn telegram_outbound_policy_is_always_public_only() {
+        assert_eq!(telegram_outbound_policy(), OutboundPolicy::PublicOnly);
+    }
 
     fn parse(overrides: &[(&str, &str)]) -> AppResult<TelegramTarget> {
         let mut options = HashMap::from([("ChatId".into(), "-1001234567890".into())]);

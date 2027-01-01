@@ -124,6 +124,8 @@ pub struct RecentSeriesMessage {
     pub last_updated_at: Instant,
     pub merged_spans: Vec<EpisodeSpan>,
     pub merged_entity_ids: HashSet<i64>,
+    /// Unique unnumbered episodes and count-only overflow, outside the spans.
+    pub extra_count: usize,
     pub total_count: usize,
     pub total_bytes: u64,
 }
@@ -132,7 +134,8 @@ impl RecentSeriesMessage {
     pub fn merge_batch(
         &mut self,
         incoming_spans: &[EpisodeSpan],
-        incoming_entity_ids: &[i64],
+        numbered_entity_ids: &[i64],
+        unnumbered_entity_ids: &[i64],
         overflow_count: usize,
         added_bytes: u64,
         now: Instant,
@@ -140,22 +143,36 @@ impl RecentSeriesMessage {
         let previous = self.merged_entity_ids.len();
         // Beyond the cache limit we can still deduplicate within this incoming batch.
         let mut uncached = HashSet::new();
-        for &id in incoming_entity_ids {
+        for &id in unnumbered_entity_ids {
             if self.merged_entity_ids.len() < MAX_RECENT_MERGED_ENTITY_IDS {
                 self.merged_entity_ids.insert(id);
             } else if !self.merged_entity_ids.contains(&id) {
                 uncached.insert(id);
             }
         }
-        let new_entities = self.merged_entity_ids.len() - previous + uncached.len();
-        self.total_count = self
-            .total_count
-            .saturating_add(new_entities)
+        let new_unnumbered = self.merged_entity_ids.len() - previous + uncached.len();
+        for &id in numbered_entity_ids {
+            if self.merged_entity_ids.len() >= MAX_RECENT_MERGED_ENTITY_IDS {
+                break;
+            }
+            self.merged_entity_ids.insert(id);
+        }
+        self.extra_count = self
+            .extra_count
+            .saturating_add(new_unnumbered)
             .saturating_add(overflow_count);
-        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
         self.merged_spans = merge_episode_spans(&self.merged_spans, incoming_spans);
+        self.total_count = span_episode_count(&self.merged_spans).saturating_add(self.extra_count);
+        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
         self.last_updated_at = now;
     }
+}
+
+pub fn span_episode_count(spans: &[EpisodeSpan]) -> usize {
+    spans
+        .iter()
+        .map(|span| usize::try_from(i64::from(span.end) - i64::from(span.start) + 1).unwrap_or(0))
+        .fold(0usize, usize::saturating_add)
 }
 
 pub fn merge_episode_spans(existing: &[EpisodeSpan], incoming: &[EpisodeSpan]) -> Vec<EpisodeSpan> {
@@ -342,7 +359,11 @@ struct PendingPublishWindow {
 impl PendingPublishWindow {
     fn new(bulk_digest_threshold: u16, now: Instant) -> Self {
         Self {
-            timer: DebounceWindow::new(now, STAGE_B_DEBOUNCE, STAGE_B_MAX_WINDOW),
+            timer: if bulk_digest_threshold == 0 {
+                DebounceWindow::new(now, Duration::ZERO, Duration::ZERO)
+            } else {
+                DebounceWindow::new(now, STAGE_B_DEBOUNCE, STAGE_B_MAX_WINDOW)
+            },
             bulk_digest_threshold,
             units: Vec::new(),
             seen_entities: HashSet::new(),
@@ -367,7 +388,7 @@ impl PendingPublishWindow {
                 return false;
             }
         }
-        if self.units.len() >= MAX_PUBLISH_WINDOW_UNITS {
+        if self.bulk_digest_threshold > 0 && self.units.len() >= MAX_PUBLISH_WINDOW_UNITS {
             self.overflow_count += 1;
             return false;
         }
@@ -501,7 +522,7 @@ impl TelegramCoalescer {
             if window.seen_entities.contains(&entity) {
                 return false;
             }
-            if window.units.len() >= MAX_PUBLISH_WINDOW_UNITS {
+            if threshold > 0 && window.units.len() >= MAX_PUBLISH_WINDOW_UNITS {
                 window.overflow_count += 1;
                 window.timer.slide(now);
                 return true;
@@ -533,6 +554,7 @@ impl TelegramCoalescer {
         &mut self,
         now: Instant,
         is_live: impl Fn(Uuid, DateTime<Utc>) -> bool,
+        mut try_merge_queued_series: impl FnMut(Uuid, DateTime<Utc>, i64, i64, &[i64], usize) -> bool,
     ) -> Vec<(Uuid, DateTime<Utc>, ReadyTelegramJob)> {
         let mut output = Vec::new();
         for (key, batch) in self.due_series(now) {
@@ -541,9 +563,20 @@ impl TelegramCoalescer {
             if !is_live(key.endpoint_id, key.updated_at) {
                 continue;
             }
+            if try_merge_queued_series(
+                key.endpoint_id,
+                key.updated_at,
+                key.library_id,
+                key.series_entity_id,
+                &batch.version_ids,
+                batch.overflow_count,
+            ) {
+                continue;
+            }
             if self
                 .lookup_recent_series(&key.edit_key(), batch.edit_window, now)
                 .is_some()
+                || batch.bulk_digest_threshold == 0
             {
                 output.push((key.endpoint_id, key.updated_at, batch.into_unit(key).into()));
             } else {
@@ -762,9 +795,13 @@ mod tests {
         TelegramEnqueueItem::movie(1, id, id)
     }
 
+    fn no_queued_series(_: Uuid, _: DateTime<Utc>, _: i64, _: i64, _: &[i64], _: usize) -> bool {
+        false
+    }
+
     fn flush(batches: &mut TelegramCoalescer) -> Vec<ReadyTelegramJob> {
         batches
-            .flush_all_due(Instant::now(), |_, _| true)
+            .flush_all_due(Instant::now(), |_, _| true, no_queued_series)
             .into_iter()
             .map(|(_, _, job)| job)
             .collect()
@@ -788,6 +825,7 @@ mod tests {
             last_updated_at: now,
             merged_spans: Vec::new(),
             merged_entity_ids: HashSet::new(),
+            extra_count: 0,
             total_count: 0,
             total_bytes: 0,
         }
@@ -1027,18 +1065,72 @@ mod tests {
         enqueue_mixed(&mut batches, &ep);
         let other_library = TelegramEnqueueItem::movie(2, 1, 40);
         assert!(enqueue(&mut batches, &ep, other_library));
-        advance(STAGE_B_DEBOUNCE).await;
-        assert!(flush(&mut batches).is_empty());
-        advance(STAGE_B_DEBOUNCE).await;
         let jobs = flush(&mut batches);
-        assert_eq!(jobs.len(), 6);
+        assert_eq!(jobs.len(), 5);
+        assert!(
+            jobs.iter()
+                .all(|job| matches!(job, ReadyTelegramJob::Movie { .. }))
+        );
+        assert_eq!(batches.pending_units(), 1);
+        advance(Duration::from_secs(5)).await;
         assert!(matches!(
-            jobs.last(),
-            Some(ReadyTelegramJob::SeriesBatch {
+            flush(&mut batches).as_slice(),
+            [ReadyTelegramJob::SeriesBatch {
                 series_entity_id: 9,
                 ..
-            })
+            }]
         ));
+        assert_eq!(batches.pending_units(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_digests_publish_all_505_movies_immediately() {
+        let mut batches = TelegramCoalescer::new();
+        let mut ep = endpoint(1, 5);
+        let EndpointTarget::Telegram(target) = &mut ep.target else {
+            panic!("expected a Telegram fixture");
+        };
+        target.bulk_digest_threshold = 0;
+        for id in 1..=505 {
+            assert!(enqueue(&mut batches, &ep, movie(id)));
+        }
+        assert_eq!(batches.next_deadline(), Some(Instant::now()));
+        let expected: Vec<_> = (1..=505)
+            .map(|id| ReadyTelegramJob::from(movie(id).single_unit()))
+            .collect();
+        assert_eq!(flush(&mut batches), expected);
+        assert_eq!(batches.pending_units(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stage_a_merges_queued_series_before_edits_and_digest_promotion() {
+        let mut batches = TelegramCoalescer::new();
+        let ep = endpoint(1, 5);
+        batches.record_sent_series(edit_key(&ep, 9), message(99));
+        let mut queued = vec![8];
+        enqueue_mixed(&mut batches, &ep);
+        advance(STAGE_B_DEBOUNCE).await;
+        let ready = batches.flush_all_due(
+            Instant::now(),
+            |_, _| true,
+            |id, rev, lib, series, versions, overflow| {
+                assert_eq!(
+                    (id, rev, lib, series, overflow),
+                    (ep.id, ep.updated_at, 1, 9, 0)
+                );
+                queued.extend_from_slice(versions);
+                true
+            },
+        );
+        assert_eq!(queued, [8, 10]);
+        let expected: Vec<_> = (1..=4)
+            .map(|id| {
+                let job = ReadyTelegramJob::from(movie(id).single_unit());
+                (ep.id, ep.updated_at, job)
+            })
+            .collect();
+        assert_eq!(ready, expected);
+        assert_eq!(batches.pending_units(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1113,12 +1205,14 @@ mod tests {
         let sent = msg.sent_at;
         let span = |season, start, end| EpisodeSpan { season, start, end };
         msg.merged_entity_ids = (1..=499).collect();
+        msg.extra_count = 496;
         msg.total_count = 499;
         msg.total_bytes = 7;
         msg.merged_spans = vec![span(1, 1, 3)];
         advance(Duration::from_secs(3)).await;
         msg.merge_batch(
             &[span(2, 1, 1), span(1, 4, 5)],
+            &[502, 503],
             &[499, 500, 500, 501, 501],
             3,
             100,
@@ -1126,7 +1220,8 @@ mod tests {
         );
         assert_eq!(msg.merged_spans, [span(1, 1, 5), span(2, 1, 1)]);
         assert_eq!(msg.merged_entity_ids, (1..=500).collect::<HashSet<_>>());
-        assert_eq!(msg.total_count, 504);
+        assert_eq!(msg.extra_count, 501);
+        assert_eq!(msg.total_count, 507);
         assert_eq!(msg.total_bytes, 107);
         assert_eq!(msg.sent_at, sent);
         assert_eq!(msg.last_updated_at, Instant::now());
@@ -1171,10 +1266,14 @@ mod tests {
         }
         advance(STAGE_B_DEBOUNCE).await;
         let live = |id: Uuid, _| id != Uuid::from_u128(3);
-        assert!(batches.flush_all_due(Instant::now(), live).is_empty());
+        assert!(
+            batches
+                .flush_all_due(Instant::now(), live, no_queued_series)
+                .is_empty()
+        );
         assert_eq!(batches.pending_units(), 6);
         advance(STAGE_B_DEBOUNCE).await;
-        let jobs = batches.flush_all_due(Instant::now(), live);
+        let jobs = batches.flush_all_due(Instant::now(), live, no_queued_series);
         assert_eq!(jobs.len(), 6);
         let (groups, rest) = jobs.as_chunks::<3>();
         assert!(rest.is_empty());

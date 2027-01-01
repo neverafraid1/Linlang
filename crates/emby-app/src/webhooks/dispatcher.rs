@@ -13,6 +13,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc, watch};
@@ -31,7 +32,8 @@ use super::queue::{
     SeriesGroupKey, TelegramDeliveryJob,
 };
 use super::telegram::batching::{
-    ReadyTelegramJob, RecentSeriesMessage, TelegramCoalescer, TelegramEnqueueItem, TelegramItemKind,
+    ReadyTelegramJob, RecentSeriesMessage, SeriesBatchKey, TelegramCoalescer, TelegramEnqueueItem,
+    TelegramItemKind,
 };
 use super::telegram::config::telegram_outbound_policy;
 use super::telegram::dispatch::{
@@ -336,10 +338,12 @@ impl DispatchState {
                 version_ids,
                 overflow_count,
             } => self.queues.push_or_merge_telegram_series(
-                id,
-                rev,
-                library_id,
-                series_entity_id,
+                SeriesBatchKey {
+                    endpoint_id: id,
+                    updated_at: rev,
+                    library_id,
+                    series_entity_id,
+                },
                 version_ids,
                 overflow_count,
                 ext_ep,
@@ -358,7 +362,7 @@ fn recent_for_job(
     job: &DeliveryJob,
     now: Deadline,
 ) -> Option<RecentSeriesMessage> {
-    let DeliveryJob::Telegram(job) = job else {
+    let DeliveryJob::Telegram { job, .. } = job else {
         return None;
     };
     let key = job.edit_key(endpoint)?;
@@ -383,7 +387,8 @@ pub struct WebhookService {
     artwork: Artwork,
     remote_images: RemoteImages,
     telegram_http_client: Arc<ProxyHttpClientCache>,
-    pub(super) telegram_policy: OutboundPolicy,
+    allow_loopback_telegram: AtomicBool,
+    shutting_down: AtomicBool,
     chat_throttle: Arc<StdMutex<ChatThrottle>>,
     auth_fail_seen: Arc<StdMutex<HashMap<String, Instant>>>,
 }
@@ -404,7 +409,8 @@ impl crate::runtime::ServiceFactory {
             artwork,
             remote_images,
             telegram_http_client: Arc::new(ProxyHttpClientCache::new()),
-            telegram_policy: telegram_outbound_policy(),
+            allow_loopback_telegram: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             chat_throttle: Arc::new(StdMutex::new(ChatThrottle::new())),
             jobs: self.jobs.clone(),
             db: self.db.clone(),
@@ -425,6 +431,19 @@ impl crate::runtime::ServiceFactory {
     }
 }
 impl WebhookService {
+    pub(super) fn telegram_policy(&self) -> OutboundPolicy {
+        if self.allow_loopback_telegram.load(Ordering::Acquire) {
+            OutboundPolicy::AllowLoopbackForTests
+        } else {
+            telegram_outbound_policy()
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn allow_loopback_telegram_for_tests(&self) {
+        self.allow_loopback_telegram.store(true, Ordering::Release);
+    }
+
     pub async fn reload(&self) -> AppResult<()> {
         let _owner = self.publication.lock().await;
         self.reload_owned().await
@@ -447,7 +466,7 @@ impl WebhookService {
         let mut endpoints = HashMap::new();
         let mut has_deleted = false;
         for row in &rows {
-            match NotificationEndpoint::from_row_with_policy(row, self.telegram_policy) {
+            match NotificationEndpoint::from_row_with_policy(row, self.telegram_policy()) {
                 Ok(cfg) => {
                     has_deleted |= cfg.event_ids.contains("library.deleted");
                     endpoints.insert(cfg.id, Arc::new(cfg));
@@ -582,7 +601,7 @@ impl WebhookService {
     pub(super) async fn ensure_published(&self, row: &UserNotificationRow) -> AppResult<()> {
         let expected = row
             .enabled
-            .then(|| NotificationEndpoint::from_row_with_policy(row, self.telegram_policy))
+            .then(|| NotificationEndpoint::from_row_with_policy(row, self.telegram_policy()))
             .transpose()?;
         let current = {
             let snapshot = self.configs.read().await;
@@ -602,7 +621,7 @@ impl WebhookService {
     ) -> AppResult<()> {
         let config = saved
             .filter(|row| row.enabled)
-            .map(|row| NotificationEndpoint::from_row_with_policy(row, self.telegram_policy))
+            .map(|row| NotificationEndpoint::from_row_with_policy(row, self.telegram_policy()))
             .transpose()?;
         let mut snapshot = self.configs.write().await;
         if !snapshot.ready {
@@ -692,15 +711,16 @@ impl WebhookService {
         route_client(snapshot, host, &addresses).map_err(|error| (error, false))
     }
 
-    fn telegram_deps(&self) -> TelegramDispatchDeps<'_> {
+    pub(super) fn telegram_deps(&self) -> TelegramDispatchDeps<'_> {
         TelegramDispatchDeps {
             db: &self.db,
             artwork: &self.artwork,
             remote_images: &self.remote_images,
             runtime_config: &self.runtime_config,
             telegram_http_client: &self.telegram_http_client,
-            telegram_policy: self.telegram_policy,
+            telegram_policy: self.telegram_policy(),
             configs: &self.configs,
+            shutting_down: &self.shutting_down,
         }
     }
 
@@ -768,6 +788,11 @@ impl WebhookService {
         false
     }
 
+    fn begin_drain(&self, state: &mut DispatchState) {
+        self.shutting_down.store(true, Ordering::Release);
+        state.start_drain(&self.chat_throttle);
+    }
+
     /// A single owner serializes admission, per-endpoint delivery and completion.
     pub fn spawn_dispatcher(
         self: Arc<Self>,
@@ -780,10 +805,12 @@ impl WebhookService {
             let mut workers = JoinSet::new();
             loop {
                 if state.drain.is_none()
-                    && (*shutdown_rx.borrow() || shutdown_rx.has_changed().is_err())
+                    && ((rx.is_closed() && rx.is_empty())
+                        || *shutdown_rx.borrow()
+                        || shutdown_rx.has_changed().is_err())
                 {
+                    self.begin_drain(&mut state);
                     rx.close();
-                    state.start_drain(&self.chat_throttle);
                 }
                 if state.drain.is_some_and(|end| Deadline::now() >= end) {
                     break;
@@ -816,8 +843,8 @@ impl WebhookService {
         tokio::select! {
             biased;
             _ = wait_for_shutdown(shutdown_rx), if state.drain.is_none() => {
+                self.begin_drain(state);
                 rx.close();
-                state.start_drain(&self.chat_throttle);
             }
             Some(joined) = workers.join_next_with_id(), if !workers.is_empty() => {
                 self.finish_delivery(state, joined).await;
@@ -840,7 +867,7 @@ impl WebhookService {
                         warn!(%error, "Failed to load notification event data");
                     }
                 } else {
-                    state.start_drain(&self.chat_throttle);
+                    self.begin_drain(state);
                 }
             }
         }
@@ -867,9 +894,15 @@ impl WebhookService {
         }
         let ready = {
             let snapshot = self.configs.read().await;
-            state
-                .coalescer
-                .flush_all_due(now, |id, rev| snapshot.live(id, rev).is_some())
+            state.coalescer.flush_all_due(
+                now,
+                |id, rev| snapshot.live(id, rev).is_some(),
+                |id, rev, library, series, versions, overflow| {
+                    state.queues.try_merge_pending_telegram_series(
+                        id, rev, library, series, versions, overflow,
+                    )
+                },
+            )
         };
         for (id, rev, job) in ready {
             state.enqueue_ready(id, rev, job);
@@ -886,17 +919,20 @@ impl WebhookService {
         let now = Deadline::now();
         queues.wake_due(now);
         while workers.len() < MAX_CONCURRENT_DELIVERIES {
-            let next = queues.next_ready(&snapshot, &lock_unpoisoned(&self.chat_throttle), now);
-            let Some((endpoint, job)) = next else {
+            let next = queues.next_ready(&snapshot, &self.chat_throttle, now);
+            let Some((endpoint, job, reservation)) = next else {
                 break;
             };
             // The previous worker's feedback is applied before advancing this FIFO.
             let recent = recent_for_job(coalescer, &endpoint, &job, now);
             let id = endpoint.id;
             let service = Arc::clone(self);
-            let task =
-                workers.spawn(async move { service.execute_job(&endpoint, job, recent).await });
-            queues.started(task.id(), id);
+            let chat_key = reservation.as_ref().map(|guard| guard.chat_key().clone());
+            let task = workers.spawn(async move {
+                let _reservation = reservation;
+                service.execute_job(&endpoint, job, recent).await
+            });
+            queues.started(task.id(), id, chat_key);
         }
     }
 
@@ -910,10 +946,24 @@ impl WebhookService {
             (EndpointTarget::Webhook(webhook), DeliveryJob::Webhook(body)) => {
                 self.attempt(endpoint, webhook, &body, true).await
             }
-            (EndpointTarget::Telegram(target), DeliveryJob::Telegram(job)) => {
+            (
+                EndpointTarget::Telegram(target),
+                DeliveryJob::Telegram {
+                    job,
+                    force_text_only,
+                },
+            ) => {
                 let name = current_server_name(self).await;
-                execute_telegram_job(&self.telegram_deps(), endpoint, target, &job, recent, &name)
-                    .await
+                execute_telegram_job(
+                    &self.telegram_deps(),
+                    endpoint,
+                    target,
+                    &job,
+                    force_text_only,
+                    recent,
+                    &name,
+                )
+                .await
             }
             _ => {
                 warn!(id = %endpoint.id, "Discarding job with mismatched notification channel");
@@ -999,6 +1049,7 @@ impl WebhookService {
             record: Some(record),
             retryable,
             cooldown,
+            photo_permanently_rejected: false,
             telegram: None,
         }
     }
@@ -1736,30 +1787,32 @@ pub(super) fn sample_config() -> NotificationEndpoint {
 }
 
 #[cfg(test)]
+pub(super) fn telegram_endpoint() -> AppResult<NotificationEndpoint> {
+    use super::telegram::config::parse_telegram_options_from_request;
+
+    let options = HashMap::from([
+        ("ChatId".into(), "123".into()),
+        ("DebounceSeconds".into(), "5".into()),
+    ]);
+    let target = parse_telegram_options_from_request(
+        &options,
+        "123456789:AAH_fixture_token_string_123456".into(),
+        OutboundPolicy::PublicOnly,
+    )?;
+    Ok(NotificationEndpoint {
+        target: EndpointTarget::Telegram(target),
+        ..sample_config()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::webhooks::telegram::{
         batching::{EditCacheKey, STAGE_B_DEBOUNCE},
-        config::parse_telegram_options_from_request,
         rate_limit::PRIVATE_CHAT_INTERVAL,
     };
     use emby_core::webhook::{ItemUserDataWebhookKind, PlaybackWebhookKind};
-
-    fn telegram_endpoint() -> AppResult<NotificationEndpoint> {
-        let options = HashMap::from([
-            ("ChatId".into(), "123".into()),
-            ("DebounceSeconds".into(), "5".into()),
-        ]);
-        let target = parse_telegram_options_from_request(
-            &options,
-            "123456789:AAH_fixture_token_string_123456".into(),
-            OutboundPolicy::PublicOnly,
-        )?;
-        Ok(NotificationEndpoint {
-            target: EndpointTarget::Telegram(target),
-            ..sample_config()
-        })
-    }
 
     async fn flush_episode(
         service: &WebhookService,
@@ -1786,11 +1839,177 @@ mod tests {
         let snapshot = service.configs.read().await;
         let now = Deadline::now();
         state.queues.wake_due(now);
-        let throttle = lock_unpoisoned(&service.chat_throttle);
         state
             .queues
-            .next_ready(&snapshot, &throttle, now)
-            .map(|(_, job)| job)
+            .next_ready(&snapshot, &service.chat_throttle, now)
+            .map(|(_, job, _)| job)
+    }
+
+    async fn queued_chat_pair(
+        service: &WebhookService,
+    ) -> AppResult<(DispatchState, (String, String), Uuid)> {
+        let first = telegram_endpoint()?;
+        let Some(target) = first.target.as_telegram() else {
+            panic!("expected Telegram");
+        };
+        let key = target.canonical_chat_key();
+        let second_id = Uuid::new_v4();
+        let second = NotificationEndpoint {
+            id: second_id,
+            ..first.clone()
+        };
+        let mut state = DispatchState::default();
+        let mut snapshot = service.configs.write().await;
+        for endpoint in [first, second] {
+            // An empty library event lets real workers finish without DB or HTTP calls.
+            let job = TelegramDeliveryJob::GenericEvent {
+                event: Arc::new(WebhookEvent::LibraryNew {
+                    library_id: 1,
+                    item_ids: vec![],
+                }),
+            };
+            assert!(
+                state
+                    .queues
+                    .push_telegram(endpoint.id, endpoint.updated_at, job, 0, 0)
+            );
+            snapshot.endpoints.insert(endpoint.id, Arc::new(endpoint));
+        }
+        Ok((state, key, second_id))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_chat_endpoints_wait_for_completion_and_pacing() -> anyhow::Result<()> {
+        let service = Arc::new(crate::runtime::tests::test_state().webhooks());
+        let (mut state, key, second_id) = queued_chat_pair(&service).await?;
+        let mut workers = JoinSet::new();
+        service
+            .pump_deliveries(&mut state.queues, &state.coalescer, &mut workers)
+            .await;
+        assert_eq!(workers.len(), 1);
+        assert!(lock_unpoisoned(&service.chat_throttle).is_in_flight(&key));
+        assert!(state.queues.next_wakeup().is_none());
+        let Some(joined) = workers.join_next_with_id().await else {
+            anyhow::bail!("missing first worker");
+        };
+        let (task, mut attempt) = joined?;
+        assert!(!lock_unpoisoned(&service.chat_throttle).is_in_flight(&key));
+        assert!(pop_ready(&service, &mut state).await.is_none());
+        // Simulate successful HTTP feedback for the otherwise skipped test job.
+        attempt.telegram = Some(TelegramWorkerFeedback {
+            chat_key: key,
+            is_group: false,
+            attempted_send: true,
+            retry_after: None,
+            series_update: SeriesCacheUpdate::None,
+        });
+        service
+            .finish_delivery(&mut state, Ok((task, attempt)))
+            .await;
+        assert!(pop_ready(&service, &mut state).await.is_none());
+        assert_eq!(
+            state.queues.next_wakeup(),
+            Some(Deadline::now() + PRIVATE_CHAT_INTERVAL)
+        );
+        tokio::time::advance(PRIVATE_CHAT_INTERVAL).await;
+        let now = Deadline::now();
+        state.queues.wake_due(now);
+        let snapshot = service.configs.read().await;
+        let next = state
+            .queues
+            .next_ready(&snapshot, &service.chat_throttle, now);
+        assert_eq!(next.map(|(endpoint, _, _)| endpoint.id), Some(second_id));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn panicked_worker_releases_chat_and_wakes_waiting_endpoint() -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let (mut state, key, second_id) = queued_chat_pair(&service).await?;
+        let mut workers = JoinSet::<Attempt>::new();
+        let first = {
+            let snapshot = service.configs.read().await;
+            state
+                .queues
+                .next_ready(&snapshot, &service.chat_throttle, Deadline::now())
+        };
+        let Some((endpoint, _, Some(guard))) = first else {
+            anyhow::bail!("first endpoint did not reserve its chat");
+        };
+        let task = workers.spawn(async move {
+            let _reservation = guard;
+            panic!("simulated worker panic");
+        });
+        state
+            .queues
+            .started(task.id(), endpoint.id, Some(key.clone()));
+        assert!(pop_ready(&service, &mut state).await.is_none());
+        let Some(joined) = workers.join_next_with_id().await else {
+            anyhow::bail!("missing panicked worker");
+        };
+        assert!(matches!(&joined, Err(error) if error.is_panic()));
+        service.finish_delivery(&mut state, joined).await;
+        assert!(!lock_unpoisoned(&service.chat_throttle).is_in_flight(&key));
+        let snapshot = service.configs.read().await;
+        let next = state
+            .queues
+            .next_ready(&snapshot, &service.chat_throttle, Deadline::now());
+        assert_eq!(next.map(|(endpoint, _, _)| endpoint.id), Some(second_id));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_series_absorbs_stage_a_without_folding_four_movies() -> AppResult<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let endpoint = Arc::new(telegram_endpoint()?);
+        let Some(target) = endpoint.target.as_telegram() else {
+            panic!("expected Telegram");
+        };
+        service
+            .configs
+            .write()
+            .await
+            .endpoints
+            .insert(endpoint.id, endpoint.clone());
+        let mut state = DispatchState::default();
+        flush_episode(&service, &mut state, &endpoint, 11).await;
+        for id in 1..=4 {
+            let movie = TelegramEnqueueItem::movie(1, id, id);
+            assert!(state.coalescer.enqueue_library_item(
+                &endpoint,
+                target,
+                movie,
+                Deadline::now()
+            ));
+        }
+        let second = TelegramEnqueueItem::episode(1, 12, 12, Some(42));
+        assert!(
+            state
+                .coalescer
+                .enqueue_library_item(&endpoint, target, second, Deadline::now())
+        );
+        tokio::time::advance(STAGE_B_DEBOUNCE).await;
+        service.flush_telegram(&mut state, Deadline::now()).await;
+        assert_eq!(state.coalescer.pending_units(), 0);
+        assert_eq!(state.queues.count, 5);
+        let mut jobs = state.queues.queued_jobs(endpoint.id);
+        assert!(matches!(
+            jobs.next(),
+            Some(DeliveryJob::Telegram {
+                job: TelegramDeliveryJob::SeriesBatch { version_ids, .. },
+                ..
+            }) if version_ids.as_slice() == [11, 12]
+        ));
+        for id in 1..=4 {
+            assert!(matches!(
+                jobs.next(),
+                Some(DeliveryJob::Telegram {
+                    job: TelegramDeliveryJob::Movie { version_id, .. },
+                    ..
+                }) if *version_id == id
+            ));
+        }
+        Ok(())
     }
 
     fn confirmed_attempt(endpoint: &NotificationEndpoint, key: EditCacheKey) -> Attempt {
@@ -1805,6 +2024,7 @@ mod tests {
             last_updated_at: now,
             merged_spans: vec![],
             merged_entity_ids: HashSet::from([11]),
+            extra_count: 1,
             total_count: 1,
             total_bytes: 100,
         };
@@ -1836,7 +2056,7 @@ mod tests {
             panic!("batch A was not ready");
         };
         assert!(recent_for_job(&state.coalescer, &endpoint, &first, Deadline::now()).is_none());
-        let DeliveryJob::Telegram(first) = first else {
+        let DeliveryJob::Telegram { job: first, .. } = first else {
             panic!("expected a Telegram batch");
         };
         let Some(key) = first.edit_key(&endpoint) else {
@@ -1851,7 +2071,11 @@ mod tests {
             };
             attempt
         });
-        state.queues.started(task.id(), endpoint.id);
+        let chat = endpoint
+            .target
+            .as_telegram()
+            .map(|t| t.canonical_chat_key());
+        state.queues.started(task.id(), endpoint.id, chat);
         flush_episode(&service, &mut state, &endpoint, 12).await;
         assert_eq!(state.queues.count, 2);
         assert!(pop_ready(&service, &mut state).await.is_none());
@@ -1924,6 +2148,7 @@ mod tests {
         let attempt = Attempt {
             retryable: true,
             cooldown: Some(delay),
+            photo_permanently_rejected: false,
             telegram: Some(TelegramWorkerFeedback {
                 chat_key,
                 is_group: false,
@@ -1934,14 +2159,17 @@ mod tests {
             record: None,
         };
         let task = workers.spawn(std::future::ready(attempt));
-        state.queues.started(task.id(), endpoint.id);
+        state
+            .queues
+            .started(task.id(), endpoint.id, Some(target.canonical_chat_key()));
         let item = TelegramEnqueueItem::movie(1, 12, 12);
         assert!(
             state
                 .coalescer
                 .enqueue_library_item(&endpoint, target, item, Deadline::now())
         );
-        state.start_drain(&service.chat_throttle);
+        service.begin_drain(&mut state);
+        assert!(service.shutting_down.load(Ordering::Acquire));
         let Some(joined) = workers.join_next_with_id().await else {
             panic!("missing worker result");
         };
@@ -2116,7 +2344,7 @@ mod tests {
             assert!(snapshot.live(other.id, other.updated_at).is_some());
             assert!(
                 queues
-                    .next_ready(&snapshot, &ChatThrottle::new(), Deadline::now())
+                    .next_ready(&snapshot, &service.chat_throttle, Deadline::now())
                     .is_none()
             );
         }

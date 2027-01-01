@@ -2,7 +2,7 @@
 
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[derive(Clone, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "user_notifications")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
@@ -25,6 +25,28 @@ pub struct Model {
     pub custom_headers: Json,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model")
+            .field("id", &self.id)
+            .field("notifier_key", &self.notifier_key)
+            .field("friendly_name", &self.friendly_name)
+            .field("enabled", &self.enabled)
+            .field("user_id", &self.user_id)
+            .field("user_ids", &self.user_ids)
+            .field("device_ids", &self.device_ids)
+            .field("library_ids", &self.library_ids)
+            .field("event_ids", &self.event_ids)
+            .field("is_self_notification", &self.is_self_notification)
+            .field("group_items", &self.group_items)
+            .field("options", &"[REDACTED]")
+            .field("custom_headers", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

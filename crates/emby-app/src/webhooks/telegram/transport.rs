@@ -67,9 +67,12 @@ pub enum TelegramResponseDecision {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TelegramSendOutcome {
     pub delivered: bool,
+    pub aborted: bool,
+    pub calls_sent: usize,
+    pub photo_permanently_rejected: bool,
     pub message_id: Option<i64>,
     pub sent_with_photo: bool,
     pub evicted_edit_key: bool,
@@ -376,18 +379,21 @@ impl Call<'_> {
 }
 
 impl TelegramSendOutcome {
+    pub fn aborted() -> Self {
+        Self {
+            aborted: true,
+            ..Self::default()
+        }
+    }
+
     fn success(call: Call<'_>, status: u16, returned_id: Option<i64>) -> Self {
         let message_id = returned_id.or_else(|| call.edit_id().filter(|&id| id > 0));
         Self {
             delivered: true,
             message_id,
             sent_with_photo: call.with_photo(),
-            evicted_edit_key: false,
-            retryable: false,
-            retry_after: None,
             status_code: Some(status),
-            error_message: None,
-            duration_ms: 0,
+            ..Self::default()
         }
     }
 
@@ -399,15 +405,11 @@ impl TelegramSendOutcome {
         retry_after: Option<Duration>,
     ) -> Self {
         Self {
-            delivered: false,
-            message_id: None,
-            sent_with_photo: false,
-            evicted_edit_key: false,
             retryable,
             retry_after,
             status_code,
             error_message: Some(redact_telegram_token(description, &target.bot_token)),
-            duration_ms: 0,
+            ..Self::default()
         }
     }
 }
@@ -553,31 +555,57 @@ pub async fn execute_telegram_action(
     target: &TelegramTarget,
     action: &TelegramApiAction,
 ) -> TelegramSendOutcome {
+    execute_telegram_action_with_guard(client, target, action, || std::future::ready(false)).await
+}
+
+pub async fn execute_telegram_action_with_guard<F, Fut>(
+    client: &reqwest::Client,
+    target: &TelegramTarget,
+    action: &TelegramApiAction,
+    should_abort: F,
+) -> TelegramSendOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
     let started = Instant::now();
-    let mut outcome = execute_calls(action, |call| send_once(client, target, call)).await;
+    let mut outcome =
+        execute_calls(action, should_abort, |call| send_once(client, target, call)).await;
     outcome.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     outcome
 }
 
-async fn execute_calls<'a, F: Future<Output = Step>>(
+async fn execute_calls<'a, F: Future<Output = Step>, Fut: Future<Output = bool>>(
     action: &'a TelegramApiAction,
+    mut should_abort: impl FnMut() -> Fut,
     mut send: impl FnMut(Call<'a>) -> F,
 ) -> TelegramSendOutcome {
     let mut call = action.initial_call();
     let mut evicted_edit_key = false;
+    let mut photo_permanently_rejected = false;
+    let mut calls_sent = 0;
     // Only edits can advance to a fresh send, and only a photo can advance
     // to text. A text send always terminates the sequence.
     let mut outcome = loop {
+        if should_abort().await {
+            break TelegramSendOutcome::aborted();
+        }
+        calls_sent += 1;
         match send(call).await {
             Step::FreshSend => {
                 evicted_edit_key = true;
                 call = action.fresh_send();
             }
-            Step::SendMessage => call = action.send_message(),
+            Step::SendMessage => {
+                photo_permanently_rejected = true;
+                call = action.send_message();
+            }
             Step::Finished(outcome) => break outcome,
         }
     };
     outcome.evicted_edit_key = evicted_edit_key;
+    outcome.photo_permanently_rejected = photo_permanently_rejected;
+    outcome.calls_sent = calls_sent;
     outcome
 }
 
@@ -926,6 +954,90 @@ mod tests {
         Ok(())
     }
 
+    fn photo_action() -> TelegramApiAction {
+        TelegramApiAction::SendPhoto {
+            caption_html: "caption".into(),
+            fallback_text_html: "text".into(),
+            jpeg_bytes: vec![1, 2],
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_aborts_before_initial_call() {
+        let outcome = execute_calls(
+            &photo_action(),
+            || ready(true),
+            |_| -> std::future::Ready<Step> { panic!("unexpected initial call") },
+        )
+        .await;
+        assert!(outcome.aborted);
+        assert_eq!(outcome.calls_sent, 0);
+        assert!(!outcome.retryable);
+        assert!(outcome.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn guard_aborts_before_photo_and_stale_edit_fallbacks() -> crate::AppResult<()> {
+        let target = target()?;
+        let edit = TelegramApiAction::EditMessageCaption {
+            message_id: 42,
+            caption_html: "caption".into(),
+            fallback_fresh_photo: None,
+            fallback_fresh_text_html: "text".into(),
+        };
+        for (action, reason, stale) in [
+            (photo_action(), "IMAGE_PROCESS_FAILED", false),
+            (edit, "MESSAGE_ID_INVALID", true),
+        ] {
+            let body = json!({"ok": false, "description": reason}).to_string();
+            let sent = std::cell::Cell::new(false);
+            let outcome = execute_calls(
+                &action,
+                || ready(sent.get()),
+                |call| {
+                    assert!(!sent.replace(true), "unexpected fallback");
+                    ready(response_step(&target, call, 400, &body))
+                },
+            )
+            .await;
+            assert!(outcome.aborted);
+            assert_eq!(outcome.calls_sent, 1);
+            assert_eq!(outcome.evicted_edit_key, stale);
+            assert_eq!(outcome.photo_permanently_rejected, !stale);
+            assert!(!outcome.delivered && !outcome.retryable);
+            assert!(outcome.error_message.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_photo_stays_rejected_after_text_rate_limit() -> crate::AppResult<()> {
+        let target = target()?;
+        let outcome = execute_calls(
+            &photo_action(),
+            || ready(false),
+            |call| {
+                let (status, body) = match call {
+                    Call::SendPhoto(..) => {
+                        (400, r#"{"ok":false,"description":"IMAGE_PROCESS_FAILED"}"#)
+                    }
+                    Call::SendMessage("text") => {
+                        (429, r#"{"ok":false,"parameters":{"retry_after":5}}"#)
+                    }
+                    _ => panic!("unexpected Telegram call"),
+                };
+                ready(response_step(&target, call, status, body))
+            },
+        )
+        .await;
+        assert_eq!(outcome.calls_sent, 2);
+        assert!(outcome.photo_permanently_rejected);
+        assert!(outcome.retryable);
+        assert_eq!(outcome.retry_after, Some(Duration::from_secs(5)));
+        assert!(!outcome.delivered);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stale_caption_can_fall_back_to_photo_then_text_once() -> crate::AppResult<()> {
         let target = target()?;
@@ -936,15 +1048,19 @@ mod tests {
             fallback_fresh_text_html: "full text".into(),
         };
         let mut calls = Vec::new();
-        let outcome = execute_calls(&action, |call| {
-            calls.push(call);
-            let (status, body) = match calls.len() {
-                1 => (400, r#"{"ok":false,"description":"MESSAGE_ID_INVALID"}"#),
-                2 => (400, r#"{"ok":false,"description":"CAPTION_TOO_LONG"}"#),
-                _ => (200, r#"{"ok":true,"result":{"message_id":81}}"#),
-            };
-            ready(response_step(&target, call, status, body))
-        })
+        let outcome = execute_calls(
+            &action,
+            || ready(false),
+            |call| {
+                calls.push(call);
+                let (status, body) = match calls.len() {
+                    1 => (400, r#"{"ok":false,"description":"MESSAGE_ID_INVALID"}"#),
+                    2 => (400, r#"{"ok":false,"description":"CAPTION_TOO_LONG"}"#),
+                    _ => (200, r#"{"ok":true,"result":{"message_id":81}}"#),
+                };
+                ready(response_step(&target, call, status, body))
+            },
+        )
         .await;
         assert_eq!(
             calls,
@@ -955,6 +1071,8 @@ mod tests {
             ]
         );
         assert!(outcome.delivered);
+        assert_eq!(outcome.calls_sent, 3);
+        assert!(outcome.photo_permanently_rejected);
         assert!(outcome.evicted_edit_key);
         assert!(!outcome.sent_with_photo);
         assert_eq!(outcome.message_id, Some(81));
@@ -977,18 +1095,22 @@ mod tests {
             },
         ] {
             let mut calls = Vec::new();
-            let outcome = execute_calls(&action, |call| {
-                calls.push(call);
-                let (status, body) = if calls.len() == 1 {
-                    (
-                        400,
-                        r#"{"ok":false,"description":"message to edit not found"}"#,
-                    )
-                } else {
-                    (429, r#"{"ok":false,"parameters":{"retry_after":240}}"#)
-                };
-                ready(response_step(&target, call, status, body))
-            })
+            let outcome = execute_calls(
+                &action,
+                || ready(false),
+                |call| {
+                    calls.push(call);
+                    let (status, body) = if calls.len() == 1 {
+                        (
+                            400,
+                            r#"{"ok":false,"description":"message to edit not found"}"#,
+                        )
+                    } else {
+                        (429, r#"{"ok":false,"parameters":{"retry_after":240}}"#)
+                    };
+                    ready(response_step(&target, call, status, body))
+                },
+            )
             .await;
             assert_eq!(
                 calls,

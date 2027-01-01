@@ -1,7 +1,10 @@
 //! Shared pacing for each canonical (API base URL, chat ID) pair.
 
-use std::{collections::HashMap, time::Duration};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use emby_core::concurrency::lock_unpoisoned;
 use tokio::time::Instant;
 
 pub const PRIVATE_CHAT_INTERVAL: Duration = Duration::from_millis(1100);
@@ -11,6 +14,7 @@ pub const MAX_TRACKED_CHATS: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThrottleDecision {
     Ready,
+    InFlight,
     WaitUntil(Instant),
 }
 
@@ -42,6 +46,7 @@ impl ChatGate {
 #[derive(Debug, Default)]
 pub struct ChatThrottle {
     gates: HashMap<(String, String), ChatGate>,
+    in_flight: HashSet<(String, String)>,
 }
 
 impl ChatThrottle {
@@ -65,8 +70,34 @@ impl ChatThrottle {
     }
 
     pub fn decide(&self, key: &(String, String), now: Instant) -> ThrottleDecision {
+        if self.is_in_flight(key) {
+            return ThrottleDecision::InFlight;
+        }
         self.check_ready(key, now)
             .map_or(ThrottleDecision::Ready, ThrottleDecision::WaitUntil)
+    }
+
+    pub fn try_reserve(
+        &mut self,
+        key: (String, String),
+        now: Instant,
+    ) -> Result<(), Option<Instant>> {
+        match self.decide(&key, now) {
+            ThrottleDecision::InFlight => Err(None),
+            ThrottleDecision::WaitUntil(until) => Err(Some(until)),
+            ThrottleDecision::Ready => {
+                self.in_flight.insert(key);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn release(&mut self, key: &(String, String)) {
+        self.in_flight.remove(key);
+    }
+
+    pub fn is_in_flight(&self, key: &(String, String)) -> bool {
+        self.in_flight.contains(key)
     }
 
     /// Synchronous tests only need to observe explicit Telegram cooldowns.
@@ -132,6 +163,7 @@ impl ChatThrottle {
 
     pub fn clear(&mut self) {
         self.gates.clear();
+        self.in_flight.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -139,7 +171,37 @@ impl ChatThrottle {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.gates.is_empty()
+        self.gates.is_empty() && self.in_flight.is_empty()
+    }
+}
+
+/// Holds a chat slot through worker completion without holding the mutex during I/O.
+pub struct ChatReservationGuard {
+    throttle: Arc<Mutex<ChatThrottle>>,
+    key: (String, String),
+}
+
+pub fn reserve_chat(
+    throttle: &Arc<Mutex<ChatThrottle>>,
+    key: (String, String),
+    now: Instant,
+) -> Result<ChatReservationGuard, Option<Instant>> {
+    lock_unpoisoned(throttle).try_reserve(key.clone(), now)?;
+    Ok(ChatReservationGuard {
+        throttle: Arc::clone(throttle),
+        key,
+    })
+}
+
+impl ChatReservationGuard {
+    pub fn chat_key(&self) -> &(String, String) {
+        &self.key
+    }
+}
+
+impl Drop for ChatReservationGuard {
+    fn drop(&mut self) {
+        lock_unpoisoned(&self.throttle).release(&self.key);
     }
 }
 
@@ -150,6 +212,71 @@ mod tests {
 
     fn chat(id: &str) -> (String, String) {
         ("https://api.telegram.org".into(), id.into())
+    }
+
+    #[test]
+    fn reservation_distinguishes_in_flight_from_pacing() {
+        let mut throttle = ChatThrottle::new();
+        let key = chat("123");
+        let now = Instant::now();
+        assert_eq!(throttle.try_reserve(key.clone(), now), Ok(()));
+        assert!(!throttle.is_empty());
+        throttle.record_send(key.clone(), false, now);
+        assert_eq!(throttle.decide(&key, now), ThrottleDecision::InFlight);
+        assert_eq!(throttle.try_reserve(key.clone(), now), Err(None));
+        throttle.release(&key);
+        assert_eq!(
+            throttle.try_reserve(key.clone(), now),
+            Err(Some(now + PRIVATE_CHAT_INTERVAL))
+        );
+        assert_eq!(
+            throttle.try_reserve(key, now + PRIVATE_CHAT_INTERVAL),
+            Ok(())
+        );
+        throttle.clear();
+        assert!(throttle.is_empty());
+    }
+
+    #[test]
+    fn chat_guard_releases_on_drop_and_unwind() {
+        let throttle = Arc::new(Mutex::new(ChatThrottle::new()));
+        let key = chat("123");
+        let now = Instant::now();
+        let Ok(guard) = reserve_chat(&throttle, key.clone(), now) else {
+            panic!("chat should be available");
+        };
+        assert_eq!(guard.chat_key(), &key);
+        assert!(matches!(
+            reserve_chat(&throttle, key.clone(), now),
+            Err(None)
+        ));
+        drop(guard);
+        assert!(!lock_unpoisoned(&throttle).is_in_flight(&key));
+        let result = std::panic::catch_unwind(|| {
+            let Ok(_guard) = reserve_chat(&throttle, key.clone(), now) else {
+                return;
+            };
+            panic!("worker failed");
+        });
+        assert!(result.is_err());
+        assert!(lock_unpoisoned(&throttle).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abort_before_first_poll_releases_chat_reservation() {
+        let throttle = Arc::new(Mutex::new(ChatThrottle::new()));
+        let key = chat("123");
+        let Ok(guard) = reserve_chat(&throttle, key.clone(), Instant::now()) else {
+            panic!("chat should be available");
+        };
+        let worker = tokio::spawn(async move {
+            let _reservation = guard;
+            std::future::pending::<()>().await;
+        });
+        assert!(lock_unpoisoned(&throttle).is_in_flight(&key));
+        worker.abort();
+        assert!(matches!(worker.await, Err(error) if error.is_cancelled()));
+        assert!(lock_unpoisoned(&throttle).is_empty());
     }
 
     #[tokio::test(start_paused = true)]

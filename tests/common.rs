@@ -140,6 +140,7 @@ async fn persist_background_updates(
 /// A running test application instance.
 pub struct TestApp {
     pub(crate) state: ServiceFactory,
+    pub(crate) webhooks: Arc<emby_app::webhooks::WebhookService>,
     /// Observe requests for the process supervisor without acting on the test process.
     pub(crate) control_rx: watch::Receiver<emby_app::types::ServerControl>,
     pub(crate) posterizarr: Arc<emby_app::posterizarr::PosterizarrService>,
@@ -186,6 +187,11 @@ impl TestApp {
     #[allow(dead_code)]
     pub async fn spawn_with_webhooks() -> Self {
         Self::spawn_inner(None, true, None, PlaybackMode::Disabled).await
+    }
+
+    #[allow(dead_code)]
+    pub fn allow_loopback_telegram_for_tests(&self) {
+        self.webhooks.allow_loopback_telegram_for_tests();
     }
 
     /// Spawn a test application with the live in-process ScrobbleDispatcher
@@ -375,6 +381,7 @@ impl TestApp {
         });
         let posterizarr = wiring.posterizarr.clone();
         let clouddrive = wiring.clouddrive.clone();
+        let webhooks = Arc::clone(&wiring.webhooks);
         let service = http_sql::build_service(wiring.finish());
 
         // Bind to a random OS-assigned port
@@ -404,6 +411,7 @@ impl TestApp {
         Self {
             base_url,
             state: app_state,
+            webhooks,
             transcode_manager,
             posterizarr,
             clouddrive,

@@ -104,22 +104,25 @@ fn mask_secrets(input: &str) -> Cow<'_, str> {
         };
     }
 
-    // Consume complete JSON strings before touching escaped credentials inside them.
+    // Consume complete JSON strings (including Value's String wrapper) before
+    // touching escaped credentials inside them.
     mask!(
         concat!(
             r#"(?i)(""#,
             embedded_sensitive_keys!(),
-            r#""\s*:\s*)"(?:\\.|[^"\\])*""#
+            r#""\s*:\s*(?:String\(\s*)?")(?:\\.|[^"\\])*(")"#
         ),
-        r#"${1}"[REDACTED]""#
+        "${1}[REDACTED]${2}"
     );
-    // Debug formatters escape both the field delimiters and any quotes
-    // within the JSON string. Preserve the original delimiter spelling.
+    // A literal backslash becomes four backslashes after two Debug passes.
+    // Consume those first so a trailing backslash cannot hide the closing
+    // delimiter and the next field's opening quote.
     mask!(
         concat!(
             r#"(?i)(\\+""#,
             embedded_sensitive_keys!(),
-            r#"\\+"\s*:\s*\\+")(?:\\{3,}"|\\+[^"\\]|[^"\\])*(\\+")"#
+            r#"\\+"\s*:\s*(?:String\((?:\s|\\[nrt])*)?\\+")"#,
+            r#"(?:\\{4}|\\{3,}"|\\+[^"\\]|[^"\\])*(\\+")"#
         ),
         "${1}[REDACTED]${2}"
     );
@@ -204,7 +207,7 @@ fn safe_prefix(buf: &[u8]) -> Option<usize> {
     .peekable();
     // Track every opening assignment, including one nested in an earlier
     // malformed field. Escaped quotes never close an assignment prematurely.
-    let mut quotes = pattern!(r#"[:=]\s*\\*["']|\\.|["'\r\n]"#)?
+    let mut quotes = pattern!(r#"[:=]\s*(?:String\((?:\s|\\[nrt])*)?\\*["']|\\.|["'\r\n]"#)?
         .find_iter(text)
         .peekable();
     let mut assignment_quote = None;
@@ -244,6 +247,22 @@ fn inside_protected_span<'a>(
         spans.next();
     }
     spans.peek().is_some_and(|span| span.start() < end)
+}
+
+// Pretty Debug can put the quoted value on the next line. Keep the assignment
+// with it so the redactor sees the key even when writes split at the newline.
+fn pending_debug_string(buf: &[u8]) -> bool {
+    // Inspect only the just-completed line, even across many blank lines.
+    let mut lines = buf.rsplit(|&b| b == b'\n');
+    let Some(line) = lines.nth(1) else {
+        return false;
+    };
+    let line = line.trim_ascii_end();
+    if line.is_empty() {
+        return lines.next().is_some();
+    }
+    line.strip_suffix(b"String(")
+        .is_some_and(|prefix| prefix.trim_ascii_end().ends_with(b":"))
 }
 
 pub struct RedactingLineWriter<W: Write> {
@@ -301,7 +320,7 @@ impl<W: Write> Write for RedactingLineWriter<W> {
                 if self.suppress_tail {
                     self.inner.write_all(b"\n")?;
                     self.suppress_tail = false;
-                } else {
+                } else if !pending_debug_string(&self.buf) {
                     self.emit(self.buf.len())?;
                 }
             }
@@ -489,6 +508,65 @@ mod tests {
     }
 
     #[test]
+    fn redacts_serde_json_value_debug_strings() -> io::Result<()> {
+        let value = serde_json::json!({
+            "BotToken": "123456789:AAH_secret_value_123456",
+            "bot_token": "another secret",
+            "api_key": "private-key\\",
+            "password": "before \"quoted\" after",
+            "ImageMode": "BackdropFirst",
+            "ChatId": "12345"
+        });
+        let mut masked = value.clone();
+        for key in ["BotToken", "bot_token", "api_key", "password"] {
+            masked[key] = serde_json::json!("[REDACTED]");
+        }
+        // Some formatters keep the String argument inline even in pretty mode.
+        let multiline = |v: &serde_json::Value| format!("{v:#?}").replace("String(", "String(\n  ");
+        for (input, expected) in [
+            (format!("{value:?}"), format!("{masked:?}")),
+            (format!("{value:#?}"), format!("{masked:#?}")),
+            (multiline(&value), multiline(&masked)),
+        ] {
+            assert_eq!(redact_log_text(&input), expected);
+            assert_eq!(
+                redact_log_text(&format!("{input:?}")),
+                format!("{expected:?}")
+            );
+            let mut output = Vec::new();
+            {
+                let mut writer = RedactingLineWriter::new(&mut output);
+                for chunk in input.as_bytes().chunks(3) {
+                    writer.write_all(chunk)?;
+                }
+                writer.flush()?;
+            }
+            assert_eq!(output, expected.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redacting_line_writer_keeps_debug_strings_across_buffer_boundaries() -> io::Result<()> {
+        let prefix = "x".repeat(MAX_LINE_BUFFER_BYTES - OVERLAP - 100);
+        let tail = "y".repeat(OVERLAP + 200);
+        // An unmatched inch mark shifts quote parity before the assignment.
+        for (field, quote) in [
+            (r#""BotToken": String("#, "\""),
+            (r#""api_key": String(   "#, "\""),
+            (r#"\"bot_token\": String("#, "\\\""),
+        ] {
+            let line = format!("{prefix} device=65\" {field}{quote}alpha beta {tail}{quote})\n");
+            let mut output = Vec::new();
+            RedactingLineWriter::new(&mut output).write_all(line.as_bytes())?;
+            let text = String::from_utf8_lossy(&output);
+            assert!(text.ends_with(&format!("{field}{quote}[REDACTED]{quote})\n")));
+            assert!(!text.contains("alpha") && !text.contains("beta"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn redacts_tracing_query_fields_without_leading_question_mark() {
         for input in [
             "query=refresh_token=SAMPLE&limit=10",
@@ -620,7 +698,7 @@ mod tests {
             let mut writer = RedactingLineWriter::new(&mut output);
             writer.write_all(line.as_bytes())?;
         }
-        let output = String::from_utf8(output).unwrap();
+        let output = std::str::from_utf8(&output).map_err(io::Error::other)?;
         assert!(!output.contains("alpha"));
         assert!(!output.contains("beta"));
         Ok(())

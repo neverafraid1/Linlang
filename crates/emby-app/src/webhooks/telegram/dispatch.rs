@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use emby_core::{
@@ -21,6 +22,7 @@ use tokio::{sync::RwLock, time::Instant as Deadline};
 
 use super::batching::{
     BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, RecentSeriesMessage,
+    span_episode_count,
 };
 use super::config::{TelegramImageMode, TelegramTarget, normalize_telegram_api_base_url};
 use super::format::{
@@ -34,6 +36,7 @@ use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg};
 use super::rate_limit::ChatThrottle;
 use super::transport::{
     TELEGRAM_JSON_API_TIMEOUT, TelegramApiAction, TelegramSendOutcome, execute_telegram_action,
+    execute_telegram_action_with_guard,
 };
 use crate::{
     artwork::{assets::Artwork, remote::RemoteImages},
@@ -79,6 +82,7 @@ pub(in crate::webhooks) struct TelegramDispatchDeps<'a> {
     pub telegram_http_client: &'a ProxyHttpClientCache,
     pub telegram_policy: OutboundPolicy,
     pub configs: &'a RwLock<ConfigSnapshot>,
+    pub shutting_down: &'a AtomicBool,
 }
 
 type ClientFailure = (String, bool);
@@ -167,6 +171,10 @@ pub(in crate::webhooks) async fn build_telegram_http_client(
 }
 
 impl TelegramDispatchDeps<'_> {
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     async fn client(&self, target: &TelegramTarget) -> Result<reqwest::Client, ClientFailure> {
         build_telegram_http_client(
             self.telegram_http_client,
@@ -178,11 +186,11 @@ impl TelegramDispatchDeps<'_> {
     }
 
     async fn live(&self, endpoint: &NotificationEndpoint) -> bool {
-        self.configs
-            .read()
-            .await
-            .live(endpoint.id, endpoint.updated_at)
-            .is_some_and(|current| current.as_ref() == endpoint)
+        let snapshot = self.configs.read().await;
+        !self.is_shutting_down()
+            && snapshot
+                .live(endpoint.id, endpoint.updated_at)
+                .is_some_and(|current| current.as_ref() == endpoint)
     }
 
     async fn photo(&self, target: TelegramPhotoTarget, mode: TelegramImageMode) -> Option<Vec<u8>> {
@@ -308,6 +316,7 @@ fn unsent_attempt(
         record: Some(unsent_record(endpoint, event, None, error)),
         retryable,
         cooldown: None,
+        photo_permanently_rejected: false,
         telegram: Some(TelegramWorkerFeedback {
             chat_key: target.canonical_chat_key(),
             is_group: target.is_group_or_channel(),
@@ -323,11 +332,28 @@ pub(in crate::webhooks) async fn execute_telegram_job(
     endpoint: &NotificationEndpoint,
     target: &TelegramTarget,
     job: &TelegramDeliveryJob,
+    force_text_only: bool,
     recent: Option<RecentSeriesMessage>,
     server_name: &str,
 ) -> Attempt {
+    if deps.is_shutting_down() || !deps.live(endpoint).await {
+        return Attempt::skipped();
+    }
+    let prepared = prepare(
+        deps,
+        endpoint,
+        target,
+        job,
+        force_text_only,
+        recent,
+        server_name,
+    )
+    .await;
+    if deps.is_shutting_down() || !deps.live(endpoint).await {
+        return Attempt::skipped();
+    }
     let failed = |failure| unsent_attempt(endpoint, target, job.event_id(), failure);
-    let prepared = match prepare(deps, endpoint, target, job, recent, server_name).await {
+    let prepared = match prepared {
         Ok(Some(prepared)) => prepared,
         Ok(None) => return Attempt::skipped(),
         Err(error) => {
@@ -337,36 +363,53 @@ pub(in crate::webhooks) async fn execute_telegram_job(
             ));
         }
     };
-    let retired = || failed(("Telegram notification was changed or removed".into(), false));
-    if !deps.live(endpoint).await {
-        return retired();
-    }
     let client = match deps.client(target).await {
         Ok(client) => client,
+        Err(_) if deps.is_shutting_down() || !deps.live(endpoint).await => {
+            return Attempt::skipped();
+        }
         Err(error) => return failed(error),
     };
-    // Publication can withdraw an endpoint while the resolver is running.
-    if !deps.live(endpoint).await {
-        return retired();
-    }
-    let outcome = execute_telegram_action(&client, target, &prepared.action).await;
-    let series_update = match (job.edit_key(endpoint), prepared.series) {
+    // Publication can withdraw the destination during DNS or between fallback calls.
+    let outcome = execute_telegram_action_with_guard(&client, target, &prepared.action, || async {
+        deps.is_shutting_down() || !deps.live(endpoint).await
+    })
+    .await;
+    telegram_attempt(endpoint, target, job, prepared.series, outcome)
+}
+
+fn telegram_attempt(
+    endpoint: &NotificationEndpoint,
+    target: &TelegramTarget,
+    job: &TelegramDeliveryJob,
+    series: Option<RecentSeriesMessage>,
+    outcome: TelegramSendOutcome,
+) -> Attempt {
+    let series_update = match (job.edit_key(endpoint), series) {
         (Some(key), Some(message)) => {
             confirmed_series_update(key, message, &outcome, Deadline::now())
         }
         _ => SeriesCacheUpdate::None,
     };
+    let feedback = TelegramWorkerFeedback {
+        chat_key: target.canonical_chat_key(),
+        is_group: target.is_group_or_channel(),
+        attempted_send: outcome.calls_sent > 0,
+        retry_after: outcome.retry_after,
+        series_update,
+    };
+    if outcome.aborted {
+        return Attempt {
+            telegram: Some(feedback),
+            ..Attempt::skipped()
+        };
+    }
     Attempt {
         record: Some(outcome_record(endpoint, job.event_id(), &outcome)),
         retryable: outcome.retryable,
         cooldown: outcome.retry_after,
-        telegram: Some(TelegramWorkerFeedback {
-            chat_key: target.canonical_chat_key(),
-            is_group: target.is_group_or_channel(),
-            attempted_send: true,
-            retry_after: outcome.retry_after,
-            series_update,
-        }),
+        photo_permanently_rejected: outcome.photo_permanently_rejected,
+        telegram: Some(feedback),
     }
 }
 
@@ -405,10 +448,15 @@ async fn prepare(
     endpoint: &NotificationEndpoint,
     target: &TelegramTarget,
     job: &TelegramDeliveryJob,
+    force_text_only: bool,
     recent: Option<RecentSeriesMessage>,
     server_name: &str,
 ) -> DbResult<Option<Prepared>> {
-    let mode = target.image_mode;
+    let mode = if force_text_only {
+        TelegramImageMode::TextOnly
+    } else {
+        target.image_mode
+    };
     match job {
         TelegramDeliveryJob::Movie {
             library_id,
@@ -595,7 +643,15 @@ fn merge_series(
     recent: Option<RecentSeriesMessage>,
 ) -> RecentSeriesMessage {
     let spans = episode_spans(episodes);
-    let ids: Vec<_> = episodes.iter().map(|row| row.entity_id).collect();
+    let mut numbered_ids = Vec::new();
+    let mut unnumbered_ids = Vec::new();
+    for row in episodes {
+        if row.index_number.is_some() {
+            numbered_ids.push(row.entity_id);
+        } else {
+            unnumbered_ids.push(row.entity_id);
+        }
+    }
     let now = Deadline::now();
     if let Some(mut prev) = recent {
         let added = episodes
@@ -603,17 +659,23 @@ fn merge_series(
             .copied()
             .filter(|row| !prev.merged_entity_ids.contains(&row.entity_id));
         let bytes = episode_bytes(added);
-        prev.merge_batch(&spans, &ids, overflow, bytes, now);
+        prev.merge_batch(&spans, &numbered_ids, &unnumbered_ids, overflow, bytes, now);
         return prev;
     }
+    let extra_count = unnumbered_ids.len().saturating_add(overflow);
     RecentSeriesMessage {
         message_id: 0,
         has_photo: false,
         sent_at: now,
         last_updated_at: now,
+        extra_count,
+        total_count: span_episode_count(&spans).saturating_add(extra_count),
         merged_spans: spans,
-        merged_entity_ids: ids.into_iter().take(MAX_RECENT_MERGED_ENTITY_IDS).collect(),
-        total_count: episodes.len().saturating_add(overflow),
+        merged_entity_ids: episodes
+            .iter()
+            .map(|row| row.entity_id)
+            .take(MAX_RECENT_MERGED_ENTITY_IDS)
+            .collect(),
         total_bytes: episode_bytes(episodes.iter().copied()),
     }
 }
@@ -933,9 +995,76 @@ async fn generic_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webhooks::dispatcher::telegram_endpoint;
     use chrono::Utc;
     use serde_json::json;
+    use std::sync::Arc;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn retired_or_shutting_down_job_skips_lookup_and_delivery() -> crate::AppResult<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let deps = service.telegram_deps();
+        let endpoint = Arc::new(telegram_endpoint()?);
+        let Some(target) = endpoint.target.as_telegram() else {
+            panic!("expected a Telegram endpoint");
+        };
+        let job = TelegramDeliveryJob::Movie {
+            library_id: 1,
+            entity_id: 2,
+            version_id: 3,
+        };
+        let run = || execute_telegram_job(&deps, &endpoint, target, &job, false, None, "Test");
+        let retired = run().await;
+        assert!(retired.record.is_none());
+        assert!(!retired.retryable);
+        deps.configs
+            .write()
+            .await
+            .endpoints
+            .insert(endpoint.id, endpoint.clone());
+        deps.shutting_down.store(true, Ordering::Release);
+        let draining = run().await;
+        assert!(draining.record.is_none());
+        assert!(!draining.retryable);
+        assert_eq!(deps.db.size(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_fallback_keeps_only_pacing_and_edit_eviction() -> crate::AppResult<()> {
+        let endpoint = telegram_endpoint()?;
+        let Some(target) = endpoint.target.as_telegram() else {
+            panic!("expected a Telegram endpoint");
+        };
+        let job = TelegramDeliveryJob::SeriesBatch {
+            library_id: 1,
+            series_entity_id: 90,
+            version_ids: vec![1],
+            overflow_count: 0,
+        };
+        let message = merge_series(&[&episode(1, 10, 100)], 0, None);
+        let outcome = TelegramSendOutcome {
+            calls_sent: 1,
+            evicted_edit_key: true,
+            ..TelegramSendOutcome::aborted()
+        };
+        let attempt = telegram_attempt(&endpoint, target, &job, Some(message), outcome);
+        assert!(attempt.record.is_none());
+        assert!(!attempt.retryable);
+        assert!(attempt.cooldown.is_none());
+        assert!(!attempt.photo_permanently_rejected);
+        let Some(feedback) = attempt.telegram else {
+            panic!("expected pacing feedback");
+        };
+        assert!(feedback.attempted_send);
+        assert!(feedback.retry_after.is_none());
+        assert!(matches!(
+            feedback.series_update,
+            SeriesCacheUpdate::Evict(_)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn telegram_direct_dns_rejects_empty_and_mixed_answers() -> anyhow::Result<()> {
@@ -961,6 +1090,8 @@ mod tests {
             series_id: Some(9),
             series_entity_id: Some(90),
             size: Some(size),
+            index_number: None,
+            index_number_end: None,
             ..emby_db::sample_media_row(false, json!([]), json!({}))
         }
     }
@@ -987,6 +1118,72 @@ mod tests {
         assert_eq!(merged.merged_entity_ids, HashSet::from([10, 30]));
     }
 
+    fn numbered_episode(id: i64, start: i32, end: Option<i32>) -> MediaItemRow {
+        MediaItemRow {
+            parent_index_number: Some(1),
+            index_number: Some(start),
+            index_number_end: end,
+            ..episode(id, id, 100)
+        }
+    }
+
+    fn assert_three_episode_card(message: &RecentSeriesMessage) {
+        let series = MediaItemRow {
+            r#type: "Series".into(),
+            name: "Series".into(),
+            ..emby_db::sample_media_row(false, json!([]), json!({}))
+        };
+        let input = SeriesBatchCardInput {
+            series: &series,
+            spans: &message.merged_spans,
+            total_count: message.total_count,
+            representative_spec: None,
+            total_bytes: message.total_bytes,
+            library_name: None,
+        };
+        let card = render_series_batch_card(&input, TELEGRAM_CAPTION_UTF16_LIMIT);
+        assert_eq!(
+            message.merged_spans,
+            [EpisodeSpan {
+                season: 1,
+                start: 1,
+                end: 3,
+            }]
+        );
+        assert_eq!(message.total_count, 3);
+        assert!(card.text.contains("S01E01–E03"));
+        assert!(card.text.contains("共 3 集"));
+        assert!(!card.text.contains("共 2 集"));
+    }
+
+    #[test]
+    fn multi_episode_files_count_spans_in_initial_and_edited_cards() {
+        let first = numbered_episode(1, 1, Some(2));
+        let second = numbered_episode(2, 3, None);
+        assert_three_episode_card(&merge_series(&[&first, &second], 0, None));
+        let mut previous = merge_series(&[&first], 0, None);
+        previous.message_id = 77;
+        previous.has_photo = true;
+        let edited = merge_series(&[&second], 0, Some(previous));
+        assert_eq!(edited.message_id, 77);
+        assert_three_episode_card(&edited);
+    }
+
+    #[test]
+    fn overlapping_spans_deduplicate_episodes_and_keep_unnumbered_overflow() {
+        let first = numbered_episode(1, 1, Some(3));
+        let second = numbered_episode(2, 2, Some(4));
+        let extra = episode(3, 3, 50);
+        let previous = merge_series(&[&first, &extra], 2, None);
+        assert_eq!((previous.total_count, previous.extra_count), (6, 3));
+        let more = episode(4, 4, 60);
+        let edited = merge_series(&[&first, &second, &extra, &more], 1, Some(previous));
+        assert_eq!(span_episode_count(&edited.merged_spans), 4);
+        assert_eq!((edited.total_count, edited.extra_count), (9, 5));
+        assert_eq!(edited.total_bytes, 310);
+        assert_eq!(edited.merged_entity_ids, HashSet::from([1, 2, 3, 4]));
+    }
+
     fn edit_key() -> EditCacheKey {
         EditCacheKey {
             endpoint_id: Uuid::new_v4(),
@@ -999,14 +1196,11 @@ mod tests {
     fn success() -> TelegramSendOutcome {
         TelegramSendOutcome {
             delivered: true,
+            calls_sent: 1,
             message_id: Some(88),
-            sent_with_photo: false,
-            evicted_edit_key: false,
-            retryable: false,
-            retry_after: None,
             status_code: Some(200),
-            error_message: None,
             duration_ms: 1,
+            ..TelegramSendOutcome::default()
         }
     }
 

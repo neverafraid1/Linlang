@@ -13,7 +13,7 @@ use sqlx::{Connection, PgConnection, PgPool, postgres::PgConnectOptions};
 use std::{collections::BTreeSet, str::FromStr};
 use uuid::Uuid;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const ARCHIVE: &str = include_str!("../../../../migrations/pg19/011_archive_and_wash.sql");
 
 #[derive(Default, Debug, PartialEq)]
@@ -27,6 +27,14 @@ struct Mapping {
 }
 
 impl Mapping {
+    fn archive_unique_columns(&self) -> BTreeSet<(&str, &str)> {
+        self.unique_columns
+            .iter()
+            .filter(|(table, _)| table.starts_with("archive_"))
+            .map(|(table, column)| (table.as_str(), column.as_str()))
+            .collect()
+    }
+
     fn add<E: EntityTrait>(&mut self, entity: E) {
         let name = entity.table_name();
         let pk_cols: BTreeSet<String> = E::PrimaryKey::iter()
@@ -191,6 +199,14 @@ fn target_mapping_cardinality() {
     assert_eq!(graph.primary.len(), 49);
     assert_eq!(graph.columns.len(), 507);
     assert_eq!(graph.foreign.len(), 63);
+    assert_eq!(
+        graph.archive_unique_columns(),
+        BTreeSet::from([
+            ("archive_naming_rules", "name"),
+            ("archive_quality_profiles", "name"),
+            ("archive_tasks", "name"),
+        ])
+    );
     assert!(
         !graph
             .unique_columns
@@ -564,15 +580,132 @@ async fn check_archive_claim(pool: &PgPool, task_id: Uuid) -> TestResult {
     assert!(!skip(Uuid::new_v4(), "evaluating").await?);
     assert!(!skip(owner, "needs_confirmation").await?);
     assert!(skip(owner, "evaluating").await?);
+    check_archive_failure(pool, task_id, source).await
+}
+
+// Run A -> B -> A -> B for both skipped and failed fingerprints.
+async fn check_archive_reobservation(
+    pool: &PgPool,
+    task_id: Uuid,
+    source: &crate::repo::archive::ObservedSource,
+    replacement: &crate::repo::archive::ObservedSource,
+) -> TestResult<Uuid> {
+    use crate::repo::archive::*;
+
+    let observe = |source| upsert_observed_job(pool, task_id, source);
     assert!(observe(source.clone()).await?.is_none());
-    let changed = observe(ObservedSource {
+    let obsolete = observe(replacement.clone()).await?.ok_or("missing B")?;
+    let stale = VerifiedObservation {
+        id: obsolete.id,
+        source_fingerprint: obsolete.source_fingerprint,
+        observe_after_at: sqlx::query_scalar(
+            "UPDATE archive_jobs SET observe_after_at = now() WHERE id = $1 RETURNING observe_after_at",
+        )
+        .bind(obsolete.id)
+        .fetch_one(pool)
+        .await?,
+    };
+    assert!(observe(source.clone()).await?.is_none());
+    assert!(get_job(pool, obsolete.id).await?.is_none());
+    let fresh = observe(replacement.clone()).await?.ok_or("missing new B")?;
+    assert_ne!(fresh.id, obsolete.id);
+    assert_eq!(fresh.status, "observing");
+    assert_eq!(
+        fresh.observe_after_at,
+        Some(fresh.first_seen_at + chrono::TimeDelta::seconds(30))
+    );
+    assert_eq!(promote_due_observations(pool, &[stale]).await?, 0);
+    Ok(fresh.id)
+}
+
+async fn check_archive_failure(
+    pool: &PgPool,
+    task_id: Uuid,
+    source: crate::repo::archive::ObservedSource,
+) -> TestResult {
+    use crate::repo::archive::*;
+
+    let replacement = ObservedSource {
         source_fingerprint: "second".into(),
+        ..source.clone()
+    };
+    let id = check_archive_reobservation(pool, task_id, &source, &replacement).await?;
+
+    // The same suppressed event cannot displace a worker after promotion.
+    sqlx::query("UPDATE archive_jobs SET status = 'queued', observe_after_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    let claimed = claim_next_queued_job(pool).await?.ok_or("missing claim")?;
+    assert_eq!(claimed.id, id);
+    assert!(
+        upsert_observed_job(pool, task_id, source.clone())
+            .await?
+            .is_none()
+    );
+    assert_eq!(get_job(pool, id).await?.as_ref(), Some(&claimed));
+    let owner = claimed.execution_id.ok_or("missing execution ID")?;
+    check_archive_checkpoint(pool, id, owner).await?;
+    assert!(
+        transition_job_cas(
+            pool,
+            id,
+            owner,
+            "moving",
+            "failed_needs_review",
+            JobPatch::default()
+        )
+        .await?
+    );
+    assert!(matches!(
+        delete_task(pool, task_id).await,
+        Err(crate::DbError::Conflict(_))
+    ));
+    let changed = ObservedSource {
+        source_fingerprint: "third".into(),
         ..source
-    })
-    .await?
-    .ok_or("changed fingerprint suppressed")?;
-    assert_ne!(job.id, changed.id);
-    check_archive_clear(pool, task_id, changed.id).await
+    };
+    let next = check_archive_reobservation(pool, task_id, &replacement, &changed).await?;
+    assert_ne!(next, id);
+    assert_eq!(
+        get_job(pool, id).await?.ok_or("lost failure")?.status,
+        "failed_needs_review"
+    );
+    check_archive_clear(pool, task_id, next).await
+}
+
+async fn check_archive_checkpoint(pool: &PgPool, id: Uuid, owner: Uuid) -> TestResult {
+    use crate::repo::archive::*;
+
+    let planned = JobPatch {
+        operation_plan: Some(json!({"files": []})),
+        ..Default::default()
+    };
+    assert!(transition_job_cas(pool, id, owner, "evaluating", "moving", planned).await?);
+    let moving = get_job(pool, id).await?.ok_or("missing planned move")?;
+    for next in ["disposing_old", "completed"] {
+        let patch = JobPatch {
+            committed_content_revision: Some(1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            transition_job_cas(pool, id, owner, "moving", next, patch.clone()).await,
+            Err(crate::DbError::ValidationError(_))
+        ));
+        let tx = crate::begin_tx(pool).await?;
+        assert!(matches!(
+            transition_job_cas_tx(tx.conn(), id, owner, "moving", next, JobPatch::default()).await,
+            Err(crate::DbError::ValidationError(_))
+        ));
+        assert!(
+            !transition_job_cas_tx(tx.conn(), id, Uuid::new_v4(), "moving", next, patch.clone())
+                .await?
+        );
+        assert!(transition_job_cas_tx(tx.conn(), id, owner, "moving", next, patch).await?);
+        tx.rollback().await?;
+        assert_eq!(get_job(pool, id).await?.as_ref(), Some(&moving));
+    }
+    Ok(())
 }
 
 async fn check_archive_clear(pool: &PgPool, task_id: Uuid, observed_id: Uuid) -> TestResult {
@@ -588,7 +721,6 @@ async fn check_archive_clear(pool: &PgPool, task_id: Uuid, observed_id: Uuid) ->
         "disposing_old",
         "rejecting_source",
         "completed",
-        "failed_needs_review",
     ] {
         sqlx::query(
             "INSERT INTO archive_jobs (task_id, task_name_snapshot, execution_id,
@@ -765,6 +897,10 @@ async fn target_schema_roundtrip() -> TestResult {
         assert_eq!(mapping.primary, catalog.primary);
         assert_eq!(mapping.foreign, catalog.foreign);
         assert_eq!(mapping.columns, catalog.columns);
+        assert_eq!(
+            mapping.archive_unique_columns(),
+            catalog.archive_unique_columns()
+        );
         // Every SeaORM model single-column unique must match an actual PG single-column unique.
         assert!(
             mapping.unique_columns.is_subset(&catalog.unique_columns),

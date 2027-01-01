@@ -80,9 +80,10 @@ CREATE TABLE IF NOT EXISTS public.archive_jobs (
     CONSTRAINT archive_jobs_live_task CHECK (task_id IS NOT NULL OR status IN ('completed', 'skipped'))
 );
 
+-- A failure still blocks task deletion, but only suppresses its own fingerprint.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_jobs_active_source
     ON public.archive_jobs (task_id, source_path)
-    WHERE task_id IS NOT NULL AND status NOT IN ('completed', 'skipped');
+    WHERE task_id IS NOT NULL AND status NOT IN ('completed', 'skipped', 'failed_needs_review');
 CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_jobs_terminal_fp
     ON public.archive_jobs (task_id, source_path, source_fingerprint)
     WHERE task_id IS NOT NULL AND status IN ('skipped', 'failed_needs_review');

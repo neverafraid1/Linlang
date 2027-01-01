@@ -1,12 +1,12 @@
 //! Persistence and atomic ownership changes for archive jobs.
 //! JSON documents cross this boundary intact. The domain layer validates their
-//! versioned contents before use. Only an explicit history clear removes jobs.
+//! versioned contents before use. Only an explicit clear removes job history.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DeleteMany, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, UpdateMany,
+    ColumnTrait, DatabaseTransaction, DeleteMany, EntityTrait, ExprTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, UpdateMany,
     sea_query::{Expr, LockBehavior, LockType, Order, Query},
 };
 use serde_json::Value;
@@ -278,8 +278,11 @@ pub async fn mark_task_run(pool: &PgPool, id: Uuid) -> DbResult<bool> {
         == 1)
 }
 
-// Use literal predicates matching the partial indexes even for generic PG plans.
+// Review records still block task deletion and remain visible to recovery.
 const UNFINISHED: &str = "task_id IS NOT NULL AND status NOT IN ('completed', 'skipped')";
+// Use literal predicates matching the partial indexes even for generic PG plans.
+const ACTIVE_SOURCE: &str =
+    "task_id IS NOT NULL AND status NOT IN ('completed', 'skipped', 'failed_needs_review')";
 const TERMINAL_FP: &str = "task_id IS NOT NULL AND status IN ('skipped', 'failed_needs_review')";
 
 /// FOR UPDATE conflicts with the FK key-share lock of every new job. Take a
@@ -408,6 +411,7 @@ enum ObservationAction {
     Insert,
     Reset,
     Unchanged,
+    DiscardObsolete,
     Ignore,
 }
 
@@ -415,19 +419,14 @@ fn observation_action(
     active: Option<(&str, &str)>,
     terminal_match: bool,
     fingerprint: &str,
-) -> DbResult<ObservationAction> {
+) -> ObservationAction {
     use ObservationAction::*;
-    if terminal_match {
-        return Ok(Ignore);
-    }
-    match active {
-        None => Ok(Insert),
-        Some(("observing", old)) if old == fingerprint => Ok(Unchanged),
-        Some(("observing", _)) => Ok(Reset),
-        Some(("failed_needs_review", old)) if old != fingerprint => Err(DbError::Conflict(
-            "changed archive source still has an unresolved failure".into(),
-        )),
-        Some(_) => Ok(Ignore),
+    match (active, terminal_match) {
+        (Some(("observing", old)), true) if old != fingerprint => DiscardObsolete,
+        (None, false) => Insert,
+        (Some(("observing", old)), false) if old == fingerprint => Unchanged,
+        (Some(("observing", _)), false) => Reset,
+        _ => Ignore,
     }
 }
 
@@ -457,7 +456,7 @@ pub async fn upsert_observed_job(
         .filter(Job::SourcePath.eq(&source.source_path));
     let active = by_path
         .clone()
-        .filter(Expr::cust(UNFINISHED))
+        .filter(Expr::cust(ACTIVE_SOURCE))
         .lock_exclusive()
         .one(tx.conn())
         .await?;
@@ -476,9 +475,22 @@ pub async fn upsert_observed_job(
             .map(|row| (row.status.as_str(), row.source_fingerprint.as_str())),
         terminal_match,
         &source.source_fingerprint,
-    )?;
+    );
     let row = match action {
         ObservationAction::Ignore => None,
+        ObservationAction::DiscardObsolete => {
+            // A suppressed fingerprint interrupts the stability window just
+            // like any other change. Only an unclaimed observation can go.
+            Jobs::delete_many()
+                .filter(Job::TaskId.eq(task_id))
+                .filter(Job::SourcePath.eq(&source.source_path))
+                .filter(Job::Status.eq("observing"))
+                .filter(Job::ExecutionId.is_null())
+                .filter(Job::SourceFingerprint.ne(&source.source_fingerprint))
+                .exec(tx.conn())
+                .await?;
+            None
+        }
         ObservationAction::Unchanged => active,
         ObservationAction::Reset | ObservationAction::Insert => {
             let now = observed_at.fixed_offset();
@@ -624,19 +636,52 @@ fn transition_update(
     next: &str,
     patch: JobPatch,
 ) -> DbResult<UpdateMany<Jobs>> {
-    if matches!(expected, "completed" | "skipped" | "observing" | "queued")
-        || matches!(next, "observing" | "evaluating") && next != expected
-    {
+    // Promotion and claim have their own predicates. Only a catalog commit
+    // can record a revision or leave moving for disposal or completion.
+    let allowed = match expected {
+        "evaluating" => matches!(
+            next,
+            "evaluating"
+                | "queued"
+                | "needs_confirmation"
+                | "deferred_in_use"
+                | "moving"
+                | "rejecting_source"
+                | "skipped"
+        ),
+        "needs_confirmation" => {
+            matches!(next, "queued" | "moving" | "rejecting_source" | "skipped")
+        }
+        "deferred_in_use" => next == "queued",
+        "moving" => matches!(next, "moving" | "failed_needs_review"),
+        "disposing_old" | "rejecting_source" => {
+            next == expected || matches!(next, "completed" | "failed_needs_review")
+        }
+        _ => false,
+    };
+    if !allowed || patch.committed_content_revision.is_some() {
         return Err(DbError::ValidationError(
             "invalid archive owner transition".into(),
         ));
     }
-    if matches!(next, "moving" | "rejecting_source")
-        && next != expected
-        && !patch.operation_plan.as_ref().is_some_and(Value::is_object)
-    {
+    cas_update(id, execution_id, expected, next, patch)
+}
+
+fn cas_update(
+    id: Uuid,
+    execution_id: Uuid,
+    expected: &str,
+    next: &str,
+    patch: JobPatch,
+) -> DbResult<UpdateMany<Jobs>> {
+    let entering_file_operation = matches!(next, "moving" | "rejecting_source") && next != expected;
+    let valid_plan = match &patch.operation_plan {
+        Some(plan) => plan.is_object(),
+        None => !entering_file_operation,
+    };
+    if !valid_plan {
         return Err(DbError::ValidationError(
-            "missing archive operation plan".into(),
+            "missing or invalid archive operation plan".into(),
         ));
     }
     let fields = jobs::ActiveModel {
@@ -688,20 +733,37 @@ pub async fn transition_job_cas(
     next: &str,
     patch: JobPatch,
 ) -> DbResult<bool> {
-    transition_job_cas_on(&orm_db(pool), id, execution_id, expected, next, patch).await
+    let result = transition_update(id, execution_id, expected, next, patch)?
+        .exec(&orm_db(pool))
+        .await?;
+    Ok(result.rows_affected == 1)
 }
 
-/// Catalog commits can use their own transaction and roll back on a lost CAS.
-pub(crate) async fn transition_job_cas_on(
-    conn: &impl ConnectionTrait,
+/// Record the catalog revision in the same transaction as the wash or
+/// arrival. The caller must roll back the catalog writes on a lost CAS.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "Pending the archive catalog writer in Task 6")
+)]
+pub(crate) async fn transition_job_cas_tx(
+    tx: &DatabaseTransaction,
     id: Uuid,
     execution_id: Uuid,
     expected: &str,
     next: &str,
     patch: JobPatch,
 ) -> DbResult<bool> {
-    let result = transition_update(id, execution_id, expected, next, patch)?
-        .exec(conn)
+    if !matches!((expected, next), ("moving", "disposing_old" | "completed"))
+        || patch
+            .committed_content_revision
+            .is_none_or(|revision| revision < 0)
+    {
+        return Err(DbError::ValidationError(
+            "invalid archive catalog checkpoint".into(),
+        ));
+    }
+    let result = cas_update(id, execution_id, expected, next, patch)?
+        .exec(tx)
         .await?;
     Ok(result.rows_affected == 1)
 }
@@ -800,15 +862,15 @@ mod tests {
     }
 
     #[test]
-    fn upsert_observed_job_preserves_deadlines_and_claims() -> DbResult<()> {
+    fn upsert_observed_job_preserves_deadlines_and_claims() {
         use ObservationAction::*;
-        assert_eq!(observation_action(None, false, "v1")?, Insert);
+        assert_eq!(observation_action(None, false, "v1"), Insert);
         assert_eq!(
-            observation_action(Some(("observing", "v1")), false, "v1")?,
+            observation_action(Some(("observing", "v1")), false, "v1"),
             Unchanged
         );
         assert_eq!(
-            observation_action(Some(("observing", "v1")), false, "v2")?,
+            observation_action(Some(("observing", "v1")), false, "v2"),
             Reset
         );
         for state in [
@@ -820,26 +882,64 @@ mod tests {
             "deferred_in_use",
             "needs_confirmation",
         ] {
-            assert_eq!(
-                observation_action(Some((state, "v1")), false, "v2")?,
-                Ignore
-            );
+            for suppressed in [false, true] {
+                assert_eq!(
+                    observation_action(Some((state, "v1")), suppressed, "v2"),
+                    Ignore,
+                    "{state}"
+                );
+            }
         }
-        Ok(())
     }
 
     #[test]
-    fn upsert_observed_job_suppresses_terminal_fingerprints() -> DbResult<()> {
+    fn failed_jobs_block_deletion_but_only_suppress_the_same_fingerprint() {
+        let migration = include_str!("../../../../migrations/pg19/011_archive_and_wash.sql");
+        assert_eq!(
+            UNFINISHED,
+            "task_id IS NOT NULL AND status NOT IN ('completed', 'skipped')"
+        );
+        assert_eq!(
+            ACTIVE_SOURCE,
+            "task_id IS NOT NULL AND status NOT IN ('completed', 'skipped', 'failed_needs_review')"
+        );
+        assert_eq!(
+            TERMINAL_FP,
+            "task_id IS NOT NULL AND status IN ('skipped', 'failed_needs_review')"
+        );
+        for (index, predicate) in [
+            ("idx_archive_jobs_active_source", ACTIVE_SOURCE),
+            ("idx_archive_jobs_terminal_fp", TERMINAL_FP),
+        ] {
+            let definition = migration
+                .split_once(index)
+                .and_then(|(_, tail)| tail.split_once(';'))
+                .map(|(ddl, _)| ddl);
+            assert!(
+                definition.is_some_and(|ddl| ddl.ends_with(predicate)),
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_a_interrupts_the_stability_window_in_a_b_a_b() {
         use ObservationAction::*;
-        assert_eq!(observation_action(None, true, "skipped-fp")?, Ignore);
-        assert_eq!(observation_action(None, false, "new-fp")?, Insert);
-        let failed = Some(("failed_needs_review", "v1"));
-        assert_eq!(observation_action(failed, true, "v1")?, Ignore);
-        assert!(matches!(
-            observation_action(failed, false, "v2"),
-            Err(DbError::Conflict(_))
-        ));
-        Ok(())
+        let mut active = None;
+        for (fingerprint, expected) in [
+            ("A", Ignore),
+            ("B", Insert),
+            ("A", DiscardObsolete),
+            ("B", Insert),
+        ] {
+            let action = observation_action(active, fingerprint == "A", fingerprint);
+            assert_eq!(action, expected);
+            active = match action {
+                Insert | Reset => Some(("observing", fingerprint)),
+                DiscardObsolete => None,
+                Ignore | Unchanged => active,
+            };
+        }
     }
 
     #[test]
@@ -874,6 +974,33 @@ mod tests {
     }
 
     #[test]
+    fn worker_checkpoints_preserve_catalog_ownership() -> DbResult<()> {
+        let id = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        for (from, to) in [
+            ("evaluating", "evaluating"),
+            ("evaluating", "queued"),
+            ("deferred_in_use", "queued"),
+            ("needs_confirmation", "skipped"),
+            ("moving", "moving"),
+            ("moving", "failed_needs_review"),
+            ("disposing_old", "completed"),
+            ("rejecting_source", "completed"),
+        ] {
+            transition_update(id, owner, from, to, JobPatch::default())?;
+            let forged_revision = JobPatch {
+                committed_content_revision: Some(1),
+                ..Default::default()
+            };
+            assert!(matches!(
+                transition_update(id, owner, from, to, forged_revision),
+                Err(DbError::ValidationError(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn transition_job_cas_rejects_unplanned_moves_and_reopening_history() {
         for (from, to) in [
             ("evaluating", "moving"),
@@ -892,5 +1019,35 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pool_cas_rejects_invalid_and_catalog_transitions_before_sql() -> DbResult<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused_test")?;
+        pool.close().await;
+        for (from, to) in [
+            ("evaluating", "disposing_old"),
+            ("evaluating", "completed"),
+            ("moving", "disposing_old"),
+            ("moving", "completed"),
+            ("rejecting_source", "disposing_old"),
+            ("failed_needs_review", "completed"),
+            ("unknown", "unknown"),
+        ] {
+            let result = transition_job_cas(
+                &pool,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                from,
+                to,
+                JobPatch::default(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(DbError::ValidationError(_))),
+                "{from} -> {to}: {result:?}"
+            );
+        }
+        Ok(())
     }
 }

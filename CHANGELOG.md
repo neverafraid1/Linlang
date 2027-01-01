@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [v0.1.4] - 2027-01-01
+
+### v0.1.4 升级说明
+
+从 v0.1.3 升级时，服务首次启动会自动执行 PG19 脚本 [006](migrations/pg19/006_tv_episode_parents.sql)、[007](migrations/pg19/007_schema_hardening.sql)、[008](migrations/pg19/008_text_pattern_ops_indexes.sql)、[009](migrations/pg19/009_scrape_queue_replace_image_paths.sql)、[010](migrations/pg19/010_external_list_item_enriched_language.sql)，补齐剧集层级与前缀匹配索引、多集单文件范围字段 `index_number_end`、JSONB 与公共 ID 约束加固、重建标签归一化索引，并增加刮削图片替换路径与外部榜单语言字段。升级启动期间可能短暂阻塞媒体库读写，建议暂停入库，待启动完成后恢复；无需手动执行 SQL。
+
+### 修复与优化
+
+- **存储层与缓存加固**：完善 PG19 Schema 约束与 `text_pattern_ops` 前缀索引，支持单文件多集范围存储、标准外部 Provider 名称保留与目录级增量对账加速，并加固进程内缓存与令牌撤销一致性。
+- **认证、播放与 CloudDrive2**：加固代理 IP / `RemoteIPFilter`、多标签页 WebSocket 与跨集音轨/字幕偏好；完善转码生命周期、`RemoteClientBitrateLimit` 与 Emby 对齐，以及 CloudDrive2 挂载源防竞争校验。
+- **扫描、监听与元数据刮削**：强化挂载离线探针、重命名/删除事件顺序、字段锁与刮削身份快照、Bangumi S00/S01 隔离、图片预算及外发 SSRF 防护。
+- **浏览、封面、外部榜单与 Emby 迁移**：加固用户分级/标签可见性策略、虚拟媒体库 SQL 下推、共享封面受众安全与外部榜单语言刷新；修复 Emby 迁移事务、多集匹配与分批图片导入。
+- **系统运维、备份与管理端**：备份改用原子 `0600` + `fsync` + `NOWAIT` 锁及 TLS 流式传输，实现协作式优雅停机与 Webhook 删除退订，并完成管理端页面拆分与表单校验加固。
+- **构建与发包流程优化**：修复 `.dockerignore` 误排除 `admin-ui/src/pages/media/`；全工作区 TLS 统一切换至 `aws-lc-rs` 并移除 `ring`；CI 去重提速并补齐 PG19 与 Playwright 浏览器门禁；发包流程并行化只读准备阶段并缓存按架构 Rust 构建镜像。
+
+## [v0.1.3] - 2026-12-30
+
 ### v0.1.3 升级说明
 
 从 v0.1.2 升级时，服务首次启动会自动执行 [PG19 脚本 005](migrations/pg19/005_scrape_needs_confirmation.sql)，更新刮削状态约束和问题列表索引。更新期间可能短暂阻塞媒体库读写，建议暂停入库，待启动完成后恢复。无需手动执行 SQL。

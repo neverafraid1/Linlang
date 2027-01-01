@@ -140,11 +140,6 @@ B15_EDGES = {
     for source, targets in (B15_ALLOWED_INTERNAL | B15_ALLOWED_TEST_INTERNAL).items()
     for target in targets
 }
-# Consumers land separately. Require a snapshot refresh when either manifest
-# starts consuming the domain crate, while keeping every existing edge required.
-B15_PLANNED_EDGES = {
-    ("emby-integration-tests", "emby-archive"),
-}
 LOWER_CRATES = (
     "emby-archive",
     "emby-catalog",
@@ -409,7 +404,7 @@ def workspace_violations(root: Path, members, declarations):
             reason = " (reverse dependency on the integration tests)"
         yield path, line, "b15-dependency", f"{source} must not depend on {target}{reason}"
 
-    for source, target in sorted(B15_EDGES - B15_PLANNED_EDGES - locations.keys()):
+    for source, target in sorted(B15_EDGES - locations.keys()):
         path = root / expected[source] / "Cargo.toml"
         yield path, 1, "b15-dependency", f"missing required workspace edge {source} -> {target}"
 

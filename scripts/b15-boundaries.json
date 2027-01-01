@@ -232,6 +232,7 @@
     "emby-integration-tests": [
       "emby-api",
       "emby-app",
+      "emby-archive",
       "emby-clouddrive",
       "emby-core",
       "emby-db",

@@ -61,6 +61,7 @@ W0_DEPENDENCIES = {
     ),
 }
 W0_TEST_DEPENDENCIES = (
+    "emby-archive",
     "emby-playback",
     "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
     "emby-metadata", "emby-scraping", "linlang-server",
@@ -1245,18 +1246,16 @@ jobs:
                 self.write(CI_WORKFLOW, workflow.replace(command, replacement))
                 self.assert_pg19_violation()
 
-    def test_archive_edge_is_required_and_future_test_edge_needs_a_snapshot(self) -> None:
+    def test_archive_edges_are_required_for_app_and_integration_tests(self) -> None:
         self.write_b15_workspace(baseline=True)
-        manifest = f"{APP}/Cargo.toml"
-        original = (self.root / manifest).read_text(encoding="utf-8")
-        self.write(manifest, "\n".join(
-            line for line in original.splitlines() if not line.startswith("emby-archive ")
-        ))
-        self.assertIn("emby-archive", self.b15_failure())
-        self.write(manifest, original)
-        self.append_fixture("tests/Cargo.toml", 'emby-archive = { path = "../crates/emby-archive" }')
-        self.assertIn("b15-baseline", self.b15_failure())
-        self.write_b15_baseline()
+        for manifest in (f"{APP}/Cargo.toml", "tests/Cargo.toml"):
+            with self.subTest(manifest=manifest):
+                original = (self.root / manifest).read_text(encoding="utf-8")
+                self.write(manifest, "\n".join(
+                    line for line in original.splitlines() if not line.startswith("emby-archive ")
+                ))
+                self.assertIn("emby-archive", self.b15_failure())
+                self.write(manifest, original)
         self.assert_clean()
 
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
@@ -3008,7 +3007,7 @@ path = "external.rs"
         # CI runs the full API suite on a separate database. Track new
         # regressions without duplicating its historical test inventory.
         regressions = ledger["integration_regressions"]
-        self.assertEqual(len(regressions), 28)
+        self.assertEqual(len(regressions), 37)
         self.assertEqual(regressions, sorted(set(regressions)))
         integration = self.guard.collect_ignored_pg_tests(root, "emby-integration-tests")
         self.assertLessEqual(set(regressions), integration)

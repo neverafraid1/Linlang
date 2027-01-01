@@ -490,7 +490,8 @@ async fn check_archive(pool: &PgPool) -> TestResult {
         let Err(error) = result else {
             return Err("deleted an in-use archive configuration".into());
         };
-        assert_eq!(error.sqlstate_code().as_deref(), Some("23503"));
+        // PG19 distinguishes RESTRICT from a NO ACTION foreign key violation.
+        assert_eq!(error.sqlstate_code().as_deref(), Some("23001"));
     }
     check_archive_claim(pool, task.id).await?;
     let mut config = task.config;

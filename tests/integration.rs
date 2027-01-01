@@ -38,6 +38,7 @@ mod scrape_governance_test;
 // Sessions / Playstate / Auth Keys
 mod sessions_test;
 // Library / VirtualFolders / Browse / Views
+mod archive_test;
 mod library_test;
 // Branding / Localization / Encoding / Devices / Collections / Playlists /
 // DisplayPreferences / MediaInfo / Images / Streaming / Metadata / misc

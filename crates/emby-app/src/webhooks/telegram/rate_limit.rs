@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use emby_core::concurrency::lock_unpoisoned;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub const PRIVATE_CHAT_INTERVAL: Duration = Duration::from_millis(1100);
@@ -179,6 +180,7 @@ impl ChatThrottle {
 pub struct ChatReservationGuard {
     throttle: Arc<Mutex<ChatThrottle>>,
     key: (String, String),
+    released: Option<Arc<Notify>>,
 }
 
 pub fn reserve_chat(
@@ -190,15 +192,19 @@ pub fn reserve_chat(
     Ok(ChatReservationGuard {
         throttle: Arc::clone(throttle),
         key,
+        released: None,
     })
 }
 
 /// Reserve a chat slot for a synchronous test send, rejecting active 429 cooldowns
 /// or concurrent in-flight deliveries targeting the same chat without blocking.
+/// Dropping the guard releases the slot and notifies the dispatcher so endpoints
+/// parked in `WaitingForChat` resume immediately.
 pub fn reserve_chat_for_test(
     throttle: &Arc<Mutex<ChatThrottle>>,
     key: (String, String),
     now: Instant,
+    released: Option<Arc<Notify>>,
 ) -> Result<ChatReservationGuard, Option<Duration>> {
     let mut guard = lock_unpoisoned(throttle);
     if let Some(remaining) = guard.is_rate_limited(&key, now) {
@@ -211,6 +217,7 @@ pub fn reserve_chat_for_test(
     Ok(ChatReservationGuard {
         throttle: Arc::clone(throttle),
         key,
+        released,
     })
 }
 
@@ -223,6 +230,9 @@ impl ChatReservationGuard {
 impl Drop for ChatReservationGuard {
     fn drop(&mut self) {
         lock_unpoisoned(&self.throttle).release(&self.key);
+        if let Some(notify) = &self.released {
+            notify.notify_one();
+        }
     }
 }
 

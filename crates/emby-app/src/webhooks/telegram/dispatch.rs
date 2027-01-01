@@ -18,7 +18,10 @@ use emby_db::{
     models::MediaItemRow,
     repo::{items, libraries, sessions, users},
 };
-use tokio::{sync::RwLock, time::Instant as Deadline};
+use tokio::{
+    sync::{Notify, RwLock},
+    time::Instant as Deadline,
+};
 
 use super::batching::{
     BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, RecentSeriesMessage,
@@ -250,13 +253,19 @@ fn unsent_record(
 pub(in crate::webhooks) async fn send_telegram_test(
     deps: &TelegramDispatchDeps<'_>,
     throttle: &Arc<Mutex<ChatThrottle>>,
+    chat_released: &Arc<Notify>,
     endpoint: &NotificationEndpoint,
     target: &TelegramTarget,
     server_name: &str,
 ) -> (WebhookTestResult, Option<WebhookDeliveryRecord>) {
     const EVENT: &str = "system.webhooktest";
     let chat_key = target.canonical_chat_key();
-    let record = match reserve_chat_for_test(throttle, chat_key.clone(), Deadline::now()) {
+    let record = match reserve_chat_for_test(
+        throttle,
+        chat_key.clone(),
+        Deadline::now(),
+        Some(Arc::clone(chat_released)),
+    ) {
         Err(Some(remaining)) => {
             let message = format!(
                 "Telegram chat is rate-limited; retry after {}s",

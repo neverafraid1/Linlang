@@ -390,6 +390,7 @@ pub struct WebhookService {
     allow_loopback_telegram: AtomicBool,
     shutting_down: AtomicBool,
     chat_throttle: Arc<StdMutex<ChatThrottle>>,
+    chat_released: Arc<tokio::sync::Notify>,
     auth_fail_seen: Arc<StdMutex<HashMap<String, Instant>>>,
 }
 
@@ -412,6 +413,7 @@ impl crate::runtime::ServiceFactory {
             allow_loopback_telegram: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             chat_throttle: Arc::new(StdMutex::new(ChatThrottle::new())),
+            chat_released: Arc::new(tokio::sync::Notify::new()),
             jobs: self.jobs.clone(),
             db: self.db.clone(),
             runtime_config: self.runtime_config.clone(),
@@ -732,6 +734,7 @@ impl WebhookService {
                 send_telegram_test(
                     &self.telegram_deps(),
                     &self.chat_throttle,
+                    &self.chat_released,
                     endpoint,
                     target,
                     &server_name,
@@ -863,6 +866,7 @@ impl WebhookService {
                 let snapshot = self.configs.read().await;
                 state.invalidate(&snapshot);
             }
+            _ = self.chat_released.notified() => {}
             _ = async {
                 if let Some(end) = deadline {
                     tokio::time::sleep_until(end).await;
@@ -925,6 +929,7 @@ impl WebhookService {
         let snapshot = self.configs.read().await;
         let now = Deadline::now();
         queues.wake_due(now);
+        queues.wake_released_chats(&self.chat_throttle);
         while workers.len() < MAX_CONCURRENT_DELIVERIES {
             let next = queues.next_ready(&snapshot, &self.chat_throttle, now);
             let Some((endpoint, job, reservation)) = next else {

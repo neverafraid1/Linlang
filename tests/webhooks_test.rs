@@ -2236,7 +2236,7 @@ async fn check_telegram_photo_retry(
     }
     let url = "https://www.themoviedb.org/movie/31587";
     ensure!(!caption.contains(url));
-    second.check_button("🎬 TMDB ↗", url)?;
+    second.check_button("🎬 TMDB", url)?;
     ensure!(second.message_effect_id.as_deref() == Some(PARTY_EFFECT_ID));
     ensure!(first.reply_markup == second.reply_markup);
     ensure!(first.message_effect_id == second.message_effect_id);
@@ -2279,7 +2279,7 @@ async fn check_telegram_photo_fallback(
     let fallback = recv_telegram(&mut test.mock.rx, 30).await?;
     ensure!(photo.photo_caption()?.contains("Fallback Photo Film"));
     let text = fallback.message("Fallback Photo Film")?;
-    fallback.check_button("⭐️ IMDb ↗", "https://www.imdb.com/title/tt12345/")?;
+    fallback.check_button("⭐️ IMDb", "https://www.imdb.com/title/tt12345/")?;
     ensure!(fallback.message_effect_id.as_deref() == Some(PARTY_EFFECT_ID));
     ensure!(photo.reply_markup == fallback.reply_markup);
     let retry = recv_telegram(&mut test.mock.rx, 30).await?;
@@ -2462,7 +2462,7 @@ async fn check_telegram_series_edit(
         "received {}",
         edit.method
     );
-    edit.check_button("📺 TMDB ↗", "https://www.themoviedb.org/tv/70523")?;
+    edit.check_button("📺 TMDB", "https://www.themoviedb.org/tv/70523")?;
     ensure!(edit.message_effect_id.is_none());
     let body = edit.json_body.context("missing editMessageCaption JSON")?;
     ensure!(body["message_id"] == 777);
@@ -2508,7 +2508,7 @@ async fn test_telegram_series_batch_coalescing_and_in_place_edit_caption() -> an
         test.emit_library_new(lib_id, vec![ep1, ep2, ep3]);
         let photo = recv_telegram(&mut test.mock.rx, 30).await?;
         let caption = photo.photo_caption()?;
-        photo.check_button("📺 TMDB ↗", "https://www.themoviedb.org/tv/70523")?;
+        photo.check_button("📺 TMDB", "https://www.themoviedb.org/tv/70523")?;
         ensure!(photo.message_effect_id.as_deref() == Some(PARTY_EFFECT_ID));
         ensure!(
             caption.contains("S01E01–E03"),

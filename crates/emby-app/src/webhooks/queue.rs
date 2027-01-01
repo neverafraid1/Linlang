@@ -875,6 +875,31 @@ impl Deliveries {
         self.wake_if(|_, state| state.deadline().is_some_and(|end| end <= now));
     }
 
+    /// Resume endpoints parked in `WaitingForChat` once no worker or synchronous
+    /// test holds the chat reservation (nor awaits worker feedback).
+    pub(super) fn wake_released_chats(&mut self, throttle: &Mutex<ChatThrottle>) {
+        let throttle = emby_core::concurrency::lock_unpoisoned(throttle);
+        let owners = &self.owners;
+        let ready = &mut self.ready;
+        self.endpoints.retain(|&id, q| {
+            let unpark = matches!(
+                &q.parked,
+                Some(ParkState::WaitingForChat { chat_key, .. })
+                    if !owners
+                        .values()
+                        .any(|owner| owner.chat_key.as_ref() == Some(chat_key))
+                        && !throttle.is_in_flight(chat_key)
+            );
+            if unpark {
+                q.parked = None;
+                if !q.items.is_empty() {
+                    ready.push_back(id);
+                }
+            }
+            q.grouped != 0 || !q.items.is_empty()
+        });
+    }
+
     fn wake_chat(&mut self, chat_key: &(String, String)) {
         self.wake_if(|_, state| {
             matches!(state, ParkState::WaitingForChat { chat_key: key, .. } if key == chat_key)
@@ -1422,5 +1447,92 @@ mod tests {
                 force_text_only: false,
             } if version_ids == &[2, 3]
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn endpoint_parked_during_test_send_resumes_and_honors_post_test_pacing() {
+        let mut cfg = sample_config();
+        cfg.target = super::super::EndpointTarget::Telegram(
+            super::super::telegram::config::TelegramTarget {
+                bot_token: "123456789:AAH_test_token_value_1234567890".into(),
+                chat_id: "123456789".into(),
+                message_thread_id: None,
+                api_base_url: super::super::telegram::config::DEFAULT_TELEGRAM_API_BASE_URL.into(),
+                image_mode: super::super::telegram::config::TelegramImageMode::BackdropFirst,
+                disable_notification: false,
+                debounce_seconds: 30,
+                max_batch_seconds: 180,
+                edit_window_minutes: 15,
+                bulk_digest_threshold: 5,
+            },
+        );
+        let (id, rev) = (cfg.id, cfg.updated_at);
+        let Some(target) = cfg.target.as_telegram() else {
+            panic!("expected telegram config");
+        };
+        let chat_key = target.canonical_chat_key();
+        let is_group = target.is_group_or_channel();
+        let mut snapshot = ConfigSnapshot::default();
+        snapshot.endpoints.insert(id, Arc::new(cfg));
+
+        let throttle = Arc::new(Mutex::new(ChatThrottle::new()));
+        let released = Arc::new(tokio::sync::Notify::new());
+        let notified = released.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let Ok(test_guard) = super::super::telegram::rate_limit::reserve_chat_for_test(
+            &throttle,
+            chat_key.clone(),
+            Deadline::now(),
+            Some(Arc::clone(&released)),
+        ) else {
+            panic!("test reservation should succeed");
+        };
+
+        let mut queues = Deliveries::default();
+        assert!(queues.push_or_merge_telegram_series(series_key(id, rev), vec![1], 0, 0, 0));
+        // Endpoint parks in WaitingForChat while test holds the chat reservation.
+        assert!(
+            queues
+                .next_ready(&snapshot, &throttle, Deadline::now())
+                .is_none()
+        );
+        assert!(queues.next_wakeup().is_none());
+
+        // Still held: wake_released_chats must not unpark prematurely.
+        queues.wake_released_chats(&throttle);
+        assert!(queues.ready.is_empty());
+
+        // Test records pacing then drops its guard -> Notify fires and endpoint resumes.
+        emby_core::concurrency::lock_unpoisoned(&throttle).record_send(
+            chat_key,
+            is_group,
+            Deadline::now(),
+        );
+        drop(test_guard);
+        notified.await;
+
+        queues.wake_released_chats(&throttle);
+        assert_eq!(queues.ready.len(), 1);
+        // Transitions from WaitingForChat to Until(post-test pacing deadline).
+        assert!(
+            queues
+                .next_ready(&snapshot, &throttle, Deadline::now())
+                .is_none()
+        );
+        let Some(pacing_until) = queues.next_wakeup() else {
+            panic!("expected post-test pacing deadline");
+        };
+        let wait = pacing_until.saturating_duration_since(Deadline::now());
+        assert!(wait >= Duration::from_millis(1100));
+
+        tokio::time::advance(wait).await;
+        queues.wake_due(Deadline::now());
+        assert!(
+            queues
+                .next_ready(&snapshot, &throttle, Deadline::now())
+                .is_some()
+        );
     }
 }

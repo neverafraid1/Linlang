@@ -754,13 +754,13 @@ impl MediaKind {
                 Self::Series => "tv",
             };
             buttons.push(InlineButton {
-                text: format!("{} TMDB ↗", self.icon()),
+                text: format!("{} TMDB", self.icon()),
                 url: format!("https://www.themoviedb.org/{kind}/{id}"),
             });
         }
         if let Some(id) = extract_imdb_id(provider_ids) {
             buttons.push(InlineButton {
-                text: "⭐️ IMDb ↗".into(),
+                text: "⭐️ IMDb".into(),
                 url: format!("https://www.imdb.com/title/{id}/"),
             });
         }
@@ -920,18 +920,6 @@ fn library_label(name: &str) -> Option<String> {
     Some(format!("📂 {}", escape_html(display_text(name)?)))
 }
 
-fn storage_row(label: &str, bytes: Option<u64>, group: Option<&str>) -> Option<String> {
-    let group = group.and_then(display_text).map(code_html);
-    let Some(size) = bytes.filter(|&b| b > 0) else {
-        return group.map(|value| format!("👥 <b>组名</b>　{value}"));
-    };
-    let mut line = format!("💾 <b>{label}</b>　<code>{}</code>", format_byte_size(size));
-    if let Some(value) = group {
-        line.push_str(&format!("  ·  👥 {value}"));
-    }
-    Some(line)
-}
-
 fn spec_rows(
     detail: Option<String>,
     spec: &MediaSpecSummary,
@@ -951,8 +939,14 @@ fn spec_rows(
     if let Some(audio) = spec.audio.as_deref().and_then(display_text) {
         rows.push(format!("🔊 <b>音轨</b>　{}", code_html(audio)));
     }
-    if let Some(line) = storage_row(size_label, size_bytes, spec.release_group.as_deref()) {
-        rows.push(line);
+    if let Some(size) = size_bytes.filter(|&b| b > 0) {
+        rows.push(format!(
+            "💾 <b>{size_label}</b>　<code>{}</code>",
+            format_byte_size(size)
+        ));
+    }
+    if let Some(group) = spec.release_group.as_deref().and_then(display_text) {
+        rows.push(format!("👥 <b>组名</b>　{}", code_html(group)));
     }
     if let Some(library) = library_name.and_then(display_text) {
         rows.push(format!("📂 <b>片库</b>　{}", escape_html(library)));
@@ -1104,7 +1098,7 @@ pub fn render_single_episode_card(
 }
 
 fn batch_detail(spans: &[EpisodeSpan], total_count: usize) -> String {
-    let mut detail = format!("✨ <b>本次入库</b>　<b>共 {total_count} 集</b>");
+    let mut detail = format!("✨ <b>共 {total_count} 集</b>");
     let mut summary = format_episode_spans(spans, DEFAULT_MAX_EPISODE_SEGMENTS);
     if summary.is_empty() {
         return detail;
@@ -1510,17 +1504,17 @@ mod tests {
     fn expected_buttons(is_movie: bool) -> [InlineButton; 2] {
         let tmdb = if is_movie {
             InlineButton {
-                text: "🎬 TMDB ↗".into(),
+                text: "🎬 TMDB".into(),
                 url: "https://www.themoviedb.org/movie/31587".into(),
             }
         } else {
             InlineButton {
-                text: "📺 TMDB ↗".into(),
+                text: "📺 TMDB".into(),
                 url: "https://www.themoviedb.org/tv/31587".into(),
             }
         };
         let imdb = InlineButton {
-            text: "⭐️ IMDb ↗".into(),
+            text: "⭐️ IMDb".into(),
             url: "https://www.imdb.com/title/tt0070643/".into(),
         };
         [tmdb, imdb]
@@ -1542,7 +1536,8 @@ mod tests {
                 "<blockquote>🎞 <b>画质</b>　<code>4K</code> · <code>Remux</code> · ",
                 "<code>DV/HDR10</code> · <code>H.265</code>\n",
                 "🔊 <b>音轨</b>　<code>DTS 2.0</code>\n",
-                "💾 <b>体积</b>　<code>1 GB</code>  ·  👥 <code>FD</code>\n",
+                "💾 <b>体积</b>　<code>1 GB</code>\n",
+                "👥 <b>组名</b>　<code>FD</code>\n",
                 "📂 <b>片库</b>　电影 &amp; 纪录片</blockquote>\n\n",
                 "<blockquote expandable>📖 a &lt; b &amp; c &gt; d</blockquote>"
             )
@@ -1585,13 +1580,25 @@ mod tests {
         };
         let card = render_movie_card(&movie, Some("  "), 1024);
         assert_eq!(card.text, "🎬 <b>未命名</b>");
+        let empty_spec = MediaSpecSummary::default();
         assert_eq!(
-            storage_row("体积", Some(1), None).as_deref(),
-            Some("💾 <b>体积</b>　<code>1 B</code>")
+            spec_rows(None, &empty_spec, "体积", Some(1), None),
+            vec!["💾 <b>体积</b>　<code>1 B</code>"]
+        );
+        let group_spec = MediaSpecSummary {
+            release_group: Some("A&B".into()),
+            ..MediaSpecSummary::default()
+        };
+        assert_eq!(
+            spec_rows(None, &group_spec, "总计", Some(0), None),
+            vec!["👥 <b>组名</b>　<code>A&amp;B</code>"]
         );
         assert_eq!(
-            storage_row("总计", Some(0), Some("A&B")).as_deref(),
-            Some("👥 <b>组名</b>　<code>A&amp;B</code>")
+            spec_rows(None, &group_spec, "体积", Some(1024), None),
+            vec![
+                "💾 <b>体积</b>　<code>1 KB</code>",
+                "👥 <b>组名</b>　<code>A&amp;B</code>",
+            ]
         );
     }
 
@@ -1886,14 +1893,14 @@ mod tests {
         assert_eq!(card.effect, Some(TelegramEffect::Fire));
         assert!(card.text.contains("📺 <b>Scarecrow</b> <i>(1973)</i>"));
         assert!(
-            card.text
-                .contains("112 分钟\n\n<blockquote>✨ <b>本次入库</b>")
+            card.text.contains(
+                "112 分钟\n\n<blockquote>✨ <b>共 512 集</b> · <code>S01E01–E500 等</code>"
+            )
         );
         assert!(
             card.text
-                .contains("　<b>共 512 集</b> · <code>S01E01–E500 等</code>")
+                .contains("💾 <b>总计</b>　<code>2 GB</code>\n👥 <b>组名</b>　<code>FD</code>")
         );
-        assert!(card.text.contains("💾 <b>总计</b>　<code>2 GB</code>"));
         assert!(!card.text.contains("<code>1 GB</code>"));
         assert!(!card.text.contains("https://"));
         let empty = SeriesBatchCardInput {

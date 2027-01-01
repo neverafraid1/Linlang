@@ -33,11 +33,13 @@ async fn backup_download_upload_restore_roundtrip() {
             .create_and_login_user(&pool, "backup-admin", true)
             .await;
         let source_config = &source.state.config;
-        let Ok(endpoint) = emby_db::pool::BackupEndpoint::verify(&source.state.db).await else {
-            panic!("live endpoint verification failed");
+        let endpoint = match emby_db::pool::BackupEndpoint::verify(&source.state.db).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => panic!("live endpoint verification failed: {error}"),
         };
-        let Ok(probe) = endpoint.open_pool().await else {
-            panic!("pinned database reconnect failed");
+        let probe = match endpoint.open_pool().await {
+            Ok(probe) => probe,
+            Err(error) => panic!("pinned database reconnect failed: {error}"),
         };
         let live = source.state.db.connect_options();
         let pinned = probe.connect_options();
@@ -54,6 +56,47 @@ async fn backup_download_upload_restore_roundtrip() {
             assert!(live.get_socket().is_some() || live.get_host().starts_with('/'));
         }
         probe.close().await;
+
+        // Also prove verification works through TCP port-forwarding / NAT where
+        // the client dial address and port differ from `inet_server_addr()` /
+        // `inet_server_port()`, pinning the client-reachable loopback address.
+        if live.get_socket().is_none() && !live.get_host().starts_with('/') {
+            let upstream_host = live.get_host().to_owned();
+            let upstream_port = live.get_port();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let forwarder = tokio::spawn(async move {
+                loop {
+                    let Ok((mut inbound, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let target = (upstream_host.clone(), upstream_port);
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            });
+            let proxied_options = (*live).clone().host("127.0.0.1").port(proxy_addr.port());
+            let proxied_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(proxied_options)
+                .await
+                .unwrap();
+            let proxied_endpoint = emby_db::pool::BackupEndpoint::verify(&proxied_pool)
+                .await
+                .expect("NAT/port-forwarded backup endpoint verification should succeed");
+            assert_eq!(
+                proxied_endpoint.address,
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            );
+            let proxied_probe = proxied_endpoint.open_pool().await.unwrap();
+            proxied_probe.close().await;
+            proxied_pool.close().await;
+            forwarder.abort();
+        }
         std::fs::create_dir_all(&source_config.config_dir).unwrap();
         let marker = source_config.config_dir.join("backup-test.txt");
         std::fs::write(&marker, "snapshot").unwrap();

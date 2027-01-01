@@ -206,17 +206,115 @@ pub struct BackupEndpoint {
     pub ssl_mode: &'static str,
 }
 
-type ServerIdentity = (Option<String>, Option<i32>, String, String, bool);
+#[derive(Debug, PartialEq, Eq)]
+struct ServerIdentity {
+    address: Option<String>,
+    port: Option<i32>,
+    postmaster_start: chrono::DateTime<chrono::Utc>,
+    database: String,
+    user: String,
+    ssl: bool,
+}
 
-async fn server_identity(conn: &mut sqlx::PgConnection) -> DbResult<ServerIdentity> {
-    // arch-guard: allow-raw-sql(PostgreSQL backend socket and TLS identity)
-    Ok(sqlx::query_as(
-        "SELECT pg_catalog.host(pg_catalog.inet_server_addr()), pg_catalog.inet_server_port(),
-                pg_catalog.current_database()::text, session_user::text, ssl
-           FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()",
+struct LiveBackend {
+    identity: ServerIdentity,
+    pid: i32,
+    backend_start: chrono::DateTime<chrono::Utc>,
+}
+
+type LiveBackendRow = (
+    Option<String>,
+    Option<i32>,
+    chrono::DateTime<chrono::Utc>,
+    String,
+    String,
+    bool,
+    i32,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
+type ProbeIdentityRow = (
+    Option<String>,
+    Option<i32>,
+    chrono::DateTime<chrono::Utc>,
+    String,
+    String,
+    bool,
+    bool,
+);
+
+async fn live_backend(conn: &mut sqlx::PgConnection) -> DbResult<LiveBackend> {
+    // arch-guard: allow-raw-sql(PostgreSQL backend socket, postmaster, and TLS identity)
+    let (address, port, postmaster_start, database, user, ssl, pid, backend_start): LiveBackendRow =
+        sqlx::query_as(
+            "SELECT pg_catalog.host(pg_catalog.inet_server_addr()),
+                    pg_catalog.inet_server_port(),
+                    pg_catalog.pg_postmaster_start_time(),
+                    pg_catalog.current_database()::text,
+                    session_user::text,
+                    s.ssl,
+                    a.pid,
+                    a.backend_start
+               FROM pg_catalog.pg_stat_ssl AS s
+               JOIN pg_catalog.pg_stat_activity AS a ON a.pid = s.pid
+              WHERE s.pid = pg_catalog.pg_backend_pid()",
+        )
+        .fetch_one(conn)
+        .await?;
+    let backend_start = backend_start.ok_or_else(endpoint_mismatch)?;
+    Ok(LiveBackend {
+        identity: ServerIdentity {
+            address,
+            port,
+            postmaster_start,
+            database,
+            user,
+            ssl,
+        },
+        pid,
+        backend_start,
+    })
+}
+
+async fn probe_matches_live(options: &PgConnectOptions, live: &LiveBackend) -> DbResult<bool> {
+    use sqlx::{ConnectOptions, Connection};
+    let mut probe = options.connect().await?;
+    // arch-guard: allow-raw-sql(Verify probe reaches the exact live PostgreSQL instance holding live_conn)
+    let result: DbResult<ProbeIdentityRow> = sqlx::query_as(
+        "SELECT pg_catalog.host(pg_catalog.inet_server_addr()),
+                pg_catalog.inet_server_port(),
+                pg_catalog.pg_postmaster_start_time(),
+                pg_catalog.current_database()::text,
+                session_user::text,
+                s.ssl,
+                EXISTS (
+                    SELECT 1
+                      FROM pg_catalog.pg_stat_activity AS live
+                     WHERE live.pid = $1
+                       AND live.backend_start = $2
+                       AND live.datname = pg_catalog.current_database()
+                       AND live.usename = session_user
+                )
+           FROM pg_catalog.pg_stat_ssl AS s
+          WHERE s.pid = pg_catalog.pg_backend_pid()",
     )
-    .fetch_one(conn)
-    .await?)
+    .bind(live.pid)
+    .bind(live.backend_start)
+    .fetch_one(&mut probe)
+    .await
+    .map_err(Into::into);
+    let close_result = probe.close().await;
+    let (address, port, postmaster_start, database, user, ssl, sees_live) = result?;
+    close_result?;
+    let verified = ServerIdentity {
+        address,
+        port,
+        postmaster_start,
+        database,
+        user,
+        ssl,
+    };
+    Ok(sees_live && verified == live.identity)
 }
 
 fn effective_ssl_mode(mode: PgSslMode, tls: bool) -> DbResult<(PgSslMode, &'static str)> {
@@ -231,12 +329,21 @@ fn effective_ssl_mode(mode: PgSslMode, tls: bool) -> DbResult<(PgSslMode, &'stat
     }
 }
 
-async fn verified_address(
+/// Resolve client-reachable TCP candidate addresses (or `None` for Unix sockets).
+///
+/// Direct connections where `inet_server_addr()`/`inet_server_port()` match a
+/// resolved candidate narrow immediately to that IP. Behind NAT or container
+/// port-forwarding (e.g. `127.0.0.1:5432` -> container `172.18.0.2:5432`),
+/// `inet_server_addr()` reports the server's internal interface rather than the
+/// client's dial address, so we return the client-reachable candidates ordered
+/// by matching IP family and verify the exact live PostgreSQL backend via
+/// `pg_stat_activity` before pinning `PGHOSTADDR`.
+async fn candidate_addresses(
     options: &PgConnectOptions,
     configured: Option<&str>,
     address: Option<&str>,
     port: Option<i32>,
-) -> DbResult<Option<IpAddr>> {
+) -> DbResult<Option<Vec<IpAddr>>> {
     if options.get_socket().is_some() || options.get_host().starts_with('/') {
         return if address.is_none() && port.is_none() {
             Ok(None)
@@ -244,64 +351,102 @@ async fn verified_address(
             Err(endpoint_mismatch())
         };
     }
-    let ip: IpAddr = address
+    let live_ip: IpAddr = address
         .ok_or_else(endpoint_mismatch)?
         .parse()
         .map_err(|_| endpoint_mismatch())?;
-    if port != Some(i32::from(options.get_port())) {
+    let live_port = port.filter(|&p| p > 0).ok_or_else(endpoint_mismatch)?;
+    if let Some(configured) = configured {
+        let ip = configured
+            .parse::<IpAddr>()
+            .map_err(|_| endpoint_mismatch())?;
+        return Ok(Some(vec![ip]));
+    }
+    let host = options
+        .get_host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let mut candidates = Vec::new();
+    for candidate in tokio::net::lookup_host((host, options.get_port())).await? {
+        if !candidates.contains(&candidate.ip()) {
+            candidates.push(candidate.ip());
+        }
+    }
+    if candidates.is_empty() {
         return Err(endpoint_mismatch());
     }
-    let matches = if let Some(configured) = configured {
-        configured.parse::<IpAddr>().ok() == Some(ip)
+    if live_port == i32::from(options.get_port()) && candidates.contains(&live_ip) {
+        return Ok(Some(vec![live_ip]));
+    }
+    let prefer_v4 = live_ip.is_ipv4();
+    candidates.sort_by_key(|ip| ip.is_ipv4() != prefer_v4);
+    Ok(Some(candidates))
+}
+
+async fn select_verified_tcp_candidate(
+    base_options: &PgConnectOptions,
+    candidates: &[IpAddr],
+    live: &LiveBackend,
+) -> DbResult<(PgConnectOptions, IpAddr)> {
+    let mut saw_mismatch = false;
+    let mut last_error = None;
+    for &ip in candidates {
+        let candidate_options = base_options.clone().hostaddr(ip);
+        match probe_matches_live(&candidate_options, live).await {
+            Ok(true) => return Ok((candidate_options, ip)),
+            Ok(false) => saw_mismatch = true,
+            Err(error) if candidates.len() == 1 => return Err(error),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if saw_mismatch {
+        Err(endpoint_mismatch())
     } else {
-        let host = options
-            .get_host()
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        tokio::net::lookup_host((host, options.get_port()))
-            .await?
-            .any(|candidate| candidate.ip() == ip)
-    };
-    matches.then_some(Some(ip)).ok_or_else(endpoint_mismatch)
+        Err(last_error.unwrap_or_else(endpoint_mismatch))
+    }
 }
 
 impl BackupEndpoint {
     pub async fn verify(pool: &PgPool) -> DbResult<Self> {
-        use sqlx::{ConnectOptions, Connection};
-        let mut options = (*pool.connect_options()).clone();
-        let live = {
-            let mut conn = pool.acquire().await?;
-            server_identity(&mut conn).await?
-        };
-        if live.2
+        let options = (*pool.connect_options()).clone();
+        // Hold `live_conn` open while probing so `pg_stat_activity` on the
+        // probe connection can prove both connections hit the same live server.
+        let mut live_conn = pool.acquire().await?;
+        let live = live_backend(&mut live_conn).await?;
+        if live.identity.database
             != options
                 .get_database()
                 .unwrap_or_else(|| options.get_username())
-            || live.3 != options.get_username()
+            || live.identity.user != options.get_username()
         {
             return Err(endpoint_mismatch());
         }
         let transport = backup_transport(pool)?;
-        let address = verified_address(
+        let candidates = candidate_addresses(
             &options,
             transport.get("PGHOSTADDR").map(String::as_str),
-            live.0.as_deref(),
-            live.1,
+            live.identity.address.as_deref(),
+            live.identity.port,
         )
         .await?;
-        if let Some(ip) = address {
-            options = options.hostaddr(ip);
-        }
-        let (mode, ssl_mode) = effective_ssl_mode(options.get_ssl_mode(), live.4)?;
-        options = options.ssl_mode(mode);
-        let mut probe = options.connect().await?;
-        let verified = server_identity(&mut probe).await?;
-        probe.close().await?;
-        if live != verified {
-            return Err(endpoint_mismatch());
-        }
+        let (mode, ssl_mode) = effective_ssl_mode(options.get_ssl_mode(), live.identity.ssl)?;
+        let base_options = options.ssl_mode(mode);
+        let (verified_options, address) = match candidates {
+            None => {
+                if !probe_matches_live(&base_options, &live).await? {
+                    return Err(endpoint_mismatch());
+                }
+                (base_options, None)
+            }
+            Some(ips) => {
+                let (matched_options, ip) =
+                    select_verified_tcp_candidate(&base_options, &ips, &live).await?;
+                (matched_options, Some(ip))
+            }
+        };
+        drop(live_conn);
         Ok(Self {
-            options,
+            options: verified_options,
             address,
             ssl_mode,
         })
@@ -505,27 +650,49 @@ mod backup_tests {
     use sqlx::ConnectOptions;
 
     #[tokio::test]
-    async fn endpoint_requires_matching_socket_address_and_port() -> DbResult<()> {
+    async fn endpoint_candidate_addresses_handle_direct_nat_and_unix_sockets() -> DbResult<()> {
+        let loopback = IpAddr::from([127, 0, 0, 1]);
         let tcp = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(5433);
-        let ip = Some("127.0.0.1");
-        assert!(
-            verified_address(&tcp, None, ip, Some(5433))
-                .await?
-                .is_some()
+        // Direct connection narrows to the exact matching server IP.
+        assert_eq!(
+            candidate_addresses(&tcp, None, Some("127.0.0.1"), Some(5433)).await?,
+            Some(vec![loopback])
         );
-        assert!(verified_address(&tcp, None, ip, Some(5432)).await.is_err());
+        // Container port-forwarding / NAT reports the server's internal IP and
+        // port while keeping the client's reachable dial address as candidate.
+        assert_eq!(
+            candidate_addresses(&tcp, None, Some("172.18.0.2"), Some(5432)).await?,
+            Some(vec![loopback])
+        );
+        // Explicit PGHOSTADDR pins to the configured client dial address.
+        let explicit = IpAddr::from([127, 0, 0, 2]);
+        assert_eq!(
+            candidate_addresses(&tcp, Some("127.0.0.2"), Some("172.18.0.2"), Some(5432)).await?,
+            Some(vec![explicit])
+        );
         assert!(
-            verified_address(&tcp, None, Some("127.0.0.2"), Some(5433))
+            candidate_addresses(&tcp, Some("not-an-ip"), Some("172.18.0.2"), Some(5432))
                 .await
                 .is_err()
         );
-        assert!(verified_address(&tcp, None, None, None).await.is_err());
-        let socket = tcp.socket("/run/pg");
-        assert!(verified_address(&socket, None, None, None).await?.is_none());
+        // TCP options must never accept missing/invalid server socket metadata.
+        assert!(candidate_addresses(&tcp, None, None, None).await.is_err());
         assert!(
-            verified_address(&socket, None, ip, Some(5433))
+            candidate_addresses(&tcp, None, Some("127.0.0.1"), Some(0))
+                .await
+                .is_err()
+        );
+        // Unix domain socket options require NULL inet_server_addr/port.
+        let socket = tcp.socket("/run/pg");
+        assert!(
+            candidate_addresses(&socket, None, None, None)
+                .await?
+                .is_none()
+        );
+        assert!(
+            candidate_addresses(&socket, None, Some("127.0.0.1"), Some(5433))
                 .await
                 .is_err()
         );

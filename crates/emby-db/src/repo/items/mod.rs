@@ -19,6 +19,43 @@ pub(super) use version_locks::{lock_item_for_edit, lock_version_owners};
 mod versions;
 mod write;
 
+/// Physical versions and atomic catalog checkpoints for archive operations.
+pub mod archive {
+    use uuid::Uuid;
+
+    pub use super::write::archive::{
+        ArchiveWashCommitInput, ArchiveWashCommitOutcome, IncumbentLookupQuery,
+        IncumbentLookupResult, commit_archive_wash_tx, find_incumbents_for_entity_or_episode,
+        is_path_referenced_elsewhere, is_version_actively_playing,
+    };
+
+    /// Use the transaction that inserted the arrival. Roll it back on a lost
+    /// execution (false) or an error, including any new hierarchy rows.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_arrival_job_in_tx(
+        tx: &crate::DbTransaction,
+        job_id: Uuid,
+        execution_id: Uuid,
+        target_library_id: i64,
+        target_entity_id: i64,
+        target_version_id: i64,
+        target_path: &str,
+        committed_revision: i64,
+    ) -> crate::DbResult<bool> {
+        super::write::archive::complete_arrival_job_in_tx(
+            tx.conn(),
+            job_id,
+            execution_id,
+            target_library_id,
+            target_entity_id,
+            target_version_id,
+            target_path,
+            committed_revision,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

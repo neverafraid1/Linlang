@@ -1,5 +1,6 @@
 //! Media entity/version insertion, metadata & media-info updates, and deletion.
 
+pub(super) mod archive;
 mod insertion;
 pub use insertion::*;
 mod migration;

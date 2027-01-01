@@ -22,7 +22,6 @@ pub struct Model {
     #[sea_orm(column_type = "Text", unique_key = "media_entities_id_type_key")]
     pub r#type: String,
     pub index_number: Option<i32>,
-    pub index_number_end: Option<i32>,
     pub observed_season_number: Option<i32>,
     pub production_year: Option<i32>,
     #[sea_orm(column_type = "Float", nullable)]
@@ -75,6 +74,7 @@ pub struct Model {
     pub browse_parent_id: Option<i64>,
     #[sea_orm(column_type = "Text")]
     pub library_kind: String,
+    pub index_number_end: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

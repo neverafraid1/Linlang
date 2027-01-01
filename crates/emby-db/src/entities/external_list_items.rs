@@ -32,9 +32,9 @@ pub struct Model {
     pub backdrop_url: Option<String>,
     #[sea_orm(column_type = "JsonBinary")]
     pub genres: Json,
+    pub updated_at: DateTimeWithTimeZone,
     #[sea_orm(column_type = "Text", nullable)]
     pub enriched_language: Option<String>,
-    pub updated_at: DateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

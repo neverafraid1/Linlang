@@ -293,6 +293,7 @@ pub struct ServiceFactory {
     pub media_cache: emby_catalog::MediaReadCache,
     pub budget: ResourceBudget,
     pub indexing: IndexingState,
+    pub(crate) archive: Arc<crate::archive::ArchiveRuntime>,
     pub jobs: JobRuntime,
     pub actor_enrichment: emby_scraping::scraper::ActorEnrichmentRuntime,
     pub(crate) import_admission: Arc<crate::emby_migration::MigrationAdmission>,
@@ -372,7 +373,9 @@ impl ServiceFactory {
         let jobs = JobRuntime::default();
         let actor_enrichment =
             emby_scraping::scraper::ActorEnrichmentRuntime::new(jobs.subscribe_job_shutdown());
+        let (archive_tx, archive_rx) = mpsc::channel(1024);
         let state = Self {
+            archive: Arc::new(crate::archive::ArchiveRuntime::new(archive_rx)),
             media_cache: emby_catalog::MediaReadCache::new(),
             authorization: emby_catalog::AuthorizationCache::new(auth_cache_epoch.clone()),
             providers: emby_metadata::provider::ProviderResources::default(),
@@ -403,7 +406,7 @@ impl ServiceFactory {
             indexing: IndexingState {
                 cloud: None,
                 path_protection: emby_core::state::PathProtectionRegistry::new(),
-                archive_cloud_events_tx: None,
+                archive_cloud_events_tx: Some(archive_tx),
                 deletion_locks: Arc::default(),
                 active_library_imports: Arc::new(DashMap::new()),
                 recently_deleted_paths: Arc::new(DashMap::new()),

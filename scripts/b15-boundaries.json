@@ -36,6 +36,10 @@
     ],
     [
       "emby-app",
+      "emby-archive"
+    ],
+    [
+      "emby-app",
       "emby-catalog"
     ],
     [

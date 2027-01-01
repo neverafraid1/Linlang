@@ -1,0 +1,616 @@
+use super::{
+    config::*,
+    storage::{Storage, relative},
+    *,
+};
+use crate::{
+    indexing::IndexingService,
+    runtime::{JobRuntime, LibraryEvents, ResourceBudget, RuntimeConfigStore, ServiceFactory},
+};
+use emby_core::library_options::physical_library_roots;
+use emby_db::{
+    PgPool,
+    models::LibraryRow,
+    repo::{PagedResult, archive as db, libraries},
+};
+use import_sy::{SymediaImportInput, SymediaImportReport};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use subtle::ConstantTimeEq;
+use template::{RenderedPath, TemplateContext};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use uuid::Uuid;
+
+pub(crate) struct ArchiveRuntime {
+    pub(super) changes: Mutex<Option<mpsc::Receiver<emby_clouddrive::CloudFsChange>>>,
+    pub(super) reload: Notify,
+    pub(super) wake: Notify,
+    pub(super) retention: Notify,
+    // Source ownership is a cross-task invariant, including simultaneous creates.
+    edits: Semaphore,
+}
+impl ArchiveRuntime {
+    pub(crate) fn new(rx: mpsc::Receiver<emby_clouddrive::CloudFsChange>) -> Self {
+        Self {
+            changes: Mutex::new(Some(rx)),
+            reload: Notify::new(),
+            wake: Notify::new(),
+            retention: Notify::new(),
+            edits: Semaphore::new(1),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ArchiveService {
+    pub(super) db: PgPool,
+    pub(super) runtime: Arc<ArchiveRuntime>,
+    pub(super) index: IndexingService,
+    pub(super) budget: ResourceBudget,
+    pub(super) jobs: JobRuntime,
+    pub(super) events: LibraryEvents,
+    pub(super) settings: Arc<RuntimeConfigStore>,
+    pub(super) providers: emby_metadata::provider::ProviderResources,
+    pub(super) data_dir: PathBuf,
+}
+impl ServiceFactory {
+    pub fn archive(&self) -> ArchiveService {
+        ArchiveService {
+            db: self.db.clone(),
+            runtime: self.archive.clone(),
+            index: self.indexer(),
+            budget: self.budget.clone(),
+            jobs: self.jobs.clone(),
+            events: self.library_events(),
+            settings: self.runtime_config.clone(),
+            providers: self.providers.clone(),
+            data_dir: self.config.data_dir.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CategoryTarget {
+    pub library_id: i64,
+    pub dest_root: String,
+}
+#[derive(Default)]
+pub struct JobFilter {
+    pub task_id: Option<Uuid>,
+    pub status: Option<String>,
+}
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveAction {
+    WashReplace,
+    KeepMultiVersion,
+    DiscardSource,
+    Retry,
+    Abandon,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveRequest {
+    pub action: ResolveAction,
+    pub target_version_id: Option<i64>,
+    pub provider_ids: Option<std::collections::HashMap<String, String>>,
+    pub media_type: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_start: Option<i32>,
+    pub episode_end: Option<i32>,
+}
+impl ResolveRequest {
+    pub(super) fn validate(&self) -> AppResult<()> {
+        if self
+            .media_type
+            .as_deref()
+            .is_some_and(|m| !matches!(m, "Movie" | "Episode"))
+            || self.target_version_id.is_some_and(|v| v <= 0)
+            || self
+                .provider_ids
+                .as_ref()
+                .is_some_and(|ids| ids.is_empty() || ids.len() > 3)
+            || self.season_number.is_some_and(|s| s < 0)
+            || self.episode_start.is_some_and(|s| s < 0)
+            || self.episode_end.is_some_and(|end| {
+                self.episode_start.is_none_or(|s| {
+                    s != end && !emby_core::episode_range::is_valid_episode_span(s, end)
+                })
+            })
+            || self.season_number.is_some() != self.episode_start.is_some()
+            || (self.media_type.as_deref() == Some("Movie") && self.season_number.is_some())
+        {
+            return Err(invalid("Invalid archive resolution"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Task {
+    pub id: Uuid,
+    pub config: ArchiveTaskConfig,
+    pub targets: BTreeMap<String, CategoryTarget>,
+    pub filter: ArchiveFilterConfig,
+    pub disposal: ArchiveDisposalConfig,
+    pub wash: ArchiveWashConfig,
+}
+impl Task {
+    pub fn decode(id: Uuid, config: ArchiveTaskConfig) -> AppResult<Self> {
+        let filter = ArchiveFilterConfig::parse_persisted(Some(&config.filter_config.to_string()))
+            .map_err(invalid)?;
+        if config.name.trim().is_empty()
+            || filter.fallback_poll_enabled != config.fallback_poll_enabled
+            || i64::from(filter.fallback_poll_interval_secs)
+                != i64::from(config.fallback_poll_interval_secs)
+            || i64::from(filter.stability_window_secs) != i64::from(config.stability_window_secs)
+        {
+            return Err(invalid(
+                "Invalid task name or inconsistent observation settings",
+            ));
+        }
+        let wash = ArchiveWashConfig::parse_persisted(Some(&config.wash_config.to_string()))
+            .map_err(invalid)?;
+        let disposal =
+            ArchiveDisposalConfig::parse_persisted(Some(&config.disposal_config.to_string()), "")
+                .map_err(invalid)?;
+        if !config.category_library_map.as_object().is_some_and(|map| {
+            map.iter()
+                .all(|(category, value)| !category.trim().is_empty() && value.is_object())
+        }) {
+            return Err(invalid("Invalid archive category targets"));
+        }
+        let targets =
+            serde_json::from_value(config.category_library_map.clone()).map_err(invalid)?;
+        Ok(Self {
+            id,
+            config,
+            filter,
+            disposal,
+            wash,
+            targets,
+        })
+    }
+    pub fn source(&self) -> &Path {
+        Path::new(&self.config.source_path)
+    }
+    pub fn default_target(&self) -> CategoryTarget {
+        CategoryTarget {
+            library_id: self.config.default_library_id,
+            dest_root: self.config.default_dest_root.clone(),
+        }
+    }
+    pub fn bins(&self) -> Vec<(&Path, u32)> {
+        let mut dirs = vec![];
+        if let DisposalPolicy::RecycleDir {
+            path,
+            retention_days,
+        } = &self.disposal.replaced_old_disposal
+        {
+            dirs.push((Path::new(path), *retention_days))
+        }
+        for policy in [
+            &self.disposal.lower_quality_source_disposal,
+            &self.disposal.hard_reject_source_disposal,
+        ] {
+            if let SourceDisposalPolicy::RecycleDir {
+                path,
+                retention_days,
+            } = policy
+            {
+                dirs.push((Path::new(path), *retention_days))
+            }
+        }
+        dirs
+    }
+    pub fn relative<'a>(&self, p: &'a Path) -> AppResult<&'a str> {
+        let rel = storage::text(p.strip_prefix(self.source()).map_err(invalid)?)?;
+        relative(rel)?;
+        Ok(rel)
+    }
+}
+
+fn hash_secret(raw: &str) -> AppResult<String> {
+    if raw.trim().is_empty() || raw.len() > 4096 {
+        return Err(invalid("Invalid webhook secret"));
+    }
+    Ok(hex::encode(Sha256::digest(raw.as_bytes())))
+}
+fn authorize(hash: Option<&str>, raw: &str, enabled: bool, paths: &[String]) -> AppResult<()> {
+    let denied = || AppError::Unauthorized("Invalid archive webhook secret".into());
+    let actual = hash_secret(raw).map_err(|_| denied())?;
+    if !bool::from(hash.ok_or_else(denied)?.as_bytes().ct_eq(actual.as_bytes())) {
+        return Err(denied());
+    }
+    if !enabled {
+        return Err(conflict("Archive task disabled"));
+    }
+    if paths.is_empty() || paths.len() > 200 {
+        return Err(invalid("Expected 1 to 200 relative paths"));
+    }
+    for p in paths {
+        relative(p)?;
+    }
+    Ok(())
+}
+fn found<T>(v: Option<T>, id: Uuid) -> AppResult<T> {
+    v.ok_or_else(|| AppError::NotFound(id.to_string()))
+}
+fn validate_name(s: &str) -> AppResult<()> {
+    if s.trim().is_empty() {
+        return Err(invalid("Missing name"));
+    }
+    Ok(())
+}
+macro_rules! documents {
+    ($config:ty,$list:ident,$get:ident,$create:ident,$update:ident,$delete:ident) => {
+        pub async fn $list(&self) -> AppResult<Vec<ArchiveConfigRow>> {
+            let rows = db::$list(&self.db).await?;
+            for row in &rows {
+                <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)?;
+            }
+            Ok(rows)
+        }
+        pub async fn $get(&self, id: Uuid) -> AppResult<ArchiveConfigRow> {
+            let row = found(db::$get(&self.db, id).await?, id)?;
+            <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)?;
+            Ok(row)
+        }
+        pub async fn $create(&self, name: &str, config: $config) -> AppResult<ArchiveConfigRow> {
+            validate_name(name)?;
+            config.validate().map_err(invalid)?;
+            Ok(db::$create(&self.db, name, json(config)?).await?)
+        }
+        pub async fn $update(
+            &self,
+            id: Uuid,
+            name: &str,
+            config: $config,
+        ) -> AppResult<ArchiveConfigRow> {
+            validate_name(name)?;
+            config.validate().map_err(invalid)?;
+            found(db::$update(&self.db, id, name, json(config)?).await?, id)
+        }
+        pub async fn $delete(&self, id: Uuid) -> AppResult<bool> {
+            Ok(db::$delete(&self.db, id).await?)
+        }
+    };
+}
+
+impl ArchiveService {
+    documents!(
+        ArchiveQualityProfileConfig,
+        list_quality_profiles,
+        get_quality_profile,
+        create_quality_profile,
+        update_quality_profile,
+        delete_quality_profile
+    );
+    documents!(
+        ArchiveNamingRuleConfig,
+        list_naming_rules,
+        get_naming_rule,
+        create_naming_rule,
+        update_naming_rule,
+        delete_naming_rule
+    );
+
+    pub fn preview_naming_rule(
+        &self,
+        config: &ArchiveNamingRuleConfig,
+        ctx: &TemplateContext,
+    ) -> AppResult<RenderedPath> {
+        config.validate().map_err(invalid)?;
+        let set = if ctx.episode.is_some() {
+            &config.tv_template
+        } else {
+            &config.movie_template
+        };
+        template::render_target_path(ctx, set, &[], SameNamePolicy::Disambiguate).map_err(invalid)
+    }
+    pub fn import_symedia(&self, input: &SymediaImportInput) -> AppResult<SymediaImportReport> {
+        import_sy::import_symedia_rules(input).map_err(invalid)
+    }
+    /// Daily maintenance coalesces a request. Only the archive writer mutates files.
+    pub(crate) fn schedule_retention(&self) {
+        self.runtime.retention.notify_one();
+    }
+
+    pub(super) fn storage(&self) -> Storage {
+        Storage::new(&self.index.indexing)
+    }
+    pub(super) async fn task(&self, id: Uuid) -> AppResult<Task> {
+        Task::decode(id, found(db::get_task(&self.db, id).await?, id)?.config)
+    }
+    pub async fn get_task(&self, id: Uuid) -> AppResult<ArchiveTaskRow> {
+        let row = found(db::get_task(&self.db, id).await?, id)?;
+        Task::decode(id, row.config.clone())?;
+        Ok(row)
+    }
+    pub async fn list_tasks(&self) -> AppResult<Vec<ArchiveTaskRow>> {
+        let rows = db::list_tasks(&self.db).await?;
+        for row in &rows {
+            Task::decode(row.id, row.config.clone())?;
+        }
+        Ok(rows)
+    }
+    pub async fn create_task(
+        &self,
+        config: ArchiveTaskConfig,
+        webhook_secret: Option<&str>,
+    ) -> AppResult<ArchiveTaskRow> {
+        let secret = webhook_secret.map(hash_secret).transpose()?;
+        let _permit = self.runtime.edits.acquire().await.map_err(internal)?;
+        self.validate_edit(Uuid::nil(), &config).await?;
+        let row = db::create_task(&self.db, config, secret).await?;
+        self.runtime.reload.notify_one();
+        Ok(row)
+    }
+    /// None keeps the credential. An explicitly empty value revokes it.
+    pub async fn update_task(
+        &self,
+        id: Uuid,
+        config: ArchiveTaskConfig,
+        webhook_secret: Option<&str>,
+    ) -> AppResult<ArchiveTaskRow> {
+        let secret = match webhook_secret {
+            None => db::WebhookSecretUpdate::Keep,
+            Some("") => db::WebhookSecretUpdate::Clear,
+            Some(s) => db::WebhookSecretUpdate::Replace(hash_secret(s)?),
+        };
+        let _permit = self.runtime.edits.acquire().await.map_err(internal)?;
+        self.validate_edit(id, &config).await?;
+        let row = found(db::update_task(&self.db, id, config, secret).await?, id)?;
+        self.runtime.reload.notify_one();
+        Ok(row)
+    }
+    pub async fn delete_task(&self, id: Uuid) -> AppResult<bool> {
+        let deleted = db::delete_task(&self.db, id).await?;
+        self.runtime.reload.notify_one();
+        Ok(deleted)
+    }
+
+    async fn validate_edit(&self, id: Uuid, cfg: &ArchiveTaskConfig) -> AppResult<()> {
+        let task = Task::decode(id, cfg.clone())?;
+        let naming = self.get_naming_rule(cfg.naming_rule_id).await?;
+        let rules: ArchiveNamingRuleConfig =
+            serde_json::from_value(naming.config).map_err(invalid)?;
+        for key in task.targets.keys() {
+            if !rules
+                .categories
+                .movie
+                .iter()
+                .chain(&rules.categories.tv)
+                .any(|r| r.name == *key)
+            {
+                return Err(invalid("Unknown archive category"));
+            }
+        }
+        for id in [cfg.movie_profile_id, cfg.tv_profile_id]
+            .into_iter()
+            .flatten()
+        {
+            self.get_quality_profile(id).await?;
+        }
+        let storage = self.storage();
+        self.validate_paths(&task, &storage).await?;
+        let source = storage.locate(task.source()).await?;
+        for other in self
+            .list_tasks()
+            .await?
+            .into_iter()
+            .filter(|row| row.id != id)
+        {
+            let other = Task::decode(other.id, other.config)?;
+            let root = storage.locate(other.source()).await?;
+            if source.overlaps(&root) {
+                return Err(invalid("Overlapping staging directories"));
+            }
+            for (bin, _) in other.bins() {
+                if source.overlaps(&storage.locate(bin).await?) {
+                    return Err(invalid("Source overlaps another recycle directory"));
+                }
+            }
+            for (bin, _) in task.bins() {
+                if root.overlaps(&storage.locate(bin).await?) {
+                    return Err(invalid("Recycle directory overlaps another source"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn validate_paths(
+        &self,
+        task: &Task,
+        storage: &Storage,
+    ) -> AppResult<Vec<LibraryRow>> {
+        let source = storage.locate(task.source()).await?;
+        if !storage.require(task.source()).await?.dir {
+            return Err(invalid("Staging root is not a directory"));
+        }
+        let libs = libraries::get_all(&self.db).await?;
+        let mut roots = vec![];
+        for library in libs.iter().filter(|l| !l.is_virtual()) {
+            for path in physical_library_roots(&library.paths).map_err(invalid)? {
+                let location = storage.locate(&path).await?;
+                if location.overlaps(&source) {
+                    return Err(invalid("Staging area overlaps a library"));
+                }
+                roots.push((library.id, path, location));
+            }
+        }
+        for (bin, _) in task.bins() {
+            let recycle = storage.locate(bin).await?;
+            source.same_backend(&recycle)?;
+            if recycle.overlaps(&source) || roots.iter().any(|(_, _, r)| r.overlaps(&recycle)) {
+                return Err(invalid(
+                    "Recycle directory overlaps a library or staging area",
+                ));
+            }
+        }
+        for target in task
+            .targets
+            .values()
+            .chain(std::iter::once(&task.default_target()))
+        {
+            let path = Path::new(&target.dest_root);
+            let dest = storage.locate(path).await?;
+            source.same_backend(&dest)?;
+            let owned = roots.iter().any(|(id, root, loc)| {
+                *id == target.library_id
+                    && path.starts_with(root)
+                    && dest.backend == loc.backend
+                    && dest.path.starts_with(&loc.path)
+            });
+            let compatible = libs.iter().any(|l| {
+                l.id == target.library_id
+                    && matches!(
+                        l.r#type.to_ascii_lowercase().as_str(),
+                        "movies" | "tvshows" | "mixed"
+                    )
+            });
+            if !owned
+                || !compatible
+                || roots
+                    .iter()
+                    .any(|(id, _, r)| *id != target.library_id && r.overlaps(&dest))
+            {
+                return Err(invalid(
+                    "Destination must belong to exactly one compatible physical library",
+                ));
+            }
+        }
+        Ok(libs)
+    }
+
+    pub async fn trigger_webhook_paths(
+        &self,
+        task_id: Uuid,
+        raw_secret: &str,
+        rel_paths: &[String],
+    ) -> AppResult<u64> {
+        let _lease = self.jobs.maintenance.admit()?;
+        let task = self.task(task_id).await?;
+        let hash = db::get_webhook_secret_hash(&self.db, task_id).await?;
+        authorize(hash.as_deref(), raw_secret, task.config.enabled, rel_paths)?;
+        self.discover(&task, rel_paths, false).await
+    }
+    pub async fn trigger_manual_run(&self, task_id: Uuid) -> AppResult<u64> {
+        let _lease = self.jobs.maintenance.admit()?;
+        let task = self.task(task_id).await?;
+        let count = self.discover(&task, &[], true).await?;
+        if !db::mark_task_run(&self.db, task_id).await? {
+            return Err(conflict("Task no longer exists"));
+        }
+        Ok(count)
+    }
+    pub async fn trigger_scan(&self, id: Uuid) -> AppResult<u64> {
+        self.trigger_manual_run(id).await
+    }
+    pub async fn list_jobs(
+        &self,
+        filter: JobFilter,
+        limit: u64,
+        offset: u64,
+    ) -> AppResult<PagedResult<ArchiveJobRow>> {
+        Ok(db::list_jobs_paginated(
+            &self.db,
+            filter.task_id,
+            filter.status.as_deref(),
+            offset,
+            limit,
+        )
+        .await?)
+    }
+    pub async fn clear_terminal_jobs(&self, include_failed: bool) -> AppResult<u64> {
+        Ok(db::clear_terminal_jobs(&self.db, include_failed).await?)
+    }
+    pub async fn resolve_job(&self, id: Uuid, req: ResolveRequest) -> AppResult<()> {
+        let _lease = self.jobs.maintenance.admit()?;
+        req.validate()?;
+        let job = found(db::get_job(&self.db, id).await?, id)?;
+        if !matches!(
+            job.status.as_str(),
+            "needs_confirmation" | "failed_needs_review"
+        ) || job.committed_content_revision.is_some()
+        {
+            return Err(conflict("Job cannot be resolved from this state"));
+        }
+        let task = self
+            .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
+            .await?;
+        let path = Path::new(&job.source_path);
+        task.relative(path)?;
+        self.storage().verify(path, &job.source_fingerprint).await?;
+        if req.action == ResolveAction::DiscardSource
+            && task.disposal.lower_quality_source_disposal == SourceDisposalPolicy::KeepInPlace
+        {
+            return Err(conflict("Configure disposal before discarding a source"));
+        }
+        let next = if req.action == ResolveAction::Abandon {
+            "skipped"
+        } else {
+            "queued"
+        };
+        self.transition(
+            &job,
+            next,
+            db::JobPatch {
+                operation_plan: Some(json(req)?),
+                decision: Some("manual".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        self.runtime.wake.notify_one();
+        Ok(())
+    }
+    pub(super) async fn transition(
+        &self,
+        job: &ArchiveJobRow,
+        next: &str,
+        patch: db::JobPatch,
+    ) -> AppResult<()> {
+        let owner = job
+            .execution_id
+            .ok_or_else(|| conflict("Missing archive execution identity"))?;
+        if !db::transition_job_cas(&self.db, job.id, owner, &job.status, next, patch).await? {
+            return Err(conflict("Archive state or owner changed"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn archive_webhook_auth_and_scope() -> AppResult<()> {
+        let hash = hash_secret("secret")?;
+        let check = |raw: &str, on, paths: &[String]| authorize(Some(&hash), raw, on, paths);
+        let paths = ["a/b.mkv".into()];
+        check("secret", true, &paths)?;
+        assert!(matches!(
+            check("other", true, &paths),
+            Err(AppError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            check("secret", false, &paths),
+            Err(AppError::Conflict(_))
+        ));
+        for path in ["../x", "/a", "a/../b", "a\\..\\b", "C:/file", ""] {
+            assert!(matches!(
+                check("secret", true, &[path.into()]),
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        assert!(check("secret", true, &vec!["a".into(); 201]).is_err());
+        Ok(())
+    }
+}

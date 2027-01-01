@@ -1200,7 +1200,7 @@ fn companion_subtitles(
     build_external_subtitle_streams(&discovered.subtitle_paths, raw, file_stem, moves)
 }
 
-fn build_external_subtitle_streams(
+pub fn build_external_subtitle_streams(
     subtitle_paths: &[PathBuf],
     raw_video_stem: &str,
     decoded_video_stem: &str,

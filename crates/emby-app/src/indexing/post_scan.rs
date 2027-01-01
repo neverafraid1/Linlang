@@ -405,7 +405,7 @@ struct PostScan {
 }
 
 impl LibraryScan {
-    pub(super) async fn enrich(
+    pub(crate) async fn enrich(
         self,
         changes: ScanChanges,
         work: Option<MetadataWork>,

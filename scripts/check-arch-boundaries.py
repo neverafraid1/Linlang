@@ -143,7 +143,6 @@ B15_EDGES = {
 # Consumers land separately. Require a snapshot refresh when either manifest
 # starts consuming the domain crate, while keeping every existing edge required.
 B15_PLANNED_EDGES = {
-    ("emby-app", "emby-archive"),
     ("emby-integration-tests", "emby-archive"),
 }
 LOWER_CRATES = (

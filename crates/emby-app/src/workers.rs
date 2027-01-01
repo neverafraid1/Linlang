@@ -375,6 +375,7 @@ pub(crate) const ORPHANED_VERSION_CACHE_GRACE: Duration = Duration::from_secs(24
 /// `ANALYZE` / `VACUUM (ANALYZE)`.
 pub fn start_daily_maintenance_worker(
     pool: emby_db::PgPool,
+    archive: crate::archive::ArchiveService,
     cache_dir: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -384,6 +385,7 @@ pub fn start_daily_maintenance_worker(
             Duration::from_secs(24 * 60 * 60),
         );
         while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
+            archive.schedule_retention();
             run_daily_maintenance_pass(&pool, &cache_dir, &shutdown_rx).await;
         }
     })

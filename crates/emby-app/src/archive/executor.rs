@@ -1,0 +1,947 @@
+use super::probe::{cached_probe, context, has_video, incumbents, notification, spec_for, streams};
+use super::{
+    config::*,
+    discovery::{eligibility, paths_to_scan},
+    service::Task,
+    storage::{Stamp, Storage, name, text},
+    *,
+};
+use emby_archive::{
+    category::{CategoryInput, resolve_category},
+    eligibility::FileEligibility,
+    parser::{EpisodeMatch, MediaKindHint, ParsedMediaName, parse_media_name},
+    scoring::{self, ArchiveDecision, DecisionReport},
+    spec::PersistedArchiveSpec,
+};
+use emby_core::{
+    episode_range::EpisodeSpan,
+    library_options::{effective_library_options, physical_library_roots},
+    media_info::ProbedMediaFields,
+    webhook::{ArchiveWashNotification, WebhookEvent},
+};
+use emby_db::{
+    models::{LibraryRow, MediaItemRow},
+    repo::{
+        archive::{self as db, JobPatch},
+        items::archive::{self as catalog, IncumbentLookupQuery},
+    },
+};
+use emby_scraping::pre_identify::{
+    IdentifiedWork, PreIdentifyOutcome, PreIdentifyQuery, ProviderRegistry, pre_identify_media,
+};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::sync::watch;
+use tracing::error;
+use uuid::Uuid;
+
+impl ArchiveService {
+    pub async fn dry_run_task(
+        &self,
+        task_id: Uuid,
+        subpaths: &[String],
+        limit: usize,
+    ) -> AppResult<Vec<Value>> {
+        let _lease = self.jobs.maintenance.admit()?;
+        if !(1..=200).contains(&limit) || subpaths.len() > 200 {
+            return Err(invalid("Dry-run limit must be 1..=200"));
+        }
+        let task = self.task(task_id).await?;
+        let storage = self.storage();
+        let mut paths = paths_to_scan(&task, &storage, subpaths).await?;
+        let mut results = Vec::new();
+        while let Some(p) = paths.pop() {
+            let stamp = storage.require(&p).await?;
+            match eligibility(&task, &p, &stamp)? {
+                FileEligibility::InsideDiscPackage => continue,
+                FileEligibility::Ignored => {
+                    if stamp.dir && !name(&p)?.eq_ignore_ascii_case("bdmv") {
+                        paths.extend(storage.list(&p, false).await?);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let result = Candidate {
+                service: self,
+                task: &task,
+                storage: &storage,
+                stamp: &stamp,
+                job: None,
+                manual: None,
+            }
+            .evaluate()
+            .await?
+            .patch;
+            results.push(json!({
+                "source_path": p,
+                "decision": result.decision,
+                "target_path": result.target_path,
+                "score_report": result.score_report,
+                "candidate_matches": result.candidate_matches
+            }));
+            if results.len() == limit {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    pub(super) async fn writer_loop(&self, mut stop: watch::Receiver<bool>) {
+        let mut deferred = tokio::time::interval(Duration::from_secs(30));
+        let mut debounce = tokio::time::interval(Duration::from_secs(60));
+        let mut pending = HashMap::new();
+        self.runtime.wake.notify_one();
+        while !*stop.borrow() {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = deferred.tick() => {
+                    if let Err(error) = self.resume_idle().await {
+                        error!(%error, "Archive playback recheck failed");
+                    }
+                }
+                _ = self.runtime.retention.notified() => {
+                    if let Err(error) = self.sweep().await {
+                        error!(%error, "Archive recycle sweep failed");
+                    }
+                }
+                _ = debounce.tick() => self.publish_reviews(&mut pending),
+                _ = self.runtime.wake.notified() => {
+                    if let Err(error) = self.run_next(&mut pending).await {
+                        error!(%error, "Archive dispatch failed");
+                    }
+                }
+            }
+        }
+        self.publish_reviews(&mut pending);
+    }
+
+    async fn run_next(&self, pending: &mut Reviews) -> AppResult<()> {
+        if let Some(job) = db::claim_next_queued_job(&self.db).await? {
+            self.runtime.wake.notify_one();
+            if let Err(error) = self.execute(&job, pending).await {
+                error!(job=%job.id,%error,"Archive execution failed");
+                self.settle_error(&job, &error, pending).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, job: &ArchiveJobRow, pending: &mut Reviews) -> AppResult<()> {
+        let task = self
+            .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
+            .await?;
+        let storage = self.storage();
+        let path = Path::new(&job.source_path);
+        task.relative(path)?;
+        let Some(stamp) = storage
+            .stat(path)
+            .await?
+            .filter(|s| s.fp() == job.source_fingerprint)
+        else {
+            return self
+                .transition(
+                    job,
+                    "failed_needs_review",
+                    JobPatch {
+                        error_message: Some(
+                            "Staging file changed or disappeared after observation".into(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        };
+        let manual: Option<ResolveRequest> = job
+            .operation_plan
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(invalid)?;
+        if let Some(req) = &manual {
+            req.validate()?;
+        }
+        let Evaluation { action, mut patch } = Candidate {
+            service: self,
+            task: &task,
+            storage: &storage,
+            stamp: &stamp,
+            job: Some(job),
+            manual,
+        }
+        .evaluate()
+        .await?;
+        storage.verify(path, &job.source_fingerprint).await?;
+        match action {
+            Action::Skip => self.transition(job, "skipped", patch).await,
+            Action::Confirm => {
+                let reason = patch
+                    .decision
+                    .clone()
+                    .ok_or_else(|| internal("Missing confirmation reason"))?;
+                let library = patch
+                    .target_library_id
+                    .unwrap_or(task.config.default_library_id);
+                self.transition(job, "needs_confirmation", patch).await?;
+                review(pending, job, library, reason)
+            }
+            Action::Defer => self.transition(job, "deferred_in_use", patch).await,
+            Action::Reject(policy) => {
+                self.validate_paths(&task, &storage).await?;
+                self.operate(job, &task, &storage, &mut patch, Some(policy), None)
+                    .await
+            }
+            Action::Place(place) => {
+                self.operate(job, &task, &storage, &mut patch, None, Some(place))
+                    .await
+            }
+        }
+    }
+    async fn settle_error(
+        &self,
+        job: &ArchiveJobRow,
+        e: &AppError,
+        pending: &mut Reviews,
+    ) -> AppResult<()> {
+        // A lost commit response cannot authorize rollback or a second move.
+        let Some(current) = db::get_job(&self.db, job.id).await? else {
+            return Ok(());
+        };
+        if current.execution_id != job.execution_id {
+            return Err(conflict("Lost archive owner"));
+        }
+        let patch = JobPatch {
+            error_message: Some(e.to_string()),
+            ..Default::default()
+        };
+        match current.status.as_str() {
+            "evaluating" => {
+                self.transition(&current, "needs_confirmation", patch)
+                    .await?;
+                let task = self
+                    .task(current.task_id.ok_or_else(|| conflict("Missing task"))?)
+                    .await?;
+                review(
+                    pending,
+                    job,
+                    task.config.default_library_id,
+                    "evaluation_error".into(),
+                )
+            }
+            "moving" => self.recover_operation(&current).await,
+            "disposing_old" | "rejecting_source" => {
+                self.transition(&current, "failed_needs_review", patch)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+    async fn resume_idle(&self) -> AppResult<()> {
+        let mut offset = 0;
+        loop {
+            let page =
+                db::list_jobs_paginated(&self.db, None, Some("deferred_in_use"), offset, 200)
+                    .await?;
+            if page.items.is_empty() {
+                return Ok(());
+            }
+            for job in page.items {
+                let id = job
+                    .target_version_id
+                    .ok_or_else(|| conflict("Missing deferred version"))?;
+                if !catalog::is_version_actively_playing(&self.db, id).await? {
+                    self.transition(&job, "queued", JobPatch::default()).await?;
+                    self.runtime.wake.notify_one();
+                } else {
+                    offset += 1;
+                }
+            }
+        }
+    }
+    fn publish_reviews(&self, pending: &mut Reviews) {
+        for ((task_id, library_id, task_name), reasons) in pending.drain() {
+            self.events
+                .emit_webhook(WebhookEvent::ArchiveNeedsConfirmation {
+                    task_id,
+                    library_id,
+                    task_name,
+                    pending_count: reasons.values().sum(),
+                    reason_counts: reasons.into_iter().collect(),
+                });
+        }
+    }
+}
+type Reviews = HashMap<(Uuid, i64, String), HashMap<String, usize>>;
+fn review(
+    pending: &mut Reviews,
+    job: &ArchiveJobRow,
+    library: i64,
+    reason: String,
+) -> AppResult<()> {
+    let key = (
+        job.task_id.ok_or_else(|| conflict("Missing task"))?,
+        library,
+        job.task_name_snapshot.clone(),
+    );
+    *pending.entry(key).or_default().entry(reason).or_default() += 1;
+    Ok(())
+}
+
+pub(super) struct Placement {
+    pub old: Option<MediaItemRow>,
+    pub media: ProbedMediaFields,
+    pub identity: IncumbentLookupQuery,
+    pub spec: Value,
+    pub summary: Option<ArchiveWashNotification>,
+    pub work: IdentifiedWork,
+    pub library: LibraryRow,
+}
+enum Action {
+    Skip,
+    Confirm,
+    Defer,
+    Reject(DisposalPolicy),
+    Place(Box<Placement>),
+}
+struct Evaluation {
+    action: Action,
+    patch: JobPatch,
+}
+impl Evaluation {
+    fn new(action: Action, reason: &str, mut patch: JobPatch) -> Self {
+        patch.decision = Some(reason.into());
+        Self { action, patch }
+    }
+    fn reject(reason: &str, policy: &SourceDisposalPolicy, patch: JobPatch) -> Self {
+        let action = match policy {
+            SourceDisposalPolicy::KeepInPlace => Action::Skip,
+            SourceDisposalPolicy::Delete => Action::Reject(DisposalPolicy::Delete),
+            SourceDisposalPolicy::RecycleDir {
+                path,
+                retention_days,
+            } => Action::Reject(DisposalPolicy::RecycleDir {
+                path: path.clone(),
+                retention_days: *retention_days,
+            }),
+        };
+        Self::new(action, reason, patch)
+    }
+}
+
+async fn identified<T, F: Future<Output = AppResult<T>>>(
+    outcome: PreIdentifyOutcome,
+    policy: IdentityPolicy,
+    proceed: impl FnOnce(IdentifiedWork) -> F,
+) -> AppResult<Option<T>> {
+    let work = match outcome {
+        PreIdentifyOutcome::VerifiedProviderId(w) => w,
+        PreIdentifyOutcome::UniqueStrongMatch(w) if policy == IdentityPolicy::UniqueStrongMatch => {
+            w
+        }
+        _ => return Ok(None),
+    };
+    proceed(work).await.map(Some)
+}
+
+fn ids(work: &IdentifiedWork) -> Value {
+    let mut ids = json!({});
+    if let Some(id) = work.tmdb_id {
+        ids["Tmdb"] = id.to_string().into()
+    }
+    if let Some(id) = work.tvdb_id {
+        ids["Tvdb"] = id.to_string().into()
+    }
+    if let Some(id) = &work.imdb_id {
+        ids["Imdb"] = id.clone().into()
+    }
+    ids
+}
+fn candidate(work: &IdentifiedWork) -> Value {
+    json!({"title":work.title,"year":work.year,"provider_ids":ids(work),"original_title":work.original_title,"overview":work.overview,"backdrop_url":work.backdrop_url})
+}
+fn apply_override(parsed: &mut ParsedMediaName, req: &ResolveRequest) -> AppResult<()> {
+    if let Some(ids) = &req.provider_ids {
+        parsed.provider_ids = ids.clone();
+        parsed.conflicting_provider_ids = false;
+    }
+    if req.media_type.as_deref() == Some("Movie") {
+        parsed.kind_hint = MediaKindHint::Movie;
+        parsed.episode = None;
+    }
+    if let (Some(season), Some(start)) = (req.season_number, req.episode_start) {
+        parsed.episode = Some(EpisodeMatch {
+            season,
+            span: EpisodeSpan::new(start, req.episode_end),
+        });
+        parsed.kind_hint = MediaKindHint::Tv;
+    }
+    if req.media_type.as_deref() == Some("Episode") && parsed.episode.is_none() {
+        return Err(invalid("Missing episode coordinates"));
+    }
+    Ok(())
+}
+
+struct Candidate<'a> {
+    service: &'a ArchiveService,
+    task: &'a Task,
+    storage: &'a Storage,
+    stamp: &'a Stamp,
+    job: Option<&'a ArchiveJobRow>,
+    manual: Option<ResolveRequest>,
+}
+impl Candidate<'_> {
+    fn path(&self) -> &Path {
+        Path::new(&self.stamp.source.source_path)
+    }
+    async fn evaluate(&self) -> AppResult<Evaluation> {
+        match eligibility(self.task, self.path(), self.stamp)? {
+            FileEligibility::Video => {}
+            FileEligibility::DiscPackage => {
+                return Ok(Evaluation::new(
+                    Action::Confirm,
+                    "disc_package",
+                    JobPatch::default(),
+                ));
+            }
+            _ => {
+                return Ok(Evaluation::new(
+                    Action::Skip,
+                    "ignored",
+                    JobPatch::default(),
+                ));
+            }
+        }
+        if self
+            .manual
+            .as_ref()
+            .is_some_and(|r| r.action == ResolveAction::DiscardSource)
+        {
+            let policy = &self.task.disposal.lower_quality_source_disposal;
+            if matches!(policy, SourceDisposalPolicy::KeepInPlace) {
+                return Err(invalid(
+                    "Discard requires a configured disposal destination",
+                ));
+            }
+            return Ok(Evaluation::reject(
+                "discard_source",
+                policy,
+                JobPatch::default(),
+            ));
+        }
+        let row = self
+            .service
+            .get_naming_rule(self.task.config.naming_rule_id)
+            .await?;
+        let naming: ArchiveNamingRuleConfig =
+            serde_json::from_value(row.config).map_err(invalid)?;
+        let mut parsed = parse_media_name(
+            self.task.relative(self.path())?,
+            &naming.rewrite_rules,
+            &naming.custom_release_groups,
+        )
+        .map_err(invalid)?;
+        if let Some(req) = &self.manual {
+            apply_override(&mut parsed, req)?;
+        }
+        let outcome = self.identify(&parsed).await?;
+        let candidates = match &outcome {
+            PreIdentifyOutcome::Ambiguous(items) => items.iter().map(candidate).collect(),
+            PreIdentifyOutcome::UniqueStrongMatch(w) => vec![candidate(w)],
+            _ => vec![],
+        };
+        let evaluation = identified(outcome, self.task.wash.identity_policy, |work| {
+            self.assess(work, parsed, naming)
+        })
+        .await?;
+        Ok(evaluation.unwrap_or_else(|| {
+            Evaluation::new(
+                Action::Confirm,
+                "unidentified",
+                JobPatch {
+                    clear_probed_facts: true,
+                    candidate_matches: Some(Value::Array(candidates)),
+                    ..Default::default()
+                },
+            )
+        }))
+    }
+
+    async fn identify(&self, parsed: &ParsedMediaName) -> AppResult<PreIdentifyOutcome> {
+        if parsed.conflicting_provider_ids
+            || (parsed.kind_hint == MediaKindHint::Tv && parsed.episode.is_none())
+        {
+            return Ok(PreIdentifyOutcome::Ambiguous(vec![]));
+        }
+        use emby_metadata::provider::MediaType;
+        let kind = if parsed.episode.is_some() {
+            MediaType::Series
+        } else {
+            MediaType::Movie
+        };
+        let mut query = PreIdentifyQuery::new(kind, &parsed.title);
+        query.year = parsed.year;
+        query.explicit_provider_ids = parsed.provider_ids.clone();
+        let settings = self
+            .service
+            .settings
+            .read()
+            .await
+            .scrape_settings(&self.service.providers);
+        let (_, providers) = emby_scraping::resume::scan_providers(
+            &settings,
+            &json!({}),
+            self.service.jobs.subscribe_job_shutdown(),
+        )
+        .map_err(internal)?;
+        pre_identify_media(&ProviderRegistry::from(&providers), &query)
+            .await
+            .map_err(internal)
+    }
+
+    async fn assess(
+        &self,
+        work: IdentifiedWork,
+        parsed: ParsedMediaName,
+        naming: ArchiveNamingRuleConfig,
+    ) -> AppResult<Evaluation> {
+        let task = self.task;
+        let tv = parsed.episode.is_some();
+        let cfg = &task.config;
+        let profile_id = if tv {
+            cfg.tv_profile_id
+        } else {
+            cfg.movie_profile_id
+        };
+        let profile = if let Some(id) = profile_id {
+            serde_json::from_value(self.service.get_quality_profile(id).await?.config)
+                .map_err(invalid)?
+        } else {
+            ArchiveQualityProfileConfig::default()
+        };
+        let input = CategoryInput {
+            genre_ids: work.genre_ids.clone(),
+            original_language: work.original_language.clone(),
+            origin_country: work.origin_countries.clone(),
+        };
+        let rules = if tv {
+            &naming.categories.tv
+        } else {
+            &naming.categories.movie
+        };
+        let category =
+            resolve_category(&input, rules).ok_or_else(|| invalid("Missing fallback category"))?;
+        let target = task
+            .targets
+            .get(&category)
+            .cloned()
+            .unwrap_or_else(|| task.default_target());
+        let libraries = self.service.validate_paths(task, self.storage).await?;
+        let library = libraries
+            .into_iter()
+            .find(|l| l.id == target.library_id)
+            .ok_or_else(|| invalid("Unknown target library"))?;
+        let kind = library.r#type.to_ascii_lowercase();
+        if kind != "mixed" && kind != if tv { "tvshows" } else { "movies" } {
+            return Err(invalid("Incompatible target library"));
+        }
+        let mut patch = JobPatch {
+            provider_ids: Some(ids(&work)),
+            target_library_id: Some(library.id),
+            media_type: Some(if tv { "Episode" } else { "Movie" }.into()),
+            ..Default::default()
+        };
+        let identity = identity(&work, parsed.episode, &mut patch);
+        if let Some(result) = self
+            .before_probe(&naming, &parsed, &profile, &library, &identity, &patch)
+            .await?
+        {
+            return Ok(result);
+        }
+        let media = self.incoming().await?;
+        if media.size != Some(self.stamp.source.source_size) {
+            return Err(conflict("Probed size does not match observed source"));
+        }
+        let streams = streams(&media.media_streams)?;
+        if !has_video(&streams) {
+            return Ok(Evaluation::new(Action::Confirm, "missing_video", patch));
+        }
+        let incoming = spec_for(
+            &parsed,
+            self.path(),
+            self.stamp.source.source_size,
+            &streams,
+            None,
+        )?;
+        let lookup =
+            catalog::find_incumbents_for_entity_or_episode(&self.service.db, library.id, &identity)
+                .await?;
+        if !lookup.overlapping_spans.is_empty() {
+            return Ok(Evaluation::new(
+                Action::Confirm,
+                "partial_episode_overlap",
+                patch,
+            ));
+        }
+        let mut rows = lookup.exact_matches;
+        for row in &mut rows {
+            self.refill(row, &library).await?;
+        }
+        let old = incumbents(&rows, &parsed, &naming)?;
+        let decision =
+            scoring::evaluate_decision(&incoming, &old, &task.wash, &task.disposal, &profile);
+        patch.score_report = Some(json(&decision)?);
+        let report = report_of(&decision)?;
+        patch.edition_bucket = Some(report.incoming.edition_bucket.clone());
+        let replace = match choose(&decision, self.manual.as_ref(), &rows)? {
+            Choice::Finish(action, why) => return Ok(Evaluation::new(action, why, patch)),
+            Choice::Reject(why, policy) => return Ok(Evaluation::reject(why, policy, patch)),
+            Choice::Place(id) => id,
+        };
+        patch.target_entity_id = rows.first().map(|row| row.entity_id);
+        let mut summary = None;
+        let mut incumbent = None;
+        if let Some(id) = replace {
+            let row = rows
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| conflict("Target is not an exact incumbent"))?;
+            let old = old
+                .iter()
+                .find(|c| c.version_id == id)
+                .ok_or_else(|| conflict("Missing comparison"))?;
+            patch.target_version_id = Some(id);
+            patch.target_entity_id = Some(row.entity_id);
+            if catalog::is_version_actively_playing(&self.service.db, id).await? {
+                return Ok(Evaluation::new(Action::Defer, "deferred_in_use", patch));
+            }
+            summary = Some(notification(&work, &library, report, &incoming, old)?);
+            incumbent = Some(row.clone());
+        }
+        let ctx = context(&incoming, &work, category);
+        let template = if tv {
+            &naming.tv_template
+        } else {
+            &naming.movie_template
+        };
+        let Some(destination) = self.render(&library, &target, &ctx, template).await? else {
+            return Ok(Evaluation::new(Action::Confirm, "name_collision", patch));
+        };
+        patch.target_path = Some(text(&destination)?.to_owned());
+        let reason = if replace.is_some() {
+            "wash_upgrade"
+        } else if rows.is_empty() {
+            "new_arrival"
+        } else {
+            "keep_multi_version"
+        };
+        let placement = Placement {
+            old: incumbent,
+            media,
+            identity,
+            spec: json(PersistedArchiveSpec::from(&incoming))?,
+            summary,
+            work,
+            library,
+        };
+        Ok(Evaluation::new(
+            Action::Place(Box::new(placement)),
+            reason,
+            patch,
+        ))
+    }
+
+    async fn before_probe(
+        &self,
+        naming: &ArchiveNamingRuleConfig,
+        parsed: &ParsedMediaName,
+        profile: &ArchiveQualityProfileConfig,
+        library: &LibraryRow,
+        identity: &IncumbentLookupQuery,
+        patch: &JobPatch,
+    ) -> AppResult<Option<Evaluation>> {
+        let task = self.task;
+        let mut patch = patch.clone();
+        let before = spec_for(
+            parsed,
+            self.path(),
+            self.stamp.source.source_size,
+            &[],
+            None,
+        )?;
+        let hard = scoring::hard_reject(&before, &profile.hard_reject_tags)
+            .map_err(invalid)?
+            .is_some();
+        let early = hard || task.wash.wash_mode == WashMode::SkipExisting;
+        let lookup = if early {
+            Some(
+                catalog::find_incumbents_for_entity_or_episode(
+                    &self.service.db,
+                    library.id,
+                    identity,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        if lookup
+            .as_ref()
+            .is_some_and(|l| !l.overlapping_spans.is_empty())
+        {
+            return Ok(Some(Evaluation::new(
+                Action::Confirm,
+                "partial_episode_overlap",
+                patch,
+            )));
+        }
+        let forced = self.manual.as_ref().is_some_and(|r| {
+            matches!(
+                r.action,
+                ResolveAction::KeepMultiVersion | ResolveAction::WashReplace
+            )
+        });
+        if hard && !forced {
+            patch.score_report = Some(json(scoring::evaluate_decision(
+                &before,
+                &[],
+                &task.wash,
+                &task.disposal,
+                profile,
+            ))?);
+            return Ok(Some(Evaluation::reject(
+                "hard_reject",
+                &task.disposal.hard_reject_source_disposal,
+                patch,
+            )));
+        }
+        if !forced && let Some(ref lookup) = lookup {
+            let old = incumbents(&lookup.exact_matches, parsed, naming)?;
+            match scoring::evaluate_decision(&before, &old, &task.wash, &task.disposal, profile) {
+                d @ ArchiveDecision::SkipExisting { .. } => {
+                    patch.score_report = Some(json(d)?);
+                    return Ok(Some(Evaluation::new(Action::Skip, "skip_existing", patch)));
+                }
+                ArchiveDecision::NeedsConfirmation {
+                    reason: scoring::ConfirmationReason::MultipleIncumbents,
+                    ..
+                } => {
+                    return Ok(Some(Evaluation::new(
+                        Action::Confirm,
+                        "multiple_incumbents",
+                        patch,
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+    async fn render(
+        &self,
+        lib: &LibraryRow,
+        target: &CategoryTarget,
+        ctx: &template::TemplateContext,
+        tpl: &TemplateSet,
+    ) -> AppResult<Option<PathBuf>> {
+        let mut collisions = vec![];
+        let options = effective_library_options(&lib.options, &lib.r#type);
+        let scan = emby_scanner::scanner::discovery_options(&options);
+        let roots = physical_library_roots(&lib.paths).map_err(invalid)?;
+        loop {
+            let rendered = match template::render_target_path(
+                ctx,
+                tpl,
+                &collisions,
+                self.task.wash.same_name_policy,
+            ) {
+                Ok(r) => r,
+                Err(template::TemplateError::SameNameCollision) => return Ok(None),
+                Err(e) => return Err(invalid(e)),
+            };
+            let path = Path::new(&target.dest_root).join(&rendered.relative_path);
+            if !roots.iter().any(|root| scan.covers_media_path(root, &path)) {
+                return Err(invalid("Scanner excludes rendered target"));
+            }
+            if self.storage.stat(&path).await?.is_none()
+                && !catalog::is_path_referenced_elsewhere(&self.service.db, None, text(&path)?)
+                    .await?
+            {
+                return Ok(Some(path));
+            }
+            if collisions.len() >= 200 {
+                return Ok(None);
+            }
+            collisions.push(rendered.relative_path);
+        }
+    }
+    async fn incoming(&self) -> AppResult<ProbedMediaFields> {
+        if let Some(saved) = self.job.and_then(|job| job.probed_facts.as_ref()) {
+            return cached_probe(saved, self.stamp.fp(), self.path());
+        }
+        let result = self
+            .service
+            .probe(
+                self.path(),
+                vec![self.task.source().into()],
+                self.stamp.source.source_size,
+            )
+            .await?;
+        self.storage.verify(self.path(), self.stamp.fp()).await?;
+        if let Some(job) = self.job {
+            let facts = json!({"fingerprint":self.stamp.fp(),"source":result.source_info});
+            self.service
+                .transition(
+                    job,
+                    "evaluating",
+                    JobPatch {
+                        probed_facts: Some(facts),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        result.to_db_fields().map_err(internal)
+    }
+    async fn refill(&self, row: &mut MediaItemRow, lib: &LibraryRow) -> AppResult<()> {
+        let p = Path::new(
+            row.path
+                .as_deref()
+                .ok_or_else(|| invalid("Unmapped incumbent"))?,
+        );
+        if !storage::standalone_video(p) {
+            return Err(invalid("Unsupported incumbent format"));
+        }
+        let missing = crate::indexing::source::media_info_requires_background_probe(
+            &row.media_streams,
+            row.strm_target(),
+            false,
+            false,
+        );
+        if !missing && has_video(&streams(&row.media_streams)?) {
+            return Ok(());
+        }
+        let source = self.storage.require(p).await?;
+        let result = self
+            .service
+            .probe(
+                p,
+                physical_library_roots(&lib.paths).map_err(invalid)?,
+                source.source.source_size,
+            )
+            .await?;
+        self.storage.verify(p, source.fp()).await?;
+        if !has_video(&result.source_info.media_streams) {
+            return Err(conflict("Incumbent video is unconfirmed"));
+        }
+        if self.job.is_some() && !result.persist(&self.service.db, row).await? {
+            return Err(conflict("Incumbent changed during probe"));
+        }
+        row.media_streams = json(result.source_info.media_streams)?;
+        row.size = Some(source.source.source_size);
+        Ok(())
+    }
+}
+
+fn identity(
+    work: &IdentifiedWork,
+    episode: Option<EpisodeMatch>,
+    patch: &mut JobPatch,
+) -> IncumbentLookupQuery {
+    if let Some(e) = episode {
+        let start = e.span.start();
+        let end = e.span.end().unwrap_or(start);
+        patch.season_number = Some(e.season);
+        patch.episode_start = Some(start);
+        patch.episode_end = Some(end);
+        IncumbentLookupQuery::Episode {
+            series_provider_ids: ids(work),
+            season_number: e.season,
+            episode_start: start,
+            episode_end: end,
+        }
+    } else {
+        IncumbentLookupQuery::Movie {
+            provider_ids: ids(work),
+        }
+    }
+}
+
+fn report_of(d: &ArchiveDecision) -> AppResult<&DecisionReport> {
+    use ArchiveDecision::*;
+    match d {
+        InvalidConfig { error } => Err(invalid(error)),
+        HardReject { report, .. }
+        | NewArrival { report }
+        | KeepMultiVersion { report }
+        | NeedsConfirmation { report, .. }
+        | SkipExisting { report }
+        | WashUpgrade { report, .. }
+        | SkipBelowMargin { report }
+        | RejectLowerQuality { report, .. } => Ok(report),
+    }
+}
+enum Choice<'a> {
+    Finish(Action, &'static str),
+    Reject(&'static str, &'a SourceDisposalPolicy),
+    Place(Option<i64>),
+}
+fn choose<'a>(
+    decision: &'a ArchiveDecision,
+    manual: Option<&ResolveRequest>,
+    rows: &[MediaItemRow],
+) -> AppResult<Choice<'a>> {
+    use ArchiveDecision::*;
+    use Choice::*;
+    if let Some(req) = manual {
+        match req.action {
+            ResolveAction::KeepMultiVersion => return Ok(Place(None)),
+            ResolveAction::WashReplace => {
+                let target = req
+                    .target_version_id
+                    .or(match rows {
+                        [one] => Some(one.id),
+                        _ => None,
+                    })
+                    .ok_or_else(|| invalid("Specify one incumbent"))?;
+                return Ok(Place(Some(target)));
+            }
+            _ => {}
+        }
+    }
+    Ok(match decision {
+        InvalidConfig { error } => return Err(invalid(error)),
+        HardReject { disposal, .. } => Reject("hard_reject", disposal),
+        RejectLowerQuality { disposal, .. } => Reject("reject_lower_quality", disposal),
+        NeedsConfirmation { .. } => Finish(Action::Confirm, "needs_confirmation"),
+        SkipExisting { .. } => Finish(Action::Skip, "skip_existing"),
+        SkipBelowMargin { .. } => Finish(Action::Skip, "skip_below_margin"),
+        NewArrival { .. } | KeepMultiVersion { .. } => Place(None),
+        WashUpgrade { version_id, .. } => Place(Some(*version_id)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn archive_identity_gate_precedes_any_probe() -> AppResult<()> {
+        let mut calls = 0;
+        for outcome in [
+            PreIdentifyOutcome::Ambiguous(vec![]),
+            PreIdentifyOutcome::Missing,
+        ] {
+            let result = identified(outcome, IdentityPolicy::UniqueStrongMatch, |_| {
+                calls += 1;
+                std::future::ready(Ok(()))
+            })
+            .await?;
+            assert!(result.is_none());
+        }
+        assert_eq!(calls, 0);
+        Ok(())
+    }
+}

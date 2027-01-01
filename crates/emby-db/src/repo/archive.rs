@@ -550,6 +550,28 @@ pub struct VerifiedObservation {
     pub observe_after_at: DateTime<Utc>,
 }
 
+/// A removed or permanently unreadable source cannot block the due queue.
+/// A concurrent fresh observation wins by changing the deadline or fingerprint.
+pub async fn finish_observation(
+    pool: &PgPool,
+    source: &VerifiedObservation,
+    reason: &str,
+) -> DbResult<()> {
+    Jobs::update_many()
+        .col_expr(Job::Status, Expr::val("skipped"))
+        .col_expr(Job::ErrorMessage, Expr::val(reason))
+        .col_expr(Job::CompletedAt, Expr::current_timestamp())
+        .col_expr(Job::UpdatedAt, Expr::current_timestamp())
+        .filter(Job::Id.eq(source.id))
+        .filter(Job::Status.eq("observing"))
+        .filter(Job::ExecutionId.is_null())
+        .filter(Job::SourceFingerprint.eq(&source.source_fingerprint))
+        .filter(Job::ObserveAfterAt.eq(source.observe_after_at))
+        .exec(&orm_db(pool))
+        .await?;
+    Ok(())
+}
+
 pub async fn promote_due_observations(
     pool: &PgPool,
     verified: &[VerifiedObservation],
@@ -609,6 +631,8 @@ pub async fn claim_next_queued_job(pool: &PgPool) -> DbResult<Option<ArchiveJobR
 /// evidence. State, owner, source identity and timestamps are never patchable.
 #[derive(Clone, Debug, Default)]
 pub struct JobPatch {
+    /// Explicit invalidation when identity evidence cannot be trusted.
+    pub clear_probed_facts: bool,
     pub decision: Option<String>,
     pub media_type: Option<String>,
     pub provider_ids: Option<Value>,
@@ -647,6 +671,7 @@ fn transition_update(
                 | "deferred_in_use"
                 | "moving"
                 | "rejecting_source"
+                | "failed_needs_review"
                 | "skipped"
         ),
         "needs_confirmation" => {
@@ -654,6 +679,7 @@ fn transition_update(
         }
         "deferred_in_use" => next == "queued",
         "moving" => matches!(next, "moving" | "failed_needs_review"),
+        "failed_needs_review" => matches!(next, "queued" | "skipped"),
         "disposing_old" | "rejecting_source" => {
             next == expected || matches!(next, "completed" | "failed_needs_review")
         }
@@ -714,6 +740,12 @@ fn cas_update(
         .filter(Job::Id.eq(id))
         .filter(Job::ExecutionId.eq(execution_id))
         .filter(Job::Status.eq(expected));
+    if expected == "failed_needs_review" {
+        update = update.filter(Job::CommittedContentRevision.is_null());
+    }
+    if patch.clear_probed_facts && next == "needs_confirmation" {
+        update = update.col_expr(Job::ProbedFacts, Expr::val(None::<Value>));
+    }
     if next == "queued" {
         update = update.col_expr(Job::ExecutionId, Expr::val(None::<Uuid>));
     }

@@ -1023,19 +1023,7 @@ fn build_discovered_item(
     let episode = is_tv_episode_in_directory(dir, stem, companion_index);
     let (nfo_path, image_paths) = companion_index.file_metadata(&normalized_stem, episode, false);
 
-    let mut subtitle_paths = companion_index
-        .subtitles_by_stem
-        .get(&normalized_stem)
-        .cloned()
-        .unwrap_or_default();
-    subtitle_paths.extend(companions_with_prefix(
-        &companion_index.subtitles_by_stem,
-        &normalized_stem,
-        '.',
-        |candidate, _| companion_index.owns(&normalized_stem, candidate, &['.']),
-    ));
-    subtitle_paths.sort_unstable();
-    subtitle_paths.dedup();
+    let subtitle_paths = companion_index.subtitles(stem);
 
     let file_name_lower = media_path
         .file_name()
@@ -1200,6 +1188,24 @@ pub struct CompanionIndex {
 }
 
 impl CompanionIndex {
+    pub fn subtitles(&self, stem: &str) -> Vec<PathBuf> {
+        let normalized_stem = stem.to_ascii_lowercase();
+        let mut subtitle_paths = self
+            .subtitles_by_stem
+            .get(&normalized_stem)
+            .cloned()
+            .unwrap_or_default();
+        subtitle_paths.extend(companions_with_prefix(
+            &self.subtitles_by_stem,
+            &normalized_stem,
+            '.',
+            |candidate, _| self.owns(&normalized_stem, candidate, &['.']),
+        ));
+        subtitle_paths.sort_unstable();
+        subtitle_paths.dedup();
+        subtitle_paths
+    }
+
     pub fn for_directory(media: &[PathBuf], paths: Vec<PathBuf>) -> Self {
         let mut index = Self {
             one_movie: directory_contains_one_movie(media),

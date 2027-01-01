@@ -8,6 +8,7 @@ pub use error::{AppError, AppResult};
 pub use emby_catalog::access;
 pub mod activity;
 pub mod analysis;
+pub mod archive;
 mod artifacts;
 pub mod artwork;
 pub mod authentication;

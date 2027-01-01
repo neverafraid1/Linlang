@@ -25,9 +25,9 @@ pub mod archive {
     use uuid::Uuid;
 
     pub use super::write::archive::{
-        ArchiveWashCommitInput, ArchiveWashCommitOutcome, IncumbentLookupQuery,
+        ArchiveWashCommitInput, ArchiveWashCommitOutcome, Arrival, IncumbentLookupQuery,
         IncumbentLookupResult, commit_archive_wash_tx, find_incumbents_for_entity_or_episode,
-        is_path_referenced_elsewhere, is_version_actively_playing,
+        insert_arrival_in_tx, is_path_referenced_elsewhere, is_version_actively_playing,
     };
 
     /// Borrow the caller's `&DbTransaction` for the same transaction that inserted

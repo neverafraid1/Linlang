@@ -670,6 +670,11 @@ async fn main() {
     let protection = emby_library::mount::MountProtectionState::new();
     let mount_protection = Arc::new(std::sync::Mutex::new(protection));
     let admission = app_state.jobs.maintenance.clone();
+    let archive = &wiring.archive;
+    if let Err(error) = archive.recover_on_startup().await {
+        error!(%error, "Archive recovery failed before indexing startup");
+        return;
+    }
     let (scan_workers, scan_handle) = match admission
         .start_worker_group(|stop| {
             start_fs_watcher(fs_event_rx, app_state.indexer(), mount_protection, stop)
@@ -736,7 +741,12 @@ async fn main() {
             )
         })?;
         let daily = admission.start_worker(|stop| {
-            start_daily_maintenance_worker(pool.clone(), config.cache_dir.clone(), stop)
+            start_daily_maintenance_worker(
+                pool.clone(),
+                archive.clone(),
+                config.cache_dir.clone(),
+                stop,
+            )
         })?;
         let poster_sync = admission.start_worker(|stop| {
             tokio::spawn(emby_app::posterizarr::ws_sync::run(
@@ -755,6 +765,7 @@ async fn main() {
             tokio::spawn(app_state.actor_enrichment.clone().run_until_shutdown(stop))
         })?;
         Ok([
+            ("archive", archive.start_background_workers()?),
             ("network_settings", network_settings),
             ("search_backfill", backfill),
             ("scrobble_dispatcher", scrobble),

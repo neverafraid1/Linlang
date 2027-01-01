@@ -1,0 +1,663 @@
+//! Filesystem identities, shared removal ownership and no-clobber moves.
+use super::{AppError, AppResult, conflict, internal, invalid};
+use crate::runtime::IndexingState;
+use chrono::{DateTime, Utc};
+use emby_clouddrive::{
+    CloudDriveWriteSession, Reconciliation, StorageRoute,
+    proto::{CloudDriveFile, MoveFileConflictPolicy},
+};
+use emby_core::{library_options::valid_library_path, state::PathProtectionGuard};
+use emby_db::repo::archive::ObservedSource;
+use emby_scanner::{formats::is_media_file, scanner::CompanionIndex};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::task::spawn_blocking;
+
+/// Only for metadata reads and watch registration. A stalled mount keeps its
+/// permit until the system call returns, bounding detached blocking work.
+pub(super) async fn read_local<T: Send + 'static>(
+    read: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let read = async {
+        let permit = SLOTS.acquire().await.map_err(internal)?;
+        spawn_blocking(move || {
+            let _permit = permit;
+            read()
+        })
+        .await
+        .map_err(internal)?
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), read)
+        .await
+        .map_err(|_| AppError::BadGateway("Archive filesystem read timed out".into()))?
+}
+
+pub(super) fn text(p: &Path) -> AppResult<&str> {
+    p.to_str().ok_or_else(|| invalid("Non-UTF-8 archive path"))
+}
+pub(super) fn parent(p: &Path) -> AppResult<&Path> {
+    p.parent()
+        .ok_or_else(|| invalid("Missing parent directory"))
+}
+pub(super) fn name(p: &Path) -> AppResult<&str> {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| invalid("Invalid basename"))
+}
+pub(super) fn relative(p: &str) -> AppResult<&Path> {
+    if p.len() > 4096
+        || p.contains(['\\', ':', '\0'])
+        || p.split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err(invalid("Expected a bounded relative path"));
+    }
+    Ok(Path::new(p))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) enum Backend {
+    Local(u64),
+    Cloud(String),
+}
+
+#[derive(Debug)]
+pub(super) struct Location {
+    pub backend: Backend,
+    // Keep the server namespace too. A local watcher above a cloud mount
+    // also sees its children, even if the remote paths have different names.
+    server_path: PathBuf,
+    pub path: PathBuf,
+}
+impl Location {
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.server_path.starts_with(&other.server_path)
+            || other.server_path.starts_with(&self.server_path)
+            || (self.backend == other.backend
+                && (self.path.starts_with(&other.path) || other.path.starts_with(&self.path)))
+    }
+    pub fn same_backend(&self, other: &Self) -> AppResult<()> {
+        if self.backend != other.backend {
+            return Err(invalid("Cross-device or cross-drive archive operation"));
+        }
+        Ok(())
+    }
+    pub fn local(&self) -> bool {
+        matches!(self.backend, Backend::Local(_))
+    }
+}
+
+#[cfg(unix)]
+// runtime-guard: allow-blocking(spawn_blocking-archive-location)
+fn local_location(p: &Path) -> AppResult<Location> {
+    use std::os::unix::fs::MetadataExt;
+    // Even a nonexistent suffix must not hide a dangling symlink.
+    for ancestor in p.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                if meta.is_symlink() || std::fs::canonicalize(ancestor)? != ancestor {
+                    return Err(invalid("Archive paths must be canonical and symlink-free"));
+                }
+                return Ok(Location {
+                    backend: Backend::Local(meta.dev()),
+                    server_path: p.into(),
+                    path: p.into(),
+                });
+            }
+        }
+    }
+    Err(invalid("No local filesystem for archive path"))
+}
+#[cfg(not(unix))]
+fn local_location(_: &Path) -> AppResult<Location> {
+    Err(invalid("Cannot verify local archive volume"))
+}
+
+pub(super) struct Stamp {
+    pub source: ObservedSource,
+    pub dir: bool,
+}
+impl Stamp {
+    pub fn fp(&self) -> &str {
+        &self.source.source_fingerprint
+    }
+}
+// runtime-guard: allow-blocking(spawn_blocking-archive-fingerprint)
+fn local_stat(p: &Path) -> AppResult<Option<Stamp>> {
+    local_location(p)?;
+    let m = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !m.is_file() && !m.is_dir() {
+        return Err(invalid("Expected a regular file or directory"));
+    }
+    let modified: DateTime<Utc> = m.modified()?.into();
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let id = String::new();
+    Ok(Some(Stamp {
+        dir: m.is_dir(),
+        source: ObservedSource {
+            source_path: text(p)?.into(),
+            source_size: i64::try_from(m.len()).map_err(invalid)?,
+            source_mtime: Some(modified),
+            source_remote_id: None,
+            source_fingerprint: format!("local:{id}:{}:{}", m.len(), modified.to_rfc3339()),
+        },
+    }))
+}
+fn cloud_stamp(path: &Path, f: CloudDriveFile) -> AppResult<Stamp> {
+    if f.size < 0 || (f.id.is_empty() && f.write_time_unix_secs.is_none()) {
+        return Err(conflict("Insufficient CloudDrive file identity"));
+    }
+    Ok(Stamp {
+        dir: f.is_directory,
+        source: ObservedSource {
+            source_path: text(path)?.into(),
+            source_size: f.size,
+            source_mtime: f
+                .write_time_unix_secs
+                .map(|s| {
+                    DateTime::from_timestamp(s, 0).ok_or_else(|| invalid("Bad cloud timestamp"))
+                })
+                .transpose()?,
+            source_fingerprint: format!("cloud:{}:{:?}:{}", f.size, f.write_time_unix_secs, f.id),
+            source_remote_id: Some(f.id),
+        },
+    })
+}
+
+pub(super) struct Ownership {
+    _locks: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    _protection: PathProtectionGuard,
+}
+pub(super) type Lease = Arc<Ownership>;
+pub(super) async fn own(state: &IndexingState, paths: &[PathBuf]) -> Lease {
+    let guard = state.path_protection.protect(None, paths.iter().cloned());
+    Arc::new(Ownership {
+        _locks: crate::media_cleanup::lock_removals(state, paths, &[]).await,
+        _protection: guard,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn open_parent(p: &Path, create: bool) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let mut fd = openat(CWD, "/", flags, Mode::empty())?;
+    let dir = p.parent().ok_or(ErrorKind::InvalidInput)?;
+    for part in dir.components() {
+        match part {
+            std::path::Component::RootDir => continue,
+            std::path::Component::Normal(name) => {
+                if create
+                    && let Err(e) = mkdirat(&fd, name, Mode::from_raw_mode(0o755))
+                    && e != rustix::io::Errno::EXIST
+                {
+                    return Err(e.into());
+                }
+                fd = openat(fd, name, flags, Mode::empty())?;
+            }
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+    Ok(fd)
+}
+#[cfg(target_os = "linux")]
+fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    Ok(renameat_with(
+        open_parent(src, false)?,
+        src.file_name().ok_or(ErrorKind::InvalidInput)?,
+        open_parent(dst, true)?,
+        dst.file_name().ok_or(ErrorKind::InvalidInput)?,
+        RenameFlags::NOREPLACE,
+    )?)
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_exclusive(_: &Path, _: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "linux")]
+fn unlink(p: &Path, dir: bool) -> io::Result<()> {
+    use rustix::fs::{AtFlags, unlinkat};
+    Ok(unlinkat(
+        open_parent(p, false)?,
+        p.file_name().ok_or(ErrorKind::InvalidInput)?,
+        if dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        },
+    )?)
+}
+#[cfg(not(target_os = "linux"))]
+fn unlink(_: &Path, _: bool) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+fn remove_empty(dir: &Path, root: &Path) -> io::Result<()> {
+    for current in dir
+        .ancestors()
+        .take_while(|p| *p != root && p.starts_with(root))
+    {
+        // rmdir itself is the atomic emptiness check, including hidden download markers.
+        match unlink(current, true) {
+            Ok(()) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn standalone_video(path: &Path) -> bool {
+    use emby_archive::eligibility::{FileEligibility, classify_candidate};
+    let filter = emby_archive::config::ArchiveFilterConfig {
+        ignore_keywords: vec![],
+        min_filesize_mb: 0,
+        ..Default::default()
+    };
+    path.to_str()
+        .is_some_and(|s| classify_candidate(s, 0, false, &filter) == FileEligibility::Video)
+}
+
+pub(super) fn companions(video: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
+    let media: Vec<_> = files.iter().filter(|p| is_media_file(p)).cloned().collect();
+    let Some(stem) = video.file_stem().and_then(|n| n.to_str()) else {
+        return vec![];
+    };
+    if media
+        .iter()
+        .filter_map(|p| p.file_stem()?.to_str())
+        .filter(|s| s.eq_ignore_ascii_case(stem))
+        .count()
+        != 1
+    {
+        return vec![];
+    }
+    let mut subs = CompanionIndex::for_directory(&media, files.to_vec()).subtitles(stem);
+    subs.retain(|p| {
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let other = match ext.to_ascii_lowercase().as_str() {
+            "idx" => "sub",
+            "sub" => "idx",
+            _ => return true,
+        };
+        files.iter().any(|f| {
+            f.file_stem() == p.file_stem()
+                && f.extension().is_some_and(|e| e.eq_ignore_ascii_case(other))
+        })
+    });
+    subs
+}
+
+fn remote_error(e: impl std::fmt::Display) -> AppError {
+    AppError::BadGateway(e.to_string())
+}
+
+pub(super) struct Storage {
+    session: Option<CloudDriveWriteSession>,
+}
+impl Storage {
+    pub fn new(state: &IndexingState) -> Self {
+        Self {
+            session: state.cloud.as_ref().map(|c| c.open_write_session()),
+        }
+    }
+    fn cloud(&self) -> AppResult<&CloudDriveWriteSession> {
+        self.session
+            .as_ref()
+            .ok_or_else(|| conflict("No active CloudDrive session"))
+    }
+    pub async fn locate(&self, p: &Path) -> AppResult<Location> {
+        if !valid_library_path(p) || text(p)?.contains('\\') {
+            return Err(invalid("Invalid absolute archive path"));
+        }
+        if let Some(session) = &self.session {
+            match session.classify_route(p).await {
+                StorageRoute::Local => {}
+                StorageRoute::CloudDrive {
+                    cloud_path,
+                    drive_key,
+                    read_only: false,
+                    is_mounted: true,
+                    ..
+                } if drive_key != "/" => {
+                    return Ok(Location {
+                        backend: Backend::Cloud(drive_key),
+                        server_path: p.into(),
+                        path: cloud_path.into(),
+                    });
+                }
+                StorageRoute::CloudDriveUnavailable { reason } => return Err(conflict(reason)),
+                _ => return Err(invalid("Read-only, unmounted or virtual CloudDrive root")),
+            }
+        }
+        let p = p.to_owned();
+        read_local(move || local_location(&p)).await
+    }
+    pub async fn stat(&self, p: &Path) -> AppResult<Option<Stamp>> {
+        let route = self.locate(p).await?;
+        if route.local() {
+            let p = p.to_owned();
+            return read_local(move || local_stat(&p)).await;
+        }
+        let file = self
+            .cloud()?
+            .stat_cloud_file(text(&route.path)?)
+            .await
+            .map_err(remote_error)?;
+        file.map(|f| cloud_stamp(p, f)).transpose()
+    }
+    pub async fn require(&self, p: &Path) -> AppResult<Stamp> {
+        self.stat(p)
+            .await?
+            .ok_or_else(|| conflict(format!("Archive path missing: {}", p.display())))
+    }
+    pub async fn verify(&self, p: &Path, expected: &str) -> AppResult<()> {
+        if self.require(p).await?.fp() != expected {
+            return Err(conflict("Archive fingerprint changed"));
+        }
+        Ok(())
+    }
+    pub async fn list(&self, p: &Path, refresh: bool) -> AppResult<Vec<PathBuf>> {
+        let route = self.locate(p).await?;
+        if route.local() {
+            let p = p.to_owned();
+            return read_local(move || {
+                let mut files = Vec::new();
+                // runtime-guard: allow-blocking(spawn_blocking-archive-listing)
+                for entry in std::fs::read_dir(p)? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_symlink() {
+                        files.push(entry.path())
+                    }
+                }
+                Ok(files)
+            })
+            .await;
+        }
+        self.cloud()?
+            .list_sub_files(text(&route.path)?, refresh)
+            .await
+            .map_err(remote_error)?
+            .into_iter()
+            .map(|f| {
+                let n = relative(&f.name)?;
+                if n.components().count() != 1 {
+                    return Err(invalid("Bad cloud listing"));
+                }
+                Ok(p.join(n))
+            })
+            .collect()
+    }
+
+    pub async fn cleanup(&self, lease: &Lease, dir: &Path, root: &Path) -> AppResult<()> {
+        let location = self.locate(root).await?;
+        let current = self.locate(dir).await?;
+        location.same_backend(&current)?;
+        if !current.path.starts_with(&location.path) {
+            return Err(conflict("Cleanup escaped source"));
+        }
+        // CD2 DeleteFile may remove an entire tree. It has no atomic rmdir-if-empty.
+        if !location.local() {
+            return Ok(());
+        }
+        let (lease, dir, root) = (lease.clone(), dir.to_owned(), root.to_owned());
+        spawn_blocking(move || {
+            let _owner = lease;
+            remove_empty(&dir, &root)
+        })
+        .await
+        .map_err(internal)??;
+        Ok(())
+    }
+
+    pub async fn change(
+        &self,
+        lease: &Lease,
+        src: &Path,
+        dst: Option<&Path>,
+        expected: &str,
+        backend: &Backend,
+    ) -> AppResult<()> {
+        let from = self.locate(src).await?;
+        if &from.backend != backend {
+            return Err(conflict("Storage route changed"));
+        }
+        let to = if let Some(dst) = dst {
+            let to = self.locate(dst).await?;
+            from.same_backend(&to)?;
+            if self.stat(dst).await?.is_some() {
+                return Err(conflict("Destination already occupied"));
+            }
+            Some(to.path)
+        } else {
+            None
+        };
+        if from.local() {
+            let (src, fp, owner) = (src.to_owned(), expected.to_owned(), lease.clone());
+            spawn_blocking(move || -> AppResult<()> {
+                let _owner = owner;
+                if !local_stat(&src)?.is_some_and(|s| !s.dir && s.fp() == fp) {
+                    return Err(conflict("Source changed before mutation"));
+                }
+                match to {
+                    Some(target) => rename_exclusive(&src, &target)?,
+                    None => unlink(&src, false)?,
+                }
+                Ok(())
+            })
+            .await
+            .map_err(internal)??;
+        } else {
+            self.cloud_change(&from.path, to.as_deref(), expected)
+                .await?;
+        }
+        if let Some(target) = dst {
+            self.verify(target, expected).await?
+        }
+        Ok(())
+    }
+
+    async fn ensure_folder(&self, dir: &Path) -> AppResult<()> {
+        let session = self.cloud()?;
+        let mut missing = Vec::new();
+        for p in dir.ancestors() {
+            if p.parent().is_none() {
+                return Err(conflict("Missing drive root"));
+            }
+            if let Some(file) = session
+                .stat_cloud_file(text(p)?)
+                .await
+                .map_err(remote_error)?
+            {
+                if !file.is_directory {
+                    return Err(conflict("Cloud folder occupied"));
+                }
+                break;
+            }
+            missing.push(p);
+        }
+        for folder in missing.into_iter().rev() {
+            let result = session
+                .create_folder(text(parent(folder)?)?, name(folder)?)
+                .await
+                .map_err(remote_error)?;
+            if !result.result.is_some_and(|r| r.success)
+                || !result
+                    .folder_created
+                    .is_some_and(|f| f.is_directory && Path::new(&f.full_path_name) == folder)
+            {
+                return Err(conflict("Cloud folder creation failed"));
+            }
+        }
+        Ok(())
+    }
+    async fn cloud_change(&self, src: &Path, dst: Option<&Path>, fp: &str) -> AppResult<()> {
+        let session = self.cloud()?;
+        let path = text(src)?;
+        let before = session
+            .stat_cloud_file(path)
+            .await
+            .map_err(remote_error)?
+            .ok_or_else(|| conflict("Missing cloud source"))?;
+        if before.is_directory
+            || before.id.is_empty()
+            || cloud_stamp(src, before.clone())?.fp() != fp
+        {
+            return Err(conflict("Cloud object changed"));
+        }
+        let Some(dst) = dst else {
+            let result = session.delete_file(path).await.map_err(remote_error)?;
+            if !result.success
+                || session
+                    .stat_cloud_file(path)
+                    .await
+                    .map_err(remote_error)?
+                    .is_some()
+            {
+                return Err(conflict("Cloud deletion not confirmed"));
+            }
+            return Ok(());
+        };
+        let folder = parent(dst)?;
+        self.ensure_folder(folder).await?;
+        let target = text(dst)?;
+        if session
+            .stat_cloud_file(target)
+            .await
+            .map_err(remote_error)?
+            .is_some()
+        {
+            return Err(conflict("Cloud destination occupied"));
+        }
+        let reconciliation = if parent(src)? == folder {
+            let result = session.rename_file(path, name(dst)?).await;
+            if let Ok(r) = result
+                && !r.success
+            {
+                return Err(conflict(r.error_message));
+            }
+            session.reconcile_uncertain_rename(&before, target).await
+        } else {
+            if name(src)? != name(dst)? {
+                return Err(conflict("Cloud move requires a separate rename step"));
+            }
+            let result = session
+                .move_file(path, text(folder)?, MoveFileConflictPolicy::Skip)
+                .await;
+            if let Ok(r) = result
+                && !r.success
+            {
+                return Err(conflict(r.error_message));
+            }
+            session.reconcile_uncertain_move(&before, target).await
+        };
+        if reconciliation.map_err(remote_error)? != Reconciliation::Applied {
+            return Err(conflict("Cloud mutation could not be verified"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn archive_roots_reject_aliases_and_cross_device() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("in");
+        fs::create_dir(&source)?;
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&source, &alias)?;
+            assert!(local_location(&alias.join("child")).is_err());
+        }
+        let a = local_location(&source)?;
+        assert!(a.overlaps(&local_location(&source.join("sub"))?));
+        assert!(!a.overlaps(&local_location(&tmp.path().join("input"))?));
+        assert!(
+            a.same_backend(&Location {
+                backend: Backend::Local(u64::MAX),
+                server_path: "/other".into(),
+                path: "/other".into()
+            })
+            .is_err()
+        );
+        let remote = Location {
+            backend: Backend::Cloud("A".into()),
+            server_path: source.join("mount"),
+            path: "/A/out".into(),
+        };
+        assert!(a.same_backend(&remote).is_err());
+        assert!(a.overlaps(&remote));
+        assert!(remote.overlaps(&Location {
+            backend: Backend::Cloud("A".into()),
+            server_path: "/alias".into(),
+            path: "/A/out/sub".into()
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_move_and_cleanup_do_not_clobber_or_cross_root() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("sub");
+        fs::create_dir(&dir)?;
+        let a = dir.join("a.mkv");
+        let b = dir.join("b.mkv");
+        fs::write(&a, "a")?;
+        fs::write(&b, "b")?;
+        assert!(rename_exclusive(&a, &b).is_err());
+        assert_eq!(fs::read(&b)?, b"b");
+        rename_exclusive(&a, &tmp.path().join("a"))?;
+        rename_exclusive(&b, &tmp.path().join("b"))?;
+        for marker in ["x.!qb", "x.tmp", "x.part"] {
+            fs::write(dir.join(marker), "")?;
+            remove_empty(&dir, tmp.path())?;
+            assert!(dir.exists());
+            fs::remove_file(dir.join(marker))?;
+        }
+        remove_empty(&dir, tmp.path())?;
+        assert!(!dir.exists() && tmp.path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_isolates_sibling_subtitles() {
+        let paths = [
+            "Film.mkv",
+            "Film.2.mkv",
+            "Film.zh.srt",
+            "Film.2.en.srt",
+            "Film.idx",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(companions(&paths[0], &paths), [paths[2].clone()]);
+        let shared = ["Film.mkv", "Film.mp4", "Film.zh.srt"].map(PathBuf::from);
+        assert!(companions(&shared[0], &shared).is_empty());
+    }
+}

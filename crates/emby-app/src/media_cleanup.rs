@@ -554,7 +554,7 @@ impl Drop for PendingRemoval<'_> {
     }
 }
 
-async fn lock_removals(
+pub(crate) async fn lock_removals(
     indexing: &crate::runtime::IndexingState,
     wrappers: &[PathBuf],
     targets: &[PathBuf],

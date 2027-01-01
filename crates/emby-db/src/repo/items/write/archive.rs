@@ -38,6 +38,10 @@ use crate::{
     },
 };
 
+#[path = "archive_arrival.rs"]
+mod arrival;
+pub use arrival::{Arrival, insert_arrival_in_tx};
+
 type Identity = (String, String);
 
 /// Episode identities always describe the series. Both endpoints are inclusive.

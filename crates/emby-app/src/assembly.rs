@@ -31,6 +31,7 @@ pub struct ServiceWiring<'a> {
     pub session_updates: Arc<SessionUpdates>,
     remote: crate::artwork::remote::RemoteImages,
     artwork: crate::artwork::assets::Artwork,
+    pub archive: crate::archive::ArchiveService,
     pub browse: crate::browse::Browse,
     password_verification_gate: Arc<DynamicGate>,
 }
@@ -58,6 +59,7 @@ impl<'a> ServiceWiring<'a> {
             session_updates: Arc::new(SessionUpdates::default()),
             remote,
             artwork,
+            archive: app.archive(),
             browse: app.browse(),
             password_verification_gate: Arc::new(DynamicGate::new(
                 default_password_verification_concurrency(),
@@ -165,6 +167,7 @@ impl<'a> ServiceWiring<'a> {
             playback_info: app.playback_info(delivery.clone(), self.browse.probes.clone()),
             encoders,
             delivery,
+            archive: self.archive,
             browse: self.browse,
             config: app.config.clone(),
             runtime_config: app.runtime_config.clone(),
@@ -212,6 +215,7 @@ pub struct HttpServices {
     pub playback_info: crate::playback_info::PlaybackInfo,
     pub encoders: Arc<crate::encoder::EncoderService>,
     pub delivery: crate::delivery::Delivery,
+    pub archive: crate::archive::ArchiveService,
     pub browse: crate::browse::Browse,
     pub config: Arc<emby_core::config::AppConfig>,
     pub runtime_config: Arc<crate::runtime::RuntimeConfigStore>,

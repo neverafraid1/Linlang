@@ -39,6 +39,7 @@ W0_DEPENDENCIES = {
     "emby-playback": ("emby-core", "emby-db", "emby-dto"),
     "emby-catalog": ("emby-core", "emby-db", "emby-dto"),
     "emby-app": (
+        "emby-archive",
         "emby-library", "emby-scraping",
         "emby-catalog",
         "emby-clouddrive",
@@ -1103,7 +1104,7 @@ jobs:
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
         self.assertEqual(len(snapshot["production_packages"]), 16)
-        self.assertEqual(len(snapshot["production_edges"]), 47)
+        self.assertEqual(len(snapshot["production_edges"]), 48)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1244,14 +1245,19 @@ jobs:
                 self.write(CI_WORKFLOW, workflow.replace(command, replacement))
                 self.assert_pg19_violation()
 
-    def test_archive_consumers_require_an_exact_snapshot_when_added(self) -> None:
+    def test_archive_edge_is_required_and_future_test_edge_needs_a_snapshot(self) -> None:
         self.write_b15_workspace(baseline=True)
-        for member, path in ((APP, "../emby-archive"), ("tests", "../crates/emby-archive")):
-            with self.subTest(member=member):
-                self.append_fixture(f"{member}/Cargo.toml", f'emby-archive = {{ path = "{path}" }}')
-                self.assertIn("b15-baseline", self.b15_failure())
-                self.write_b15_baseline()
-                self.assert_clean()
+        manifest = f"{APP}/Cargo.toml"
+        original = (self.root / manifest).read_text(encoding="utf-8")
+        self.write(manifest, "\n".join(
+            line for line in original.splitlines() if not line.startswith("emby-archive ")
+        ))
+        self.assertIn("emby-archive", self.b15_failure())
+        self.write(manifest, original)
+        self.append_fixture("tests/Cargo.toml", 'emby-archive = { path = "../crates/emby-archive" }')
+        self.assertIn("b15-baseline", self.b15_failure())
+        self.write_b15_baseline()
+        self.assert_clean()
 
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
         self.write_b15_workspace()
@@ -3028,7 +3034,7 @@ path = "external.rs"
         self.assertEqual(snapshot["route_edges"], {})
         self.assertEqual(len(snapshot["production_packages"]), 16)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 47)
+        self.assertEqual(len(snapshot["production_edges"]), 48)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)

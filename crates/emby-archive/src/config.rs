@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Component, Path};
+use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -43,11 +44,64 @@ fn validate_list(values: &[String], field: &'static str) -> Result<(), ArchiveCo
 // missing Option fields with None. An omitted episode range would widen a rule.
 fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T, ArchiveConfigError> {
     let config: T = serde_json::from_str(raw)?;
+    validate_number_tokens(raw)?;
     let original: Value = serde_json::from_str(raw)?;
     if !lossless(&original, &serde_json::to_value(&config)?) {
         return Err(Invalid("incomplete or noncanonical persisted object"));
     }
     Ok(config)
+}
+
+// Both Value and a typed f64 can already have rounded the same input. Serde
+// has checked the syntax, so skip complete strings (including escapes) and
+// check the original number tokens before comparing the decoded objects.
+fn validate_number_tokens(raw: &str) -> Result<(), ArchiveConfigError> {
+    static TOKENS: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(r#""(?:[^"\\]|\\.)*"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"#)
+    });
+    let tokens = TOKENS.as_ref().map_err(Clone::clone)?;
+    for token in tokens.captures_iter(raw).filter_map(|c| c.get(1)) {
+        if !lossless_number(token.as_str())? {
+            return Err(Invalid("persisted number would lose precision"));
+        }
+    }
+    Ok(())
+}
+
+fn lossless_number(token: &str) -> Result<bool, ArchiveConfigError> {
+    if !token.contains(['.', 'e', 'E']) {
+        // The object comparison below also checks integer-to-f64 conversion.
+        return Ok(token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok());
+    }
+    let value: f64 = serde_json::from_str(token)?;
+    let canonical = if value.fract() == 0.0 {
+        // A float's shortest decimal can hide rounding of large integers.
+        let integer = value as i128;
+        if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&integer) {
+            return Ok(false);
+        }
+        integer.to_string()
+    } else {
+        serde_json::to_string(&value)?
+    };
+    Ok(decimal_parts(token).is_some_and(|parts| Some(parts) == decimal_parts(&canonical)))
+}
+
+// Compare decimal values, allowing equivalent spellings such as 0.10 and 1e-1.
+fn decimal_parts(token: &str) -> Option<(i128, i64)> {
+    let (mantissa, exponent) = match token.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (token, 0),
+    };
+    let decimals = mantissa.split_once('.').map_or(0, |(_, frac)| frac.len());
+    let digits = mantissa.replace('.', "");
+    let significant = digits.trim_end_matches('0');
+    if matches!(significant, "" | "-") {
+        return Some((0, 0));
+    }
+    let zeros = digits.len() - significant.len();
+    let power = exponent.checked_add(zeros as i64 - decimals as i64)?;
+    Some((significant.parse().ok()?, power))
 }
 
 fn lossless(input: &Value, encoded: &Value) -> bool {
@@ -839,6 +893,58 @@ mod tests {
         assert!(ArchiveQualityProfileConfig::parse_persisted(Some(&profile.to_string())).is_ok());
         profile["dimensions"][0]["weight"] = 9_007_199_254_740_993_u64.into();
         assert!(ArchiveQualityProfileConfig::parse_persisted(Some(&profile.to_string())).is_err());
+    }
+
+    fn profile_with_score(token: &str) -> Result<ArchiveQualityProfileConfig, ArchiveConfigError> {
+        // Insert the token into raw JSON so the test never rounds it through Value.
+        let mut profile = serde_json::to_value(ArchiveQualityProfileConfig::default())?;
+        profile["dimensions"][0]["tiers"][0]["score"] = "SCORE".into();
+        let raw = profile.to_string().replace(r#""SCORE""#, token);
+        ArchiveQualityProfileConfig::parse_persisted(Some(&raw))
+    }
+
+    #[test]
+    fn persisted_scores_reject_raw_integers_outside_json_integer_bounds() {
+        for token in [
+            "18446744073709551617",
+            "18446744073709551616",
+            "18446744073709551615",
+            "-9223372036854775809",
+        ] {
+            assert!(profile_with_score(token).is_err(), "{token}");
+        }
+        for token in ["-9223372036854775808", "9007199254740994"] {
+            assert!(profile_with_score(token).is_ok(), "{token}");
+        }
+    }
+
+    #[test]
+    fn persisted_decimals_must_round_trip_without_changing_value() {
+        for token in [
+            "0.10000000000000001",
+            "9007199254740993.0",
+            "18446744073709551617e0",
+            "1e-400",
+            "1e400",
+        ] {
+            assert!(profile_with_score(token).is_err(), "{token}");
+        }
+        for token in ["0.1", "0.1000", "1.25e-1", "1E+2", "0.0"] {
+            assert!(profile_with_score(token).is_ok(), "{token}");
+        }
+    }
+
+    #[test]
+    fn numeric_validation_skips_escaped_json_strings() {
+        let mut filter = ArchiveFilterConfig::default();
+        filter
+            .ignore_keywords
+            .push(r#"\"18446744073709551617 1e400""#.into());
+        let raw = serde_json::to_string(&filter).unwrap();
+        assert_eq!(
+            ArchiveFilterConfig::parse_persisted(Some(&raw)).unwrap(),
+            filter
+        );
     }
 
     #[test]

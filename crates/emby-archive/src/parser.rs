@@ -33,7 +33,10 @@ pub struct ParsedMediaName {
     pub kind_hint: MediaKindHint,
     pub episode: Option<EpisodeMatch>,
     /// Provider names follow the scanner's "Tmdb", "Tvdb", "Imdb" convention.
+    /// Empty when explicit identity is ambiguous.
     pub provider_ids: HashMap<String, String>,
+    /// Route to needs_confirmation before any ID lookup or title search.
+    pub conflicting_provider_ids: bool,
     pub release_group: Option<String>,
     pub edition: Option<String>,
     pub resource_type: Option<String>,
@@ -43,6 +46,7 @@ type Tags = Vec<(&'static str, Regex)>;
 
 struct Patterns {
     bare_provider: Regex,
+    provider_tag: Regex,
     episode: Regex,
     season: Regex,
     year: Regex,
@@ -68,6 +72,7 @@ impl Patterns {
             bare_provider: Regex::new(
                 r"(?i)(?:(?:tmdb|tvdb)(?:id)?[-=:][0-9]+|imdb(?:id)?[-=:]tt[0-9]+)",
             )?,
+            provider_tag: Regex::new(r"\[[^\]]*\]|\{[^}]*\}")?,
             episode: Regex::new(
                 r"(?i)(?:^|[^a-z0-9])((?:s(?:eason)?[ ._-]*([0-9]{1,4})[ ._-]*)?e(?:p(?:isode)?)?[ ._-]*([0-9]{1,4}))",
             )?,
@@ -118,6 +123,14 @@ impl Patterns {
         Cow::Owned(tagged)
     }
 
+    // The core extractor keeps the first value for each key. Feed it one
+    // tag at a time to retain duplicates and its provider normalization.
+    fn provider_ids<'a>(&'a self, tagged: &'a str) -> impl Iterator<Item = (String, String)> + 'a {
+        self.provider_tag
+            .find_iter(tagged)
+            .flat_map(|tag| extract_provider_ids_from_text(tag.as_str()))
+    }
+
     fn folder_season(&self, directory: &str) -> Option<i32> {
         if directory.eq_ignore_ascii_case("specials") {
             return Some(0);
@@ -164,6 +177,12 @@ impl Patterns {
                 .any(|(_, re)| re.is_match(group))
     }
 
+    fn is_episode_token(&self, token: &str) -> bool {
+        // An E-only token is episode syntax even without a season folder.
+        self.episode(token, Some(0))
+            .is_some_and(|(_, range)| range == (0..token.len()))
+    }
+
     fn release_group(&self, stem: &str, custom: &[String]) -> Option<String> {
         let lower = stem.to_ascii_lowercase();
         for group in custom {
@@ -194,7 +213,7 @@ impl Patterns {
             .captures_iter(stem)
             .filter_map(|caps| caps.get(1))
             .map(|m| m.as_str().trim())
-            .find(|s| self.possible_group(s))
+            .find(|s| self.possible_group(s) && !self.is_episode_token(s))
             .map(str::to_owned)
     }
 
@@ -215,9 +234,13 @@ impl Patterns {
                 title = trim_separators(&title[..start]);
             }
         }
-        let year = self.year.find_iter(title).find(|m| {
-            delimited(title, m.range()) && !trim_separators(&title[..m.start()]).is_empty()
-        });
+        let year = self
+            .year
+            .find_iter(title)
+            .filter(|m| {
+                delimited(title, m.range()) && !trim_separators(&title[..m.start()]).is_empty()
+            })
+            .min_by_key(|m| !bracketed_year(title, m.range()));
         if let Some(m) = year {
             title = &title[..m.start()];
         }
@@ -235,6 +258,14 @@ impl Patterns {
         let year = year.and_then(|m| m.as_str().parse().ok());
         (clean_release_title(trim_separators(title)), year)
     }
+}
+
+fn bracketed_year(title: &str, range: Range<usize>) -> bool {
+    let before = title[..range.start].trim_end();
+    let after = title[range.end..].trim_start();
+    [('(', ')'), ('[', ']'), ('（', '）')]
+        .into_iter()
+        .any(|(open, close)| before.ends_with(open) && after.starts_with(close))
 }
 
 fn trim_separators(text: &str) -> &str {
@@ -317,6 +348,55 @@ fn shifted_marker(
     Ok(marker)
 }
 
+#[derive(Default)]
+struct ProviderEvidence {
+    ids: HashMap<String, String>,
+    conflicting: bool,
+    retargeted: bool,
+}
+
+impl ProviderEvidence {
+    fn record(&mut self, key: String, id: String) {
+        if let Some(known) = self.ids.get(&key) {
+            self.conflicting |= known != &id;
+        } else {
+            self.ids.insert(key, id);
+        }
+    }
+
+    fn observe_filename<'a>(&mut self, patterns: &Patterns, stem: &'a str) -> Cow<'a, str> {
+        let tagged = patterns.provider_tags(stem);
+        for (key, id) in patterns.provider_ids(&tagged) {
+            self.record(key, id);
+        }
+        tagged
+    }
+
+    fn retarget(&mut self, target: &str) {
+        // The old work's aliases and folders no longer apply. Preserve any
+        // ambiguity already found in the input.
+        self.ids = extract_provider_ids_from_text(target);
+        self.retargeted = true;
+    }
+
+    fn inherit(&mut self, patterns: &Patterns, folder: &str) {
+        let mut level = Self::default();
+        for (key, id) in patterns.provider_ids(&patterns.provider_tags(folder)) {
+            if let Some(nearer) = self.ids.get(&key) {
+                if *nearer != id {
+                    // This folder describes a different work. Do not borrow
+                    // its other IDs or treat the override as ambiguity.
+                    return;
+                }
+            } else {
+                level.record(key, id);
+            }
+        }
+        self.conflicting |= level.conflicting;
+        self.ids.extend(level.ids);
+    }
+}
+
 struct Parser<'a> {
     patterns: &'a Patterns,
     groups: &'a [String],
@@ -350,14 +430,22 @@ impl Parser<'_> {
                 MediaKindHint::Movie
             },
             episode,
-            provider_ids: extract_provider_ids_from_text(stem),
+            provider_ids: HashMap::new(),
+            conflicting_provider_ids: false,
             release_group,
         };
         (parsed, range)
     }
 
-    fn rewrite(&self, stem: &mut String, rule: &RewriteRule) -> Result<(), ArchiveConfigError> {
+    fn rewrite(
+        &self,
+        stem: &mut String,
+        providers: &mut ProviderEvidence,
+        rule: &RewriteRule,
+    ) -> Result<(), ArchiveConfigError> {
         let matcher = rule.compile()?;
+        // Observe every input before a later rule can erase evidence.
+        let tagged = providers.observe_filename(self.patterns, stem);
         match rule {
             RewriteRule::FilenameReplace { replacement, .. } => {
                 *stem = match matcher {
@@ -375,7 +463,6 @@ impl Parser<'_> {
                 episode_offset,
                 ..
             } => {
-                let tagged = self.patterns.provider_tags(stem);
                 let (parsed, range) = self.parse(&tagged);
                 let (Some(episode), Some(range)) = (parsed.episode, range) else {
                     return Ok(());
@@ -394,7 +481,9 @@ impl Parser<'_> {
                     }
                     stem.replace_range(range, &marker);
                     if let Some(id) = target_provider_id {
-                        *stem = format!("{} {{{id}}}", strip_provider_id_tags(stem));
+                        let target = format!("{{{id}}}");
+                        *stem = format!("{} {target}", strip_provider_id_tags(stem));
+                        providers.retarget(&target);
                     }
                 }
             }
@@ -403,9 +492,9 @@ impl Parser<'_> {
     }
 }
 
-/// Rewrite the filename stem in declaration order. Explicit provider IDs in
-/// the filename take priority over directory tags. Release attributes always
-/// come from the filename alone.
+/// Rewrite the filename stem in declaration order. Only a matching structured
+/// offset can retarget explicit IDs. Compatible folders fill missing providers
+/// nearest first. Release attributes always come from the filename alone.
 pub fn parse_media_name(
     rel_path: &str,
     rules: &[RewriteRule],
@@ -434,24 +523,20 @@ pub fn parse_media_name(
         },
     };
     let mut stem = video_stem(filename).unwrap_or(filename).to_owned();
+    let mut providers = ProviderEvidence::default();
     for rule in rules {
-        parser.rewrite(&mut stem, rule)?;
+        parser.rewrite(&mut stem, &mut providers, rule)?;
     }
-    let (mut parsed, _) = parser.parse(&patterns.provider_tags(&stem));
-    // Walk from the closest directory outward, including a series folder
-    // above a Season NN directory. Never merge IDs from conflicting works.
-    for folder in parts {
-        let ids = extract_provider_ids_from_text(&patterns.provider_tags(folder));
-        if ids.is_empty() {
-            continue;
+    let tagged = providers.observe_filename(patterns, &stem);
+    let (mut parsed, _) = parser.parse(&tagged);
+    if !providers.retargeted {
+        for folder in parts {
+            providers.inherit(patterns, folder);
         }
-        if !ids
-            .iter()
-            .any(|(key, id)| parsed.provider_ids.get(key).is_some_and(|v| v != id))
-        {
-            parsed.provider_ids.extend(ids);
-        }
-        break;
+    }
+    parsed.conflicting_provider_ids = providers.conflicting;
+    if !providers.conflicting {
+        parsed.provider_ids = providers.ids;
     }
     Ok(parsed)
 }
@@ -501,6 +586,145 @@ mod tests {
         let parsed = parse(r"Movie [tmdbid=12]-FD\Film.2024.{tmdb-99}.mkv");
         assert_eq!(parsed.provider_ids["Tmdb"], "99");
         assert_eq!(parsed.release_group, None);
+    }
+
+    #[test]
+    fn filename_cleanup_preserves_explicit_identity_over_directory_tags() {
+        let cleanup = RewriteRule::FilenameReplace {
+            pattern: TextMatch::Regex(r"\[.*?\]".into()),
+            replacement: String::new(),
+        };
+        let parsed =
+            parse_media_name("Movie {tmdb-111}/Film.[tmdbid=222].mkv", &[cleanup], &[]).unwrap();
+        assert_eq!(parsed.provider_ids["Tmdb"], "222");
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(parsed.title, "Film");
+    }
+
+    #[test]
+    fn inherits_missing_providers_from_more_distant_folders() {
+        let parsed = parse("Show {tmdb-123}/Season 01 [tvdbid=72]/E02.mkv");
+        assert_eq!(parsed.provider_ids["Tvdb"], "72");
+        assert_eq!(parsed.provider_ids["Tmdb"], "123");
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(parsed.title, "Show");
+        assert_eq!(parsed.episode.unwrap().season, 1);
+        let parsed = parse(r"Outer {tmdb-111}\Show {tmdb-222}\Season 01\E02.mkv");
+        assert_eq!(parsed.provider_ids["Tmdb"], "222");
+        assert!(!parsed.conflicting_provider_ids);
+    }
+
+    #[test]
+    fn same_source_conflicts_never_supply_trusted_ids() {
+        for name in [
+            "Film.{tmdb-123}.[tmdbid=456].mkv",
+            "Show {tmdb-123} [tmdbid=456]/E01.mkv",
+            "Movie {tmdb-111}/Film.tmdb-123.[TMDBID:456].mkv",
+            "Show {tmdb-123}/Season 01 [tvdbid=72] {tvdb-99}/E02.mkv",
+            "Film.[imdbid=tt001].{imdb-tt002}.mkv",
+        ] {
+            let parsed = parse(name);
+            assert!(parsed.conflicting_provider_ids, "{name}");
+            assert!(parsed.provider_ids.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn repeated_ids_and_shadowed_directory_ids_are_unambiguous() {
+        for name in [
+            "Movie {tmdb-111}/Film.{tmdb-222}.mkv",
+            "Film.{tmdb-222}.[tmdbid=222].mkv",
+            "Movie {tmdb-111} [tmdbid=333]/Film.{tmdb-222}.mkv",
+        ] {
+            let parsed = parse(name);
+            assert!(!parsed.conflicting_provider_ids, "{name}");
+            assert_eq!(parsed.provider_ids["Tmdb"], "222", "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_rewrites_cannot_retarget_or_hide_conflicts() {
+        let change = RewriteRule::FilenameReplace {
+            pattern: TextMatch::Literal("tmdb-222".into()),
+            replacement: "tmdb-333".into(),
+        };
+        let cleanup = RewriteRule::FilenameReplace {
+            pattern: TextMatch::Regex(r"\{.*?\}".into()),
+            replacement: String::new(),
+        };
+        for rules in [vec![change.clone()], vec![change, cleanup]] {
+            let parsed =
+                parse_media_name("Movie {tmdb-111}/Film.{tmdb-222}.mkv", &rules, &[]).unwrap();
+            assert!(parsed.conflicting_provider_ids);
+            assert!(parsed.provider_ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_matching_offset_can_retarget_explicit_identity() {
+        let name = "Show {imdb-tt0123}/Show.S02E01.{tmdb-222}.[tvdbid=72].mkv";
+        let cleanup = RewriteRule::FilenameReplace {
+            pattern: TextMatch::Regex(r"\{.*?\}".into()),
+            replacement: String::new(),
+        };
+        let parsed = parse_media_name(name, &[offset("Show", 2, 52), cleanup], &[]).unwrap();
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(parsed.provider_ids["Tmdb"], "123");
+        assert_eq!(parsed.provider_ids.len(), 1);
+        assert_eq!(parsed.episode.unwrap().span.start(), 53);
+        assert_eq!(
+            parse_media_name(name, &[offset("Other", 2, 52)], &[]).unwrap(),
+            parse(name)
+        );
+    }
+
+    #[test]
+    fn offsets_do_not_mask_conflicts_before_or_after_retargeting() {
+        let target = offset("Show", 2, 52);
+        let change = RewriteRule::FilenameReplace {
+            pattern: TextMatch::Literal("tmdb-123".into()),
+            replacement: "tmdb-456".into(),
+        };
+        for (name, rules) in [
+            (
+                "Show.S02E01.{tmdb-111}.[tmdbid=222].mkv",
+                vec![target.clone()],
+            ),
+            ("Show.S02E01.mkv", vec![target, change]),
+        ] {
+            let parsed = parse_media_name(name, &rules, &[]).unwrap();
+            assert_eq!(parsed.episode.unwrap().span.start(), 53);
+            assert!(parsed.conflicting_provider_ids);
+            assert!(parsed.provider_ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn bracketed_episode_markers_are_not_release_groups() {
+        for marker in [
+            "S01E01-E02",
+            "S01E01",
+            "E01-E02",
+            "EP01",
+            "1x01-02",
+            "S01E01E02",
+        ] {
+            let parsed = parse(&format!("Show.[{marker}].[SubGroup].mkv"));
+            assert_eq!(
+                parsed.release_group.as_deref(),
+                Some("SubGroup"),
+                "{marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_year_keeps_numeric_title_words() {
+        for marker in ["(2017)", "[2017]"] {
+            let parsed = parse(&format!("Blade.Runner.2049.{marker}.mkv"));
+            assert_eq!(parsed.title, "Blade Runner 2049");
+            assert_eq!(parsed.year, Some(2017));
+        }
     }
 
     #[test]

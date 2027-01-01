@@ -24,7 +24,10 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
     orm::{col_eq_any, col_in_scope, fetch_optional_row, orm_err},
-    repo::{lock_text_advisory_orm, locks::pin_libraries_ordered},
+    repo::{
+        lock_text_advisory_orm, locks::pin_libraries_ordered,
+        scrape_tracking::normalize_validated_trusted_provider_id_for_type,
+    },
 };
 
 pub(super) fn source_group_key(library_id: i64, item_type: &str, source_group: &str) -> String {
@@ -41,8 +44,24 @@ pub(super) async fn lock_source_group(
     lock_text_advisory_orm(tx, &key).await
 }
 
-fn ordered_identities(identities: &[(String, String)]) -> impl Iterator<Item = &(String, String)> {
-    identities.iter().collect::<BTreeSet<_>>().into_iter()
+fn provider_lock_identity(item_type: &str, provider: &str, external_id: &str) -> (String, String) {
+    let provider = provider.trim().to_ascii_lowercase();
+    // Legacy imports and untrusted providers can have opaque binding IDs.
+    // Keep those exact keys while sharing the archive's trusted-ID rules.
+    let id = normalize_validated_trusted_provider_id_for_type(item_type, &provider, external_id)
+        .unwrap_or_else(|| external_id.to_owned());
+    (provider, id)
+}
+
+fn ordered_identities(
+    item_type: &str,
+    identities: &[(String, String)],
+) -> BTreeSet<(String, String)> {
+    // Canonicalize before ordering so padded aliases cannot invert lock order.
+    identities
+        .iter()
+        .map(|(provider, id)| provider_lock_identity(item_type, provider, id))
+        .collect()
 }
 
 pub(super) async fn lock_provider_identities(
@@ -51,7 +70,8 @@ pub(super) async fn lock_provider_identities(
     item_type: &str,
     identities: &[(String, String)],
 ) -> DbResult<()> {
-    let keys = ordered_identities(identities)
+    let keys = ordered_identities(item_type, identities)
+        .into_iter()
         .map(|(provider, external_id)| format!("{library_id}:{item_type}:{provider}:{external_id}"))
         .collect();
     crate::repo::lock_ordered_texts(tx, keys).await
@@ -659,16 +679,45 @@ mod tests {
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[test]
+    fn provider_lock_keys_share_trusted_aliases_and_preserve_opaque_ids() {
+        let canonical_provider_lock_key =
+            |provider, id| provider_lock_identity("Movie", provider, id);
+        assert_eq!(
+            canonical_provider_lock_key("tmdb", "00123"),
+            canonical_provider_lock_key("tmdb", "123")
+        );
+        assert_eq!(
+            canonical_provider_lock_key("TvDB", " 00123 "),
+            canonical_provider_lock_key("tvdb", "123")
+        );
+        assert_eq!(
+            canonical_provider_lock_key("IMDb", "TT007"),
+            ("imdb".into(), "tt007".into())
+        );
+        assert_eq!(
+            canonical_provider_lock_key("Other", "AbC00123"),
+            ("other".into(), "AbC00123".into())
+        );
+        assert_eq!(
+            provider_lock_identity("Episode", "tmdb", "00123:00:01"),
+            ("tmdb".into(), "123:0:1".into())
+        );
+    }
+
+    #[test]
     fn provider_locks_are_unique_and_lexicographic_by_pair() {
         let pairs = [
-            ("tmdb".to_owned(), "2".to_owned()),
+            ("tmdb".to_owned(), "002".to_owned()),
             ("imdb".into(), "tt1".into()),
             ("tmdb".into(), "10".into()),
-            ("imdb".into(), "tt1".into()),
+            ("imdb".into(), "TT1".into()),
+            ("tmdb".into(), "2".into()),
         ];
         assert_eq!(
-            ordered_identities(&pairs).collect::<Vec<_>>(),
-            [&pairs[1], &pairs[2], &pairs[0]]
+            ordered_identities("Movie", &pairs)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [pairs[1].clone(), pairs[2].clone(), pairs[4].clone()]
         );
     }
 
@@ -865,9 +914,9 @@ mod tests {
         );
         lock_source_group(&tx, f.library, "Movie", &format!("group-{}", f.library)).await?;
         let pairs = [
-            ("tmdb".into(), "123".into()),
-            ("imdb".into(), "tt1".into()),
-            ("tmdb".into(), "123".into()),
+            ("tmdb".into(), "00123".into()),
+            ("imdb".into(), "TT1".into()),
+            ("tvdb".into(), "00456".into()),
         ];
         lock_provider_identities(&tx, f.library, "Movie", &pairs).await?;
         let probe = db.begin().await?;
@@ -875,6 +924,7 @@ mod tests {
             format!("source-group:{}:Movie:group-{}", f.library, f.library),
             format!("{}:Movie:imdb:tt1", f.library),
             format!("{}:Movie:tmdb:123", f.library),
+            format!("{}:Movie:tvdb:456", f.library),
         ] {
             assert!(!try_advisory_lock(&probe, key).await?);
         }

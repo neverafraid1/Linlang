@@ -305,16 +305,25 @@ fn playback_query(version_id: i64, locked_entity: Option<i64>) -> SelectStatemen
         .from(MediaVersions)
         .and_where(Expr::col(VerCol::EntityId).eq(entity))
         .take();
-    // The session names the logical item. Read its player state and all
-    // possible source owners in the same snapshot, even outside a wash.
+    let source =
+        Expr::cust("sessions.capabilities #> '{LinlangSessionState,PlayerState,MediaSourceId}'");
+    // As in get_by_entity_media_source_id, count versions, not occurrences
+    // of the same Id within one version. Include the target to catch aliases.
+    let mut registered = versions.clone();
+    registered.and_where(Expr::cust_with_expr(
+        "EXISTS (SELECT 1 FROM jsonb_array_elements(media_versions.media_sources) AS source
+                 WHERE source->>'Id' = ($1 #>> '{}'))",
+        source.clone(),
+    ));
+    let ids = |query: SelectStatement| {
+        Expr::cust_with_expr("ARRAY $1", Expr::SubQuery(None, Box::new(query.into())))
+    };
+    // Read the logical item, sibling membership and registered owners in
+    // one snapshot, including when called outside a wash transaction.
     Query::select()
-        .expr(Expr::cust(
-            "capabilities #>> '{LinlangSessionState,PlayerState,MediaSourceId}'",
-        ))
-        .expr(Expr::cust_with_expr(
-            "ARRAY $1",
-            Expr::SubQuery(None, Box::new(versions.clone().into())),
-        ))
+        .expr(source)
+        .expr(ids(versions.clone()))
+        .expr(ids(registered))
         .from(Sessions)
         .and_where(Expr::cust("sessions.is_active = TRUE"))
         .and_where(
@@ -325,29 +334,28 @@ fn playback_query(version_id: i64, locked_entity: Option<i64>) -> SelectStatemen
         .take()
 }
 
-fn source_version(source: &str) -> Option<i64> {
-    let source = source.strip_prefix("mediasource_")?;
-    let id = match source.split_once('_') {
-        Some((id, index)) => {
-            if !index.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            index.parse::<usize>().ok()?;
-            id
-        }
-        None => source,
+fn blocks_wash(
+    version_id: i64,
+    source: Option<&str>,
+    versions: &[i64],
+    registered: &[i64],
+) -> bool {
+    let Some(source) = source.filter(|s| !s.is_empty() && s.trim() == *s) else {
+        return true;
     };
-    if id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    // Playback resolves a plain numeric suffix directly. Reject noncanonical
+    // spellings and any stored alias that contradicts that direct owner.
+    if let Some(id) = source
+        .strip_prefix("mediasource_")
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        return id == version_id
+            || source != format!("mediasource_{id}")
+            || !versions.contains(&id)
+            || registered.iter().any(|&owner| owner != id);
     }
-    id.parse().ok()
-}
-
-fn blocks_wash(version_id: i64, source: Option<&str>, versions: &[i64]) -> bool {
-    // Only a positively identified, different sibling is safe to ignore.
-    source
-        .and_then(source_version)
-        .is_none_or(|id| id == version_id || !versions.contains(&id))
+    // Indexed and opaque IDs fall back to the logical item unless registered.
+    !matches!(registered, [owner] if *owner != version_id)
 }
 
 async fn actively_playing(
@@ -355,11 +363,16 @@ async fn actively_playing(
     version_id: i64,
     locked_entity: Option<i64>,
 ) -> DbResult<bool> {
-    let sessions: Vec<(Option<String>, Vec<i64>)> =
+    let sessions: Vec<(Option<Value>, Vec<i64>, Vec<i64>)> =
         fetch_values(db, &playback_query(version_id, locked_entity)).await?;
-    Ok(sessions
-        .iter()
-        .any(|(source, versions)| blocks_wash(version_id, source.as_deref(), versions)))
+    Ok(sessions.iter().any(|(source, versions, registered)| {
+        blocks_wash(
+            version_id,
+            source.as_ref().and_then(Value::as_str),
+            versions,
+            registered,
+        )
+    }))
 }
 
 pub async fn is_version_actively_playing(pool: &PgPool, version_id: i64) -> DbResult<bool> {
@@ -1227,20 +1240,25 @@ mod tests {
                 "{sql}"
             );
             assert!(
-                sql.contains("ARRAY (SELECT") && !sql.contains("LIMIT"),
+                sql.contains("jsonb_array_elements(media_versions.media_sources)"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("source->>'Id'") && !sql.contains("LIMIT"),
                 "{sql}"
             );
         }
-        assert!(blocks_wash(53, Some("mediasource_42"), &[]));
+        assert!(blocks_wash(53, Some("mediasource_42"), &[], &[]));
     }
 
     #[test]
     fn alternate_and_ambiguous_sources_block_only_proven_siblings_are_exempt() {
         let siblings = [42, 53];
-        assert!(blocks_wash(53, None, &siblings));
+        assert!(blocks_wash(53, None, &siblings, &[]));
         for source in [
             "mediasource_53",
             "mediasource_53_1",
+            "mediasource_42_2",
             "",
             "42",
             "unknown",
@@ -1254,11 +1272,25 @@ mod tests {
             "mediasource_42_999999999999999999999999",
             " mediasource_42",
         ] {
-            assert!(blocks_wash(53, Some(source), &siblings), "{source}");
+            assert!(blocks_wash(53, Some(source), &siblings, &[]), "{source}");
         }
-        for source in ["mediasource_42", "mediasource_42_1"] {
-            assert!(!blocks_wash(53, Some(source), &siblings), "{source}");
+        assert!(!blocks_wash(53, Some("mediasource_42"), &siblings, &[]));
+    }
+
+    #[test]
+    fn only_one_sibling_can_own_a_registered_playback_source() {
+        let blocks =
+            |source, registered: &[i64]| blocks_wash(53, Some(source), &[42, 53, 64], registered);
+        for source in ["mediasource_42", "mediasource_42_0", "opaque"] {
+            assert!(!blocks(source, &[42]), "{source}");
+            assert!(blocks(source, &[53]), "{source}");
+            assert!(blocks(source, &[42, 53]), "{source}");
+            assert!(blocks(source, &[42, 64]), "{source}");
         }
+        assert!(!blocks("mediasource_53_1", &[42]));
+        assert!(blocks("mediasource_53", &[42]));
+        assert!(blocks("mediasource_99", &[42]));
+        assert!(blocks("", &[42]));
     }
 
     #[test]
@@ -1719,13 +1751,36 @@ mod pg19 {
             let alt = input.target_version_id;
             let primary = f.session(input.target_entity_id).await?;
             assert_ne!(primary, alt);
-            let before = f.checkpoint(alt).await?;
             let source = |id| json!({"MediaSourceId":format!("mediasource_{id}")});
             // A direct session survives loss of its catalog row.
             f.start(-alt, source(primary)).await?;
             assert!(is_version_actively_playing(&f.pool, -alt).await?);
+            f.start(primary, source(primary)).await?;
+            assert!(is_version_actively_playing(&f.pool, primary).await?);
+            assert!(!is_version_actively_playing(&f.pool, alt).await?);
+
+            let indexed = format!("mediasource_{primary}_0");
+            let shared = format!("mediasource_{primary}_1");
+            let db = orm_db(&f.pool);
+            for (version, sources) in [
+                (primary, json!([{"Id":indexed}, {"Id":shared}, {"Id":"42"}])),
+                (
+                    alt,
+                    json!([{"Id":format!("mediasource_{primary}")}, {"Id":shared}]),
+                ),
+            ] {
+                MediaVersions::update_many()
+                    .filter(VerCol::Id.eq(version))
+                    .col_expr(VerCol::MediaSources, Expr::val(sources))
+                    .exec(&db)
+                    .await?;
+            }
+            let before = f.checkpoint(alt).await?;
             for state in [
                 source(alt),
+                source(primary),
+                json!({"MediaSourceId":shared}),
+                json!({"MediaSourceId":format!("mediasource_{primary}_2")}),
                 json!({"MediaSourceId":format!("mediasource_{alt}_1")}),
                 json!({}),
                 json!({"MediaSourceId":null}),
@@ -1744,14 +1799,12 @@ mod pg19 {
                 );
                 assert_eq!(f.checkpoint(alt).await?, before);
             }
-            f.start(primary, source(primary)).await?;
-            assert!(is_version_actively_playing(&f.pool, primary).await?);
-            assert!(!is_version_actively_playing(&f.pool, alt).await?);
-            f.start(
-                primary,
-                json!({"MediaSourceId":format!("mediasource_{primary}_2")}),
-            )
-            .await?;
+            // Only a string can identify the stored alias "42".
+            for id in ["42", indexed.as_str()] {
+                f.start(alt, json!({"MediaSourceId":id})).await?;
+                assert!(is_version_actively_playing(&f.pool, primary).await?);
+                assert!(!is_version_actively_playing(&f.pool, alt).await?);
+            }
             commit_archive_wash_tx(&f.pool, input).await?;
             Ok(())
         })

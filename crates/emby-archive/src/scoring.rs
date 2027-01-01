@@ -255,17 +255,12 @@ pub fn hard_reject<'a>(
     for rule in rules {
         rule.validate()?;
         let hit = match rule {
-            HardRejectRule::Tag { pattern } => {
+            HardRejectRule::Tag { pattern } => compile_pattern(pattern)?.is_match(&spec.filename),
+            HardRejectRule::Dimension { name, pattern } => {
                 let re = compile_pattern(pattern)?;
-                re.is_match(&spec.filename)
-                    || [
-                        spec.edition.as_ref(),
-                        spec.release_group.known(),
-                        spec.resource_type.known(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|s| re.is_match(s))
+                evidence(spec, name)?
+                    .known()
+                    .is_some_and(|s| re.is_match(s))
             }
             HardRejectRule::Extension { extension } => spec
                 .file_extension
@@ -290,31 +285,29 @@ enum Outcome {
 fn comparison(new: &ScoreBreakdown, old: &ScoreBreakdown, wash: &ArchiveWashConfig) -> Outcome {
     use ConfirmationReason::*;
     use Outcome::*;
-    let totals = if wash.wash_mode == WashMode::SizeOnly {
-        new.size_gb.zip(old.size_gb)
+    // Complete evidence is a point interval. A decision is deterministic only
+    // when the entire difference interval falls in a single decision band.
+    let (min_diff, max_diff) = if wash.wash_mode == WashMode::SizeOnly {
+        let Some((a, b)) = new.size_gb.zip(old.size_gb) else {
+            return Confirm(IncompleteEvidence);
+        };
+        (a - b, a - b)
     } else {
-        new.total.zip(old.total)
+        (
+            new.bounds.min_possible - old.bounds.max_possible,
+            new.bounds.max_possible - old.bounds.min_possible,
+        )
     };
-    let Some((a, b)) = totals else {
-        if wash.wash_mode != WashMode::SizeOnly {
-            if new.bounds.min_possible > old.bounds.max_possible + wash.upgrade_margin {
-                return Upgrade;
-            }
-            if new.bounds.max_possible < old.bounds.min_possible - wash.tie_band {
-                return Lower;
-            }
-        }
-        return Confirm(IncompleteEvidence);
-    };
-    let diff = a - b;
-    if diff.abs() <= wash.tie_band {
+    if min_diff >= -wash.tie_band && max_diff <= wash.tie_band {
         Confirm(TieBand)
-    } else if diff > wash.upgrade_margin {
+    } else if min_diff > wash.upgrade_margin {
         Upgrade
-    } else if diff > wash.tie_band {
+    } else if min_diff > wash.tie_band && max_diff <= wash.upgrade_margin {
         BelowMargin
-    } else {
+    } else if max_diff < -wash.tie_band {
         Lower
+    } else {
+        Confirm(IncompleteEvidence)
     }
 }
 
@@ -379,7 +372,7 @@ fn decide(
             report,
         });
     }
-    if !old.spec.has_video_evidence() {
+    if !incoming.has_video_evidence() || !old.spec.has_video_evidence() {
         return Ok(NeedsConfirmation {
             reason: IncompleteEvidence,
             report,
@@ -620,6 +613,79 @@ mod tests {
     }
 
     #[test]
+    fn audio_only_incoming_cannot_replace_video_in_either_wash_mode() {
+        let facts = ContainerFactsInput {
+            filename: "Film.2160p.Remux.mkv".into(),
+            size_bytes: Some(10 << 30),
+            audio_codec: Known("TrueHD Atmos".into()),
+            ..Default::default()
+        };
+        let parsed = parse_media_name(&facts.filename, &[], &[]).unwrap();
+        let incoming = merge_spec(Some(&facts), &parsed, None);
+        let old = [candidate(film())];
+        let profile = ArchiveQualityProfileConfig::default();
+        let score = score_spec(&incoming, &profile).unwrap();
+        let incumbent = score_spec(&old[0].spec, &profile).unwrap();
+        assert!(score.bounds.min_possible > incumbent.bounds.max_possible + 1.);
+        for mode in [WashMode::MetaWeight, WashMode::SizeOnly] {
+            assert!(
+                matches!(
+                    decide(&incoming, &old, mode, &profile),
+                    NeedsConfirmation {
+                        reason: IncompleteEvidence,
+                        ..
+                    }
+                ),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_advantage_entirely_below_margin_skips() {
+        let mut profile = ArchiveQualityProfileConfig::default();
+        profile.dimensions[0].weight = 1.;
+        profile.dimensions[0].tiers[2].score = 0.75;
+        profile.dimensions[4].weight = 0.;
+        let subtitles = &mut profile.dimensions[8];
+        subtitles.weight = 1.;
+        subtitles.tiers[0].score = -0.15;
+        subtitles.tiers[1].score = 0.15;
+        let new = CanonicalMediaSpec {
+            subtitle: Unknown,
+            ..film()
+        };
+        let old = CanonicalMediaSpec {
+            video_format: Known("480p".into()),
+            ..film()
+        };
+        let wash = ArchiveWashConfig {
+            wash_mode: WashMode::MetaWeight,
+            tie_band: 0.5,
+            upgrade_margin: 1.,
+            ..Default::default()
+        };
+        let SkipBelowMargin { report } = evaluate_decision(
+            &new,
+            &[candidate(old)],
+            &wash,
+            &ArchiveDisposalConfig::recycle_dir("/bin"),
+            &profile,
+        ) else {
+            panic!("every difference in [0.6, 0.9] is a skip")
+        };
+        assert_eq!(report.incumbents[0].score.total, Some(0.));
+        assert_eq!(report.incoming.total, None);
+        assert_eq!(
+            report.incoming.bounds,
+            ScoreBounds {
+                min_possible: 0.6,
+                max_possible: 0.9
+            }
+        );
+    }
+
+    #[test]
     fn unknown_intervals_include_zero_negative_tiers_and_strict_margins() {
         let mut p = ArchiveQualityProfileConfig::default();
         let group = p
@@ -668,6 +734,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn tag_and_dimension_vetoes_do_not_fall_back_to_other_fields() {
+        let mut spec = CanonicalMediaSpec {
+            resource_type: Known("Remux".into()),
+            release_group: Unknown,
+            ..film()
+        };
+        let tags = [serde_json::from_str(r#"{"tag":{"pattern":"Remux"}}"#).unwrap()];
+        let scoped = |name: &str| HardRejectRule::Dimension {
+            name: name.into(),
+            pattern: "Remux".into(),
+        };
+        assert!(hard_reject(&spec, &tags).unwrap().is_none());
+        assert!(
+            hard_reject(&spec, &[scoped("resource_type")])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            hard_reject(&spec, &[scoped("release_group")])
+                .unwrap()
+                .is_none()
+        );
+        assert!(hard_reject(&spec, &[scoped("typo")]).is_err());
+        spec.filename = "Remux.mkv".into();
+        assert!(hard_reject(&spec, &tags).unwrap().is_some());
+        assert!(
+            hard_reject(&spec, &[scoped("release_group")])
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

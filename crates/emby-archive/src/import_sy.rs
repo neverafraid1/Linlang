@@ -116,7 +116,11 @@ impl ImportMatcher {
             }),
             // Moving this regex to a whole-filename match would widen its scope.
             _ if dimension == "file_extension" => None,
-            _ => Some(HardRejectRule::Tag {
+            _ if dimension == "custom_attributes" => Some(HardRejectRule::Tag {
+                pattern: self.pattern(),
+            }),
+            _ => Some(HardRejectRule::Dimension {
+                name: dimension.into(),
                 pattern: self.pattern(),
             }),
         }
@@ -475,6 +479,13 @@ fn yaml_lines(raw: &str) -> Result<Vec<YamlLine<'_>>, ImportError> {
             return Err(error("control character or tab"));
         }
         let line = match line.split_once('#') {
+            // A key-shaped token such as "#invalid:" is ambiguous. Require a
+            // space after the comment marker in this case.
+            Some((before, after))
+                if before.trim().is_empty() && !after.starts_with(' ') && after.contains(':') =>
+            {
+                return Err(error("invalid mapping key beginning with #"));
+            }
             Some((before, _)) if before.is_empty() || before.ends_with(' ') => before,
             Some(_) => return Err(error("expected whitespace before a comment")),
             None => line,
@@ -497,7 +508,7 @@ fn yaml_lines(raw: &str) -> Result<Vec<YamlLine<'_>>, ImportError> {
         if key.is_empty()
             || key != key.trim()
             || key.contains(['[', ']', '{', '}', '"', '\''])
-            || key.starts_with(['-', '?'])
+            || key.starts_with(['@', '`', '-', '?', ','])
             || (!value.is_empty() && !value.starts_with(' '))
             || value.contains(':')
         {
@@ -713,9 +724,10 @@ fn offset_rule(
 }
 
 fn capture_offset(left: &str, right: &str) -> Result<Option<RewriteRule>, ArchiveConfigError> {
-    let source = compile_pattern(
-        r"(?i)^(.+?)[ _-]+S([0-9]{1,4})E\((?:\\d|\[0-9\])(?:\+|\{[0-9]+(?:,[0-9]+)?\})\)$",
-    )?;
+    // Validate the original regex before recognizing the supported subset.
+    // A numeric episode span retains neither digit width nor other constraints.
+    compile_pattern(left)?;
+    let source = compile_pattern(r"^(.+?)[ _-]+[Ss]([0-9]{1,4})[Ee]\((?:\\d|\[0-9\])\+\)$")?;
     let destination = compile_pattern(
         r"(?i)^\{\[tmdbid=([0-9]+);type=tv;s=([0-9]{1,4});e=\\1@([+-][0-9]+)\]\}$",
     )?;
@@ -802,8 +814,7 @@ fn keyword(line: &str) -> Result<Option<RewriteRule>, ArchiveConfigError> {
 
 impl SymediaImportReport {
     fn keywords(&mut self, raw: &str) -> Result<(), ImportError> {
-        let after_bracket = raw.trim().strip_prefix('[').map(str::trim_start);
-        let lines: Vec<String> = if after_bracket.is_some_and(|s| s.starts_with(['"', ']'])) {
+        let lines: Vec<String> = if raw.trim_start().starts_with('[') {
             serde_json::from_str(raw)?
         } else {
             raw.lines().map(str::to_owned).collect()
@@ -857,8 +868,8 @@ pub fn import_symedia_rules(
 mod tests {
     use super::*;
     use crate::parser::parse_media_name;
-    use crate::scoring::score_spec;
-    use crate::spec::merge_spec;
+    use crate::scoring::{hard_reject, score_spec};
+    use crate::spec::{ContainerFactsInput, merge_spec};
 
     fn weights(raw: &str) -> Result<SymediaImportReport, ImportError> {
         import_symedia_rules(&SymediaImportInput {
@@ -905,9 +916,9 @@ mod tests {
                 .iter()
                 .any(|d| d.source == "AI超分" && d.kind == DiagnosticKind::HardRejectSuggested)
         );
-        assert!(
-            matches!(&report.profile.hard_reject_tags[..],[HardRejectRule::Tag{pattern}] if pattern.contains("AI超分"))
-        );
+        assert!(matches!(&report.profile.hard_reject_tags[..],
+                [HardRejectRule::Dimension { name, pattern }]
+                if name == "resource_type" && pattern.contains("AI超分")));
     }
 
     #[test]
@@ -939,6 +950,37 @@ mod tests {
                 .iter()
                 .any(|d| d.source.contains("foo") && d.kind == DiagnosticKind::UnsupportedRegex)
         );
+    }
+
+    #[test]
+    fn imported_vetoes_only_match_their_source_field() {
+        for raw in [
+            r#"{"releaseGroup":{"Bad":-500}}"#,
+            r#"{"release_group":[{"regex":"(?i)Bad","score":-500}]}"#,
+        ] {
+            let report = weights(raw).unwrap();
+            let json = serde_json::to_string(&report.profile).unwrap();
+            let profile = ArchiveQualityProfileConfig::parse_persisted(Some(&json)).unwrap();
+            for (filename, rejected) in [
+                ("Bad Boys.1995.1080p-GOOD.mkv", false),
+                ("Bad Boys.1995.1080p.mkv", false),
+                ("Movie.1995.1080p-Bad.mkv", true),
+            ] {
+                let parsed = parse_media_name(filename, &[], &[]).unwrap();
+                let facts = ContainerFactsInput {
+                    filename: filename.into(),
+                    ..Default::default()
+                };
+                let spec = merge_spec(Some(&facts), &parsed, None);
+                assert_eq!(
+                    hard_reject(&spec, &profile.hard_reject_tags)
+                        .unwrap()
+                        .is_some(),
+                    rejected,
+                    "{raw} {filename}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1042,6 +1084,19 @@ tv:
     }
 
     #[test]
+    fn yaml_rejects_reserved_plain_key_indicators() {
+        for indicator in "@`&*!%?:-,[]{}#|>'\"".chars() {
+            let yaml = format!("movie:\n  {indicator}invalid:\n");
+            assert!(
+                matches!(categories(&yaml), Err(ImportError::Yaml { line: 2, .. })),
+                "{yaml}"
+            );
+        }
+        assert!(categories("movie:\n  #invalid:\n  Other:\n").is_err());
+        assert!(categories("movie:\n  # Fallback: all movies\n  Other:\n").is_ok());
+    }
+
+    #[test]
     fn yaml_rejects_ambiguous_indentation_tags_and_duplicates() {
         for bad in [
             " &root",
@@ -1064,6 +1119,68 @@ tv:
                 matches!(categories(&yaml), Err(ImportError::Yaml { .. })),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_keyword_arrays_never_fall_back_to_regexes() {
+        for raw in [
+            "[null]",
+            " \n [42]",
+            "[{}]",
+            "[false]",
+            "[invalid]",
+            r#"["ok",null]"#,
+            r#"["a",]"#,
+        ] {
+            let input = SymediaImportInput {
+                custom_keywords: Some(raw.into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(import_symedia_rules(&input), Err(ImportError::Json(_))),
+                "{raw}"
+            );
+        }
+        let input = SymediaImportInput {
+            custom_keywords: Some(r#" ["[abc] => x"]"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            import_symedia_rules(&input)
+                .unwrap()
+                .naming
+                .rewrite_rules
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn episode_offsets_do_not_discard_capture_constraints() {
+        for (digits, kind) in [
+            (r"\d{3}", DiagnosticKind::UnsupportedKeyword),
+            (r"\d{3,1}", DiagnosticKind::UnsupportedRegex),
+            ("[0-9]{2,4}", DiagnosticKind::UnsupportedKeyword),
+            (r"\d{2,}", DiagnosticKind::UnsupportedKeyword),
+            (r"\d+?", DiagnosticKind::UnsupportedKeyword),
+            (r"\D+", DiagnosticKind::UnsupportedKeyword),
+        ] {
+            let line = format!(r"Show S02E({digits}) => {{[tmdbid=123;type=tv;s=1;e=\1@+52]}}");
+            let report = import_symedia_rules(&SymediaImportInput {
+                custom_keywords: Some(line.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(report.naming.rewrite_rules.is_empty(), "{line}");
+            assert_eq!(report.diagnostics.len(), 1);
+            assert_eq!(report.diagnostics[0].kind, kind, "{line}");
+            assert_eq!(report.diagnostics[0].source, line);
+            let parsed =
+                parse_media_name("Show S02E01.mkv", &report.naming.rewrite_rules, &[]).unwrap();
+            assert!(parsed.provider_ids.is_empty());
+            let ep = parsed.episode.unwrap();
+            assert_eq!((ep.season, ep.span.start()), (2, 1));
         }
     }
 

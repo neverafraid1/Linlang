@@ -109,6 +109,14 @@ fn separator(c: char) -> bool {
     c.is_whitespace() || matches!(c, '.' | '-' | '_')
 }
 
+// Both parts have already passed check_part. Only share a period at the join.
+fn append_part(out: &mut String, part: &str) {
+    if out.ends_with('.') && part.starts_with('.') {
+        out.pop();
+    }
+    out.push_str(part);
+}
+
 // Consume the punctuation belonging to an omitted field. Never rescan the
 // substituted text, even when a movie title itself contains braces.
 fn omit<'a>(prefix: &str, tail: &'a str, out: &mut String) -> &'a str {
@@ -116,11 +124,11 @@ fn omit<'a>(prefix: &str, tail: &'a str, out: &mut String) -> &'a str {
         if let Some(before) = prefix.strip_suffix(open)
             && let Some(after) = tail.strip_prefix(close)
         {
-            out.push_str(before.trim_end_matches(separator));
+            append_part(out, before.trim_end_matches(separator));
             return after;
         }
     }
-    out.push_str(prefix.trim_end_matches(separator));
+    append_part(out, prefix.trim_end_matches(separator));
     tail
 }
 
@@ -139,15 +147,15 @@ fn render_segment(ctx: &TemplateContext, mut tpl: &str) -> Result<String, Templa
         if value.trim().is_empty() {
             tpl = omit(prefix, tail, &mut out);
         } else {
-            out.push_str(prefix);
-            out.push_str(value.trim());
+            append_part(&mut out, prefix);
+            append_part(&mut out, value.trim());
             tpl = tail;
         }
     }
     if tpl.contains("}}") {
         return Err(TemplateError::InvalidTemplate);
     }
-    out.push_str(tpl);
+    append_part(&mut out, tpl);
     check_part(&out)?;
     let safe = out
         .trim_matches(separator)
@@ -282,6 +290,25 @@ mod tests {
         };
         let path = render_target_path(&ctx, &tpl, &[], SameNamePolicy::Disambiguate).unwrap();
         assert_eq!(path.relative_path, "电影/P/片名/片名.2160p.H.265.mkv");
+    }
+
+    #[test]
+    fn title_period_shares_the_template_separator_without_allowing_traversal() {
+        let mut tpl = ArchiveNamingRuleConfig::default().movie_template;
+        let ctx = movie("Monsters, Inc.");
+        let render = |ctx: &TemplateContext, tpl: &TemplateSet| {
+            render_target_path(ctx, tpl, &[], SameNamePolicy::Disambiguate)
+        };
+        assert_eq!(
+            render(&ctx, &tpl).unwrap().relative_path,
+            "电影/M/Monsters, Inc. (2024) {tmdb-123}/Monsters, Inc.2024.2160p.H.265.mkv"
+        );
+        assert_eq!(
+            render(&movie("Monsters..Inc."), &tpl),
+            Err(TemplateError::UnsafeSegment)
+        );
+        tpl.filename = "{{title}}..{{ext}}".into();
+        assert_eq!(render(&ctx, &tpl), Err(TemplateError::UnsafeSegment));
     }
 
     #[test]

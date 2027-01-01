@@ -432,9 +432,13 @@ pub struct WeightedDimension {
     pub tiers: Vec<ScoreTier>,
 }
 
+fn is_quality_dimension(name: &str) -> bool {
+    DIMENSIONS.iter().any(|&(key, _, _)| key == name)
+}
+
 impl WeightedDimension {
     pub fn validate(&self) -> Result<(), ArchiveConfigError> {
-        if !DIMENSIONS.iter().any(|&(name, _, _)| name == self.name) {
+        if !is_quality_dimension(&self.name) {
             return Err(Invalid("unknown quality dimension"));
         }
         if !self.weight.is_finite() || self.weight < 0.0 || self.tiers.is_empty() {
@@ -447,14 +451,27 @@ impl WeightedDimension {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum HardRejectRule {
-    Tag { pattern: String },
-    Extension { extension: String },
+    /// Legacy tag rules target the original basename.
+    Tag {
+        pattern: String,
+    },
+    /// Apply the pattern only to known evidence for this quality dimension.
+    Dimension {
+        name: String,
+        pattern: String,
+    },
+    Extension {
+        extension: String,
+    },
 }
 
 impl HardRejectRule {
     pub fn validate(&self) -> Result<(), ArchiveConfigError> {
         match self {
-            Self::Tag { pattern } => {
+            Self::Dimension { name, .. } if !is_quality_dimension(name) => {
+                return Err(Invalid("unknown hard reject dimension"));
+            }
+            Self::Tag { pattern } | Self::Dimension { pattern, .. } => {
                 if compile_pattern(pattern)?.is_match("") {
                     return Err(Invalid("hard reject tag matches empty input"));
                 }

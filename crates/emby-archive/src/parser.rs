@@ -212,14 +212,20 @@ impl Patterns {
             .is_some_and(|(_, range)| range == (0..token.len()))
     }
 
-    fn release_group(&self, stem: &str, custom: &[String]) -> Option<String> {
+    fn release_group(&self, stem: &str, custom: &[String]) -> Option<(String, Range<usize>)> {
         let lower = stem.to_ascii_lowercase();
         for group in custom {
-            if lower
-                .match_indices(&group.to_ascii_lowercase())
-                .any(|(i, g)| delimited(stem, i..i + g.len()))
+            let name = group.to_ascii_lowercase();
+            let bracketed = format!("[{name}]");
+            if let Some(start) = lower.find(&bracketed) {
+                return Some((group.clone(), start..start + bracketed.len()));
+            }
+            if let Some(span) = lower
+                .rmatch_indices(&name)
+                .map(|(i, g)| i..i + g.len())
+                .find(|span| delimited(stem, span.clone()))
             {
-                return Some(group.clone());
+                return Some((group.clone(), span));
             }
         }
         if let Some((base, group)) = stem.rsplit_once('-')
@@ -236,35 +242,18 @@ impl Patterns {
                     .is_some_and(|s| self.technical.is_match(s))
                 || self.sources.iter().any(|(_, re)| re.is_match(base)))
         {
-            return Some(group.into());
+            return Some((group.into(), base.len() + 1..stem.len()));
         }
-        self.bracket
-            .captures_iter(stem)
-            .filter_map(|caps| caps.get(1))
-            .map(|m| m.as_str().trim())
-            .find(|s| self.possible_group(s) && !self.is_episode_token(s))
-            .map(str::to_owned)
+        self.bracket.captures_iter(stem).find_map(|caps| {
+            let group = caps.get(1)?.as_str().trim();
+            let span = caps.get(0)?.range();
+            (self.possible_group(group) && !self.is_episode_token(group))
+                .then(|| (group.to_owned(), span))
+        })
     }
 
-    fn title_year(&self, raw: &str, group: Option<&str>) -> (String, Option<i32>) {
-        let stripped = self.strip_provider_tags(raw);
-        let mut title = stripped.trim();
-        if let Some(group) = group {
-            let bracket = format!("[{group}]");
-            let unbracketed = title
-                .trim_start_matches(&bracket)
-                .trim_end_matches(&bracket);
-            if unbracketed != title {
-                title = unbracketed.trim();
-            } else if let Some(start) = title.len().checked_sub(group.len())
-                && title
-                    .get(start..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(group))
-                && delimited(title, start..title.len())
-            {
-                title = trim_separators(&title[..start]);
-            }
-        }
+    fn title_year(&self, raw: &str) -> (String, Option<i32>) {
+        let mut title = raw.trim();
         let year = self
             .year
             .find_iter(title)
@@ -480,16 +469,34 @@ impl Parser<'_> {
     fn parse(&self, stem: &str) -> (ParsedMediaName, Option<Range<usize>>) {
         let (episode, range) = self.patterns.episode(stem, self.folder_season).unzip();
         let untagged = self.patterns.strip_provider_tags(stem);
-        let release_group = self.patterns.release_group(&untagged, self.groups);
-        let head = range.as_ref().map_or(stem, |r| &stem[..r.start]);
-        let (mut title, mut year) = self.patterns.title_year(head, release_group.as_deref());
+        let (release_group, group_span) =
+            self.patterns.release_group(&untagged, self.groups).unzip();
+        let head = range.as_ref().map_or_else(
+            || Cow::Borrowed(untagged.as_ref()),
+            |r| self.patterns.strip_provider_tags(&stem[..r.start]),
+        );
+        // Group offsets refer to the provider-stripped stem. Remove only that
+        // occurrence, never a title word equal to a group after the episode.
+        let mut title_text = head.trim_end();
+        if let Some(span) = group_span
+            && untagged.starts_with(title_text)
+            && span.end <= title_text.len()
+        {
+            if span.start == 0 && title_text.starts_with('[') {
+                title_text = &title_text[span.end..];
+            } else if span.end == title_text.len() {
+                title_text = trim_separators(&title_text[..span.start]);
+            }
+        }
+        let (mut title, mut year) = self.patterns.title_year(title_text);
         if episode.is_some()
             && title.is_empty()
             && let Some(folder) = self.series_folder
         {
+            let tagged = self.patterns.provider_tags(folder);
             (title, year) = self
                 .patterns
-                .title_year(&self.patterns.provider_tags(folder), None);
+                .title_year(&self.patterns.strip_provider_tags(&tagged));
         }
         let parsed = ParsedMediaName {
             edition: tag(&untagged, &title, &self.patterns.editions),
@@ -938,6 +945,22 @@ mod tests {
         let parsed = parse("This Is Us [US] S02E01.mkv");
         assert_eq!(parsed.title, "This Is Us");
         assert_eq!(parsed.release_group.as_deref(), Some("US"));
+    }
+
+    #[test]
+    fn group_spans_preserve_matching_title_words_before_the_episode() {
+        for name in [
+            "This Is Us S02E01 [US].mkv",
+            "This Is Us {tmdb-123} S02E01 [US].mkv",
+            "This Is Us S02E01.1080p-US.mkv",
+            "[US] This Is Us S02E01.mkv",
+        ] {
+            for groups in [vec![], vec!["US".into()]] {
+                let parsed = parse_media_name(name, &[], &groups).unwrap();
+                assert_eq!(parsed.title, "This Is Us", "{name} {groups:?}");
+                assert_eq!(parsed.release_group.as_deref(), Some("US"));
+            }
+        }
     }
 
     #[test]

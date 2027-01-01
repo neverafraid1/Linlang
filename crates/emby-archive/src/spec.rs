@@ -15,6 +15,10 @@ pub enum TriState<T> {
 }
 
 impl<T> TriState<T> {
+    fn is_unknown(&self) -> bool {
+        matches!(self, Unknown)
+    }
+
     pub fn known(&self) -> Option<&T> {
         match self {
             Known(value) => Some(value),
@@ -43,16 +47,31 @@ pub struct ContainerFactsInput {
 
 /// Minimal media_versions.extra_data.archive_spec. Scores and bucket names
 /// are deliberately recomputed against the current profile.
+/// Edition is required. For scored attributes, omission means unknown,
+/// null means confirmed absence, and a string is the observed value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedArchiveSpec {
     pub edition: Option<String>,
-    pub resource_type: Option<String>,
-    pub release_group: Option<String>,
+    #[serde(
+        skip_serializing_if = "TriState::is_unknown",
+        serialize_with = "serialize_evidence"
+    )]
+    pub resource_type: TriState<String>,
+    #[serde(
+        skip_serializing_if = "TriState::is_unknown",
+        serialize_with = "serialize_evidence"
+    )]
+    pub release_group: TriState<String>,
 }
 
-// A null attribute records a confirmed absence. A missing key indicates a
-// damaged snapshot, which must never be reconstructed from a renamed file.
+fn serialize_evidence<S: serde::Serializer>(
+    value: &TriState<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.known().serialize(serializer)
+}
+
 fn attribute<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let value = Option::<String>::deserialize(d)?;
     if value.as_ref().is_some_and(|s| {
@@ -63,6 +82,10 @@ fn attribute<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
     Ok(value)
 }
 
+fn deserialize_evidence<'de, D: Deserializer<'de>>(d: D) -> Result<TriState<String>, D::Error> {
+    Ok(attribute(d)?.map_or(Absent, Known))
+}
+
 impl<'de> Deserialize<'de> for PersistedArchiveSpec {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -70,10 +93,10 @@ impl<'de> Deserialize<'de> for PersistedArchiveSpec {
         struct Fields {
             #[serde(deserialize_with = "attribute")]
             edition: Option<String>,
-            #[serde(deserialize_with = "attribute")]
-            resource_type: Option<String>,
-            #[serde(deserialize_with = "attribute")]
-            release_group: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_evidence")]
+            resource_type: TriState<String>,
+            #[serde(default, deserialize_with = "deserialize_evidence")]
+            release_group: TriState<String>,
         }
         let Object(fields) = Object::<Fields>::deserialize(d)?;
         Ok(Self {
@@ -124,8 +147,8 @@ impl From<&CanonicalMediaSpec> for PersistedArchiveSpec {
     fn from(spec: &CanonicalMediaSpec) -> Self {
         Self {
             edition: spec.edition.clone(),
-            resource_type: spec.resource_type.known().cloned(),
-            release_group: spec.release_group.known().cloned(),
+            resource_type: spec.resource_type.clone(),
+            release_group: spec.release_group.clone(),
         }
     }
 }
@@ -192,18 +215,18 @@ pub fn merge_spec(
     persisted: Option<&PersistedArchiveSpec>,
 ) -> CanonicalMediaSpec {
     let (edition, resource_type, release_group) = match persisted {
-        Some(s) => (&s.edition, &s.resource_type, &s.release_group),
+        Some(s) => (&s.edition, s.resource_type.clone(), s.release_group.clone()),
         None => (
             &parsed.edition,
-            &parsed.resource_type,
-            &parsed.release_group,
+            parsed.resource_type.clone().map_or(Absent, Known),
+            parsed.release_group.clone().map_or(Absent, Known),
         ),
     };
     let mut spec = CanonicalMediaSpec {
         episode: parsed.episode,
         edition: edition.clone(),
-        resource_type: resource_type.clone().map_or(Absent, Known),
-        release_group: release_group.clone().map_or(Absent, Known),
+        resource_type,
+        release_group,
         ..Default::default()
     };
     let Some(facts) = container else {
@@ -312,14 +335,18 @@ mod tests {
     }
 
     #[test]
-    fn persisted_attributes_require_explicit_presence_even_when_null() {
+    fn persisted_attributes_require_edition_and_reject_malformed_or_duplicate_evidence() {
         for raw in [
             r#"{}"#,
             r#"{"edition":"","resource_type":null,"release_group":null}"#,
             r#"{"edition":null,"resource_type":"  ","release_group":null}"#,
             r#"{"edition":null,"resource_type":null,"release_group":" A"}"#,
             r#"{"edition":null,"edition":"IMAX","resource_type":null,"release_group":null}"#,
-            r#"{"edition":null,"resource_type":null}"#,
+            r#"{"edition":null,"resource_type":null,"resource_type":"Remux"}"#,
+            r#"{"edition":null,"release_group":null,"release_group":null}"#,
+            r#"{"edition":null,"resource_type":false}"#,
+            r#"{"edition":null,"release_group":{}}"#,
+            r#"{"resource_type":null,"release_group":null}"#,
             r#"[null,null,null]"#,
         ] {
             assert!(
@@ -335,8 +362,34 @@ mod tests {
     }
 
     #[test]
+    fn persisted_evidence_round_trips_unknown_absent_and_known_across_renames() {
+        let renamed = parse_media_name("Film.2024.IMAX.Remux-FD.mkv", &[], &[]).unwrap();
+        for (resource_type, release_group, json) in [
+            (Unknown, Absent, r#"{"edition":null,"release_group":null}"#),
+            (Absent, Unknown, r#"{"edition":null,"resource_type":null}"#),
+            (
+                Known("BluRay".into()),
+                Known("GOOD".into()),
+                r#"{"edition":null,"resource_type":"BluRay","release_group":"GOOD"}"#,
+            ),
+        ] {
+            let spec = CanonicalMediaSpec {
+                resource_type,
+                release_group,
+                ..Default::default()
+            };
+            let serialized = serde_json::to_string(&PersistedArchiveSpec::from(&spec)).unwrap();
+            assert_eq!(serialized, json);
+            let saved = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(merge_spec(None, &renamed, Some(&saved)), spec);
+        }
+    }
+
+    #[test]
     fn explicit_absences_survive_misleading_renames() {
-        let saved = PersistedArchiveSpec::default();
+        let saved =
+            serde_json::from_str(r#"{"edition":null,"resource_type":null,"release_group":null}"#)
+                .unwrap();
         let renamed = parse_media_name("Film.2024.IMAX.Remux-FD.mkv", &[], &[]).unwrap();
         let spec = merge_spec(None, &renamed, Some(&saved));
         assert_eq!(spec.edition, None);

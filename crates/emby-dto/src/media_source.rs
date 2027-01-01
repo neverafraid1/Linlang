@@ -207,12 +207,17 @@ mod tests {
     fn round_trips_probe_facts_and_accepts_older_streams() -> serde_json::Result<()> {
         let video = serde_json::json!({
             "Type": "Video",
-            "ExtendedVideoType": "DolbyVisionWithHlg",
+            "ExtendedVideoType": "DolbyVision",
             "VideoRangeType": "DOVIWithHLG",
             "DvProfile": 8,
             "DvBlSignalCompatibilityId": 4
         });
         let stream: MediaStream = serde_json::from_value(video.clone())?;
+        assert_eq!(
+            stream.extended_video_type,
+            Some(crate::enums::ExtendedVideoTypes::DolbyVision)
+        );
+        assert_eq!(stream.video_range_type.as_deref(), Some("DOVIWithHLG"));
         assert_eq!(stream.dv_profile, Some(8));
         assert_eq!(stream.dv_bl_signal_compatibility_id, Some(4));
         let encoded = serde_json::to_value(stream)?;

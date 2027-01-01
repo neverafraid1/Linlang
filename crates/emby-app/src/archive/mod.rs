@@ -7,7 +7,7 @@ mod recovery;
 mod service;
 mod storage;
 
-pub use emby_archive::{config, import_sy, template};
+pub use emby_archive::{config, import_sy, parser::EpisodeMatch, template};
 pub use emby_db::repo::archive::{
     ArchiveConfigRow, ArchiveJobRow, ArchiveTaskConfig, ArchiveTaskRow,
 };

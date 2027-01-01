@@ -8,7 +8,7 @@ use axum::{
     middleware,
     response::{IntoResponse, Redirect, Response},
 };
-use emby_core::redaction::{is_embedded_sensitive_key, is_sensitive_query_key};
+use emby_core::redaction::is_embedded_sensitive_key;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::compression::{CompressionLayer, Predicate};
@@ -30,7 +30,7 @@ fn redact_query(query: &str) -> String {
         .map(|pair| {
             let Some((key, value)) = pair.split_once('=') else {
                 let decoded_key = urlencoding::decode(pair).unwrap_or_else(|_| pair.into());
-                return if is_sensitive_query_key(&decoded_key) {
+                return if is_embedded_sensitive_key(&decoded_key) {
                     "***".to_string()
                 } else {
                     pair.to_string()
@@ -38,7 +38,8 @@ fn redact_query(query: &str) -> String {
             };
             let decoded_key = urlencoding::decode(key).unwrap_or_else(|_| key.into());
             let decoded_value = urlencoding::decode(value).unwrap_or_else(|_| value.into());
-            if is_sensitive_query_key(&decoded_key) || contains_sensitive_assignment(&decoded_value)
+            if is_embedded_sensitive_key(&decoded_key)
+                || contains_sensitive_assignment(&decoded_value)
             {
                 format!("{key}=***")
             } else {
@@ -240,6 +241,7 @@ fn build_api_routes(state: HttpServices) -> Router {
         .merge(routes::media_info::router().with_state(state.playback_info))
         .merge(routes::environment::router())
         .merge(routes::notifications::router().with_state(state.webhooks))
+        .merge(routes::archive::router().with_state(state.archive))
         .merge(routes::scrobble::router().with_state(state.scrobble))
         .merge(routes::playback_reporting::router().with_state(state.reports))
         .merge(routes::misc::router().with_state(routes::misc::MiscRoutes {
@@ -490,6 +492,14 @@ mod tests {
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/json; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn query_redaction_covers_misplaced_archive_credentials() {
+        assert_eq!(
+            redact_query("WebhookSecret=x&X-Linlang-Archive-Secret=y&Authorization=Bearer%20z"),
+            "WebhookSecret=***&X-Linlang-Archive-Secret=***&Authorization=***"
         );
     }
 

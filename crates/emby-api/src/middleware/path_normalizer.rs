@@ -366,14 +366,32 @@ mod tests {
         let expected = include_str!("registered_api_routes.txt");
         let actual = format!("{}\n", REGISTERED_API_ROUTES.join("\n"));
         assert_eq!(actual, expected);
-        assert_eq!(REGISTERED_API_ROUTES.len(), 377);
+        assert_eq!(REGISTERED_API_ROUTES.len(), 390);
         assert_eq!(
             REGISTERED_API_ROUTES
                 .iter()
                 .filter(|p| p.starts_with("/Linlang/"))
                 .count(),
-            55
+            68
         );
+    }
+
+    #[test]
+    fn archive_routes_normalize_literals_only() {
+        assert_eq!(
+            canonicalize_emby_path("/MediaBrowser/linlang/archive/tasks/AbCd/trigger/"),
+            "/emby/Linlang/Archive/Tasks/AbCd/Trigger"
+        );
+        assert_eq!(
+            canonicalize_emby_path("/linlang/archive/namingrules/preview"),
+            "/Linlang/Archive/NamingRules/Preview"
+        );
+        for unknown in [
+            "/linlang/archive/jobs/123/undo",
+            "/linlang/archive/tasks/a/b/trigger",
+        ] {
+            assert_eq!(canonicalize_emby_path(unknown), unknown);
+        }
     }
 
     #[test]

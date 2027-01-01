@@ -131,6 +131,16 @@ fn is_public(path: &str) -> bool {
     })
 }
 
+// This route authenticates a task credential in ArchiveService. It must never
+// enter the public allowlist, which also skips the server's remote access policy.
+fn is_archive_trigger(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::POST
+        && strip_emby_prefix(path)
+            .strip_prefix("/Linlang/Archive/Tasks/")
+            .and_then(|rest| rest.strip_suffix("/Trigger"))
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
 fn is_websocket_path(path: &str) -> bool {
     let stripped = strip_emby_prefix(path);
     stripped.eq_ignore_ascii_case("/socket")
@@ -343,6 +353,19 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
 
 type ParsedHeader = std::sync::OnceLock<EmbyAuthHeader>;
 
+pub(crate) fn is_token_query_key(k: &str) -> bool {
+    matches!(
+        k.to_ascii_lowercase().as_str(),
+        "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "accesstoken"
+            | "x-emby-token"
+            | "x-mediabrowser-token"
+    )
+}
+
 fn request_token(req: &Request<Body>, header: &ParsedHeader) -> Option<String> {
     // 0. Many Emby clients use lightweight token headers for image/media requests.
     for header_name in ["X-Emby-Token", "X-MediaBrowser-Token"] {
@@ -367,16 +390,7 @@ fn request_token(req: &Request<Body>, header: &ParsedHeader) -> Option<String> {
     if let Some(query) = req.uri().query() {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=')
-                && matches!(
-                    k.to_ascii_lowercase().as_str(),
-                    "api_key"
-                        | "apikey"
-                        | "token"
-                        | "access_token"
-                        | "accesstoken"
-                        | "x-emby-token"
-                        | "x-mediabrowser-token"
-                )
+                && is_token_query_key(k)
                 && !v.is_empty()
             {
                 let decoded = urlencoding::decode(v)
@@ -618,6 +632,18 @@ pub async fn auth_middleware(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip());
+
+    if is_archive_trigger(req.method(), &path) {
+        for (name, value) in req.headers_mut().iter_mut() {
+            if name == axum::http::header::AUTHORIZATION || name == "x-linlang-archive-secret" {
+                value.set_sensitive(true);
+            }
+        }
+        if let Some(denied) = remote_access_denial(&state, req.headers(), peer_ip, None).await {
+            return denied;
+        }
+        return next.run(req).await;
+    }
 
     // Extract token
     let parsed = ParsedHeader::new();
@@ -946,6 +972,69 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert!(!is_image_request_without_auth_allowed(&post_req));
+    }
+
+    #[tokio::test]
+    async fn archive_trigger_alone_skips_session_and_still_checks_remote_access()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{Router, extract::ConnectInfo, http::Method, middleware, routing::any};
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir()?;
+        let state = crate::test_state(root.path());
+        state.db.close().await;
+        state.runtime_config.write().await.client_network = Some(Default::default());
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(false));
+        let app = Router::new()
+            .route("/{*path}", any(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                state.accounts(),
+                auth_middleware,
+            ));
+        let lan: SocketAddr = "127.0.0.1:1234".parse()?;
+        let wan: SocketAddr = "203.0.113.5:1234".parse()?;
+        let send = |method: Method, uri: &str, peer| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .extension(ConnectInfo(peer))
+                .header("Authorization", "Bearer task-credential")
+                .body(Body::empty());
+            async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(req?).await?.status()) }
+        };
+        let id = uuid::Uuid::new_v4();
+        let base = format!("/Linlang/Archive/Tasks/{id}");
+        let path = format!("{base}/Trigger");
+        assert!(!is_public(&path));
+        assert_eq!(send(Method::POST, &path, lan).await?, StatusCode::OK);
+        assert_eq!(
+            send(Method::POST, &format!("/emby{path}"), lan).await?,
+            StatusCode::OK
+        );
+        assert_eq!(send(Method::POST, &path, wan).await?, StatusCode::FORBIDDEN);
+        assert_eq!(
+            send(Method::GET, &path, lan).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        for other in [
+            format!("{base}/Run"),
+            format!("{base}/DryRun"),
+            format!("{path}/more"),
+            format!("{base}/more/Trigger"),
+            format!("/Linlang/Archive/Jobs/{id}/Trigger"),
+            "/Linlang/Archive/Tasks//Trigger".into(),
+            "/Linlang/Archive/Tasks/bad/Trigger".into(),
+            "/Linlang/Archive/Tasks".into(),
+        ] {
+            assert_eq!(
+                send(Method::POST, &other, lan).await?,
+                StatusCode::UNAUTHORIZED,
+                "{other}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

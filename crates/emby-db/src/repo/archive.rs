@@ -221,6 +221,22 @@ pub async fn get_task(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveTaskRow
         .map(Into::into))
 }
 
+/// Read the credential and its exact scope in one statement. A concurrent edit
+/// must never authorize an old staging directory with a new secret.
+#[derive(Clone)]
+pub struct ArchiveWebhookTask {
+    pub task: ArchiveTaskRow,
+    pub secret_hash: Option<String>,
+}
+
+pub async fn get_webhook_task(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveWebhookTask>> {
+    let row = Tasks::find_by_id(id).one(&orm_db(pool)).await?;
+    Ok(row.map(|row| ArchiveWebhookTask {
+        secret_hash: row.webhook_secret_hash.clone(),
+        task: row.into(),
+    }))
+}
+
 /// Retrieve the stored hash only on the webhook authentication path.
 pub async fn get_webhook_secret_hash(pool: &PgPool, id: Uuid) -> DbResult<Option<String>> {
     Tasks::find_by_id(id)

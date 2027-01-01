@@ -48,6 +48,8 @@ impl ArchiveRuntime {
 
 #[derive(Clone)]
 pub struct ArchiveService {
+    #[cfg(feature = "test-support")]
+    fixture: Option<Arc<db::ArchiveWebhookTask>>,
     pub(super) db: PgPool,
     pub(super) runtime: Arc<ArchiveRuntime>,
     pub(super) index: IndexingService,
@@ -61,6 +63,8 @@ pub struct ArchiveService {
 impl ServiceFactory {
     pub fn archive(&self) -> ArchiveService {
         ArchiveService {
+            #[cfg(feature = "test-support")]
+            fixture: None,
             db: self.db.clone(),
             runtime: self.archive.clone(),
             index: self.indexer(),
@@ -247,6 +251,14 @@ fn validate_name(s: &str) -> AppResult<()> {
     }
     Ok(())
 }
+fn edit_error(error: emby_db::DbError) -> AppError {
+    match error.sqlstate_code().as_deref() {
+        Some("23505") => conflict("Archive name or source path already in use"),
+        Some("23503") => conflict("Archive configuration is referenced or no longer exists"),
+        _ => error.into(),
+    }
+}
+
 macro_rules! documents {
     ($config:ty,$list:ident,$get:ident,$create:ident,$update:ident,$delete:ident) => {
         pub async fn $list(&self) -> AppResult<Vec<ArchiveConfigRow>> {
@@ -264,7 +276,9 @@ macro_rules! documents {
         pub async fn $create(&self, name: &str, config: $config) -> AppResult<ArchiveConfigRow> {
             validate_name(name)?;
             config.validate().map_err(invalid)?;
-            Ok(db::$create(&self.db, name, json(config)?).await?)
+            db::$create(&self.db, name, json(config)?)
+                .await
+                .map_err(edit_error)
         }
         pub async fn $update(
             &self,
@@ -274,10 +288,15 @@ macro_rules! documents {
         ) -> AppResult<ArchiveConfigRow> {
             validate_name(name)?;
             config.validate().map_err(invalid)?;
-            found(db::$update(&self.db, id, name, json(config)?).await?, id)
+            found(
+                db::$update(&self.db, id, name, json(config)?)
+                    .await
+                    .map_err(edit_error)?,
+                id,
+            )
         }
         pub async fn $delete(&self, id: Uuid) -> AppResult<bool> {
-            Ok(db::$delete(&self.db, id).await?)
+            db::$delete(&self.db, id).await.map_err(edit_error)
         }
     };
 }
@@ -332,8 +351,26 @@ impl ArchiveService {
         Task::decode(id, row.config.clone())?;
         Ok(row)
     }
+    /// Provide the task lookup for offline HTTP tests. Authorization, task
+    /// decoding and filesystem discovery still go through the normal service.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_task(mut self, task: ArchiveTaskRow, secret: &str) -> AppResult<Self> {
+        self.fixture = Some(Arc::new(db::ArchiveWebhookTask {
+            task,
+            secret_hash: Some(hash_secret(secret)?),
+        }));
+        Ok(self)
+    }
+
+    async fn task_rows(&self) -> AppResult<Vec<ArchiveTaskRow>> {
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.fixture {
+            return Ok(vec![fixture.task.clone()]);
+        }
+        Ok(db::list_tasks(&self.db).await?)
+    }
     pub async fn list_tasks(&self) -> AppResult<Vec<ArchiveTaskRow>> {
-        let rows = db::list_tasks(&self.db).await?;
+        let rows = self.task_rows().await?;
         for row in &rows {
             Task::decode(row.id, row.config.clone())?;
         }
@@ -347,7 +384,9 @@ impl ArchiveService {
         let secret = webhook_secret.map(hash_secret).transpose()?;
         let _permit = self.runtime.edits.acquire().await.map_err(internal)?;
         self.validate_edit(Uuid::nil(), &config).await?;
-        let row = db::create_task(&self.db, config, secret).await?;
+        let row = db::create_task(&self.db, config, secret)
+            .await
+            .map_err(edit_error)?;
         self.runtime.reload.notify_one();
         Ok(row)
     }
@@ -365,12 +404,17 @@ impl ArchiveService {
         };
         let _permit = self.runtime.edits.acquire().await.map_err(internal)?;
         self.validate_edit(id, &config).await?;
-        let row = found(db::update_task(&self.db, id, config, secret).await?, id)?;
+        let row = found(
+            db::update_task(&self.db, id, config, secret)
+                .await
+                .map_err(edit_error)?,
+            id,
+        )?;
         self.runtime.reload.notify_one();
         Ok(row)
     }
     pub async fn delete_task(&self, id: Uuid) -> AppResult<bool> {
-        let deleted = db::delete_task(&self.db, id).await?;
+        let deleted = db::delete_task(&self.db, id).await.map_err(edit_error)?;
         self.runtime.reload.notify_one();
         Ok(deleted)
     }
@@ -489,6 +533,14 @@ impl ArchiveService {
         Ok(libs)
     }
 
+    async fn webhook_task(&self, id: Uuid) -> AppResult<Option<db::ArchiveWebhookTask>> {
+        #[cfg(feature = "test-support")]
+        if let Some(fixture) = &self.fixture {
+            return Ok((fixture.task.id == id).then(|| (**fixture).clone()));
+        }
+        Ok(db::get_webhook_task(&self.db, id).await?)
+    }
+
     pub async fn trigger_webhook_paths(
         &self,
         task_id: Uuid,
@@ -496,9 +548,17 @@ impl ArchiveService {
         rel_paths: &[String],
     ) -> AppResult<u64> {
         let _lease = self.jobs.maintenance.admit()?;
-        let task = self.task(task_id).await?;
-        let hash = db::get_webhook_secret_hash(&self.db, task_id).await?;
-        authorize(hash.as_deref(), raw_secret, task.config.enabled, rel_paths)?;
+        let record = self
+            .webhook_task(task_id)
+            .await?
+            .ok_or_else(|| AppError::Unauthorized("Invalid archive webhook secret".into()))?;
+        authorize(
+            record.secret_hash.as_deref(),
+            raw_secret,
+            record.task.config.enabled,
+            rel_paths,
+        )?;
+        let task = Task::decode(task_id, record.task.config)?;
         self.discover(&task, rel_paths, false).await
     }
     pub async fn trigger_manual_run(&self, task_id: Uuid) -> AppResult<u64> {

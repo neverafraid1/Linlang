@@ -105,7 +105,27 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
             $(<$dto as ts_rs::TS>::export_all(&config)?;)+
         };
     }
+    use crate::archive::*;
     export!(
+        ArchiveTask,
+        UpsertArchiveTaskRequest,
+        ArchiveTriggerRequest,
+        ArchiveDiscoveryResult,
+        ArchiveDryRunRequest,
+        ArchiveDryRunItem,
+        ArchiveQualityProfile,
+        UpsertArchiveQualityProfileRequest,
+        ArchiveNamingRule,
+        UpsertArchiveNamingRuleRequest,
+        ArchiveNamingPreviewRequest,
+        ArchiveNamingPreview,
+        ArchiveSymediaImportRequest,
+        ArchiveSymediaImportReport,
+        ArchiveJobPage,
+        ArchiveJobsQuery,
+        ArchiveClearJobsQuery,
+        ArchiveClearJobsResult,
+        ArchiveResolveRequest,
         SystemHealthReport,
         EmbyMigrationPreviewRequest,
         EmbyMigrationPreview,

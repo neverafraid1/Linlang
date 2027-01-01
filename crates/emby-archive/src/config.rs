@@ -75,6 +75,27 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T, Ar
     Ok(config)
 }
 
+/// Check the native configuration documents inside a typed request before
+/// storing them. The envelope may have optional or write-only fields. The
+/// documents themselves must survive decoding without widening a rule, turning
+/// a positional array into a record or rounding a score.
+pub fn validate_config_fields(
+    raw: &str,
+    request: &impl Serialize,
+    fields: &[&str],
+) -> Result<(), ArchiveConfigError> {
+    let input: Value = serde_json::from_str(raw)?;
+    validate_number_tokens(raw, false)?;
+    let encoded = serde_json::to_value(request)?;
+    for field in fields {
+        match (input.get(*field), encoded.get(*field)) {
+            (Some(original), Some(decoded)) if lossless(original, decoded) => {}
+            _ => return Err(Invalid("incomplete or noncanonical configuration")),
+        }
+    }
+    Ok(())
+}
+
 // Both Value and a typed f64 can already have rounded the same input. Serde
 // has checked the syntax, so skip complete strings (including escapes) and
 // check the original number tokens before comparing the decoded objects.

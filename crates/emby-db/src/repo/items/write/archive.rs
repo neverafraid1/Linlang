@@ -385,10 +385,12 @@ pub async fn is_version_actively_playing(pool: &PgPool, version_id: i64) -> DbRe
 
 fn reference_query(exclude_version_id: Option<i64>, path: &str) -> SelectStatement {
     let mut query = Query::select();
-    query
-        .column(VerCol::Id)
-        .from(MediaVersions)
-        .and_where(VerCol::Path.eq(path).or(streams::stream_path_matches(path)));
+    query.column(VerCol::Id).from(MediaVersions).and_where(
+        VerCol::Path
+            .eq(path)
+            .or(VerCol::StrmTarget.eq(path))
+            .or(streams::stream_path_matches(path)),
+    );
     if let Some(id) = exclude_version_id {
         query.and_where(VerCol::Id.ne(id));
     }
@@ -426,10 +428,13 @@ pub struct ArchiveWashCommitInput {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchiveWashCommitOutcome {
-    pub target_entity_id: i64,
-    pub target_version_id: i64,
-    pub committed_content_revision: i64,
+pub enum ArchiveWashCommitOutcome {
+    Committed {
+        target_entity_id: i64,
+        target_version_id: i64,
+        committed_content_revision: i64,
+    },
+    ActivePlayback,
 }
 
 fn validate_target(library: i64, entity: i64, version: i64, path: &str) -> DbResult<()> {
@@ -739,9 +744,6 @@ async fn replace_incumbent(
     {
         return Err(path_collision());
     }
-    if actively_playing(tx, version, Some(input.target_entity_id)).await? {
-        return Err(DbError::Conflict("Archive incumbent is playing".into()));
-    }
     // The shared invalidation advances the revision exactly once and clears
     // markers, chapters and STRM state. Overwrite even retained subtitles:
     // only the replacement's sidecars belong to the new cut.
@@ -773,8 +775,11 @@ async fn wash_in_tx(
     ids: &[Identity],
 ) -> DbResult<ArchiveWashCommitOutcome> {
     lock_incumbent(tx, &input, ids).await?;
+    if actively_playing(tx, input.target_version_id, Some(input.target_entity_id)).await? {
+        return Ok(ArchiveWashCommitOutcome::ActivePlayback);
+    }
     let revision = replace_incumbent(tx, &input).await?;
-    let outcome = ArchiveWashCommitOutcome {
+    let outcome = ArchiveWashCommitOutcome::Committed {
         target_entity_id: input.target_entity_id,
         target_version_id: input.target_version_id,
         committed_content_revision: revision,
@@ -805,6 +810,10 @@ pub async fn commit_archive_wash_tx(
     let ids = input.prepare()?;
     let tx = begin_tx(pool).await?;
     match wash_in_tx(tx.conn(), input, &ids).await {
+        Ok(ArchiveWashCommitOutcome::ActivePlayback) => {
+            tx.rollback().await?;
+            Ok(ArchiveWashCommitOutcome::ActivePlayback)
+        }
         Ok(outcome) => {
             tx.commit().await?;
             Ok(outcome)
@@ -1153,25 +1162,32 @@ mod tests {
     }
 
     #[test]
-    fn reference_check_excludes_only_the_given_version_across_both_path_sources() {
+    fn reference_check_covers_local_strm_wrappers_media_and_streams() {
         let path = "/a's.srt";
         let (sql, params) = reference_query(Some(53), path).build(PostgresQueryBuilder);
         assert!(
             sql.contains(r#"WHERE ("media_versions"."path" = $1 OR "#),
             "{sql}"
         );
+        assert!(
+            sql.contains(r#""media_versions"."strm_target" = $2"#),
+            "{sql}"
+        );
         assert!(sql.contains("media_streams @? '$[*].Path'"), "{sql}");
         assert!(
             sql.contains(
-                "jsonb_path_query_array(media_streams, 'strict $[*] ? (exists(@.Path)).Path') ? $2"
+                "jsonb_path_query_array(media_streams, 'strict $[*] ? (exists(@.Path)).Path') ? $3"
             ),
             "{sql}"
         );
         assert!(
-            sql.contains(r#")) AND "media_versions"."id" <> $3"#),
+            sql.contains(r#")) AND "media_versions"."id" <> $4"#),
             "{sql}"
         );
-        assert_eq!(params.0[..3], [path.into(), path.into(), 53_i64.into()]);
+        assert_eq!(
+            params.0[..4],
+            [path.into(), path.into(), path.into(), 53_i64.into()]
+        );
         assert!(!sql.contains("library_id"), "{sql}");
         let all = reference_query(None, "/a.srt").to_string(PostgresQueryBuilder);
         assert!(!all.contains("<>"), "{all}");
@@ -1662,15 +1678,18 @@ mod pg19 {
             let outcome = commit_archive_wash_tx(&f.pool, input.clone()).await?;
             let (new, job) = f.checkpoint(id).await?;
             assert_eq!(
-                (outcome.target_entity_id, outcome.target_version_id),
-                (entity, id)
+                outcome,
+                ArchiveWashCommitOutcome::Committed {
+                    target_entity_id: entity,
+                    target_version_id: id,
+                    committed_content_revision: old.content_revision + 1,
+                }
             );
-            assert_eq!(outcome.committed_content_revision, old.content_revision + 1);
             assert_eq!(
                 (new.entity_id, new.id, new.presentation_id),
                 (entity, id, old.presentation_id)
             );
-            assert_eq!(new.content_revision, outcome.committed_content_revision);
+            assert_eq!(new.content_revision, old.content_revision + 1);
             assert_eq!(new.path.as_ref(), Some(&input.new_path));
             assert_eq!(new.size, input.media.size);
             assert_eq!(new.media_streams, input.media.media_streams);
@@ -1716,6 +1735,11 @@ mod pg19 {
             assert_eq!(job.target_path, new.path);
             assert_eq!(job.operation_plan, Some(input.operation_plan));
             assert_eq!(job.recycle_paths, input.recycle_paths);
+            // Subsequent external replacement must retire the facts from this wash.
+            streams::replace_media_content(&f.pool, id, None).await?;
+            let (external, _) = f.checkpoint(id).await?;
+            assert!(external.extra_data.get("archive_spec").is_none());
+            assert_eq!(external.extra_data["keep"], true);
             Ok(())
         })
         .await
@@ -1798,7 +1822,7 @@ mod pg19 {
                 assert!(is_version_actively_playing(&f.pool, alt).await?);
                 let result = commit_archive_wash_tx(&f.pool, input.clone()).await;
                 assert!(
-                    matches!(&result, Err(DbError::Conflict(s)) if s.contains("playing")),
+                    matches!(&result, Ok(ArchiveWashCommitOutcome::ActivePlayback)),
                     "{result:?}"
                 );
                 assert_eq!(f.checkpoint(alt).await?, before);
@@ -1886,7 +1910,10 @@ mod pg19 {
             let (published, result) =
                 tokio::join!(publish, commit_archive_wash_tx(&f.pool, input.clone()));
             published?;
-            assert!(matches!(result, Err(DbError::Conflict(s)) if s.contains("playing")));
+            assert!(matches!(
+                result,
+                Ok(ArchiveWashCommitOutcome::ActivePlayback)
+            ));
             Ok(())
         })
         .await
@@ -1956,9 +1983,12 @@ mod pg19 {
             assert!(is_path_referenced_elsewhere(&f.pool, None, &path).await?);
             assert!(!is_path_referenced_elsewhere(&f.pool, exclude, &path).await?);
             let tx = begin_tx(&f.pool).await?;
-            f.version(tx.conn(), input.target_entity_id, "/library/sibling.mkv")
+            let wrapper = f
+                .version(tx.conn(), input.target_entity_id, "/library/sibling.strm")
                 .await?;
+            streams::update_strm_target_on(tx.conn(), wrapper, &input.expected_path).await?;
             tx.commit().await?;
+            assert!(is_path_referenced_elsewhere(&f.pool, exclude, &input.expected_path).await?);
             assert!(is_path_referenced_elsewhere(&f.pool, exclude, &path).await?);
             assert!(!is_path_referenced_elsewhere(&f.pool, exclude, &format!("{path}.bak")).await?);
             Ok(())

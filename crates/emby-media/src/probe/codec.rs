@@ -53,6 +53,14 @@ pub(super) struct DoviConfInfo {
     pub bl_compat_id: Option<u8>,
 }
 
+pub fn dovi_base_layer(id: Option<u8>) -> DynamicRange {
+    match id {
+        Some(1 | 6) => DynamicRange::DolbyVisionWithHdr10,
+        Some(4) => DynamicRange::DolbyVisionWithHlg,
+        _ => DynamicRange::DolbyVision,
+    }
+}
+
 /// Only the compatibility ID identifies a Dolby Vision base layer. PQ alone
 /// also occurs on streams without an HDR10-compatible base layer.
 pub(super) fn apply_video_range_classification(
@@ -63,11 +71,13 @@ pub(super) fn apply_video_range_classification(
     ms.dv_profile = dovi.map(|conf| conf.dv_profile);
     ms.dv_bl_signal_compatibility_id = dovi.and_then(|conf| conf.bl_compat_id);
     let (range, label) = if let Some(conf) = dovi {
-        match conf.bl_compat_id {
-            Some(1 | 6) => (DynamicRange::DolbyVisionWithHdr10, "DOVIWithHDR10"),
-            Some(4) => (DynamicRange::DolbyVisionWithHlg, "DOVIWithHLG"),
-            _ => (DynamicRange::DolbyVision, "DOVI"),
-        }
+        let range = dovi_base_layer(conf.bl_compat_id);
+        let label = match range {
+            DynamicRange::DolbyVisionWithHdr10 => "DOVIWithHDR10",
+            DynamicRange::DolbyVisionWithHlg => "DOVIWithHLG",
+            _ => "DOVI",
+        };
+        (range, label)
     } else if hdr10_plus {
         (DynamicRange::Hdr10Plus, "HDR10Plus")
     } else {
@@ -95,7 +105,7 @@ pub(super) fn apply_video_range_classification(
 pub(super) const TRUEHD_ATMOS: &str = "TrueHD Atmos";
 pub(super) const DDP_ATMOS: &str = "DDP Atmos";
 
-pub(super) fn atmos_profile(codec: &str, profile: &str) -> Option<&'static str> {
+pub fn atmos_profile(codec: &str, profile: &str) -> Option<&'static str> {
     let codec = codec.to_ascii_lowercase();
     let profile = profile.trim().to_ascii_lowercase();
     match (codec.as_str(), profile.as_str()) {

@@ -28,6 +28,12 @@ async fn insert_row(
     }
     let series = insertion::series_providers(tx, row.series_id).await?;
     let keys = insertion::insert_keys(row, &row.provider_ids, series.as_ref());
+    if row.is_synthetic {
+        let bindings = provider_pairs(&row.provider_ids)?;
+        let (version, entity, _) =
+            insertion::insert_synthetic_in_tx(tx, row, &extracted, &keys, bindings).await?;
+        return Ok((version, entity));
+    }
     insertion::insert_new_entity(tx, row, &extracted, &row.provider_ids, &keys, mode).await
 }
 

@@ -413,6 +413,16 @@ pub async fn get_job(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveJobRow>>
         .map(Into::into))
 }
 
+/// Wait for an in-flight catalog COMMIT before deciding whether rollback is safe.
+/// The row lock ends with this statement, before any filesystem or network work.
+pub async fn get_job_for_settlement(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveJobRow>> {
+    Ok(Jobs::find_by_id(id)
+        .lock_exclusive()
+        .one(&orm_db(pool))
+        .await?
+        .map(Into::into))
+}
+
 #[derive(Clone, Debug)]
 pub struct ObservedSource {
     pub source_path: String,
@@ -521,6 +531,8 @@ pub async fn upsert_observed_job(
             };
             if let Some(current) = active {
                 values.probed_facts = Set(None);
+                values.operation_plan = Set(None);
+                values.error_message = Set(None);
                 Jobs::update_many()
                     .set(values)
                     .filter(Job::Id.eq(current.id))
@@ -566,23 +578,61 @@ pub struct VerifiedObservation {
     pub observe_after_at: DateTime<Utc>,
 }
 
-/// A removed or permanently unreadable source cannot block the due queue.
-/// A concurrent fresh observation wins by changing the deadline or fingerprint.
-pub async fn finish_observation(
-    pool: &PgPool,
+/// While observing, the journal only contains a bounded retry counter.
+pub enum ObservationFailure {
+    Missing,
+    Retry { attempt: u8, delay_secs: u32 },
+    Review,
+}
+
+fn observation_update(
     source: &VerifiedObservation,
+    failure: ObservationFailure,
     reason: &str,
-) -> DbResult<()> {
-    Jobs::update_many()
-        .col_expr(Job::Status, Expr::val("skipped"))
+) -> UpdateMany<Jobs> {
+    let update = Jobs::update_many()
         .col_expr(Job::ErrorMessage, Expr::val(reason))
-        .col_expr(Job::CompletedAt, Expr::current_timestamp())
         .col_expr(Job::UpdatedAt, Expr::current_timestamp())
         .filter(Job::Id.eq(source.id))
         .filter(Job::Status.eq("observing"))
         .filter(Job::ExecutionId.is_null())
         .filter(Job::SourceFingerprint.eq(&source.source_fingerprint))
-        .filter(Job::ObserveAfterAt.eq(source.observe_after_at))
+        .filter(Job::ObserveAfterAt.eq(source.observe_after_at));
+    match failure {
+        ObservationFailure::Missing => update
+            .col_expr(Job::Status, Expr::val("skipped"))
+            .col_expr(Job::CompletedAt, Expr::current_timestamp()),
+        ObservationFailure::Review => update
+            .col_expr(Job::Status, Expr::val("failed_needs_review"))
+            // Manual resolution needs a CAS owner even before the first claim.
+            .col_expr(Job::ExecutionId, Expr::val(Uuid::new_v4()))
+            .col_expr(Job::ObserveAfterAt, Expr::val(None::<DateTime<Utc>>)),
+        ObservationFailure::Retry {
+            attempt,
+            delay_secs,
+        } => update
+            .col_expr(
+                Job::OperationPlan,
+                Expr::val(serde_json::json!({"observation_retries": attempt})),
+            )
+            .col_expr(
+                Job::ObserveAfterAt,
+                Expr::cust_with_values(
+                    "CURRENT_TIMESTAMP + $1 * INTERVAL '1 second'",
+                    [i64::from(delay_secs)],
+                ),
+            ),
+    }
+}
+
+/// A concurrent fresh observation wins by changing the deadline or fingerprint.
+pub async fn record_observation_failure(
+    pool: &PgPool,
+    source: &VerifiedObservation,
+    failure: ObservationFailure,
+    reason: &str,
+) -> DbResult<()> {
+    observation_update(source, failure, reason)
         .exec(&orm_db(pool))
         .await?;
     Ok(())
@@ -606,6 +656,8 @@ pub async fn promote_due_observations(
     }
     let result = Jobs::update_many()
         .col_expr(Job::Status, Expr::val("queued"))
+        .col_expr(Job::OperationPlan, Expr::val(None::<Value>))
+        .col_expr(Job::ErrorMessage, Expr::val(None::<String>))
         .col_expr(Job::ObserveAfterAt, Expr::val(None::<DateTime<Utc>>))
         .col_expr(Job::UpdatedAt, Expr::current_timestamp())
         .filter(Expr::cust("status = 'observing'"))
@@ -694,7 +746,8 @@ fn transition_update(
             matches!(next, "queued" | "moving" | "rejecting_source" | "skipped")
         }
         "deferred_in_use" => next == "queued",
-        "moving" => matches!(next, "moving" | "failed_needs_review"),
+        "moving" => matches!(next, "moving" | "failed_needs_review" | "deferred_in_use"),
+        "rejecting_source" if next == "needs_confirmation" => true,
         "failed_needs_review" => matches!(next, "queued" | "skipped"),
         "disposing_old" | "rejecting_source" => {
             next == expected || matches!(next, "completed" | "failed_needs_review")
@@ -726,6 +779,7 @@ fn cas_update(
             "missing or invalid archive operation plan".into(),
         ));
     }
+    let clear_plan = patch.operation_plan.is_none();
     let fields = jobs::ActiveModel {
         decision: patch.decision.map_or(NotSet, |v| Set(Some(v))),
         media_type: patch.media_type.map_or(NotSet, |v| Set(Some(v))),
@@ -756,8 +810,14 @@ fn cas_update(
         .filter(Job::Id.eq(id))
         .filter(Job::ExecutionId.eq(execution_id))
         .filter(Job::Status.eq(expected));
-    if expected == "failed_needs_review" {
+    if matches!(expected, "failed_needs_review" | "needs_confirmation") && next != "skipped" {
         update = update.filter(Job::CommittedContentRevision.is_null());
+    }
+    if expected == "moving" && next == "deferred_in_use" {
+        update = update.filter(Job::CommittedContentRevision.is_null());
+        if clear_plan {
+            update = update.col_expr(Job::OperationPlan, Expr::val(None::<Value>));
+        }
     }
     if patch.clear_probed_facts && next == "needs_confirmation" {
         update = update.col_expr(Job::ProbedFacts, Expr::val(None::<Value>));
@@ -1022,6 +1082,55 @@ mod tests {
     }
 
     #[test]
+    fn archive_observation_retries_are_deadline_and_fingerprint_fenced() {
+        let source = VerifiedObservation {
+            id: Uuid::new_v4(),
+            source_fingerprint: "verified".into(),
+            observe_after_at: Utc::now(),
+        };
+        let sql = |failure| {
+            observation_update(&source, failure, "read failed")
+                .build(DbBackend::Postgres)
+                .to_string()
+        };
+        let retry = sql(ObservationFailure::Retry {
+            attempt: 2,
+            delay_secs: 15,
+        });
+        assert!(retry.contains("observation_retries") && retry.contains("15 * INTERVAL"));
+        assert!(retry.contains("verified") && retry.contains("observing"));
+        assert_eq!(retry.matches("observe_after_at").count(), 2);
+        assert!(!retry.contains("skipped"));
+        let failed = sql(ObservationFailure::Review);
+        assert!(failed.contains("failed_needs_review") && failed.contains("execution_id"));
+        assert!(sql(ObservationFailure::Missing).contains("skipped"));
+    }
+
+    #[test]
+    fn archive_deferral_restores_manual_request_or_clears_move_journal() -> DbResult<()> {
+        for manual in [
+            None,
+            Some(json!({"action":"wash_replace","target_version_id":53})),
+        ] {
+            let update = transition_update(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "moving",
+                "deferred_in_use",
+                JobPatch {
+                    operation_plan: manual.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let sql = update.build(DbBackend::Postgres).to_string();
+            assert!(sql.contains("operation_plan") && !sql.contains("probed_facts"));
+            assert_eq!(sql.contains("wash_replace"), manual.is_some());
+            assert!(sql.contains("committed_content_revision") && sql.contains("IS NULL"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_checkpoints_preserve_catalog_ownership() -> DbResult<()> {
         let id = Uuid::new_v4();
         let owner = Uuid::new_v4();
@@ -1031,6 +1140,8 @@ mod tests {
             ("deferred_in_use", "queued"),
             ("needs_confirmation", "skipped"),
             ("moving", "moving"),
+            ("moving", "deferred_in_use"),
+            ("rejecting_source", "needs_confirmation"),
             ("moving", "failed_needs_review"),
             ("disposing_old", "completed"),
             ("rejecting_source", "completed"),

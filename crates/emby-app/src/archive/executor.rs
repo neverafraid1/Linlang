@@ -2,6 +2,7 @@ use super::probe::{cached_probe, context, has_video, incumbents, notification, s
 use super::{
     config::*,
     discovery::{eligibility, paths_to_scan},
+    recovery::Winner,
     service::Task,
     storage::{Stamp, Storage, name, text},
     *,
@@ -95,7 +96,7 @@ impl ArchiveService {
         let mut deferred = tokio::time::interval(Duration::from_secs(30));
         let mut debounce = tokio::time::interval(Duration::from_secs(60));
         let mut pending = HashMap::new();
-        self.runtime.wake.notify_one();
+        let mut drain = queue_timer();
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -110,7 +111,7 @@ impl ArchiveService {
                     }
                 }
                 _ = debounce.tick() => self.publish_reviews(&mut pending),
-                _ = self.runtime.wake.notified() => {
+                _ = dispatch_due(&self.runtime.wake, &mut drain) => {
                     if let Err(error) = self.run_next(&mut pending).await {
                         error!(%error, "Archive dispatch failed");
                     }
@@ -123,15 +124,23 @@ impl ArchiveService {
     async fn run_next(&self, pending: &mut Reviews) -> AppResult<()> {
         if let Some(job) = db::claim_next_queued_job(&self.db).await? {
             self.runtime.wake.notify_one();
-            if let Err(error) = self.execute(&job, pending).await {
+            // The dispatcher owns the lease through reconciliation and the final CAS.
+            let mut lease = None;
+            if let Err(error) = self.execute(&job, pending, &mut lease).await {
                 error!(job=%job.id,%error,"Archive execution failed");
-                self.settle_error(&job, &error, pending).await?;
+                self.settle_error(&job, &error, pending, lease.as_ref())
+                    .await?;
             }
         }
         Ok(())
     }
 
-    async fn execute(&self, job: &ArchiveJobRow, pending: &mut Reviews) -> AppResult<()> {
+    async fn execute(
+        &self,
+        job: &ArchiveJobRow,
+        pending: &mut Reviews,
+        lease: &mut Option<storage::Lease>,
+    ) -> AppResult<()> {
         let task = self
             .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
             .await?;
@@ -190,13 +199,11 @@ impl ArchiveService {
                 review(pending, job, library, reason)
             }
             Action::Defer => self.transition(job, "deferred_in_use", patch).await,
-            Action::Reject(policy) => {
-                self.validate_paths(&task, &storage).await?;
-                self.operate(job, &task, &storage, &mut patch, Some(policy), None)
-                    .await
-            }
-            Action::Place(place) => {
-                self.operate(job, &task, &storage, &mut patch, None, Some(place))
+            Action::Operate(op) => {
+                if matches!(op, Operation::Reject { .. }) {
+                    self.validate_paths(&task, &storage).await?;
+                }
+                self.operate(job, &task, &storage, &mut patch, op, lease)
                     .await
             }
         }
@@ -206,9 +213,10 @@ impl ArchiveService {
         job: &ArchiveJobRow,
         e: &AppError,
         pending: &mut Reviews,
+        lease: Option<&storage::Lease>,
     ) -> AppResult<()> {
         // A lost commit response cannot authorize rollback or a second move.
-        let Some(current) = db::get_job(&self.db, job.id).await? else {
+        let Some(current) = db::get_job_for_settlement(&self.db, job.id).await? else {
             return Ok(());
         };
         if current.execution_id != job.execution_id {
@@ -232,13 +240,24 @@ impl ArchiveService {
                     "evaluation_error".into(),
                 )
             }
-            "moving" => self.recover_operation(&current).await,
+            "moving" => self.recover_operation(&current, lease).await,
             "disposing_old" | "rejecting_source" => {
+                if current.status == "disposing_old"
+                    && let Err(error) = self.reconcile_publication(&current).await
+                {
+                    return self.quarantine(&current, error).await;
+                }
                 self.transition(&current, "failed_needs_review", patch)
                     .await
             }
             _ => Ok(()),
         }
+    }
+    async fn in_use(&self, id: i64) -> AppResult<bool> {
+        Ok(self
+            .playback
+            .is_version_active_at(id, std::time::Instant::now())
+            || catalog::is_version_actively_playing(&self.db, id).await?)
     }
     async fn resume_idle(&self) -> AppResult<()> {
         let mut offset = 0;
@@ -253,7 +272,7 @@ impl ArchiveService {
                 let id = job
                     .target_version_id
                     .ok_or_else(|| conflict("Missing deferred version"))?;
-                if !catalog::is_version_actively_playing(&self.db, id).await? {
+                if !self.in_use(id).await? {
                     self.transition(&job, "queued", JobPatch::default()).await?;
                     self.runtime.wake.notify_one();
                 } else {
@@ -275,6 +294,20 @@ impl ArchiveService {
         }
     }
 }
+// SKIP LOCKED can return an empty queue while its only row is locked.
+// The immediate tick handles startup, later ticks bound the wait for a fresh claim.
+fn queue_timer() -> tokio::time::Interval {
+    let mut timer = tokio::time::interval(Duration::from_secs(30));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer
+}
+async fn dispatch_due(wake: &tokio::sync::Notify, drain: &mut tokio::time::Interval) {
+    tokio::select! {
+        _ = wake.notified() => {},
+        _ = drain.tick() => {},
+    }
+}
+
 type Reviews = HashMap<(Uuid, i64, String), HashMap<String, usize>>;
 fn review(
     pending: &mut Reviews,
@@ -304,8 +337,14 @@ enum Action {
     Skip,
     Confirm,
     Defer,
-    Reject(DisposalPolicy),
-    Place(Box<Placement>),
+    Operate(Operation),
+}
+pub(super) enum Operation {
+    Reject {
+        policy: DisposalPolicy,
+        comparison: Option<(Winner, Vec<Stamp>)>,
+    },
+    Place(Box<Placement>, Vec<Stamp>),
 }
 struct Evaluation {
     action: Action,
@@ -316,19 +355,28 @@ impl Evaluation {
         patch.decision = Some(reason.into());
         Self { action, patch }
     }
-    fn reject(reason: &str, policy: &SourceDisposalPolicy, patch: JobPatch) -> Self {
-        let action = match policy {
-            SourceDisposalPolicy::KeepInPlace => Action::Skip,
-            SourceDisposalPolicy::Delete => Action::Reject(DisposalPolicy::Delete),
+    fn reject(
+        reason: &str,
+        policy: &SourceDisposalPolicy,
+        patch: JobPatch,
+        comparison: Option<(Winner, Vec<Stamp>)>,
+    ) -> Self {
+        let policy = match policy {
+            SourceDisposalPolicy::KeepInPlace => return Self::new(Action::Skip, reason, patch),
+            SourceDisposalPolicy::Delete => DisposalPolicy::Delete,
             SourceDisposalPolicy::RecycleDir {
                 path,
                 retention_days,
-            } => Action::Reject(DisposalPolicy::RecycleDir {
+            } => DisposalPolicy::RecycleDir {
                 path: path.clone(),
                 retention_days: *retention_days,
-            }),
+            },
         };
-        Self::new(action, reason, patch)
+        Self::new(
+            Action::Operate(Operation::Reject { policy, comparison }),
+            reason,
+            patch,
+        )
     }
 }
 
@@ -430,6 +478,7 @@ impl Candidate<'_> {
                 "discard_source",
                 policy,
                 JobPatch::default(),
+                None,
             ));
         }
         let row = self
@@ -565,15 +614,32 @@ impl Candidate<'_> {
         if media.size != Some(self.stamp.source.source_size) {
             return Err(conflict("Probed size does not match observed source"));
         }
-        let streams = streams(&media.media_streams)?;
-        if !has_video(&streams) {
+        let mut tracks = streams(&media.media_streams)?;
+        if !has_video(&tracks) {
             return Ok(Evaluation::new(Action::Confirm, "missing_video", patch));
         }
+        let subtitles = self
+            .service
+            .owned_subtitles(
+                self.storage,
+                self.path(),
+                None,
+                task.filter.sync_sidecar_subtitles,
+            )
+            .await?;
+        let paths: Vec<_> = subtitles
+            .iter()
+            .map(|s| PathBuf::from(&s.source.source_path))
+            .collect();
+        tracks.extend(streams(&Value::Array(super::probe::subtitle_streams(
+            self.path(),
+            &paths,
+        )?))?);
         let incoming = spec_for(
             &parsed,
             self.path(),
             self.stamp.source.source_size,
-            &streams,
+            &tracks,
             None,
         )?;
         let lookup =
@@ -598,7 +664,22 @@ impl Candidate<'_> {
         patch.edition_bucket = Some(report.incoming.edition_bucket.clone());
         let replace = match choose(&decision, self.manual.as_ref(), &rows)? {
             Choice::Finish(action, why) => return Ok(Evaluation::new(action, why, patch)),
-            Choice::Reject(why, policy) => return Ok(Evaluation::reject(why, policy, patch)),
+            Choice::Reject(why, policy, winner) => {
+                let comparison = if let Some(id) = winner
+                    && *policy != SourceDisposalPolicy::KeepInPlace
+                {
+                    let row = rows
+                        .iter()
+                        .find(|r| r.id == id)
+                        .ok_or_else(|| conflict("Missing winning version"))?;
+                    patch.target_version_id = Some(id);
+                    patch.target_entity_id = Some(row.entity_id);
+                    Some((Winner::capture(row, self.storage).await?, subtitles))
+                } else {
+                    None
+                };
+                return Ok(Evaluation::reject(why, policy, patch, comparison));
+            }
             Choice::Place(id) => id,
         };
         patch.target_entity_id = rows.first().map(|row| row.entity_id);
@@ -615,7 +696,7 @@ impl Candidate<'_> {
                 .ok_or_else(|| conflict("Missing comparison"))?;
             patch.target_version_id = Some(id);
             patch.target_entity_id = Some(row.entity_id);
-            if catalog::is_version_actively_playing(&self.service.db, id).await? {
+            if self.service.in_use(id).await? {
                 return Ok(Evaluation::new(Action::Defer, "deferred_in_use", patch));
             }
             summary = Some(notification(&work, &library, report, &incoming, old)?);
@@ -648,7 +729,7 @@ impl Candidate<'_> {
             library,
         };
         Ok(Evaluation::new(
-            Action::Place(Box::new(placement)),
+            Action::Operate(Operation::Place(Box::new(placement), subtitles)),
             reason,
             patch,
         ))
@@ -716,6 +797,7 @@ impl Candidate<'_> {
                 "hard_reject",
                 &task.disposal.hard_reject_source_disposal,
                 patch,
+                None,
             )));
         }
         if !forced && let Some(ref lookup) = lookup {
@@ -840,7 +922,16 @@ impl Candidate<'_> {
         if self.job.is_some() && !result.persist(&self.service.db, row).await? {
             return Err(conflict("Incumbent changed during probe"));
         }
-        row.media_streams = json(result.source_info.media_streams)?;
+        // Project the same external tracks that probe persistence retains,
+        // including during dry runs where the refreshed row is never written.
+        let existing = row
+            .media_streams
+            .as_array()
+            .ok_or_else(|| invalid("Invalid incumbent stream list"))?;
+        row.media_streams = emby_db::repo::items::merge_external_subtitles(
+            &json(result.source_info.media_streams)?,
+            existing.clone(),
+        );
         row.size = Some(source.source.source_size);
         Ok(())
     }
@@ -886,7 +977,7 @@ fn report_of(d: &ArchiveDecision) -> AppResult<&DecisionReport> {
 }
 enum Choice<'a> {
     Finish(Action, &'static str),
-    Reject(&'static str, &'a SourceDisposalPolicy),
+    Reject(&'static str, &'a SourceDisposalPolicy, Option<i64>),
     Place(Option<i64>),
 }
 fn choose<'a>(
@@ -914,8 +1005,12 @@ fn choose<'a>(
     }
     Ok(match decision {
         InvalidConfig { error } => return Err(invalid(error)),
-        HardReject { disposal, .. } => Reject("hard_reject", disposal),
-        RejectLowerQuality { disposal, .. } => Reject("reject_lower_quality", disposal),
+        HardReject { disposal, .. } => Reject("hard_reject", disposal, None),
+        RejectLowerQuality {
+            disposal,
+            version_id,
+            ..
+        } => Reject("reject_lower_quality", disposal, Some(*version_id)),
         NeedsConfirmation { .. } => Finish(Action::Confirm, "needs_confirmation"),
         SkipExisting { .. } => Finish(Action::Skip, "skip_existing"),
         SkipBelowMargin { .. } => Finish(Action::Skip, "skip_below_margin"),
@@ -927,6 +1022,47 @@ fn choose<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn archive_queue_rearms_after_an_empty_claim_without_an_event() {
+        let wake = tokio::sync::Notify::new();
+        let mut timer = queue_timer();
+        dispatch_due(&wake, &mut timer).await;
+        let mut next = std::pin::pin!(dispatch_due(&wake, &mut timer));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        next.await;
+    }
+
+    #[tokio::test]
+    async fn archive_runtime_only_playback_blocks_the_resolved_version() -> AppResult<()> {
+        let state = crate::runtime::tests::test_state();
+        let service = state.archive();
+        let report = state.playback.admit_version(42).await;
+        let mut wash = std::pin::pin!(service.playback.admit_version(42));
+        assert!(futures_util::poll!(&mut wash).is_pending());
+        state.playback.activate(
+            "api-key",
+            emby_playback::PlaybackRuntimeSnapshot {
+                item_id: 10,
+                resolved_item_id: 42,
+                ..Default::default()
+            },
+        );
+        drop(report);
+        let _admission = wash.await;
+        assert!(service.in_use(42).await?);
+        let now = std::time::Instant::now();
+        assert!(!service.playback.is_version_active_at(10, now));
+        assert!(
+            !service
+                .playback
+                .is_version_active_at(42, now + emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL)
+        );
+        state.playback.finish("api-key", 10, None);
+        assert!(!service.playback.is_version_active_at(42, now));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn archive_identity_gate_precedes_any_probe() -> AppResult<()> {
         let mut calls = 0;

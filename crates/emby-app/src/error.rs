@@ -117,6 +117,15 @@ impl From<emby_scraping::execution::ScrapeError> for AppError {
     }
 }
 
+pub(crate) fn reference_error(error: emby_db::DbError) -> AppError {
+    match error.sqlstate_code().as_deref() {
+        Some("23503" | "23001") => {
+            AppError::Conflict("Resource is referenced or no longer exists".into())
+        }
+        _ => error.into(),
+    }
+}
+
 impl From<emby_db::DbError> for AppError {
     fn from(error: emby_db::DbError) -> Self {
         use emby_db::DbError;

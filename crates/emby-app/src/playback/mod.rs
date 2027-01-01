@@ -342,12 +342,18 @@ impl PlaybackService {
         let id = &auth.session_id;
         let history = action.history(&runtime, &input);
         let writes_history = history.is_some();
-        let previous = match action {
-            Action::Start { .. } | Action::Progress { starting: true, .. } => {
-                self.playback.pending_before_switch(id, &runtime)
-            }
-            _ => None,
+        let starting = matches!(
+            action,
+            Action::Start { .. } | Action::Progress { starting: true, .. }
+        );
+        let _admission = if starting {
+            Some(self.playback.admit_version(runtime.resolved_item_id).await)
+        } else {
+            None
         };
+        let previous = starting
+            .then(|| self.playback.pending_before_switch(id, &runtime))
+            .flatten();
         let previous_user = previous.as_ref().map(|update| update.user_id);
         let mut changed = tracks.is_some();
         let written = playstate::commit_report(

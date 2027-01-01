@@ -849,7 +849,7 @@ async fn main() {
         app_state.session_cache.clone(),
         wiring.session_updates.clone(),
         wiring.transcode_manager.clone(),
-        wiring.playback.clone(),
+        app_state.playback.clone(),
         wiring.playback_activity(),
         worker_shutdown_rx.clone(),
     );

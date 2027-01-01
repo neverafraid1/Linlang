@@ -245,10 +245,25 @@ impl ArchiveService {
                 Ok(Some(s)) => {
                     db::upsert_observed_job(&self.db, task_id, s.source).await?;
                 }
-                Ok(None) => db::finish_observation(&self.db, &check, "Source disappeared").await?,
+                Ok(None) => {
+                    db::record_observation_failure(
+                        &self.db,
+                        &check,
+                        db::ObservationFailure::Missing,
+                        "Source disappeared",
+                    )
+                    .await?
+                }
                 Err(e) => {
-                    error!(%e,"Cannot verify observation");
-                    db::finish_observation(&self.db, &check, &e.to_string()).await?;
+                    let (failure, reason) =
+                        match observation_failure(&e, job.operation_plan.as_ref()) {
+                            Ok(failure) => (failure, e.to_string()),
+                            Err(invalid) => {
+                                (db::ObservationFailure::Review, format!("{invalid}: {e}"))
+                            }
+                        };
+                    error!(%reason, id=%job.id, "Cannot verify observation");
+                    db::record_observation_failure(&self.db, &check, failure, &reason).await?;
                 }
             }
         }
@@ -257,6 +272,58 @@ impl ArchiveService {
         }
         Ok(())
     }
+}
+
+fn observation_failure(
+    error: &AppError,
+    plan: Option<&Value>,
+) -> AppResult<db::ObservationFailure> {
+    use db::ObservationFailure;
+    use std::io::ErrorKind;
+    let transient = match error {
+        AppError::ServiceUnavailable(_) | AppError::GatewayTimeout(_) => true,
+        AppError::IoError(io) => matches!(
+            io.kind(),
+            ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::ResourceBusy
+                | ErrorKind::StaleNetworkFileHandle
+        ),
+        _ => false,
+    };
+    if !transient {
+        return Ok(ObservationFailure::Review);
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Retry {
+        observation_retries: u8,
+    }
+    let attempts = match plan {
+        None => 0,
+        Some(raw) => {
+            serde_json::from_value::<Retry>(raw.clone())
+                .map_err(invalid)?
+                .observation_retries
+        }
+    };
+    Ok(match [5, 15, 60].get(usize::from(attempts)) {
+        Some(&delay_secs) => ObservationFailure::Retry {
+            attempt: attempts + 1,
+            delay_secs,
+        },
+        None => ObservationFailure::Review,
+    })
 }
 
 pub(super) fn eligibility(task: &Task, p: &Path, s: &Stamp) -> AppResult<FileEligibility> {
@@ -284,6 +351,41 @@ pub(super) async fn paths_to_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_stability_retries_only_transient_failures_with_a_bound() -> AppResult<()> {
+        use db::ObservationFailure::*;
+        use std::io::ErrorKind;
+        let timeout = AppError::IoError(ErrorKind::TimedOut.into());
+        let mut journal = None;
+        for expected in [5, 15, 60] {
+            let Retry {
+                attempt,
+                delay_secs,
+            } = observation_failure(&timeout, journal.as_ref())?
+            else {
+                return Err(internal("expected retry"));
+            };
+            assert_eq!(delay_secs, expected);
+            journal = Some(serde_json::json!({"observation_retries":attempt}));
+        }
+        assert!(matches!(
+            observation_failure(&timeout, journal.as_ref())?,
+            Review
+        ));
+        assert!(observation_failure(&timeout, Some(&serde_json::json!({"bad": 1}))).is_err());
+        for error in [
+            AppError::IoError(ErrorKind::PermissionDenied.into()),
+            AppError::BadGateway("protocol".into()),
+        ] {
+            assert!(matches!(observation_failure(&error, None)?, Review));
+        }
+        assert!(matches!(
+            observation_failure(&AppError::ServiceUnavailable("CD2".into()), None)?,
+            Retry { .. }
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn archive_one_shot_observation_needs_no_second_event() -> anyhow::Result<()> {
         tokio::time::pause();

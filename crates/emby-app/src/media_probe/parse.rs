@@ -201,7 +201,7 @@ fn project_track(track: Track) -> MediaStream {
         extended_video_type,
         dv_profile,
         dv_bl_signal_compatibility_id,
-        is_atmos,
+        is_atmos: (kind == TrackKind::Audio && (is_atmos || profile.is_some())).then_some(is_atmos),
         index,
         codec,
         is_default,
@@ -288,7 +288,7 @@ mod tests {
             Some(ExtendedVideoTypes::Hdr10Plus)
         );
         assert_eq!(plus.dv_profile, None);
-        assert!(audio.is_atmos);
+        assert_eq!(audio.is_atmos, Some(true));
         assert_eq!(audio.profile.as_deref(), Some("DDP Atmos"));
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Codec and container facts shared by native probing and ffprobe import.
 mod codec;
 use codec::*;
+pub use codec::{atmos_profile, dovi_base_layer};
 mod ffprobe;
 pub use ffprobe::parse_ffprobe;
 #[cfg(feature = "native-probe")]

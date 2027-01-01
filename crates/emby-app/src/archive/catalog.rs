@@ -1,11 +1,9 @@
 //! Catalog transaction boundary and post-commit effects.
 use super::{
-    AppResult, ArchiveJobRow, ArchiveService, conflict,
-    executor::Placement,
-    internal, invalid, json,
-    recovery::Plan,
-    storage::{parent, text},
+    AppResult, ArchiveJobRow, ArchiveService, conflict, executor::Placement, internal, invalid,
+    json, recovery::Plan, storage::text,
 };
+use catalog::ArchiveWashCommitOutcome;
 use emby_core::{
     library_options::{effective_library_options, physical_library_roots},
     webhook::WebhookEvent,
@@ -31,6 +29,30 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tracing::warn;
+
+fn hierarchy_paths(
+    path: &Path,
+    roots: &[PathBuf],
+    season: i32,
+) -> AppResult<(Option<String>, Option<String>)> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid("Missing episode stem"))?;
+    let parsed = emby_scanner::naming::parse_episode_name_for_path(stem, path, roots);
+    // A flat template may put many unrelated shows directly in one category.
+    // Never claim that directory as a synthetic series or season.
+    if parsed.season_number != Some(season) || parsed.season_dir.is_none() {
+        return Ok((None, None));
+    }
+    let path_text = |p: Option<PathBuf>| {
+        p.as_deref()
+            .map(text)
+            .transpose()
+            .map(|v| v.map(str::to_owned))
+    };
+    Ok((path_text(parsed.series_dir)?, path_text(parsed.season_dir)?))
+}
 
 fn arrival(
     place: Placement,
@@ -65,21 +87,13 @@ fn arrival(
         } => {
             let season_name = season_display_name(Some(*season_number));
             let extra = tv_display_names(&work.title, &season_name);
-            let season_dir = parent(path)?;
-            let series_dir = parent(season_dir)?;
             let roots = physical_library_roots(&place.library.paths).map_err(invalid)?;
-            let folder = |dir: &Path| -> AppResult<Option<String>> {
-                if roots.iter().any(|r| dir.starts_with(r) && dir != r) {
-                    Ok(Some(text(dir)?.into()))
-                } else {
-                    Ok(None)
-                }
-            };
+            let (series_path, season_path) = hierarchy_paths(path, &roots, *season_number)?;
             let show = MediaItemInsert {
                 item_type: "Series".into(),
                 is_synthetic: true,
                 is_folder: true,
-                path: folder(series_dir)?,
+                path: series_path,
                 provider_ids: series_provider_ids.clone(),
                 ..row
             };
@@ -88,7 +102,7 @@ fn arrival(
                 item_type: "Season".into(),
                 library_id,
                 index_number: Some(*season_number),
-                path: folder(season_dir)?,
+                path: season_path,
                 is_folder: true,
                 is_synthetic: true,
                 extra_data: extra.clone(),
@@ -126,7 +140,7 @@ impl ArchiveService {
         job: &ArchiveJobRow,
         mut place: Placement,
         plan: &Plan,
-    ) -> AppResult<(i64, i64)> {
+    ) -> AppResult<ArchiveWashCommitOutcome> {
         let execution_id = job
             .execution_id
             .ok_or_else(|| conflict("Missing execution identity"))?;
@@ -135,33 +149,12 @@ impl ArchiveService {
             .as_deref()
             .ok_or_else(|| invalid("Missing placement target"))?;
         let library_id = place.library.id;
-        let stem = Path::new(path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| invalid("Missing target stem"))?;
-        let subtitles = emby_library::ingestion::build_external_subtitle_streams(
-            &plan.subtitles(),
-            stem,
-            stem,
-            &[],
-        );
-        let tracks = place
-            .media
-            .media_streams
-            .as_array_mut()
-            .ok_or_else(|| invalid("Missing stream list"))?;
-        let mut index = tracks
-            .iter()
-            .filter_map(|s| s["Index"].as_i64())
-            .max()
-            .unwrap_or(-1);
-        for mut subtitle in subtitles {
-            index = index
-                .checked_add(1)
-                .ok_or_else(|| invalid("Invalid media stream index"))?;
-            subtitle["Index"] = index.into();
-            tracks.push(subtitle)
+        let subtitles = super::probe::subtitle_streams(Path::new(path), &plan.subtitles())?;
+        if !place.media.media_streams.is_array() {
+            return Err(invalid("Missing stream list"));
         }
+        place.media.media_streams =
+            items::merge_external_subtitles(&place.media.media_streams, subtitles);
         if let Some(old) = place.old {
             let input = catalog::ArchiveWashCommitInput {
                 job_id: job.id,
@@ -178,11 +171,14 @@ impl ArchiveService {
                 operation_plan: json(plan)?,
                 recycle_paths: plan.recycle_paths()?,
             };
-            let committed = catalog::commit_archive_wash_tx(&self.db, input).await?;
-            return Ok((
-                committed.target_version_id,
-                committed.committed_content_revision,
-            ));
+            let _admission = self.playback.admit_version(old.id).await;
+            if self
+                .playback
+                .is_version_active_at(old.id, std::time::Instant::now())
+            {
+                return Ok(ArchiveWashCommitOutcome::ActivePlayback);
+            }
+            return Ok(catalog::commit_archive_wash_tx(&self.db, input).await?);
         }
         let input = arrival(place, Path::new(path), job.target_entity_id)?;
         let tx = emby_db::begin_tx(&self.db).await?;
@@ -202,7 +198,11 @@ impl ArchiveService {
             {
                 return Err(conflict("Lost archive arrival ownership"));
             }
-            Ok((id, revision))
+            Ok(ArchiveWashCommitOutcome::Committed {
+                target_entity_id: entity,
+                target_version_id: id,
+                committed_content_revision: revision,
+            })
         }
         .await;
         match inserted {
@@ -217,13 +217,8 @@ impl ArchiveService {
         }
     }
 
-    pub(super) async fn publish(&self, job: &ArchiveJobRow, plan: &Plan) {
+    pub(super) async fn publish(&self, job: &ArchiveJobRow, plan: &mut Plan) -> AppResult<()> {
         self.index.media_cache.invalidate_media_read_cache().await;
-        if let Err(error) = self.after_commit(job, plan).await {
-            warn!(%error,id=%job.id,"Archive post-commit enrichment failed")
-        }
-    }
-    async fn after_commit(&self, job: &ArchiveJobRow, plan: &Plan) -> AppResult<()> {
         let id = job
             .target_version_id
             .ok_or_else(|| conflict("Missing committed version"))?;
@@ -232,6 +227,8 @@ impl ArchiveService {
             .ok_or_else(|| conflict("Missing committed version"))?;
         if Some(row.content_revision) != job.committed_content_revision
             || row.path != job.target_path
+            || Some(row.entity_id) != job.target_entity_id
+            || Some(row.library_id) != job.target_library_id
         {
             return Err(conflict("Archive version already changed"));
         }
@@ -242,13 +239,6 @@ impl ArchiveService {
         } else {
             (&changed[..], &[][..])
         };
-        crate::runtime::broadcast_library_changed(
-            &self.index.ws_broadcast_tx,
-            added,
-            &[],
-            updated,
-            &[],
-        );
         if let Err(error) = self.enrich(&row).await {
             warn!(%error,id,"Archive post-scan work failed")
         }
@@ -268,6 +258,18 @@ impl ArchiveService {
                 item_ids: vec![id],
             }
         };
+        // Persist the wash revision before handing notifications to the synchronous
+        // queues. A retry after cleanup failure must not enqueue another wash.
+        if plan.summary.is_some() {
+            self.mark_published(job, plan).await?;
+        }
+        crate::runtime::broadcast_library_changed(
+            &self.index.ws_broadcast_tx,
+            added,
+            &[],
+            updated,
+            &[],
+        );
         self.events.emit_webhook(event);
         self.events
             .emit_scrobble_library_items(library_id, vec![id]);
@@ -327,6 +329,35 @@ impl ArchiveService {
             captured_ids: None,
         };
         scan.enrich(changes, Some(work)).await.map_err(internal)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_flat_tv_templates_leave_synthetic_paths_unclaimed() -> AppResult<()> {
+        let roots = [PathBuf::from("/tv")];
+        for file in [
+            "/tv/Show.S01E01.mkv",
+            "/tv/Drama/Show.S01E01.mkv",
+            "/tv/Drama/Show/Show.S01E01.mkv",
+        ] {
+            assert_eq!(hierarchy_paths(Path::new(file), &roots, 1)?, (None, None));
+        }
+        assert_eq!(
+            hierarchy_paths(
+                Path::new("/tv/Drama/Show/Season 1/Show.S01E01.mkv"),
+                &roots,
+                1
+            )?,
+            (
+                Some("/tv/Drama/Show".into()),
+                Some("/tv/Drama/Show/Season 1".into())
+            )
+        );
         Ok(())
     }
 }

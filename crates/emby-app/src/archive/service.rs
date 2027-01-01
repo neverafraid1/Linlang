@@ -52,6 +52,7 @@ pub struct ArchiveService {
     fixture: Option<Arc<db::ArchiveWebhookTask>>,
     pub(super) db: PgPool,
     pub(super) runtime: Arc<ArchiveRuntime>,
+    pub(super) playback: Arc<emby_playback::PlaybackRuntime>,
     pub(super) index: IndexingService,
     pub(super) budget: ResourceBudget,
     pub(super) jobs: JobRuntime,
@@ -67,6 +68,7 @@ impl ServiceFactory {
             fixture: None,
             db: self.db.clone(),
             runtime: self.archive.clone(),
+            playback: self.playback.clone(),
             index: self.indexer(),
             budget: self.budget.clone(),
             jobs: self.jobs.clone(),
@@ -254,8 +256,7 @@ fn validate_name(s: &str) -> AppResult<()> {
 fn edit_error(error: emby_db::DbError) -> AppError {
     match error.sqlstate_code().as_deref() {
         Some("23505") => conflict("Archive name or source path already in use"),
-        Some("23503") => conflict("Archive configuration is referenced or no longer exists"),
-        _ => error.into(),
+        _ => crate::error::reference_error(error),
     }
 }
 
@@ -482,7 +483,7 @@ impl ArchiveService {
         let mut roots = vec![];
         for library in libs.iter().filter(|l| !l.is_virtual()) {
             for path in physical_library_roots(&library.paths).map_err(invalid)? {
-                let location = storage.locate(&path).await?;
+                let location = storage.library_root(&path).await?;
                 if location.overlaps(&source) {
                     return Err(invalid("Staging area overlaps a library"));
                 }
@@ -521,6 +522,7 @@ impl ArchiveService {
             });
             if !owned
                 || !compatible
+                || dest.overlaps(&source)
                 || roots
                     .iter()
                     .any(|(id, _, r)| *id != target.library_id && r.overlaps(&dest))
@@ -598,9 +600,24 @@ impl ArchiveService {
         if !matches!(
             job.status.as_str(),
             "needs_confirmation" | "failed_needs_review"
-        ) || job.committed_content_revision.is_some()
-        {
+        ) {
             return Err(conflict("Job cannot be resolved from this state"));
+        }
+        if req.action == ResolveAction::Abandon {
+            // Close the review without changing its evidence or touching storage.
+            return self
+                .transition(
+                    &job,
+                    "skipped",
+                    db::JobPatch {
+                        decision: Some("abandon".into()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+        if job.committed_content_revision.is_some() {
+            return Err(conflict("Cannot replay a committed archive operation"));
         }
         let task = self
             .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
@@ -613,14 +630,9 @@ impl ArchiveService {
         {
             return Err(conflict("Configure disposal before discarding a source"));
         }
-        let next = if req.action == ResolveAction::Abandon {
-            "skipped"
-        } else {
-            "queued"
-        };
         self.transition(
             &job,
-            next,
+            "queued",
             db::JobPatch {
                 operation_plan: Some(json(req)?),
                 decision: Some("manual".into()),
@@ -650,6 +662,20 @@ impl ArchiveService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_reference_constraints_are_conflicts() {
+        for code in ["23503", "23001"] {
+            assert!(matches!(
+                edit_error(emby_db::DbError::test_sqlstate(code)),
+                AppError::Conflict(_)
+            ));
+        }
+        assert!(matches!(
+            edit_error(emby_db::DbError::test_sqlstate("23514")),
+            AppError::Db(_)
+        ));
+    }
+
     #[test]
     fn archive_webhook_auth_and_scope() -> AppResult<()> {
         let hash = hash_secret("secret")?;

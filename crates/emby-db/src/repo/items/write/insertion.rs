@@ -823,50 +823,8 @@ impl MediaItemInsert {
                 tx.rollback().await.map_err(orm_err)?;
                 continue;
             }
-            let resolved_parents = resolve_parents(
-                &tx,
-                self.library_id,
-                &self.item_type,
-                self.parent_id,
-                self.series_id,
-                self.season_id,
-            )
-            .await?;
-            let content_id = user_data_key::for_insert(&tx, &self.item_type, &aliases).await?;
-            let entity_id = MediaEntities::insert(entity_model(
-                self,
-                &extracted,
-                &resolved_parents,
-                content_id,
-            ))
-            .exec(&tx)
-            .await
-            .map_err(orm_err)?
-            .last_insert_id;
-            if !bindings.is_empty() {
-                provider_bindings::insert_bindings(
-                    &tx,
-                    entity_id,
-                    self.library_id,
-                    &self.item_type,
-                    bindings.clone(),
-                )
-                .await?;
-            }
-            let presentation_id =
-                Presentations::insert(presentation_model(self, InsertMode::Scan(None), entity_id))
-                    .exec(&tx)
-                    .await
-                    .map_err(orm_err)?
-                    .last_insert_id;
-            let (version_id, stored_path) = insert_synthetic_version_with_path_guard(
-                &tx,
-                self,
-                &extracted,
-                presentation_id,
-                entity_id,
-            )
-            .await?;
+            let (version_id, _, stored_path) =
+                insert_synthetic_in_tx(&tx, self, &extracted, &aliases, bindings.clone()).await?;
             tx.commit().await.map_err(orm_err)?;
             return Ok((version_id, stored_path));
         }
@@ -874,6 +832,46 @@ impl MediaItemInsert {
             "Parent series providers changed while inserting synthetic container".into(),
         ))
     }
+}
+
+/// Caller has already pinned the library, provider bindings and parent identities.
+pub(super) async fn insert_synthetic_in_tx(
+    tx: &DatabaseTransaction,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    aliases: &EntityUserDataKeys,
+    bindings: Vec<(String, String)>,
+) -> DbResult<(i64, i64, Option<String>)> {
+    let resolved_parents = resolve_parents(
+        tx,
+        row.library_id,
+        &row.item_type,
+        row.parent_id,
+        row.series_id,
+        row.season_id,
+    )
+    .await?;
+    let content_id = user_data_key::for_insert(tx, &row.item_type, aliases).await?;
+    let entity_id =
+        MediaEntities::insert(entity_model(row, extracted, &resolved_parents, content_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?
+            .last_insert_id;
+    if !bindings.is_empty() {
+        provider_bindings::insert_bindings(tx, entity_id, row.library_id, &row.item_type, bindings)
+            .await?;
+    }
+    let presentation_id =
+        Presentations::insert(presentation_model(row, InsertMode::Scan(None), entity_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?
+            .last_insert_id;
+    let (version_id, stored_path) =
+        insert_synthetic_version_with_path_guard(tx, row, extracted, presentation_id, entity_id)
+            .await?;
+    Ok((version_id, entity_id, stored_path))
 }
 
 async fn insert_synthetic_version_with_path_guard(

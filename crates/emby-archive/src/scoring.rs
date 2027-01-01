@@ -138,6 +138,9 @@ pub enum ArchiveDecision {
         report: DecisionReport,
     },
     RejectLowerQuality {
+        // The journal needs the exact bucket winner. Keep the public report unchanged.
+        #[serde(skip)]
+        version_id: i64,
         disposal: SourceDisposalPolicy,
         report: DecisionReport,
     },
@@ -428,6 +431,7 @@ fn decide(
         },
         Outcome::BelowMargin => SkipBelowMargin { report },
         Outcome::Lower => RejectLowerQuality {
+            version_id: old.version_id,
             disposal: disposal.lower_quality_source_disposal.clone(),
             report,
         },
@@ -891,7 +895,7 @@ mod tests {
         };
         assert!(matches!(
             check(&unknown, strong.clone()),
-            RejectLowerQuality { .. }
+            RejectLowerQuality { version_id: 42, .. }
         ));
         assert!(matches!(
             check(&strong, unknown.clone()),

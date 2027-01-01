@@ -2,9 +2,9 @@
 //! committed catalog checkpoint permits disposal of an incumbent.
 use super::{
     config::DisposalPolicy,
-    executor::Placement,
+    executor::Operation,
     service::Task,
-    storage::{self, Backend, Lease, Storage, name, parent, text},
+    storage::{self, Backend, Lease, Stamp, Storage, name, parent, text},
     *,
 };
 use chrono::Utc;
@@ -14,6 +14,7 @@ use emby_db::repo::{
     items::{self, archive::is_path_referenced_elsewhere},
     libraries,
 };
+use emby_db::{models::MediaItemRow, repo::items::archive::ArchiveWashCommitOutcome};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,66 @@ struct FileOp {
     expected_fingerprint: String,
     done: bool,
 }
+/// Evidence for rejecting an incoming copy. This is a read-only witness,
+/// never a member of the files eligible for disposal.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Winner {
+    version_id: i64,
+    path: PathBuf,
+    content_revision: i64,
+    fingerprint: String,
+}
+
+impl Winner {
+    pub async fn capture(row: &MediaItemRow, store: &Storage) -> AppResult<Self> {
+        let path = PathBuf::from(
+            row.path
+                .as_ref()
+                .ok_or_else(|| conflict("Unmapped winning version"))?,
+        );
+        let stamp = store.require(&path).await?;
+        if stamp.dir
+            || row
+                .size
+                .is_some_and(|size| size != stamp.source.source_size)
+        {
+            return Err(conflict("Winning version differs from catalog"));
+        }
+        Ok(Self {
+            version_id: row.id,
+            path,
+            content_revision: row.content_revision,
+            fingerprint: stamp.source.source_fingerprint,
+        })
+    }
+
+    async fn verify(
+        &self,
+        service: &ArchiveService,
+        job: &ArchiveJobRow,
+        store: &Storage,
+    ) -> AppResult<()> {
+        let row = items::get_by_id(&service.db, self.version_id)
+            .await?
+            .ok_or_else(|| conflict("Missing winning version"))?;
+        if job.target_version_id != Some(self.version_id)
+            || job.target_entity_id != Some(row.entity_id)
+            || job.target_library_id != Some(row.library_id)
+            || row.path.as_deref().map(Path::new) != Some(&self.path)
+            || row.content_revision != self.content_revision
+            || !storage::standalone_video(&self.path)
+        {
+            return Err(conflict("Winning version changed in catalog"));
+        }
+        let stamp = store.require(&self.path).await?;
+        if stamp.dir || stamp.fp() != self.fingerprint {
+            return Err(conflict("Winning version changed on disk"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
@@ -80,6 +141,11 @@ pub(super) struct Plan {
     version_id: Option<i64>,
     expected_content_revision: Option<i64>,
     pub summary: Option<ArchiveWashNotification>,
+    winner: Option<Winner>,
+    published_revision: Option<i64>,
+    manual: Option<ResolveRequest>,
+    #[serde(default)]
+    defer_for_playback: bool,
 }
 fn owner(job: &ArchiveJobRow) -> AppResult<Uuid> {
     job.execution_id
@@ -132,6 +198,7 @@ fn via(backend: &Backend, src: &Path, dst: Option<&Path>) -> Option<PathBuf> {
 impl Plan {
     fn lock_paths(&self) -> Vec<PathBuf> {
         let mut paths = self.paths();
+        paths.extend(self.winner.iter().map(|winner| winner.path.clone()));
         if self.cleanup
             && let Some(dir) = self.files.first().and_then(|f| f.src_path.parent())
         {
@@ -190,34 +257,21 @@ impl Plan {
 
     async fn add_group(
         &mut self,
-        service: &ArchiveService,
         store: &Storage,
         src: &Path,
         target: Option<&Path>,
         old: bool,
-        subs: bool,
+        subs: Vec<Stamp>,
     ) -> AppResult<()> {
-        let mut files = vec![src.to_owned()];
-        if subs {
-            let siblings = store.list(parent(src)?, false).await?;
-            files.extend(storage::companions(src, &siblings));
-        }
-        for (i, p) in files.into_iter().enumerate() {
+        let primary = store.require(src).await?;
+        for (i, stamp) in std::iter::once(primary).chain(subs).enumerate() {
+            let p = PathBuf::from(&stamp.source.source_path);
             let role = match (old, i == 0) {
                 (false, true) => Role::Primary,
                 (false, false) => Role::Subtitle,
                 (true, true) => Role::Incumbent,
                 (true, false) => Role::IncumbentSubtitle,
             };
-            if is_path_referenced_elsewhere(&service.db, self.version_id.filter(|_| old), text(&p)?)
-                .await?
-            {
-                if role.subtitle() {
-                    continue;
-                }
-                return Err(conflict("Media still referenced by another version"));
-            }
-            let stamp = store.require(&p).await?;
             if stamp.dir {
                 return Err(conflict("Refusing directory mutation"));
             }
@@ -281,7 +335,7 @@ impl Plan {
         };
         for lib in libs.iter().filter(|l| !l.is_virtual()) {
             for path in physical_library_roots(&lib.paths).map_err(invalid)? {
-                let location = store.locate(&path).await?;
+                let location = store.library_root(&path).await?;
                 if location.overlaps(&source) {
                     return Err(conflict("Source now overlaps library"));
                 }
@@ -369,6 +423,31 @@ fn verify_disposal(
 }
 
 impl ArchiveService {
+    pub(super) async fn owned_subtitles(
+        &self,
+        store: &Storage,
+        src: &Path,
+        exclude: Option<i64>,
+        enabled: bool,
+    ) -> AppResult<Vec<Stamp>> {
+        let mut result = Vec::new();
+        if enabled {
+            let siblings = store.list(parent(src)?, false).await?;
+            let mut paths = storage::companions(src, &siblings);
+            paths.sort();
+            for path in paths {
+                if !is_path_referenced_elsewhere(&self.db, exclude, text(&path)?).await? {
+                    let stamp = store.require(&path).await?;
+                    if stamp.dir {
+                        return Err(conflict("Companion is a directory"));
+                    }
+                    result.push(stamp);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub async fn recover_on_startup(&self) -> AppResult<()> {
         let _lease = self.jobs.maintenance.admit()?;
         let jobs = db::list_unfinished_jobs_for_recovery(&self.db).await?;
@@ -380,7 +459,7 @@ impl ArchiveService {
                 paths.extend(job.target_path.iter().map(PathBuf::from));
                 paths.extend(job.recycle_paths.iter().map(PathBuf::from));
                 if let Ok(plan) = from_job(job) {
-                    paths.extend(plan.paths())
+                    paths.extend(plan.lock_paths())
                 }
                 self.index.indexing.path_protection.protect(None, paths)
             })
@@ -389,57 +468,105 @@ impl ArchiveService {
             match recovery_step(&job.status) {
                 Step::Wait => {}
                 Step::Requeue => self.transition(&job, "queued", JobPatch::default()).await?,
-                _ => self.recover_operation(&job).await?,
+                _ => self.recover_operation(&job, None).await?,
             }
         }
         Ok(())
     }
-    pub(super) async fn recover_operation(&self, job: &ArchiveJobRow) -> AppResult<()> {
-        // Serialize with an in-flight catalog COMMIT whose response was lost.
-        // A stale SELECT of 'moving' must never authorize a physical rollback.
+    async fn recovery_lease(&self, active: Option<&Lease>, plan: &Plan) -> Lease {
+        match active {
+            Some(lease) => lease.clone(),
+            None => storage::own(&self.index.indexing, &plan.lock_paths()).await,
+        }
+    }
+
+    pub(super) async fn recover_operation(
+        &self,
+        job: &ArchiveJobRow,
+        active: Option<&Lease>,
+    ) -> AppResult<()> {
+        let mut plan = match from_job(job) {
+            Ok(plan) => plan,
+            Err(error) => return self.quarantine(job, error).await,
+        };
+        let lease = self.recovery_lease(active, &plan).await;
+        if let Err(error) = self.replay(job, &mut plan, &lease).await {
+            return self.quarantine(job, error).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn quarantine(&self, job: &ArchiveJobRow, error: AppError) -> AppResult<()> {
+        error!(%error,id=%job.id,"Quarantining unverified archive operation");
+        self.transition(
+            job,
+            "failed_needs_review",
+            JobPatch {
+                error_message: Some(error.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn replay(&self, job: &ArchiveJobRow, plan: &mut Plan, lease: &Lease) -> AppResult<()> {
+        // Serialize with any pending catalog commit before authorizing mutation.
         self.transition(job, &job.status, JobPatch::default())
             .await?;
-        if let Err(e) = self.replay(job).await {
-            error!(%e,id=%job.id,"Quarantining unverified archive operation");
-            self.transition(
-                job,
-                "failed_needs_review",
-                JobPatch {
-                    error_message: Some(e.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        }
-        Ok(())
-    }
-    async fn replay(&self, job: &ArchiveJobRow) -> AppResult<()> {
-        let mut plan = from_job(job)?;
         let store = self.storage();
-        let lease = storage::own(&self.index.indexing, &plan.lock_paths()).await;
+        if job.status == "disposing_old" {
+            self.publish_wash(job, plan).await?;
+        }
         plan.validate(self, job, &store).await?;
         match recovery_step(&job.status) {
-            Step::RestoreSource => {
-                if job.committed_content_revision.is_some() {
-                    return Err(conflict("Unexpected commit in moving"));
-                }
-                self.rollback_moves(&plan, &store, &lease).await?;
-                self.transition(
-                    job,
-                    "failed_needs_review",
-                    JobPatch {
-                        error_message: Some("Uncommitted move restored to staging".into()),
-                        ..Default::default()
-                    },
-                )
-                .await
-            }
-            Step::DisposeOld | Step::Reject => {
-                self.finish_disposal(job, &mut plan, &store, &lease).await
-            }
+            Step::RestoreSource => self.restore(job, plan, &store, lease).await,
+            Step::DisposeOld | Step::Reject => self.finish_disposal(job, plan, &store, lease).await,
             _ => Err(conflict("Invalid recovery step")),
         }
     }
+
+    async fn restore(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &Plan,
+        store: &Storage,
+        lease: &Lease,
+    ) -> AppResult<()> {
+        if job.committed_content_revision.is_some() {
+            return Err(conflict("Unexpected commit in moving"));
+        }
+        self.rollback_moves(plan, store, lease).await?;
+        if plan.defer_for_playback {
+            if plan.version_id.is_none() || plan.version_id != job.target_version_id {
+                return Err(conflict("Missing deferred version"));
+            }
+            if let Some(manual) = &plan.manual {
+                manual.validate()?;
+            }
+            return self
+                .transition(
+                    job,
+                    "deferred_in_use",
+                    JobPatch {
+                        decision: Some("deferred_in_use".into()),
+                        operation_plan: plan.manual.as_ref().map(json).transpose()?,
+                        recycle_paths: Some(vec![]),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+        self.transition(
+            job,
+            "failed_needs_review",
+            JobPatch {
+                error_message: Some("Uncommitted move restored to staging".into()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     async fn rollback_moves(&self, plan: &Plan, store: &Storage, lease: &Lease) -> AppResult<()> {
         let mut restore = vec![];
         for file in plan.files.iter().filter(|f| !f.role.old()) {
@@ -489,11 +616,90 @@ impl ArchiveService {
         task: &Task,
         store: &Storage,
         patch: &mut JobPatch,
-        policy: Option<DisposalPolicy>,
-        mut place: Option<Box<Placement>>,
+        operation: Operation,
+        active: &mut Option<Lease>,
     ) -> AppResult<()> {
+        let (mut plan, place) = self.build_plan(job, task, store, patch, operation).await?;
+        let lease = active.insert(storage::own(&self.index.indexing, &plan.lock_paths()).await);
+        let mut current = job.clone();
+        current.decision = patch.decision.clone();
+        current.status = if place.is_some() {
+            "moving"
+        } else {
+            "rejecting_source"
+        }
+        .into();
+        current.target_path = patch.target_path.clone();
+        current.target_library_id = patch.target_library_id;
+        current.target_version_id = patch.target_version_id;
+        current.target_entity_id = patch.target_entity_id;
+        self.preflight(&plan, &current, store, task.filter.sync_sidecar_subtitles)
+            .await?;
+        patch.recycle_paths = Some(plan.recycle_paths()?);
+        patch.operation_plan = Some(json(&plan)?);
+        self.transition(job, &current.status, patch.clone()).await?;
+        if let Some(place) = place {
+            self.move_incoming(&current, &mut plan, store, lease)
+                .await?;
+            let committed = self.commit(&current, *place, &plan).await?;
+            let ArchiveWashCommitOutcome::Committed {
+                target_version_id,
+                target_entity_id,
+                committed_content_revision,
+            } = committed
+            else {
+                // Journal why the move is being restored before the first inverse rename.
+                plan.defer_for_playback = true;
+                self.save_plan(&current, &plan).await?;
+                return match self.restore(&current, &plan, store, lease).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => self.quarantine(&current, error).await,
+                };
+            };
+            current.target_entity_id = Some(target_entity_id);
+            current.target_version_id = Some(target_version_id);
+            current.committed_content_revision = Some(committed_content_revision);
+            if plan.version_id.is_none() {
+                self.publish(&current, &mut plan).await?;
+                cleanup(&plan, store, lease).await;
+                return Ok(());
+            }
+            current.status = "disposing_old".into();
+            if let Err(error) = self.publish_wash(&current, &mut plan).await {
+                return self.quarantine(&current, error).await;
+            }
+        }
+        self.finish_disposal(&current, &mut plan, store, lease)
+            .await
+    }
+
+    async fn build_plan(
+        &self,
+        job: &ArchiveJobRow,
+        task: &Task,
+        store: &Storage,
+        patch: &JobPatch,
+        operation: Operation,
+    ) -> AppResult<(Plan, Option<Box<super::executor::Placement>>)> {
+        let source = Path::new(&job.source_path);
+        let sync = task.filter.sync_sidecar_subtitles;
+        let (place, policy, winner, subtitles) = match operation {
+            Operation::Place(place, subtitles) => {
+                let policy = place
+                    .old
+                    .as_ref()
+                    .map(|_| task.disposal.replaced_old_disposal.clone());
+                (Some(place), policy, None, subtitles)
+            }
+            Operation::Reject { policy, comparison } => {
+                let (winner, subtitles) = match comparison {
+                    Some((winner, subtitles)) => (Some(winner), subtitles),
+                    None => (None, self.owned_subtitles(store, source, None, sync).await?),
+                };
+                (None, Some(policy), winner, subtitles)
+            }
+        };
         let old = place.as_ref().and_then(|p| p.old.as_ref());
-        let policy = policy.or_else(|| old.map(|_| task.disposal.replaced_old_disposal.clone()));
         let expires_at = if let Some(DisposalPolicy::RecycleDir { retention_days, .. }) = &policy {
             Some(Utc::now().timestamp() + i64::from(*retention_days) * 86400)
         } else {
@@ -511,15 +717,22 @@ impl ArchiveService {
             version_id: old.map(|r| r.id),
             expected_content_revision: old.map(|r| r.content_revision),
             summary: place.as_ref().and_then(|p| p.summary.clone()),
+            winner,
+            published_revision: None,
+            manual: job
+                .operation_plan
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(invalid)?,
+            defer_for_playback: false,
         };
-        let sync = task.filter.sync_sidecar_subtitles;
         plan.add_group(
-            self,
             store,
             Path::new(&job.source_path),
             patch.target_path.as_deref().map(Path::new),
             false,
-            sync,
+            subtitles,
         )
         .await?;
         if let Some(row) = old {
@@ -527,8 +740,11 @@ impl ArchiveService {
                 .path
                 .as_deref()
                 .ok_or_else(|| conflict("Missing incumbent"))?;
-            plan.add_group(self, store, Path::new(path), None, true, sync)
+            let path = Path::new(path);
+            let subs = self
+                .owned_subtitles(store, path, Some(row.id), sync)
                 .await?;
+            plan.add_group(store, path, None, true, subs).await?;
             let stamped = plan
                 .files
                 .iter()
@@ -538,19 +754,18 @@ impl ArchiveService {
                 return Err(conflict("Incumbent differs from catalog"));
             }
         }
-        let lease = storage::own(&self.index.indexing, &plan.lock_paths()).await;
-        let mut current = job.clone();
-        current.status = if place.is_some() {
-            "moving"
-        } else {
-            "rejecting_source"
-        }
-        .into();
-        current.target_path = patch.target_path.clone();
-        current.target_library_id = patch.target_library_id;
-        current.target_version_id = patch.target_version_id;
-        current.target_entity_id = patch.target_entity_id;
-        plan.validate(self, &current, store).await?;
+        Ok((plan, place))
+    }
+
+    async fn preflight(
+        &self,
+        plan: &Plan,
+        current: &ArchiveJobRow,
+        store: &Storage,
+        sync: bool,
+    ) -> AppResult<()> {
+        plan.validate(self, current, store).await?;
+        self.revalidate_groups(plan, store, sync).await?;
         for f in &plan.files {
             store.verify(&f.src_path, &f.expected_fingerprint).await?;
             for dst in f.dst_path.iter().chain(f.via.iter()) {
@@ -561,25 +776,34 @@ impl ArchiveService {
                 }
             }
         }
-        patch.recycle_paths = Some(plan.recycle_paths()?);
-        patch.operation_plan = Some(json(&plan)?);
-        self.transition(job, &current.status, patch.clone()).await?;
-        if let Some(place) = place.take() {
-            self.move_incoming(&current, &mut plan, store, &lease)
-                .await?;
-            let (version, revision) = self.commit(&current, *place, &plan).await?;
-            current.target_version_id = Some(version);
-            current.committed_content_revision = Some(revision);
-            if plan.version_id.is_none() {
-                cleanup(&plan, store, &lease).await;
-                drop(lease);
-                self.publish(&current, &plan).await;
-                return Ok(());
+        Ok(())
+    }
+
+    async fn revalidate_groups(&self, plan: &Plan, store: &Storage, sync: bool) -> AppResult<()> {
+        for primary in plan.files.iter().filter(|f| !f.role.subtitle()) {
+            let old = primary.role.old();
+            let exclude = plan.version_id.filter(|_| old);
+            if is_path_referenced_elsewhere(&self.db, exclude, text(&primary.src_path)?).await? {
+                return Err(conflict("Media acquired a new reference"));
             }
-            current.status = "disposing_old".into();
+            let actual = self
+                .owned_subtitles(store, &primary.src_path, exclude, sync)
+                .await?;
+            let expected = plan
+                .files
+                .iter()
+                .filter(|f| f.role.subtitle() && f.role.old() == old)
+                .map(|f| (f.src_path.as_path(), f.expected_fingerprint.as_str()));
+            if !expected.eq(actual
+                .iter()
+                .map(|s| (Path::new(&s.source.source_path), s.fp())))
+            {
+                return Err(conflict(
+                    "Subtitle ownership or fingerprint changed after scoring",
+                ));
+            }
         }
-        self.finish_disposal(&current, &mut plan, store, &lease)
-            .await
+        Ok(())
     }
 
     async fn move_incoming(
@@ -631,6 +855,10 @@ impl ArchiveService {
         index: usize,
     ) -> AppResult<()> {
         plan.files[index].done = true;
+        self.save_plan(job, plan).await
+    }
+
+    async fn save_plan(&self, job: &ArchiveJobRow, plan: &Plan) -> AppResult<()> {
         self.transition(
             job,
             &job.status,
@@ -640,6 +868,42 @@ impl ArchiveService {
             },
         )
         .await
+    }
+
+    pub(super) async fn reconcile_publication(&self, job: &ArchiveJobRow) -> AppResult<()> {
+        let mut plan = from_job(job)?;
+        self.publish_wash(job, &mut plan).await
+    }
+
+    async fn publish_wash(&self, job: &ArchiveJobRow, plan: &mut Plan) -> AppResult<()> {
+        let revision = job
+            .committed_content_revision
+            .ok_or_else(|| conflict("No committed revision"))?;
+        if job.status != "disposing_old"
+            || plan.summary.is_none()
+            || plan.version_id != job.target_version_id
+            || plan
+                .expected_content_revision
+                .and_then(|v| v.checked_add(1))
+                != Some(revision)
+        {
+            return Err(conflict("Invalid wash publication checkpoint"));
+        }
+        match plan.published_revision {
+            Some(previous) if previous == revision => return Ok(()),
+            Some(_) => return Err(conflict("Unexpected published revision")),
+            None => {}
+        }
+        self.publish(job, plan).await
+    }
+
+    pub(super) async fn mark_published(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &mut Plan,
+    ) -> AppResult<()> {
+        plan.published_revision = job.committed_content_revision;
+        self.save_plan(job, plan).await
     }
 
     async fn verify_commit(
@@ -676,6 +940,32 @@ impl ArchiveService {
         Ok(())
     }
 
+    async fn authorize_rejection(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &Plan,
+        store: &Storage,
+    ) -> AppResult<bool> {
+        let result = match (job.decision.as_deref(), &plan.winner) {
+            (Some("hard_reject" | "discard_source"), None) => return Ok(true),
+            (Some("reject_lower_quality"), Some(winner)) => winner.verify(self, job, store).await,
+            _ => Err(conflict("Missing or inconsistent rejection evidence")),
+        };
+        if let Err(error) = result {
+            self.transition(
+                job,
+                "needs_confirmation",
+                JobPatch {
+                    error_message: Some(error.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     async fn finish_disposal(
         &self,
         job: &ArchiveJobRow,
@@ -688,6 +978,9 @@ impl ArchiveService {
             self.verify_commit(job, plan, store).await?
         } else if job.status != "rejecting_source" || job.committed_content_revision.is_some() {
             return Err(conflict("Unauthorized disposal"));
+        }
+        if !old && !self.authorize_rejection(job, plan, store).await? {
+            return Ok(());
         }
         let mut pending = vec![];
         for (i, f) in plan
@@ -729,6 +1022,9 @@ impl ArchiveService {
             if is_path_referenced_elsewhere(&self.db, None, text(&f.src_path)?).await? {
                 return Err(conflict("Disposal target acquired a reference"));
             }
+            if !old && !self.authorize_rejection(job, plan, store).await? {
+                return Ok(());
+            }
             store
                 .change(
                     lease,
@@ -750,9 +1046,6 @@ impl ArchiveService {
         )
         .await?;
         cleanup(plan, store, lease).await;
-        if old {
-            self.publish(job, plan).await
-        }
         Ok(())
     }
 }
@@ -850,6 +1143,45 @@ impl ArchiveService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn archive_reconciliation_keeps_the_original_lease_and_winner_protection() -> AppResult<()>
+    {
+        let state = crate::runtime::tests::test_state();
+        let service = state.archive();
+        let winner = PathBuf::from("/movies/Film.mkv");
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "execution_id":Uuid::new_v4(), "task_id":Uuid::new_v4(),
+            "backend":{"Local":1}, "source_root":"/incoming", "cleanup":false,
+            "policy":"delete", "files":[{"role":"primary","src_path":"/incoming/Film.mkv",
+                "expected_size":123,"expected_fingerprint":"new","done":false}],
+            "winner":{"version_id":7,"path":winner,"content_revision":2,"fingerprint":"old"}
+        }))
+        .map_err(invalid)?;
+        let paths = plan.lock_paths();
+        let lease = storage::own(&state.indexing, &paths).await;
+        let guard = &state.indexing.path_protection;
+        assert!(guard.is_protected(1, &winner));
+        let mut waiting = std::pin::pin!(crate::media_cleanup::lock_removals(
+            &state.indexing,
+            &paths,
+            &[]
+        ));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let std::task::Poll::Ready(recovery) =
+            futures_util::poll!(std::pin::pin!(service.recovery_lease(Some(&lease), &plan)))
+        else {
+            return Err(internal("recovery attempted to reacquire its own locks"));
+        };
+        assert!(std::sync::Arc::ptr_eq(&lease, &recovery));
+        drop(lease);
+        assert!(guard.is_protected(1, &winner));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(recovery);
+        assert!(!guard.is_protected(1, &winner));
+        assert!(futures_util::poll!(&mut waiting).is_ready());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn archive_move_recovery_requires_one_matching_file() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;

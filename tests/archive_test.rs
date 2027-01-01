@@ -558,7 +558,14 @@ impl Case {
     async fn commit(&self, input: &ArchiveWashCommitInput) -> Result<()> {
         let revision = input.expected_content_revision + 1;
         let result = catalog::commit_archive_wash_tx(&self.db, input.clone()).await?;
-        assert_eq!(result.committed_content_revision, revision);
+        assert_eq!(
+            result,
+            catalog::ArchiveWashCommitOutcome::Committed {
+                target_entity_id: input.target_entity_id,
+                target_version_id: input.target_version_id,
+                committed_content_revision: revision,
+            }
+        );
         let checkpoint = self.job(input.job_id).await?;
         assert_eq!(checkpoint.status, "disposing_old");
         assert_eq!(checkpoint.committed_content_revision, Some(revision));
@@ -761,18 +768,25 @@ async fn archive_edition_buckets_coexist_and_active_playback_defers_wash() {
         };
         assert_eq!(report.incoming.edition_bucket, "IMAX Enhanced");
         assert_eq!(report.incumbents[0].score.edition_bucket, "Best");
-        let alt = c.arrival(imax, "Orbit/Orbit.IMAX.Enhanced.mkv", Some(best.entity_id)).await?;
-        assert_ne!(alt.id, best.id);
-        assert_eq!((alt.entity_id, alt.content_id), (best.entity_id, best.content_id));
-        assert_eq!(alt.extra_data["archive_spec"]["edition"], "IMAX Enhanced");
-        let primary: i64 = sqlx::query_scalar("SELECT primary_version_id FROM media_entities WHERE id=$1")
-            .bind(best.entity_id)
-            .fetch_one(&c.db)
+        let alt = c
+            .arrival(imax, "Orbit/Orbit.IMAX.Enhanced.mkv", Some(best.entity_id))
             .await?;
+        assert_ne!(alt.id, best.id);
+        assert_eq!(
+            (alt.entity_id, alt.content_id),
+            (best.entity_id, best.content_id)
+        );
+        assert_eq!(alt.extra_data["archive_spec"]["edition"], "IMAX Enhanced");
+        let primary: i64 =
+            sqlx::query_scalar("SELECT primary_version_id FROM media_entities WHERE id=$1")
+                .bind(best.entity_id)
+                .fetch_one(&c.db)
+                .await?;
         assert_eq!(primary, best.id);
         let input = c.staged(&best).await?;
         let (_, _, session) = c.app.create_and_login_user(&c.db, "player", false).await;
-        emby_db::repo::sessions::update_now_playing(&c.db, &session, Some(best.id), Some(123)).await?;
+        emby_db::repo::sessions::update_now_playing(&c.db, &session, Some(best.id), Some(123))
+            .await?;
         sqlx::query("UPDATE sessions SET capabilities=$1 WHERE id=$2")
             .bind(json!({"LinlangSessionState": {
                 "PlayerState": {"MediaSourceId": format!("mediasource_{}", best.id)}
@@ -784,12 +798,45 @@ async fn archive_edition_buckets_coexist_and_active_playback_defers_wash() {
         assert!(!catalog::is_version_actively_playing(&c.db, alt.id).await?);
         let failed = catalog::commit_archive_wash_tx(&c.db, input.clone()).await;
         assert!(
-            matches!(&failed, Err(emby_db::DbError::Conflict(reason)) if reason.contains("playing")),
+            matches!(
+                &failed,
+                Ok(catalog::ArchiveWashCommitOutcome::ActivePlayback)
+            ),
             "{failed:?}"
         );
-        assert_eq!(c.job(input.job_id).await?.status, "moving");
+        let moving = c.job(input.job_id).await?;
+        assert_eq!(moving.status, "moving");
+        // Crash after checkpointing the playback outcome but before restoring staging.
+        let manual = json!({"action":"wash_replace", "target_version_id":best.id});
+        let mut plan = input.operation_plan.clone();
+        plan["defer_for_playback"] = true.into();
+        plan["manual"] = manual.clone();
+        let facts =
+            json!({"fingerprint":moving.source_fingerprint, "source":input.media.media_sources[0]});
+        c.transition(
+            &moving,
+            "moving",
+            JobPatch {
+                operation_plan: Some(plan),
+                probed_facts: Some(facts.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
         c.app.state.archive().recover_on_startup().await?;
-        assert_eq!(c.item(best.id).await?.content_revision, best.content_revision);
+        let restored = c.job(moving.id).await?;
+        assert_eq!(restored.status, "deferred_in_use");
+        assert_eq!(restored.probed_facts, Some(facts));
+        let resolution: ResolveRequest =
+            serde_json::from_value(restored.operation_plan.context("missing resolution")?)?;
+        assert_eq!(resolution.action, ResolveAction::WashReplace);
+        assert_eq!(resolution.target_version_id, Some(best.id));
+        assert_eq!(fs::read(restored.source_path).await?, UPGRADE);
+        assert!(!fs::try_exists(&input.new_path).await?);
+        assert_eq!(
+            c.item(best.id).await?.content_revision,
+            best.content_revision
+        );
 
         // The writer rechecks all deferred jobs on its initial pass. The idle
         // sibling reaching evaluation proves that pass actually ran.
@@ -1001,9 +1048,60 @@ async fn archive_subtitle_only_incumbent_refills_or_reviews_never_zero_scores() 
         ));
         assert_eq!(probed.path, old.path);
         assert_eq!(probed.content_revision, old.content_revision);
+        rejection_recovery(&c, &probed).await?;
         Ok(())
     })
     .await;
+}
+
+async fn rejection_recovery(c: &Case, winner: &MediaItemRow) -> Result<()> {
+    let path = Path::new(winner.path.as_deref().context("missing winner")?);
+    let fp = fingerprint(path).await?.1;
+    let service = c.app.state.archive();
+    for case in ["valid", "stale_revision", "changed_file", "missing"] {
+        let job = c.claim(&format!("Lower-{case}.mkv"), ORIGINAL).await?;
+        let mut primary = primary(&job, path);
+        primary["dst_path"] = Value::Null;
+        let revision = winner.content_revision + i64::from(case == "stale_revision");
+        let plan = json!({
+            "execution_id":owner(&job)?, "task_id":c.task.id, "source_root":c.staging,
+            "backend":{"Local":fs::metadata(&c.staging).await?.dev()},
+            "cleanup":false, "policy":"delete", "files":[primary],
+            "winner":{"path":path, "version_id":winner.id, "content_revision":revision, "fingerprint":fp}
+        });
+        c.transition(
+            &job,
+            "rejecting_source",
+            JobPatch {
+                operation_plan: Some(plan),
+                target_version_id: Some(winner.id),
+                target_entity_id: Some(winner.entity_id),
+                target_library_id: Some(winner.library_id),
+                decision: Some("reject_lower_quality".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        match case {
+            "changed_file" => fs::write(path, b"replacement").await?,
+            "missing" => fs::remove_file(path).await?,
+            _ => {}
+        }
+        service.recover_on_startup().await?;
+        let after = c.job(job.id).await?;
+        if case == "valid" {
+            assert_eq!(after.status, "completed", "{:?}", after.error_message);
+            assert!(!fs::try_exists(&job.source_path).await?);
+        } else {
+            assert_eq!(
+                after.status, "needs_confirmation",
+                "{:?}",
+                after.error_message
+            );
+            assert_eq!(fs::read(&job.source_path).await?, ORIGINAL);
+        }
+    }
+    Ok(())
 }
 
 // Exercise the worker's own companion selection on an authorized disposal.
@@ -1050,7 +1148,7 @@ async fn discard_one_movie(c: &Case) -> Result<JoinHandle<()>> {
 #[tokio::test]
 #[ignore = "requires disposable PG19"]
 async fn archive_bdmv_package_and_shared_companion_subtitle_safety() {
-    isolated(|c| async move {
+    isolated(|mut c| async move {
         let service = c.app.state.archive();
         let package = c.staging.join("Disc/BDMV");
         fs::create_dir_all(package.join("STREAM")).await?;
@@ -1090,6 +1188,11 @@ async fn archive_bdmv_package_and_shared_companion_subtitle_safety() {
         service.recover_on_startup().await?;
         let failed = c.job(input.job_id).await?;
         assert_eq!(failed.status, "failed_needs_review");
+        assert_eq!(failed.operation_plan.as_ref().context("missing journal")?["published_revision"],
+            old.content_revision + 1);
+        assert!(matches!(c.events.try_recv()?, WebhookEvent::ArchiveWashed { item_id, .. } if item_id == old.id));
+        service.recover_on_startup().await?;
+        assert!(c.events.is_empty());
         ensure!(
             failed
                 .error_message
@@ -1101,6 +1204,10 @@ async fn archive_bdmv_package_and_shared_companion_subtitle_safety() {
         assert_eq!(fs::read(&sibling).await?, b"other movie");
         assert_eq!(fs::read(&input.expected_path).await?, ORIGINAL);
         assert!(!fs::try_exists(&input.recycle_paths[1]).await?);
+        let abandon: ResolveRequest = serde_json::from_value(json!({"action":"abandon"}))?;
+        service.resolve_job(failed.id, abandon).await?;
+        assert_eq!(c.job(failed.id).await?.status, "skipped");
+        assert_eq!(fs::read(&input.expected_path).await?, ORIGINAL);
         c.due(disc.id).await?;
         let worker = discard_one_movie(&c).await?;
         let review = c.wait_status(disc.id, "needs_confirmation").await?;
@@ -1167,6 +1274,30 @@ async fn archive_one_shot_event_stability_timer_identify_before_probe_and_crash_
             );
         }
         assert!(jobs::list_due_observations(&c.db, 10).await?.is_empty());
+        let first = &observations[0];
+        let check = jobs::VerifiedObservation {
+            id: first.id,
+            source_fingerprint: first.source_fingerprint.clone(),
+            observe_after_at: c.due(first.id).await?,
+        };
+        jobs::record_observation_failure(
+            &c.db,
+            &check,
+            jobs::ObservationFailure::Retry {
+                attempt: 1,
+                delay_secs: 5,
+            },
+            "timed out",
+        )
+        .await?;
+        let retried = c.job(first.id).await?;
+        assert_eq!(retried.status, "observing");
+        assert!(retried.observe_after_at > Some(check.observe_after_at));
+        assert_eq!(
+            retried.operation_plan,
+            Some(json!({"observation_retries":1}))
+        );
+        assert_eq!(jobs::promote_due_observations(&c.db, &[check]).await?, 0);
 
         // Hold every live FFmpeg permit through the terminal assertions. A
         // single attempted probe would stall evaluation before publication.
@@ -1193,6 +1324,19 @@ async fn archive_one_shot_event_stability_timer_identify_before_probe_and_crash_
             let path = Path::new(&job.source_path);
             assert_eq!(fs::read(path).await?, ORIGINAL);
             assert_eq!(fingerprint(path).await?.1, job.source_fingerprint);
+            fs::remove_file(path).await?;
+            for action in [
+                "wash_replace",
+                "keep_multi_version",
+                "discard_source",
+                "retry",
+            ] {
+                let req = serde_json::from_value(json!({"action":action}))?;
+                assert!(service.resolve_job(job.id, req).await.is_err());
+            }
+            let req = serde_json::from_value(json!({"action":"abandon"}))?;
+            service.resolve_job(job.id, req).await?;
+            assert_eq!(c.job(job.id).await?.status, "skipped");
         }
         c.stop(worker).await?;
         drop(permits);
@@ -1231,6 +1375,15 @@ async fn restrict_library(db: &PgPool, id: i64, expected: &str) -> Result<()> {
 
 async fn restrict_config(c: &Case) -> Result<()> {
     let cfg = &c.task.config;
+    let service = c.app.state.archive();
+    for result in [
+        service.delete_naming_rule(cfg.naming_rule_id).await,
+        service
+            .delete_quality_profile(cfg.movie_profile_id.context("movie profile")?)
+            .await,
+    ] {
+        assert!(matches!(result, Err(emby_app::AppError::Conflict(_))));
+    }
     for result in [
         jobs::delete_naming_rule(&c.db, cfg.naming_rule_id).await,
         jobs::delete_quality_profile(&c.db, cfg.movie_profile_id.context("movie profile")?).await,

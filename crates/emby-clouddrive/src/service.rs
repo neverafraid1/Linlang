@@ -624,19 +624,27 @@ impl CloudDriveWriteSession {
     /// Discover the backing mount without touching the target file. An
     /// unavailable configuration cannot establish that a path is local.
     pub async fn classify_route(&self, server_path: &Path) -> StorageRoute {
+        self.try_classify_route(server_path)
+            .await
+            .unwrap_or_else(|error| {
+                StorageRoute::unavailable(format!("CloudDrive2 mount discovery failed: {error}"))
+            })
+    }
+
+    /// Retain typed mount discovery failures for callers with a retry policy.
+    pub async fn try_classify_route(
+        &self,
+        server_path: &Path,
+    ) -> Result<StorageRoute, GrpcWebError> {
         let Some(path) = server_path.to_str() else {
-            return StorageRoute::unavailable("Server path is not valid UTF-8");
+            return Ok(StorageRoute::unavailable("Server path is not valid UTF-8"));
         };
         let snap = &self.snapshot;
-        match &snap.client {
-            // Playback can tolerate a stale table. A route used for a write
-            // must observe current mount flags and fail on discovery errors.
-            Ok(client) => match client.get_mount_points_fresh().await {
-                Ok(mounts) => PathResolver::classify_route(path, &mounts, client.overrides()),
-                Err(error) => StorageRoute::unavailable(format!(
-                    "CloudDrive2 mount discovery failed: {error}"
-                )),
-            },
+        Ok(match &snap.client {
+            Ok(client) => {
+                let mounts = client.get_mount_points_fresh().await?;
+                PathResolver::classify_route(path, &mounts, client.overrides())
+            }
             Err(_) if snap.config_loaded && !snap.config.is_configured() => {
                 match parse_prefix_overrides(&snap.config.path_prefix_overrides) {
                     Ok(rules) => PathResolver::classify_route(path, &[], &rules),
@@ -644,7 +652,7 @@ impl CloudDriveWriteSession {
                 }
             }
             Err(reason) => StorageRoute::unavailable(reason),
-        }
+        })
     }
 
     fn file_client(&self) -> Result<&CloudDriveClient, GrpcWebError> {

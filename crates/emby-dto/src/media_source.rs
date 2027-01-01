@@ -62,8 +62,9 @@ pub struct MediaStream {
     pub video_range_type: Option<String>,
     pub dv_profile: Option<u8>,
     pub dv_bl_signal_compatibility_id: Option<u8>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub is_atmos: bool,
+    /// Legacy streams omit this field. Only explicit false rules out Atmos.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_atmos: Option<bool>,
     pub localized_default: Option<String>,
     pub localized_forced: Option<String>,
     pub display_language: Option<String>,
@@ -232,13 +233,18 @@ mod tests {
         assert!(encoded.get("IsAtmos").is_none());
         let audio: MediaStream =
             serde_json::from_value(serde_json::json!({"Type":"Audio","IsAtmos":true}))?;
-        assert!(audio.is_atmos);
+        assert_eq!(audio.is_atmos, Some(true));
         assert_eq!(serde_json::to_value(audio)?["IsAtmos"], true);
         let old: MediaStream = serde_json::from_value(
             serde_json::json!({"Type":"Video", "VideoRangeType":"DoviProfile5"}),
         )?;
         assert_eq!(old.dv_profile, None);
-        assert!(!old.is_atmos);
+        assert_eq!(old.is_atmos, None);
+        assert!(serde_json::to_value(old)?.get("IsAtmos").is_none());
+        let plain: MediaStream =
+            serde_json::from_value(serde_json::json!({"Type":"Audio","IsAtmos":false}))?;
+        assert_eq!(plain.is_atmos, Some(false));
+        assert_eq!(serde_json::to_value(plain)?["IsAtmos"], false);
         Ok(())
     }
 

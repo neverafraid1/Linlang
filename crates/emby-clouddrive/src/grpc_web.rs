@@ -101,7 +101,7 @@ pub enum GrpcWebError {
 
 impl GrpcWebError {
     /// Only retry failures with a concrete transport or overload signal.
-    pub(crate) fn is_transient(&self) -> bool {
+    pub fn is_transient(&self) -> bool {
         match self {
             Self::Timeout(_) | Self::StreamTruncated(_) => true,
             Self::HttpStatus { status, .. } => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),

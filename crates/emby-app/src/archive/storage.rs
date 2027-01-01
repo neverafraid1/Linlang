@@ -34,7 +34,7 @@ pub(super) async fn read_local<T: Send + 'static>(
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), read)
         .await
-        .map_err(|_| AppError::BadGateway("Archive filesystem read timed out".into()))?
+        .map_err(|_| AppError::GatewayTimeout("Archive filesystem read timed out".into()))?
 }
 
 pub(super) fn text(p: &Path) -> AppResult<&str> {
@@ -73,6 +73,9 @@ pub(super) struct Location {
     // also sees its children, even if the remote paths have different names.
     server_path: PathBuf,
     pub path: PathBuf,
+    // Relative path below each existing directory, including a missing suffix.
+    // Two bind mounts can share a directory without sharing a server prefix.
+    directories: Vec<((u64, u64), PathBuf)>,
 }
 impl Location {
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -80,6 +83,12 @@ impl Location {
             || other.server_path.starts_with(&self.server_path)
             || (self.backend == other.backend
                 && (self.path.starts_with(&other.path) || other.path.starts_with(&self.path)))
+            || self.directories.iter().any(|(id, suffix)| {
+                other.directories.iter().any(|(other_id, other_suffix)| {
+                    id == other_id
+                        && (suffix.starts_with(other_suffix) || other_suffix.starts_with(suffix))
+                })
+            })
     }
     pub fn same_backend(&self, other: &Self) -> AppResult<()> {
         if self.backend != other.backend {
@@ -94,8 +103,7 @@ impl Location {
 
 #[cfg(unix)]
 // runtime-guard: allow-blocking(spawn_blocking-archive-location)
-fn local_location(p: &Path) -> AppResult<Location> {
-    use std::os::unix::fs::MetadataExt;
+fn existing_local(p: &Path) -> AppResult<(&Path, std::fs::Metadata)> {
     // Even a nonexistent suffix must not hide a dangling symlink.
     for ancestor in p.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
@@ -105,16 +113,38 @@ fn local_location(p: &Path) -> AppResult<Location> {
                 if meta.is_symlink() || std::fs::canonicalize(ancestor)? != ancestor {
                     return Err(invalid("Archive paths must be canonical and symlink-free"));
                 }
-                return Ok(Location {
-                    backend: Backend::Local(meta.dev()),
-                    server_path: p.into(),
-                    path: p.into(),
-                });
+                return Ok((ancestor, meta));
             }
         }
     }
     Err(invalid("No local filesystem for archive path"))
 }
+#[cfg(unix)]
+// runtime-guard: allow-blocking(spawn_blocking-archive-directory-identities)
+fn local_location(p: &Path) -> AppResult<Location> {
+    use std::os::unix::fs::MetadataExt;
+    let (existing, meta) = existing_local(p)?;
+    let mut directories = Vec::new();
+    if meta.is_dir() {
+        for dir in existing.ancestors() {
+            let m = std::fs::symlink_metadata(dir)?;
+            if !m.is_dir() {
+                return Err(conflict("Archive directory changed during resolution"));
+            }
+            directories.push((
+                (m.dev(), m.ino()),
+                p.strip_prefix(dir).map_err(invalid)?.to_owned(),
+            ));
+        }
+    }
+    Ok(Location {
+        backend: Backend::Local(meta.dev()),
+        server_path: p.into(),
+        path: p.into(),
+        directories,
+    })
+}
+
 #[cfg(not(unix))]
 fn local_location(_: &Path) -> AppResult<Location> {
     Err(invalid("Cannot verify local archive volume"))
@@ -131,6 +161,9 @@ impl Stamp {
 }
 // runtime-guard: allow-blocking(spawn_blocking-archive-fingerprint)
 fn local_stat(p: &Path) -> AppResult<Option<Stamp>> {
+    #[cfg(unix)]
+    existing_local(p)?;
+    #[cfg(not(unix))]
     local_location(p)?;
     let m = match std::fs::symlink_metadata(p) {
         Ok(m) => m,
@@ -310,8 +343,40 @@ pub(super) fn companions(video: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
     subs
 }
 
-fn remote_error(e: impl std::fmt::Display) -> AppError {
-    AppError::BadGateway(e.to_string())
+fn remote_error(e: emby_clouddrive::GrpcWebError) -> AppError {
+    if e.is_transient() {
+        AppError::ServiceUnavailable(e.to_string())
+    } else {
+        AppError::BadGateway(e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    LibraryRoot,
+    Writable,
+}
+
+fn cloud_location(p: &Path, route: StorageRoute, access: Access) -> AppResult<Option<Location>> {
+    match route {
+        StorageRoute::Local => Ok(None),
+        StorageRoute::CloudDrive {
+            cloud_path,
+            drive_key,
+            read_only,
+            is_mounted: true,
+            ..
+        } if drive_key != "/" && (!read_only || access == Access::LibraryRoot) => {
+            Ok(Some(Location {
+                backend: Backend::Cloud(drive_key),
+                server_path: p.into(),
+                path: cloud_path.into(),
+                directories: vec![],
+            }))
+        }
+        StorageRoute::CloudDriveUnavailable { reason } => Err(conflict(reason)),
+        _ => Err(invalid("Read-only, unmounted or virtual CloudDrive root")),
+    }
 }
 
 pub(super) struct Storage {
@@ -328,28 +393,20 @@ impl Storage {
             .as_ref()
             .ok_or_else(|| conflict("No active CloudDrive session"))
     }
+    pub async fn library_root(&self, p: &Path) -> AppResult<Location> {
+        self.resolve(p, Access::LibraryRoot).await
+    }
     pub async fn locate(&self, p: &Path) -> AppResult<Location> {
+        self.resolve(p, Access::Writable).await
+    }
+    async fn resolve(&self, p: &Path, access: Access) -> AppResult<Location> {
         if !valid_library_path(p) || text(p)?.contains('\\') {
             return Err(invalid("Invalid absolute archive path"));
         }
         if let Some(session) = &self.session {
-            match session.classify_route(p).await {
-                StorageRoute::Local => {}
-                StorageRoute::CloudDrive {
-                    cloud_path,
-                    drive_key,
-                    read_only: false,
-                    is_mounted: true,
-                    ..
-                } if drive_key != "/" => {
-                    return Ok(Location {
-                        backend: Backend::Cloud(drive_key),
-                        server_path: p.into(),
-                        path: cloud_path.into(),
-                    });
-                }
-                StorageRoute::CloudDriveUnavailable { reason } => return Err(conflict(reason)),
-                _ => return Err(invalid("Read-only, unmounted or virtual CloudDrive root")),
+            let route = session.try_classify_route(p).await.map_err(remote_error)?;
+            if let Some(location) = cloud_location(p, route, access)? {
+                return Ok(location);
             }
         }
         let p = p.to_owned();
@@ -603,7 +660,8 @@ mod tests {
             a.same_backend(&Location {
                 backend: Backend::Local(u64::MAX),
                 server_path: "/other".into(),
-                path: "/other".into()
+                path: "/other".into(),
+                directories: vec![]
             })
             .is_err()
         );
@@ -611,14 +669,56 @@ mod tests {
             backend: Backend::Cloud("A".into()),
             server_path: source.join("mount"),
             path: "/A/out".into(),
+            directories: vec![],
         };
         assert!(a.same_backend(&remote).is_err());
         assert!(a.overlaps(&remote));
         assert!(remote.overlaps(&Location {
             backend: Backend::Cloud("A".into()),
             server_path: "/alias".into(),
-            path: "/A/out/sub".into()
+            path: "/A/out/sub".into(),
+            directories: vec![]
         }));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_bind_mount_aliases_compare_relative_suffixes() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = local_location(tmp.path())?;
+        // Model a second mount namespace with the same real directory IDs.
+        let alias = |suffix: &str| -> AppResult<Location> {
+            let mut location = local_location(&tmp.path().join(suffix))?;
+            location.server_path = Path::new("/alias").join(suffix);
+            location.path = location.server_path.clone();
+            Ok(location)
+        };
+        assert!(root.overlaps(&alias("")?));
+        assert!(root.overlaps(&alias("missing/sub")?));
+        let dest = local_location(&tmp.path().join("missing"))?;
+        assert!(dest.overlaps(&alias("missing/sub")?));
+        assert!(!dest.overlaps(&alias("missing-other")?));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_read_only_library_participates_only_in_overlap_checks() -> AppResult<()> {
+        let route = || StorageRoute::CloudDrive {
+            cloud_path: "/drive/movies".into(),
+            drive_key: "drive".into(),
+            mount_root: "/mnt".into(),
+            is_mounted: true,
+            read_only: true,
+        };
+        let path = Path::new("/mnt/movies");
+        assert!(cloud_location(path, route(), Access::Writable).is_err());
+        let root = cloud_location(path, route(), Access::LibraryRoot)?
+            .ok_or_else(|| invalid("no route"))?;
+        let alias = cloud_location(Path::new("/alias"), route(), Access::LibraryRoot)?
+            .ok_or_else(|| invalid("no route"))?;
+        assert!(root.overlaps(&alias));
+        assert!(!root.overlaps(&local_location(Path::new("/tmp"))?));
         Ok(())
     }
 

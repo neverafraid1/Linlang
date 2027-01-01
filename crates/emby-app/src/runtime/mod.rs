@@ -294,6 +294,7 @@ pub struct ServiceFactory {
     pub budget: ResourceBudget,
     pub indexing: IndexingState,
     pub(crate) archive: Arc<crate::archive::ArchiveRuntime>,
+    pub playback: Arc<emby_playback::PlaybackRuntime>,
     pub jobs: JobRuntime,
     pub actor_enrichment: emby_scraping::scraper::ActorEnrichmentRuntime,
     pub(crate) import_admission: Arc<crate::emby_migration::MigrationAdmission>,
@@ -376,6 +377,7 @@ impl ServiceFactory {
         let (archive_tx, archive_rx) = mpsc::channel(1024);
         let state = Self {
             archive: Arc::new(crate::archive::ArchiveRuntime::new(archive_rx)),
+            playback: Arc::default(),
             media_cache: emby_catalog::MediaReadCache::new(),
             authorization: emby_catalog::AuthorizationCache::new(auth_cache_epoch.clone()),
             providers: emby_metadata::provider::ProviderResources::default(),

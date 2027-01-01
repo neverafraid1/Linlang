@@ -55,7 +55,7 @@ impl<'a> ServiceWiring<'a> {
             tasks: None,
             server_control_tx: None,
             logging: LogControl::default(),
-            playback: Arc::default(),
+            playback: app.playback.clone(),
             session_updates: Arc::new(SessionUpdates::default()),
             remote,
             artwork,

@@ -408,7 +408,8 @@ pub async fn delete_virtual_folder(
     }
     let deleted = LibraryAdminService::new(&state.db)
         .delete(library.id, LibraryDeleteIntent::Administrator)
-        .await?;
+        .await
+        .map_err(crate::error::reference_error)?;
     state.library_removed(deleted).await;
     Ok(())
 }

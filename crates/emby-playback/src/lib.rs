@@ -346,6 +346,7 @@ impl PlaybackSessionRuntime {
 #[derive(Default)]
 pub struct PlaybackRuntime {
     playback_lifecycle_locks: KeyedAsyncLocks<String>,
+    version_admissions: KeyedAsyncLocks<i64>,
     playback_runtimes: DashMap<String, PlaybackSessionRuntime>,
 }
 
@@ -363,6 +364,15 @@ impl PlaybackRuntime {
             })
             .map(|entry| entry.key().clone())
             .collect()
+    }
+
+    /// Serialize a wash with the gap between committing a playback report and
+    /// publishing its runtime snapshot. API keys can have no session row.
+    pub async fn admit_version(&self, version_id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        self.version_admissions
+            .lock_for(version_id)
+            .lock_owned()
+            .await
     }
 
     pub fn lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
@@ -495,11 +505,30 @@ impl PlaybackRuntime {
         });
     }
 
-    pub fn has_active_playback_at(&self, now: Instant) -> bool {
+    fn any_active_at(
+        &self,
+        now: Instant,
+        matches: impl Fn(&PlaybackRuntimeSnapshot) -> bool,
+    ) -> bool {
         self.playback_runtimes.iter().any(|entry| {
             let runtime = entry.value();
-            runtime.active.is_some()
-                && now.saturating_duration_since(runtime.cached_at) < PLAYBACK_ACTIVE_RUNTIME_TTL
+            now.saturating_duration_since(runtime.cached_at) < PLAYBACK_ACTIVE_RUNTIME_TTL
+                && runtime.active.as_ref().is_some_and(&matches)
+        })
+    }
+
+    pub fn has_active_playback_at(&self, now: Instant) -> bool {
+        self.any_active_at(now, |_| true)
+    }
+
+    pub fn is_version_active_at(&self, version_id: i64, now: Instant) -> bool {
+        self.any_active_at(now, |active| {
+            let resolved = if active.resolved_item_id > 0 {
+                active.resolved_item_id
+            } else {
+                active.item_id
+            };
+            resolved == version_id
         })
     }
 }

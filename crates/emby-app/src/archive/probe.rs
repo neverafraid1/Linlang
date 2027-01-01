@@ -23,6 +23,19 @@ use std::path::{Path, PathBuf};
 pub(super) fn streams(value: &Value) -> AppResult<Vec<MediaStream>> {
     serde_json::from_value(value.clone()).map_err(invalid)
 }
+pub(super) fn subtitle_streams(video: &Path, paths: &[PathBuf]) -> AppResult<Vec<Value>> {
+    let stem = video
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid("Missing video stem"))?;
+    Ok(emby_library::ingestion::build_external_subtitle_streams(
+        paths,
+        stem,
+        stem,
+        &[],
+    ))
+}
+
 pub(super) fn has_video(streams: &[MediaStream]) -> bool {
     streams
         .iter()
@@ -31,7 +44,7 @@ pub(super) fn has_video(streams: &[MediaStream]) -> bool {
 fn audio_label(s: &MediaStream) -> Option<String> {
     let codec = s.codec.as_deref()?;
     let normalized = match codec.to_ascii_lowercase().as_str() {
-        "eac3" => "DDP",
+        "eac3" | "e-ac-3" | "ddp" => "DDP",
         "dts"
             if s.profile
                 .as_deref()
@@ -42,10 +55,21 @@ fn audio_label(s: &MediaStream) -> Option<String> {
         "truehd" => "TrueHD",
         _ => codec,
     };
-    Some(format!(
-        "{normalized}{}",
-        if s.is_atmos { " Atmos" } else { "" }
-    ))
+    let atmos = match s.is_atmos {
+        Some(value) => value,
+        None if matches!(normalized, "TrueHD" | "DDP") => {
+            let profile = s.profile.as_deref()?;
+            if let Some(label) = emby_media::probe::atmos_profile(codec, profile) {
+                return Some(label.into());
+            }
+            match profile.trim().to_ascii_lowercase().as_str() {
+                "truehd (non-atmos)" | "e-ac-3 without joc" => false,
+                _ => return None,
+            }
+        }
+        None => false,
+    };
+    Some(format!("{normalized}{}", if atmos { " Atmos" } else { "" }))
 }
 // A scope film often has its black bars cropped (e.g. 3840 × 1608).
 // Keep the same width thresholds as the Telegram quality label.
@@ -81,12 +105,15 @@ fn video_facts(facts: &mut ContainerFactsInput, s: &MediaStream) {
         Some(Range::Hdr10Plus) => Known("HDR10+".into()),
         Some(Range::Hdr10) => Known("HDR10".into()),
         Some(Range::HyperLogGamma) => Known("HLG".into()),
-        Some(Range::DolbyVision) => match s.dv_bl_signal_compatibility_id {
-            Some(1) => Known("HDR10".into()),
-            Some(4) => Known("HLG".into()),
-            Some(0 | 2) => Absent,
-            _ => Unknown,
-        },
+        Some(Range::DolbyVision) => {
+            use emby_media::probe::{DynamicRange, dovi_base_layer};
+            match dovi_base_layer(s.dv_bl_signal_compatibility_id) {
+                DynamicRange::DolbyVisionWithHdr10 => Known("HDR10".into()),
+                DynamicRange::DolbyVisionWithHlg => Known("HLG".into()),
+                _ if matches!(s.dv_bl_signal_compatibility_id, Some(0 | 2)) => Absent,
+                _ => Unknown,
+            }
+        }
         _ => match s.video_range_type.as_deref().or(s.video_range.as_deref()) {
             Some("SDR") => Absent,
             Some(v) => Known(v.into()),
@@ -351,7 +378,7 @@ mod tests {
     fn archive_evaluating_reuses_matching_probe_and_rejects_other_content() -> AppResult<()> {
         let path = Path::new("/incoming/Example.mkv");
         let fact = json!({"fingerprint":"unchanged","source":{"Size":4096,"MediaStreams":[
-            {"Type":"Video","Width":3840,"Height":2160,"Codec":"hevc","DvProfile":7,"DvBlSignalCompatibilityId":1,"ExtendedVideoType":"DolbyVision"},
+            {"Type":"Video","Width":3840,"Height":2160,"Codec":"hevc","DvProfile":7,"DvBlSignalCompatibilityId":6,"ExtendedVideoType":"DolbyVision"},
             {"Index":1,"Type":"Audio","Codec":"truehd","IsAtmos":true}
         ]}});
         let cached = cached_probe(&fact, "unchanged", path)?;
@@ -370,6 +397,58 @@ mod tests {
         assert_eq!(
             spec.audio_codec.known().map(String::as_str),
             Some("TrueHD Atmos")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_legacy_atmos_is_unknown_unless_profile_proves_it() -> AppResult<()> {
+        let path = Path::new("/in/Film.mkv");
+        let parsed = parse_media_name("Film.mkv", &[], &[]).map_err(invalid)?;
+        for (audio, expected) in [
+            (json!({"Codec":"truehd"}), TriState::Unknown),
+            (
+                json!({"Codec":"eac3","Profile":"unknown"}),
+                TriState::Unknown,
+            ),
+            (
+                json!({"Codec":"eac3","Profile":"JOC"}),
+                TriState::Known("DDP Atmos".into()),
+            ),
+            (
+                json!({"Codec":"truehd","IsAtmos":false}),
+                TriState::Known("TrueHD".into()),
+            ),
+            (json!({"Codec":"aac"}), TriState::Known("aac".into())),
+        ] {
+            let mut audio = audio;
+            audio["Type"] = "Audio".into();
+            let tracks = streams(&json!([{"Type":"Video"},audio]))?;
+            assert_eq!(
+                spec_for(&parsed, path, 10, &tracks, None)?.audio_codec,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_incoming_and_catalog_sidecars_score_the_same_language() -> AppResult<()> {
+        let files = ["Film.mkv", "Film.zh.srt", "Film.2.mkv", "Film.2.en.srt"].map(PathBuf::from);
+        let companions = storage::companions(&files[0], &files);
+        let parsed = parse_media_name("Film.mkv", &[], &[]).map_err(invalid)?;
+        let mut tracks = streams(&serde_json::json!([{"Type":"Video","Height":1080}]))?;
+        tracks.extend(streams(&Value::Array(subtitle_streams(
+            &files[0],
+            &companions,
+        )?))?);
+        let incoming = spec_for(&parsed, &files[0], 100, &tracks, None)?;
+        let old = streams(&serde_json::json!([{"Type":"Video","Height":1080},
+            {"Type":"Subtitle","IsExternal":true,"Language":"zh"}]))?;
+        assert_eq!(incoming.subtitle, TriState::Known("zh".into()));
+        assert_eq!(
+            incoming.subtitle,
+            spec_for(&parsed, &files[0], 100, &old, None)?.subtitle
         );
         Ok(())
     }

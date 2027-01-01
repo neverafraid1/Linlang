@@ -108,10 +108,7 @@ pub(super) fn is_external_subtitle(stream: &JsonValue) -> bool {
         && emby_core::media_info::subtitle_is_external(stream) == Some(true)
 }
 
-pub(in crate::repo::items) fn merge_external_subtitles(
-    probed: &JsonValue,
-    existing: Vec<JsonValue>,
-) -> JsonValue {
+pub fn merge_external_subtitles(probed: &JsonValue, existing: Vec<JsonValue>) -> JsonValue {
     let mut streams = probed.as_array().cloned().unwrap_or_default();
     let mut paths: HashSet<_> = streams
         .iter()
@@ -543,6 +540,7 @@ pub(super) async fn replace_media_content_tx(
         .value(
             VerCol::ExtraData,
             extra_data
+                .sub(Expr::val("archive_spec").cast_as("text"))
                 .sub(Expr::val("ChaptersProbedEmpty").cast_as("text"))
                 .sub(Expr::val("SourceTypeSwitched").cast_as("text")),
         )

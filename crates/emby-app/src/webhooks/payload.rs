@@ -3,8 +3,8 @@
 use chrono::Utc;
 use emby_catalog::item_dto::row_to_dto_with_server_id;
 use emby_core::webhook::{
-    DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
-    UserWebhookKind,
+    ArchiveWashNotification, DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind,
+    TaskWebhookKind, UserWebhookKind,
 };
 use emby_db::models::MediaItemRow;
 use emby_dto::{
@@ -131,6 +131,96 @@ pub fn server_info(server_name: &str, server_id: &str) -> NotificationServerInfo
 pub fn is_remote_url_path(path: &str) -> bool {
     let trimmed = path.trim();
     trimmed.contains("://")
+}
+
+fn looks_like_unix_path_token(word: &str) -> bool {
+    let token = word.trim_matches([
+        '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '“', '”', '‘', '’',
+        '（', '）', '【', '】', '《', '》', '，', '；', '：',
+    ]);
+    token.starts_with("~/")
+        || token
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.contains('/'))
+}
+
+fn has_windows_drive_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(3).enumerate().any(|(i, window)| {
+        window[0].is_ascii_alphabetic()
+            && window[1] == b':'
+            && window[2] == b'/'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+    })
+}
+
+fn is_path_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"'
+                    | '`'
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '“'
+                    | '‘'
+                    | '（'
+                    | '【'
+                    | '《'
+            )
+    })
+}
+
+fn has_spaced_unix_path(text: &str) -> bool {
+    let mut prev = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == '/' && is_path_prefix_boundary(prev) {
+            let rest = &text[idx + 1..];
+            let starts_segment = rest.chars().next().is_some_and(|next| {
+                !next.is_whitespace() && !matches!(next, '/' | '\'' | '"' | ')' | ']' | '}')
+            });
+            if starts_segment && rest.contains('/') {
+                return true;
+            }
+        }
+        prev = Some(ch);
+    }
+    false
+}
+
+// Omit the whole field if a title or task error contains a private path.
+pub(super) fn display_text(raw: &str) -> Option<&str> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text.contains('\\')
+        || is_remote_url_path(text)
+        || has_windows_drive_path(text)
+        || has_spaced_unix_path(text)
+        || text.split_whitespace().any(looks_like_unix_path_token)
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Archive labels may originate from filenames or diagnostic text. Omit
+/// unsafe fields entirely on both transports, before any HTML encoding.
+pub(super) fn archive_display_text(raw: &str) -> Option<&str> {
+    let text = display_text(raw)?;
+    if text.starts_with('/')
+        || text.contains("./")
+        || text.contains("//")
+        || emby_core::redaction::redact_log_text(text) != text
+    {
+        return None;
+    }
+    Some(text)
 }
 
 fn sanitize_streams(streams: &mut [MediaStream]) {
@@ -421,6 +511,77 @@ pub(super) fn build_library_new_item_payload(
     }
 }
 
+pub(super) fn build_wash_payload(
+    library_id: i64,
+    item_id: i64,
+    series_id: Option<i64>,
+    summary: &ArchiveWashNotification,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let title = archive_display_text(&summary.title).unwrap_or("未命名");
+    let mut item = json!({
+        "Id": item_id.to_string(),
+        "LibraryId": library_id.to_string(),
+        "SeriesId": series_id.map(|id| id.to_string()),
+        "Name": title,
+        "Type": archive_display_text(&summary.media_type),
+        "ProductionYear": summary.year,
+        "OldQuality": archive_display_text(&summary.old_quality_label),
+        "NewQuality": archive_display_text(&summary.new_quality_label),
+        "OldScore": summary.old_score,
+        "NewScore": summary.new_score,
+        "OldSizeBytes": summary.old_size_bytes,
+        "NewSizeBytes": summary.new_size_bytes,
+        "ReleaseGroup": summary.release_group.as_deref().and_then(archive_display_text),
+    });
+    strip_null_fields(&mut item);
+    WebhookPayload {
+        item: Some(item),
+        ..WebhookPayload::new(
+            "archive.washed",
+            format!("{title} · 洗版升级"),
+            server_name,
+            server_id,
+        )
+    }
+}
+
+pub(super) fn build_confirmation_payload(
+    library_id: i64,
+    task_id: Uuid,
+    task_name: &str,
+    pending_count: usize,
+    reason_counts: &[(String, usize)],
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let reasons: Vec<_> = reason_counts
+        .iter()
+        .filter_map(|(reason, n)| {
+            Some(json!({"Reason": archive_display_text(reason)?, "Count": n}))
+        })
+        .collect();
+    let mut item = json!({
+        "LibraryId": library_id.to_string(),
+        "TaskId": task_id.to_string(),
+        "TaskName": archive_display_text(task_name),
+        "PendingCount": pending_count,
+        "ReasonCounts": reasons,
+    });
+    strip_null_fields(&mut item);
+    WebhookPayload {
+        severity: "Warning".into(),
+        item: Some(item),
+        ..WebhookPayload::new(
+            "archive.needs_confirmation",
+            format!("有 {pending_count} 个待整理文件需要人工确认"),
+            server_name,
+            server_id,
+        )
+    }
+}
+
 pub(super) fn build_library_deleted_payload(
     summary: &DeletedItemSummary,
     server_name: &str,
@@ -659,6 +820,42 @@ pub(super) fn build_startup_payload(server_name: &str, server_id: &str) -> Webho
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn archive_webhooks_expose_only_scoped_display_data() -> serde_json::Result<()> {
+        let summary = ArchiveWashNotification {
+            title: "Movie".into(),
+            old_quality_label: "https://server/private".into(),
+            new_quality_label: "DV/HDR10".into(),
+            release_group: Some("/private/group".into()),
+            ..Default::default()
+        };
+        let washed = serde_json::to_value(build_wash_payload(8, 7, None, &summary, "srv", "id"))?;
+        assert_eq!(washed["Item"]["LibraryId"], "8");
+        assert_eq!(washed["Item"]["NewQuality"], "DV/HDR10");
+        assert!(washed["Item"].get("OldQuality").is_none());
+        assert!(washed["Item"].get("SeriesId").is_none());
+        assert!(!washed.to_string().contains("private"));
+        let reasons = vec![("低置信度".into(), 1), ("token=private".into(), 1)];
+        let review = serde_json::to_value(build_confirmation_payload(
+            9,
+            Uuid::nil(),
+            "token=private",
+            2,
+            &reasons,
+            "srv",
+            "id",
+        ))?;
+        assert_eq!(review["Event"], "archive.needs_confirmation");
+        assert_eq!(review["Item"]["LibraryId"], "9");
+        assert_eq!(review["Item"]["PendingCount"], 2);
+        assert_eq!(
+            review["Item"]["ReasonCounts"],
+            json!([{"Reason":"低置信度","Count":1}])
+        );
+        assert!(!review.to_string().contains("private"));
+        Ok(())
+    }
 
     #[test]
     fn media_conversion_strips_signed_urls_before_any_event_uses_the_dto() {

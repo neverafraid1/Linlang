@@ -24,7 +24,7 @@ use tokio::{
 };
 
 use super::batching::{
-    BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, RecentSeriesMessage,
+    ArchiveBatch, BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, RecentSeriesMessage,
     span_episode_count,
 };
 use super::config::{TelegramImageMode, TelegramTarget, normalize_telegram_api_base_url};
@@ -33,7 +33,7 @@ use super::format::{
     MediaSpecSummary, RenderedTelegramMessage, SeriesBatchCardInput, TELEGRAM_CAPTION_UTF16_LIMIT,
     TELEGRAM_TEXT_UTF16_LIMIT, TelegramEffect, compress_episode_spans, format_episode_spans,
     render_bulk_digest, render_generic_event, render_movie_card, render_series_batch_card,
-    render_single_episode_card, render_test_card,
+    render_single_episode_card, render_test_card, render_wash_card,
 };
 use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg_with_abort};
 use super::rate_limit::{ChatThrottle, reserve_chat_for_test};
@@ -491,6 +491,9 @@ async fn prepare(
         target.image_mode
     };
     match job {
+        TelegramDeliveryJob::Archive(batch) => {
+            archive(deps, endpoint, mode, batch, recent, server_name).await
+        }
         TelegramDeliveryJob::Movie {
             library_id,
             entity_id,
@@ -545,6 +548,63 @@ async fn prepare(
             generic_event(deps.db, endpoint, event, server_name).await
         }
     }
+}
+
+async fn archive(
+    deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
+    mode: TelegramImageMode,
+    batch: &ArchiveBatch,
+    recent: Option<RecentSeriesMessage>,
+    server_name: &str,
+) -> DbResult<Option<Prepared>> {
+    if !endpoint.matches_event(batch.event.event_id(), None, batch.event.library_id(), None) {
+        return Ok(None);
+    }
+    let WebhookEvent::ArchiveWashed {
+        library_id,
+        item_id,
+        series_id,
+        summary,
+    } = batch.event.as_ref()
+    else {
+        return generic_event(deps.db, endpoint, &batch.event, server_name).await;
+    };
+    let message = batch
+        .edit_key()
+        .map(|_| batch.series_message(recent, Deadline::now()));
+    let render = |limit| {
+        let coverage = message
+            .as_ref()
+            .map(|msg| (msg.merged_spans.as_slice(), msg.total_count));
+        render_wash_card(summary, coverage, limit)
+    };
+    let mut prepared = if let Some(previous) = message.as_ref().filter(|msg| msg.message_id > 0) {
+        Prepared::new(edit_card(previous, render))
+    } else {
+        // Public version IDs are not artwork entity IDs. Resolve them only for
+        // fresh image sends, and never take artwork from another library.
+        let jpeg = if mode != TelegramImageMode::TextOnly
+            && let Some(row) = items::get_by_id(deps.db, *item_id).await?
+            && row.library_id == *library_id
+            && row.series_id == *series_id
+            && row.r#type == summary.media_type.as_ref()
+        {
+            let target = if row.r#type == "Episode" {
+                episode_photo(&row)
+            } else {
+                TelegramPhotoTarget::Movie {
+                    entity_id: row.entity_id,
+                }
+            };
+            deps.photo(endpoint, target, mode).await
+        } else {
+            None
+        };
+        Prepared::card(jpeg, render)
+    };
+    prepared.series = message;
+    Ok(Some(prepared))
 }
 
 async fn library_name(db: &PgPool, id: i64) -> DbResult<Option<String>> {
@@ -723,9 +783,16 @@ fn edit_series(
     message: &RecentSeriesMessage,
     input: &SeriesBatchCardInput<'_>,
 ) -> TelegramApiAction {
-    let text = render_series_batch_card(input, TELEGRAM_TEXT_UTF16_LIMIT);
+    edit_card(message, |limit| render_series_batch_card(input, limit))
+}
+
+fn edit_card(
+    message: &RecentSeriesMessage,
+    render: impl Fn(usize) -> RenderedTelegramMessage,
+) -> TelegramApiAction {
+    let text = render(TELEGRAM_TEXT_UTF16_LIMIT);
     if message.has_photo {
-        let caption = render_series_batch_card(input, TELEGRAM_CAPTION_UTF16_LIMIT);
+        let caption = render(TELEGRAM_CAPTION_UTF16_LIMIT);
         TelegramApiAction::EditMessageCaption {
             message_id: message.message_id,
             caption_html: caption.text,
@@ -985,7 +1052,10 @@ async fn event_names(
     event: &WebhookEvent,
 ) -> DbResult<Option<EventNames>> {
     match event {
-        WebhookEvent::LibraryNew { .. } => Ok(None),
+        WebhookEvent::LibraryNew { .. } | WebhookEvent::ArchiveWashed { .. } => Ok(None),
+        WebhookEvent::ArchiveNeedsConfirmation { library_id, .. } => Ok(endpoint
+            .matches_library(*library_id)
+            .then(EventNames::default)),
         WebhookEvent::LibraryDeleted { library_id, items } => {
             if items.is_empty() || !endpoint.matches_library(*library_id) {
                 return Ok(None);
@@ -1054,6 +1124,98 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn archive_series_prepares_committed_cards_and_edits_without_catalog_reads()
+    -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let deps = service.telegram_deps();
+        let mut endpoint = telegram_endpoint()?;
+        endpoint.event_ids.insert("archive.washed".into());
+        let make_batch = |id| {
+            let mut event = crate::webhooks::dispatcher::wash_event(id, Some(42));
+            if let WebhookEvent::ArchiveWashed { summary, .. } = &mut event {
+                summary.tmdb_id = Some("31587".into());
+                summary.imdb_id = Some("tt0070643".into());
+                summary.overview = Some("简介 & 🔥".repeat(1000).into());
+            }
+            ArchiveBatch::new(&endpoint, Arc::new(event))
+                .ok_or_else(|| anyhow::anyhow!("missing wash batch"))
+        };
+        let first = make_batch(1)?;
+        let next = make_batch(2)?;
+        let Some(sent) = archive(
+            &deps,
+            &endpoint,
+            TelegramImageMode::TextOnly,
+            &first,
+            None,
+            "Test",
+        )
+        .await?
+        else {
+            panic!("expected a new wash")
+        };
+        let TelegramApiAction::SendMessage {
+            text_html,
+            inline_buttons,
+            effect_id,
+        } = sent.action
+        else {
+            panic!("expected a text send")
+        };
+        assert_eq!(effect_id, Some(TelegramEffect::Party.as_effect_id()));
+        assert_eq!(inline_buttons.len(), 2);
+        assert!(
+            inline_buttons
+                .iter()
+                .all(|button| !button.text.contains('↗'))
+        );
+        assert!(text_html.contains("S01E01") && text_html.contains("洗版升级"));
+        let Some(mut recent) = sent.series else {
+            panic!("missing series state")
+        };
+        recent.message_id = 53;
+        for has_photo in [true, false] {
+            recent.has_photo = has_photo;
+            let Some(updated) = archive(
+                &deps,
+                &endpoint,
+                TelegramImageMode::BackdropFirst,
+                &next,
+                Some(recent.clone()),
+                "Test",
+            )
+            .await?
+            else {
+                panic!("missing wash edit")
+            };
+            let (body, buttons) = match updated.action {
+                TelegramApiAction::EditMessageCaption {
+                    message_id: 53,
+                    caption_html,
+                    inline_buttons,
+                    fallback_fresh_text_html,
+                    ..
+                } if has_photo => {
+                    assert!(caption_html.len() <= TELEGRAM_CAPTION_UTF16_LIMIT);
+                    assert!(fallback_fresh_text_html.contains("S01E01–E02"));
+                    (caption_html, inline_buttons)
+                }
+                TelegramApiAction::EditMessageText {
+                    message_id: 53,
+                    text_html,
+                    inline_buttons,
+                } if !has_photo => (text_html, inline_buttons),
+                _ => panic!("unexpected series edit"),
+            };
+            assert_eq!(buttons, inline_buttons);
+            assert!(body.contains("S01E01–E02") && body.contains("共 2 集"));
+            assert!(body.contains("洗版升级") && !body.contains("本次入库"));
+        }
+        assert_eq!(deps.db.size(), 0);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn retired_or_shutting_down_job_skips_lookup_and_delivery() -> crate::AppResult<()> {
@@ -1285,6 +1447,7 @@ mod tests {
 
     fn edit_key() -> EditCacheKey {
         EditCacheKey {
+            event_kind: "library.new",
             endpoint_id: Uuid::new_v4(),
             updated_at: Utc::now(),
             library_id: 1,

@@ -191,6 +191,9 @@ impl NotificationEndpoint {
         device_id: Option<&str>,
     ) -> bool {
         let (category, _) = event_id.split_once('.').unwrap_or_default();
+        if category.eq_ignore_ascii_case("archive") && library_id.is_none() {
+            return false;
+        }
         let media =
             category.eq_ignore_ascii_case("playback") || category.eq_ignore_ascii_case("item");
         let user_scoped = media || category.eq_ignore_ascii_case("user");
@@ -355,6 +358,21 @@ mod tests {
             corrupt.device_ids.push(" ".into());
             assert!(NotificationEndpoint::from_row(&corrupt).is_err());
         }
+    }
+
+    #[test]
+    fn archive_subscriptions_require_the_matching_library() -> AppResult<()> {
+        for row in [webhook_row(), telegram_row()] {
+            let mut endpoint = NotificationEndpoint::from_row(&row)?;
+            for id in ["archive.washed", "archive.needs_confirmation"] {
+                assert!(!endpoint.matches_event(id, None, Some(42), None));
+                endpoint.event_ids.insert(id.into());
+                assert!(endpoint.matches_event(id, None, Some(42), None));
+                assert!(!endpoint.matches_event(id, None, Some(41), None));
+                assert!(!endpoint.matches_event(id, None, None, None));
+            }
+        }
+        Ok(())
     }
 
     #[test]

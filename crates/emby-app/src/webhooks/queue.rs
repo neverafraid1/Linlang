@@ -3,8 +3,8 @@ use super::NotificationEndpoint;
 use super::dispatcher::{ConfigSnapshot, WebhookDeliveryRecord};
 use super::payload::WebhookPayload;
 use super::telegram::batching::{
-    BulkDigestUnit, EditCacheKey, MAX_SERIES_BATCH_VERSION_IDS, ReadyTelegramJob, SeriesBatchKey,
-    TelegramCoalescer,
+    ArchiveBatch, ArchiveKey, BulkDigestUnit, DebounceWindow, EditCacheKey,
+    MAX_SERIES_BATCH_VERSION_IDS, ReadyTelegramJob, SeriesBatchKey, TelegramCoalescer,
 };
 use super::telegram::dispatch::TelegramWorkerFeedback;
 use super::telegram::rate_limit::{ChatReservationGuard, ChatThrottle, reserve_chat};
@@ -109,6 +109,7 @@ impl DeliveryJob {
 
 #[derive(Clone)]
 pub(super) enum TelegramDeliveryJob {
+    Archive(Box<ArchiveBatch>),
     Movie {
         library_id: i64,
         entity_id: i64,
@@ -186,6 +187,7 @@ impl From<ReadyTelegramJob> for TelegramDeliveryJob {
 impl TelegramDeliveryJob {
     fn estimated_bytes(&self) -> usize {
         let heap = match self {
+            Self::Archive(batch) => batch.heap_bytes(),
             Self::Movie { .. } | Self::SingleEpisode { .. } => 0,
             Self::SeriesBatch { version_ids, .. } => size_of_val(version_ids.as_slice()),
             Self::BulkDigest { units, .. } => {
@@ -204,12 +206,16 @@ impl TelegramDeliveryJob {
 
     pub(super) fn event_id(&self) -> &'static str {
         match self {
+            Self::Archive(batch) => batch.event.event_id(),
             Self::GenericEvent { event } => event.event_id(),
             _ => "library.new",
         }
     }
 
     pub(super) fn edit_key(&self, endpoint: &NotificationEndpoint) -> Option<EditCacheKey> {
+        if let Self::Archive(batch) = self {
+            return batch.edit_key();
+        }
         let Self::SeriesBatch {
             library_id,
             series_entity_id,
@@ -219,6 +225,7 @@ impl TelegramDeliveryJob {
             return None;
         };
         Some(EditCacheKey {
+            event_kind: "library.new",
             endpoint_id: endpoint.id,
             updated_at: endpoint.updated_at,
             library_id: *library_id,
@@ -230,6 +237,35 @@ impl TelegramDeliveryJob {
 // Charge the allocation behind each Arc to every destination retaining it.
 fn event_heap_bytes(event: &WebhookEvent) -> usize {
     match event {
+        WebhookEvent::ArchiveWashed { summary, .. } => {
+            summary.title.len()
+                + summary.original_title.heap_bytes()
+                + summary.media_type.len()
+                + summary.season_episode.heap_bytes()
+                + summary.genres.capacity() * size_of::<String>()
+                + summary.genres.iter().map(String::capacity).sum::<usize>()
+                + summary.overview.heap_bytes()
+                + summary.library_name.len()
+                + summary.edition_bucket.heap_bytes()
+                + summary.old_quality_label.len()
+                + summary.new_quality_label.len()
+                + summary.audio_label.heap_bytes()
+                + summary.release_group.heap_bytes()
+                + summary.tmdb_id.heap_bytes()
+                + summary.imdb_id.heap_bytes()
+        }
+        WebhookEvent::ArchiveNeedsConfirmation {
+            task_name,
+            reason_counts,
+            ..
+        } => {
+            task_name.capacity()
+                + reason_counts.capacity() * size_of::<(String, usize)>()
+                + reason_counts
+                    .iter()
+                    .map(|(reason, _)| reason.capacity())
+                    .sum::<usize>()
+        }
         WebhookEvent::LibraryNew { item_ids, .. } => item_ids.capacity() * size_of::<i64>(),
         WebhookEvent::LibraryDeleted { items, .. } => {
             let summaries = items.iter().map(|item| {
@@ -300,6 +336,21 @@ fn event_heap_bytes(event: &WebhookEvent) -> usize {
 
 trait HeapBytes {
     fn heap_bytes(&self) -> usize;
+}
+
+impl HeapBytes for Box<str> {
+    fn heap_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl HeapBytes for ArchiveBatch {
+    fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of::<WebhookEvent>()
+            + event_heap_bytes(&self.event)
+            + self.episode_bytes()
+    }
 }
 
 impl HeapBytes for String {
@@ -402,6 +453,9 @@ struct EndpointQueue {
 #[derive(Default)]
 pub(super) struct Deliveries {
     endpoints: HashMap<Uuid, EndpointQueue>,
+    // Unlike library batches these retain display strings. Reserve both a
+    // delivery slot and its bytes throughout the debounce window.
+    archives: HashMap<ArchiveKey, (DebounceWindow, ArchiveBatch)>,
     ready: VecDeque<Uuid>,
     owners: HashMap<tokio::task::Id, TaskOwner>,
     pub(super) count: usize,
@@ -525,6 +579,7 @@ impl Deliveries {
         snapshot: &ConfigSnapshot,
         groups: &mut HashMap<SeriesGroupKey, PendingSeriesGroup>,
     ) {
+        self.take_archives(|key, _| snapshot.live(key.endpoint_id, key.updated_at).is_none());
         groups.retain(|key, group| {
             let live = snapshot.live(key.endpoint_id, key.updated_at).is_some();
             if !live {
@@ -643,6 +698,113 @@ impl Deliveries {
             ext_ep,
             ext_global,
         )
+    }
+
+    pub(super) fn enqueue_archive(
+        &mut self,
+        endpoint: &NotificationEndpoint,
+        batch: ArchiveBatch,
+        pending: &TelegramCoalescer,
+    ) {
+        let Some(target) = endpoint.target.as_telegram() else {
+            return;
+        };
+        let now = Deadline::now();
+        let Some(window) = batch.window(target, now) else {
+            self.publish_archive(batch, pending);
+            return;
+        };
+        let id = endpoint.id;
+        if let Some((timer, existing)) = self.archives.get_mut(&batch.key) {
+            if let Some(q) = self.endpoints.get_mut(&id)
+                && merge_archive(existing, &batch, &mut q.bytes, &mut self.bytes)
+            {
+                timer.slide(now);
+            }
+            return;
+        }
+        let bytes = size_of::<TelegramDeliveryJob>() + batch.heap_bytes();
+        if !self.room(id, bytes, pending) {
+            warn!(%id, "Archive notification queue at capacity");
+            return;
+        }
+        let q = self.endpoints.entry(id).or_default();
+        q.grouped += 1;
+        q.bytes += bytes;
+        self.count += 1;
+        self.bytes += bytes;
+        self.archives.insert(batch.key, (window, batch));
+    }
+
+    fn take_archives(
+        &mut self,
+        mut take: impl FnMut(&ArchiveKey, Deadline) -> bool,
+    ) -> Vec<ArchiveBatch> {
+        let mut batches: Vec<_> = self
+            .archives
+            .extract_if(|key, (timer, _)| take(key, timer.flush_at))
+            .map(|(_, (timer, batch))| (timer.flush_at, batch))
+            .collect();
+        batches.sort_unstable_by_key(|(due, batch)| (*due, batch.key));
+        batches
+            .into_iter()
+            .map(|(_, batch)| {
+                let id = batch.key.endpoint_id;
+                let bytes = size_of::<TelegramDeliveryJob>() + batch.heap_bytes();
+                if let Some(q) = self.endpoints.get_mut(&id) {
+                    q.bytes -= bytes;
+                    self.bytes -= bytes;
+                }
+                self.release_group(id, 1);
+                batch
+            })
+            .collect()
+    }
+
+    pub(super) fn has_pending_archives(&self) -> bool {
+        !self.archives.is_empty()
+    }
+
+    pub(super) fn flush_archives(
+        &mut self,
+        now: Deadline,
+        snapshot: &ConfigSnapshot,
+        pending: &TelegramCoalescer,
+    ) {
+        for batch in self.take_archives(|_, due| due <= now) {
+            if snapshot
+                .live(batch.key.endpoint_id, batch.key.updated_at)
+                .is_some()
+            {
+                self.publish_archive(batch, pending);
+            }
+        }
+    }
+
+    fn publish_archive(&mut self, batch: ArchiveBatch, pending: &TelegramCoalescer) {
+        let id = batch.key.endpoint_id;
+        let skip = usize::from(self.is_in_flight(id));
+        if let Some(q) = self.endpoints.get_mut(&id) {
+            for delivery in q.items.iter_mut().skip(skip).rev() {
+                if delivery.attempts == 0
+                    && let DeliveryJob::Telegram {
+                        job: TelegramDeliveryJob::Archive(existing),
+                        ..
+                    } = &mut delivery.job
+                    && existing.key == batch.key
+                {
+                    merge_archive(existing, &batch, &mut q.bytes, &mut self.bytes);
+                    return;
+                }
+            }
+        }
+        self.push_telegram(
+            id,
+            batch.key.updated_at,
+            TelegramDeliveryJob::Archive(Box::new(batch)),
+            pending.endpoint_pending_units(id),
+            pending.pending_units(),
+        );
     }
 
     fn push_job(
@@ -839,6 +1001,7 @@ impl Deliveries {
     }
 
     pub(super) fn drop_pending_telegram_on_shutdown(&mut self) {
+        self.take_archives(|_, _| true);
         self.endpoints.retain(|&id, q| {
             let mut active = self.owners.values().any(|owner| owner.endpoint_id == id);
             let drop_head = !active
@@ -868,6 +1031,7 @@ impl Deliveries {
         self.endpoints
             .values()
             .filter_map(|q| q.parked.as_ref()?.deadline())
+            .chain(self.archives.values().map(|(window, _)| window.flush_at))
             .min()
     }
 
@@ -925,6 +1089,32 @@ impl Deliveries {
     }
 }
 
+// Check the candidate before replacing the queued snapshot. A clone may
+// shrink spare capacity, so account for decreases as well as growth.
+fn merge_archive(
+    batch: &mut ArchiveBatch,
+    incoming: &ArchiveBatch,
+    endpoint_bytes: &mut usize,
+    global_bytes: &mut usize,
+) -> bool {
+    let mut candidate = batch.clone();
+    if !candidate.merge(incoming) {
+        return false;
+    }
+    let before = batch.heap_bytes();
+    let after = candidate.heap_bytes();
+    if *endpoint_bytes - before + after > ENDPOINT_BYTES
+        || *global_bytes - before + after > GLOBAL_BYTES
+    {
+        warn!(id = %batch.key.endpoint_id, "Archive notification byte budget exhausted");
+        return false;
+    }
+    *endpoint_bytes = *endpoint_bytes - before + after;
+    *global_bytes = *global_bytes - before + after;
+    *batch = candidate;
+    true
+}
+
 fn merge_versions(
     existing: &mut Vec<i64>,
     overflow: &mut usize,
@@ -947,11 +1137,82 @@ fn merge_versions(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        dispatcher::{delivery_record, retry_after, sample_config},
+        dispatcher::{delivery_record, retry_after, sample_config, telegram_endpoint, wash_event},
         payload::build_test_payload,
     };
     use super::*;
     use reqwest::header::HeaderMap;
+
+    #[tokio::test(start_paused = true)]
+    async fn archive_reservations_balance_on_flush_merge_retry_and_retirement() -> anyhow::Result<()>
+    {
+        let endpoint = Arc::new(telegram_endpoint()?);
+        let mut snapshot = ConfigSnapshot::default();
+        let id = endpoint.id;
+        snapshot.endpoints.insert(id, endpoint.clone());
+        let mut queues = Deliveries::default();
+        let pending = TelegramCoalescer::new();
+        let enqueue = |queues: &mut Deliveries, item| {
+            let Some(batch) = ArchiveBatch::new(&endpoint, Arc::new(wash_event(item, Some(7))))
+            else {
+                panic!("missing archive batch")
+            };
+            queues.enqueue_archive(&endpoint, batch, &pending);
+        };
+        for item in 1..=3 {
+            enqueue(&mut queues, item);
+            enqueue(&mut queues, item);
+            assert_eq!(
+                queues.next_wakeup(),
+                Some(Deadline::now() + Duration::from_secs(5))
+            );
+            tokio::time::advance(Duration::from_secs(5)).await;
+            queues.flush_archives(Deadline::now(), &snapshot, &pending);
+            assert!(queues.next_wakeup().is_none());
+            assert_eq!(queues.bytes, queues.endpoints[&id].bytes);
+            assert_eq!(
+                queues.bytes,
+                queues
+                    .queued_jobs(id)
+                    .map(DeliveryJob::byte_len)
+                    .sum::<usize>()
+            );
+            if item == 2 {
+                assert_eq!(queues.count, 1);
+                assert_eq!(queues.ready.pop_front(), Some(id));
+                let failed = Attempt {
+                    retryable: true,
+                    ..Attempt::skipped()
+                };
+                assert!(queues.park(id, &snapshot, &failed));
+                tokio::time::advance(TELEGRAM_RETRY_DELAYS[0]).await;
+                queues.wake_due(Deadline::now());
+            }
+        }
+        let counts: Vec<_> = queues
+            .queued_jobs(id)
+            .map(|job| {
+                let DeliveryJob::Telegram {
+                    job: TelegramDeliveryJob::Archive(batch),
+                    ..
+                } = job
+                else {
+                    panic!("expected wash")
+                };
+                batch.series_message(None, Deadline::now()).total_count
+            })
+            .collect();
+        assert_eq!(counts, [2, 1]);
+        enqueue(&mut queues, 4);
+        queues.invalidate(&ConfigSnapshot::default(), &mut HashMap::new());
+        assert_eq!((queues.count, queues.bytes), (0, 0));
+        assert!(queues.endpoints.is_empty() && queues.next_wakeup().is_none());
+        enqueue(&mut queues, 5);
+        queues.drop_pending_telegram_on_shutdown();
+        assert_eq!((queues.count, queues.bytes), (0, 0));
+        assert!(queues.endpoints.is_empty() && queues.next_wakeup().is_none());
+        Ok(())
+    }
 
     #[test]
     fn batch_queue_preserves_thousand_deletes_and_prior_playback_order() {

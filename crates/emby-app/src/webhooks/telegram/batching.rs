@@ -2,15 +2,18 @@
 //! Confirmed series edits bypass the publication window and its digest threshold.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use emby_core::webhook::WebhookEvent;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::config::TelegramTarget;
-use super::format::{EpisodeSpan, compress_episode_spans};
+use super::format::{DEFAULT_BULK_DIGEST_PREVIEW_LIMIT, EpisodeSpan, compress_episode_spans};
 use crate::webhooks::channel::NotificationEndpoint;
+use crate::webhooks::payload::archive_display_text;
 
 pub const MAX_SERIES_BATCH_VERSION_IDS: usize = 500;
 pub const MAX_PUBLISH_WINDOW_UNITS: usize = 500;
@@ -100,6 +103,7 @@ pub struct SeriesBatchKey {
 impl SeriesBatchKey {
     pub fn edit_key(self) -> EditCacheKey {
         EditCacheKey {
+            event_kind: "library.new",
             endpoint_id: self.endpoint_id,
             updated_at: self.updated_at,
             library_id: self.library_id,
@@ -110,6 +114,7 @@ impl SeriesBatchKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EditCacheKey {
+    pub event_kind: &'static str,
     pub endpoint_id: Uuid,
     pub updated_at: DateTime<Utc>,
     pub library_id: i64,
@@ -273,14 +278,22 @@ impl From<BulkDigestUnit> for ReadyTelegramJob {
 }
 
 #[derive(Debug)]
-struct DebounceWindow {
+pub(in crate::webhooks) struct DebounceWindow {
     first_seen_at: Instant,
-    flush_at: Instant,
+    pub(in crate::webhooks) flush_at: Instant,
     debounce: Duration,
     max_batch: Duration,
 }
 
 impl DebounceWindow {
+    fn series(target: &TelegramTarget, now: Instant) -> Self {
+        Self::new(
+            now,
+            Duration::from_secs(u64::from(target.debounce_seconds)),
+            Duration::from_secs(u64::from(target.max_batch_seconds)),
+        )
+    }
+
     fn new(now: Instant, debounce: Duration, max_batch: Duration) -> Self {
         Self {
             first_seen_at: now,
@@ -290,9 +303,211 @@ impl DebounceWindow {
         }
     }
 
-    fn slide(&mut self, now: Instant) {
+    pub(in crate::webhooks) fn slide(&mut self, now: Instant) {
         self.flush_at = (now + self.debounce).min(self.first_seen_at + self.max_batch);
     }
+}
+
+// Committed comparisons never enter the library.new publication/digest windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum ArchiveKind {
+    WashSeries(i64),
+    WashItem(i64),
+    Confirmation(Uuid),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(in crate::webhooks) struct ArchiveKey {
+    pub endpoint_id: Uuid,
+    pub updated_at: DateTime<Utc>,
+    library_id: i64,
+    event_kind: ArchiveKind,
+}
+
+/// Retain one committed comparison as the representative for the series,
+/// plus bounded identifiers and episode coverage for subsequent edits.
+#[derive(Clone)]
+pub(in crate::webhooks) struct ArchiveBatch {
+    pub key: ArchiveKey,
+    pub event: Arc<WebhookEvent>,
+    episodes: Vec<(i64, Option<EpisodeSpan>)>,
+    overflow: usize,
+}
+
+impl ArchiveBatch {
+    pub fn new(endpoint: &NotificationEndpoint, event: Arc<WebhookEvent>) -> Option<Self> {
+        let mut episodes = Vec::new();
+        let event_kind = match event.as_ref() {
+            WebhookEvent::ArchiveWashed {
+                item_id,
+                series_id: Some(series),
+                summary,
+                ..
+            } if endpoint.group_items => {
+                episodes.push((
+                    *item_id,
+                    summary.season_episode.as_deref().and_then(wash_span),
+                ));
+                ArchiveKind::WashSeries(*series)
+            }
+            WebhookEvent::ArchiveWashed { item_id, .. } => ArchiveKind::WashItem(*item_id),
+            WebhookEvent::ArchiveNeedsConfirmation { task_id, .. } => {
+                ArchiveKind::Confirmation(*task_id)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            key: ArchiveKey {
+                endpoint_id: endpoint.id,
+                updated_at: endpoint.updated_at,
+                library_id: event.library_id()?,
+                event_kind,
+            },
+            event,
+            episodes,
+            overflow: 0,
+        })
+    }
+
+    pub fn window(&self, target: &TelegramTarget, now: Instant) -> Option<DebounceWindow> {
+        match self.key.event_kind {
+            ArchiveKind::WashItem(_) => None,
+            ArchiveKind::WashSeries(_) => Some(DebounceWindow::series(target, now)),
+            ArchiveKind::Confirmation(_) => Some(DebounceWindow::new(
+                now,
+                STAGE_B_DEBOUNCE,
+                STAGE_B_MAX_WINDOW,
+            )),
+        }
+    }
+
+    pub fn edit_key(&self) -> Option<EditCacheKey> {
+        let ArchiveKind::WashSeries(series_entity_id) = self.key.event_kind else {
+            return None;
+        };
+        Some(EditCacheKey {
+            event_kind: self.event.event_id(),
+            endpoint_id: self.key.endpoint_id,
+            updated_at: self.key.updated_at,
+            library_id: self.key.library_id,
+            series_entity_id,
+        })
+    }
+
+    pub fn episode_bytes(&self) -> usize {
+        self.episodes.capacity() * size_of::<(i64, Option<EpisodeSpan>)>()
+    }
+
+    pub fn merge(&mut self, incoming: &Self) -> bool {
+        if self.key != incoming.key {
+            return false;
+        }
+        if let WebhookEvent::ArchiveNeedsConfirmation {
+            pending_count,
+            reason_counts,
+            ..
+        } = incoming.event.as_ref()
+        {
+            let WebhookEvent::ArchiveNeedsConfirmation {
+                pending_count: total,
+                reason_counts: counts,
+                ..
+            } = Arc::make_mut(&mut self.event)
+            else {
+                return false;
+            };
+            *total = total.saturating_add(*pending_count);
+            add_reasons(counts, reason_counts);
+            return true;
+        }
+        let before = (self.episodes.len(), self.overflow);
+        self.overflow = self.overflow.saturating_add(incoming.overflow);
+        for &(id, span) in &incoming.episodes {
+            if !self.episodes.iter().any(|entry| entry.0 == id) {
+                if self.episodes.len() < MAX_SERIES_BATCH_VERSION_IDS {
+                    self.episodes.push((id, span));
+                } else {
+                    self.overflow = self.overflow.saturating_add(1);
+                }
+            }
+        }
+        before != (self.episodes.len(), self.overflow)
+    }
+
+    pub fn series_message(
+        &self,
+        recent: Option<RecentSeriesMessage>,
+        now: Instant,
+    ) -> RecentSeriesMessage {
+        let mut message = recent.unwrap_or_else(|| RecentSeriesMessage {
+            message_id: 0,
+            has_photo: false,
+            sent_at: now,
+            last_updated_at: now,
+            merged_spans: Vec::new(),
+            merged_entity_ids: HashSet::new(),
+            extra_count: 0,
+            total_count: 0,
+            total_bytes: 0,
+        });
+        let mut spans = Vec::new();
+        let mut numbered = Vec::new();
+        let mut unnumbered = Vec::new();
+        for &(id, span) in &self.episodes {
+            if let Some(span) = span {
+                spans.push(span);
+                numbered.push(id);
+            } else {
+                unnumbered.push(id);
+            }
+        }
+        message.merge_batch(&spans, &numbered, &unnumbered, self.overflow, 0, now);
+        message
+    }
+}
+
+pub(in crate::webhooks) fn prepare_telegram_event(mut event: WebhookEvent) -> Arc<WebhookEvent> {
+    if let WebhookEvent::ArchiveNeedsConfirmation { reason_counts, .. } = &mut event {
+        let raw = std::mem::take(reason_counts);
+        add_reasons(reason_counts, &raw);
+    }
+    Arc::new(event)
+}
+
+// Preserve the total even when the number of distinct reasons exceeds the
+// digest preview. Never retain raw diagnostic paths as grouping labels.
+fn add_reasons(counts: &mut Vec<(String, usize)>, incoming: &[(String, usize)]) {
+    for (reason, n) in incoming {
+        if *n == 0 {
+            continue;
+        }
+        let reason = archive_display_text(reason).unwrap_or("其他");
+        if let Some((_, count)) = counts.iter_mut().find(|(name, _)| name == reason) {
+            *count = count.saturating_add(*n);
+        } else if counts.len() < DEFAULT_BULK_DIGEST_PREVIEW_LIMIT {
+            counts.push((reason.to_owned(), *n));
+        } else if let Some((_, count)) = counts.iter_mut().find(|(name, _)| name == "其他") {
+            *count = count.saturating_add(*n);
+        } else if let Some((name, count)) = counts.last_mut() {
+            *name = "其他".into();
+            *count = count.saturating_add(*n);
+        }
+    }
+}
+
+fn wash_span(label: &str) -> Option<EpisodeSpan> {
+    let (season, episodes) = label.strip_prefix('S')?.split_once('E')?;
+    let season = season.parse().ok()?;
+    let (first, rest) = episodes.split_at(episodes.bytes().take_while(u8::is_ascii_digit).count());
+    let start = first.parse().ok()?;
+    let end = if rest.is_empty() {
+        start
+    } else {
+        let (end, tail) =
+            emby_core::episode_range::parse_episode_range_continuation(Some(season), start, rest)?;
+        tail.is_empty().then_some(end)?
+    };
+    (season >= 0).then_some(EpisodeSpan { season, start, end })
 }
 
 #[derive(Debug)]
@@ -308,11 +523,7 @@ struct PendingSeriesBatch {
 impl PendingSeriesBatch {
     fn new(target: &TelegramTarget, now: Instant) -> Self {
         Self {
-            timer: DebounceWindow::new(
-                now,
-                Duration::from_secs(u64::from(target.debounce_seconds)),
-                Duration::from_secs(u64::from(target.max_batch_seconds)),
-            ),
+            timer: DebounceWindow::series(target, now),
             edit_window: Duration::from_secs(u64::from(target.edit_window_minutes) * 60),
             bulk_digest_threshold: target.bulk_digest_threshold,
             version_ids: Vec::new(),
@@ -675,6 +886,7 @@ impl TelegramCoalescer {
                 (
                     msg.last_updated_at,
                     msg.sent_at,
+                    key.event_kind,
                     key.library_id,
                     key.series_entity_id,
                     key.updated_at,
@@ -809,6 +1021,7 @@ mod tests {
 
     fn edit_key(ep: &NotificationEndpoint, series_entity_id: i64) -> EditCacheKey {
         EditCacheKey {
+            event_kind: "library.new",
             endpoint_id: ep.id,
             updated_at: ep.updated_at,
             library_id: 1,
@@ -843,6 +1056,86 @@ mod tests {
         );
         assert_eq!(TelegramItemKind::from_media_type("episode"), None);
         assert_eq!(TelegramItemKind::from_media_type("Series"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wash_batches_deduplicate_and_keep_library_edits_separate() {
+        let ep = endpoint(1, 5);
+        let wash = |id| {
+            let event = crate::webhooks::dispatcher::wash_event(id, Some(9));
+            ArchiveBatch::new(&ep, Arc::new(event))
+        };
+        let Some(mut batch) = wash(1) else {
+            panic!("missing wash batch")
+        };
+        let Some(duplicate) = wash(1) else {
+            panic!("missing duplicate")
+        };
+        let Some(next) = wash(2) else {
+            panic!("missing second wash")
+        };
+        assert_eq!(batch.key, next.key);
+        assert!(!batch.merge(&duplicate));
+        assert!(batch.merge(&next));
+        let Some(key) = batch.edit_key() else {
+            panic!("expected a series edit")
+        };
+        let library = edit_key(&ep, 9);
+        assert_eq!(key.event_kind, "archive.washed");
+        assert_eq!(library.event_kind, "library.new");
+        assert_ne!(key, library);
+        let mut cache = TelegramCoalescer::new();
+        cache.record_sent_series(library, message(10));
+        cache.record_sent_series(key, message(20));
+        let lookup = |k| {
+            cache
+                .lookup_recent_series(k, Duration::from_secs(60), Instant::now())
+                .map(|msg| msg.message_id)
+        };
+        assert_eq!(lookup(&library), Some(10));
+        assert_eq!(lookup(&key), Some(20));
+        let merged = batch.series_message(None, Instant::now());
+        assert_eq!(merged.total_count, 2);
+        assert_eq!(
+            merged.merged_spans,
+            [EpisodeSpan {
+                season: 1,
+                start: 1,
+                end: 2
+            }]
+        );
+        let Some(last) = wash(3) else {
+            panic!("missing last wash")
+        };
+        let merged = last.series_message(Some(merged), Instant::now());
+        assert_eq!(merged.total_count, 3);
+        assert_eq!(merged.merged_spans[0].end, 3);
+    }
+
+    #[test]
+    fn wash_ranges_follow_catalog_limits_and_confirmation_previews_keep_totals() {
+        assert_eq!(
+            wash_span("S02E03-E05"),
+            Some(EpisodeSpan {
+                season: 2,
+                start: 3,
+                end: 5
+            })
+        );
+        assert_eq!(wash_span("S02E03-E05/private"), None);
+        assert_eq!(wash_span("S02E03-E500"), None);
+        let mut reasons = Vec::new();
+        for n in 0..20 {
+            add_reasons(&mut reasons, &[(format!("原因 {n}"), 1)]);
+        }
+        add_reasons(
+            &mut reasons,
+            &[("原因 0".into(), 2), ("/private/path".into(), 3)],
+        );
+        assert_eq!(reasons.len(), DEFAULT_BULK_DIGEST_PREVIEW_LIMIT);
+        assert_eq!(reasons[0].1, 3);
+        assert!(reasons.iter().any(|(label, _)| label == "其他"));
+        assert_eq!(reasons.iter().map(|(_, n)| n).sum::<usize>(), 25);
     }
 
     #[tokio::test(start_paused = true)]

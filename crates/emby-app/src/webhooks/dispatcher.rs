@@ -23,17 +23,18 @@ use uuid::Uuid;
 
 use super::payload::{
     NotificationSessionInfo, NotificationUserDto, PlaybackDetails, build_admin_payload,
-    build_group_payload, build_library_deleted_payload, build_library_new_item_payload,
-    build_playback_payload, build_startup_payload, build_task_payload, build_test_payload,
-    build_user_data_payload, build_user_event_payload,
+    build_confirmation_payload, build_group_payload, build_library_deleted_payload,
+    build_library_new_item_payload, build_playback_payload, build_startup_payload,
+    build_task_payload, build_test_payload, build_user_data_payload, build_user_event_payload,
+    build_wash_payload,
 };
 use super::queue::{
     Attempt, Deliveries, DeliveryJob, EncodedPayload, MAX_GLOBAL_QUEUE, PendingSeriesGroup,
     SeriesGroupKey, TelegramDeliveryJob,
 };
 use super::telegram::batching::{
-    ReadyTelegramJob, RecentSeriesMessage, SeriesBatchKey, TelegramCoalescer, TelegramEnqueueItem,
-    TelegramItemKind,
+    ArchiveBatch, ReadyTelegramJob, RecentSeriesMessage, SeriesBatchKey, TelegramCoalescer,
+    TelegramEnqueueItem, TelegramItemKind,
 };
 use super::telegram::config::telegram_outbound_policy;
 use super::telegram::dispatch::{
@@ -183,6 +184,13 @@ impl WebhookConfig {
         if !self.event_ids.contains(&event_id.to_ascii_lowercase()) {
             return false;
         }
+        if event_id
+            .split_once('.')
+            .is_some_and(|(category, _)| category.eq_ignore_ascii_case("archive"))
+            && library_id.is_none()
+        {
+            return false;
+        }
         let (user_scoped, device_scoped) = event_filter_dimensions(event_id);
         if user_scoped || user_id.is_some() {
             if self.is_self_notification {
@@ -230,27 +238,24 @@ pub(super) struct ConfigSnapshot {
 
 impl ConfigSnapshot {
     fn subscribers(&self, event: &WebhookEvent) -> Vec<Arc<NotificationEndpoint>> {
-        let (user_id, library_id, device_id) = match event {
-            WebhookEvent::LibraryNew { library_id, .. }
-            | WebhookEvent::LibraryDeleted { library_id, .. } => (None, Some(*library_id), None),
+        let library_id = event.library_id();
+        let (user_id, device_id) = match event {
             WebhookEvent::Playback {
-                user_id,
-                library_id,
-                device_id,
-                ..
-            } => (*user_id, *library_id, Some(device_id.as_str())),
+                user_id, device_id, ..
+            } => (*user_id, Some(device_id.as_str())),
             WebhookEvent::ItemUserData {
-                user_id,
-                library_id,
-                device_id,
-                ..
-            } => (Some(*user_id), *library_id, Some(device_id.as_str())),
+                user_id, device_id, ..
+            } => (Some(*user_id), Some(device_id.as_str())),
             WebhookEvent::User {
                 user_id, device_id, ..
-            } => (*user_id, None, device_id.as_deref()),
-            WebhookEvent::ScheduledTask { .. }
+            } => (*user_id, device_id.as_deref()),
+            WebhookEvent::LibraryNew { .. }
+            | WebhookEvent::LibraryDeleted { .. }
+            | WebhookEvent::ArchiveWashed { .. }
+            | WebhookEvent::ArchiveNeedsConfirmation { .. }
+            | WebhookEvent::ScheduledTask { .. }
             | WebhookEvent::AdminNotification { .. }
-            | WebhookEvent::SystemStartup => (None, None, None),
+            | WebhookEvent::SystemStartup => (None, None),
         };
         let event_id = event.event_id();
         self.endpoints
@@ -900,11 +905,14 @@ impl WebhookService {
     }
 
     async fn flush_telegram(&self, state: &mut DispatchState, now: Deadline) {
-        if state.coalescer.pending_units() == 0 {
+        if state.coalescer.pending_units() == 0 && !state.queues.has_pending_archives() {
             return;
         }
         let ready = {
             let snapshot = self.configs.read().await;
+            state
+                .queues
+                .flush_archives(now, &snapshot, &state.coalescer);
             state.coalescer.flush_all_due(
                 now,
                 |id, rev| snapshot.live(id, rev).is_some(),
@@ -1108,6 +1116,7 @@ impl WebhookService {
 
     fn skip_event(&self, event: &WebhookEvent) -> bool {
         match event {
+            WebhookEvent::ArchiveNeedsConfirmation { pending_count, .. } => *pending_count == 0,
             WebhookEvent::LibraryDeleted { items, .. } => items.is_empty(),
             WebhookEvent::User {
                 kind: UserWebhookKind::AuthenticationFailed,
@@ -1165,6 +1174,34 @@ impl WebhookService {
         let server_id = &self.server_id;
         let payload = match event {
             WebhookEvent::LibraryNew { .. } => return Ok(()),
+            WebhookEvent::ArchiveWashed {
+                library_id,
+                item_id,
+                series_id,
+                summary,
+            } => build_wash_payload(
+                library_id,
+                item_id,
+                series_id,
+                &summary,
+                &server_name,
+                server_id,
+            ),
+            WebhookEvent::ArchiveNeedsConfirmation {
+                library_id,
+                task_id,
+                task_name,
+                pending_count,
+                reason_counts,
+            } => build_confirmation_payload(
+                library_id,
+                task_id,
+                &task_name,
+                pending_count,
+                &reason_counts,
+                &server_name,
+                server_id,
+            ),
             WebhookEvent::LibraryDeleted { items, .. } => {
                 for summary in &items {
                     if state.queues.full_for_all(&subscribers, &state.coalescer) {
@@ -1363,8 +1400,14 @@ fn enqueue_telegram_event(
     subscribers: &[Arc<NotificationEndpoint>],
     event: WebhookEvent,
 ) {
-    let event = Arc::new(event);
+    let event = super::telegram::batching::prepare_telegram_event(event);
     for endpoint in subscribers {
+        if let Some(batch) = ArchiveBatch::new(endpoint, Arc::clone(&event)) {
+            state
+                .queues
+                .enqueue_archive(endpoint, batch, &state.coalescer);
+            continue;
+        }
         state.queues.push_telegram(
             endpoint.id,
             endpoint.updated_at,
@@ -1818,6 +1861,31 @@ pub(super) fn telegram_endpoint() -> AppResult<NotificationEndpoint> {
 }
 
 #[cfg(test)]
+pub(super) fn wash_event(item_id: i64, series_id: Option<i64>) -> WebhookEvent {
+    WebhookEvent::ArchiveWashed {
+        library_id: 1,
+        item_id,
+        series_id,
+        summary: emby_core::webhook::ArchiveWashNotification {
+            title: "Show".into(),
+            media_type: if series_id.is_some() {
+                "Episode"
+            } else {
+                "Movie"
+            }
+            .into(),
+            season_episode: series_id.map(|_| format!("S01E{item_id:02}").into()),
+            library_name: "库".into(),
+            old_quality_label: "1080p".into(),
+            new_quality_label: "4K".into(),
+            old_score: 18.2,
+            new_score: 46.8,
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::webhooks::telegram::{
@@ -1825,6 +1893,276 @@ mod tests {
         rate_limit::PRIVATE_CHAT_INTERVAL,
     };
     use emby_core::webhook::{ItemUserDataWebhookKind, PlaybackWebhookKind};
+
+    fn review_event(library_id: i64, task: u128) -> WebhookEvent {
+        WebhookEvent::ArchiveNeedsConfirmation {
+            library_id,
+            task_id: Uuid::from_u128(task),
+            task_name: "TV <&>".into(),
+            pending_count: 2,
+            reason_counts: vec![("平局".into(), 1), ("低<置信度>".into(), 1)],
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_delivery_retries_only_failed_endpoint_and_redacts_transport_errors()
+    -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let service = Arc::new(
+            crate::runtime::tests::test_state()
+                .with_webhook_sender(tx)
+                .webhooks(),
+        );
+        let mut ep = sample_config();
+        ep.event_ids.insert("archive.washed".into());
+        let EndpointTarget::Webhook(target) = &mut ep.target else {
+            panic!("expected webhook")
+        };
+        target.url = format!("http://{}/private?token=secret", listener.local_addr()?);
+        target.enable_multipart_form_data = false;
+        let mut other = ep.clone();
+        other.id = Uuid::new_v4();
+        let EndpointTarget::Webhook(second) = &mut other.target else {
+            panic!("expected webhook")
+        };
+        second.url = format!("http://{}/ok", listener.local_addr()?);
+        for endpoint in [ep, other] {
+            service
+                .configs
+                .write()
+                .await
+                .endpoints
+                .insert(endpoint.id, Arc::new(endpoint));
+        }
+        let mut state = DispatchState::default();
+        service.events.emit_webhook(wash_event(11, None));
+        service.handle_event(rx.try_recv()?, &mut state).await?;
+        assert_eq!(state.queues.count, 2);
+        let mut workers = JoinSet::new();
+        service.dispatch_due(&mut state, &mut workers).await;
+        // No receiver has answered. The publisher can still complete another send.
+        service.events.emit_webhook(review_event(1, 9));
+        assert_eq!(rx.try_recv()?.event_id(), "archive.needs_confirmation");
+        let mut failed_calls = 0;
+        for round in 0..2 {
+            let attempts = workers.len();
+            assert_eq!(attempts, 2 - round);
+            for _ in 0..attempts {
+                let (socket, _) = listener.accept().await?;
+                let mut reader = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    anyhow::ensure!(reader.read_line(&mut headers).await? > 0);
+                }
+                let len = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .ok_or_else(|| anyhow::anyhow!("missing payload length"))?
+                    .parse::<usize>()?;
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).await?;
+                let payload: Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(payload["Event"], "archive.washed");
+                assert_eq!(payload["Item"]["Id"], "11");
+                let status = if headers.starts_with("POST /private") {
+                    failed_calls += 1;
+                    if round == 0 {
+                        "503 Unavailable"
+                    } else {
+                        "403 Forbidden"
+                    }
+                } else {
+                    "204 No Content"
+                };
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+            }
+            while let Some(joined) = workers.join_next_with_id().await {
+                service.finish_delivery(&mut state, joined).await;
+            }
+            if round == 0 {
+                assert_eq!(state.queues.count, 1);
+                let retry_at = state
+                    .queues
+                    .next_wakeup()
+                    .ok_or_else(|| anyhow::anyhow!("missing retry deadline"))?;
+                state.queues.wake_due(retry_at);
+                service.dispatch_due(&mut state, &mut workers).await;
+            }
+        }
+        assert_eq!(failed_calls, 2);
+        assert_eq!(state.queues.count, 0);
+        let records = service.deliveries();
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|record| record.success));
+        assert!(
+            records
+                .iter()
+                .any(|record| record.error.as_deref() == Some("HTTP 403"))
+        );
+        assert!(!format!("{records:?}").contains("secret"));
+        assert!(!format!("{records:?}").contains("private"));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn archive_review_coalesces_by_task_and_library_even_without_group_items()
+    -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let mut ep = telegram_endpoint()?;
+        ep.group_items = false;
+        ep.library_ids = HashSet::from([1, 2]);
+        ep.event_ids =
+            HashSet::from(["archive.needs_confirmation".into(), "archive.washed".into()]);
+        service
+            .configs
+            .write()
+            .await
+            .endpoints
+            .insert(ep.id, Arc::new(ep.clone()));
+        let mut state = DispatchState::default();
+        service.handle_event(review_event(3, 1), &mut state).await?;
+        assert!(state.deadline().is_none());
+        service.handle_event(review_event(1, 1), &mut state).await?;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        for (lib, task) in [(1, 1), (1, 2), (2, 1)] {
+            service
+                .handle_event(review_event(lib, task), &mut state)
+                .await?;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        service.flush_telegram(&mut state, Deadline::now()).await;
+        assert!(pop_ready(&service, &mut state).await.is_none());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        service.flush_telegram(&mut state, Deadline::now()).await;
+        state.queues.wake_due(Deadline::now());
+        let mut counts = Vec::new();
+        for job in state.queues.queued_jobs(ep.id) {
+            let DeliveryJob::Telegram {
+                job: TelegramDeliveryJob::Archive(batch),
+                ..
+            } = job
+            else {
+                panic!("expected archive digest")
+            };
+            let WebhookEvent::ArchiveNeedsConfirmation {
+                library_id,
+                task_id,
+                pending_count,
+                reason_counts,
+                ..
+            } = batch.event.as_ref()
+            else {
+                panic!("expected review")
+            };
+            counts.push((*library_id, task_id.as_u128(), *pending_count));
+            if *pending_count == 4 {
+                assert_eq!(
+                    reason_counts,
+                    &[("平局".into(), 2), ("低<置信度>".into(), 2)]
+                );
+            }
+        }
+        counts.sort_unstable();
+        assert_eq!(counts, [(1, 1, 4), (1, 2, 2), (2, 1, 2)]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn archive_review_has_a_hard_deadline_even_during_a_continuous_burst()
+    -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let mut ep = telegram_endpoint()?;
+        ep.event_ids.insert("archive.needs_confirmation".into());
+        service
+            .configs
+            .write()
+            .await
+            .endpoints
+            .insert(ep.id, Arc::new(ep.clone()));
+        let mut state = DispatchState::default();
+        let mut empty = review_event(1, 1);
+        if let WebhookEvent::ArchiveNeedsConfirmation { pending_count, .. } = &mut empty {
+            *pending_count = 0;
+        }
+        service.handle_event(empty, &mut state).await?;
+        assert!(state.deadline().is_none());
+        let start = Deadline::now();
+        for index in 0..8 {
+            if index != 0 {
+                tokio::time::advance(Duration::from_secs(4)).await;
+            }
+            service.handle_event(review_event(1, 1), &mut state).await?;
+            service.flush_telegram(&mut state, Deadline::now()).await;
+            assert!(pop_ready(&service, &mut state).await.is_none());
+        }
+        assert_eq!(state.deadline(), Some(start + Duration::from_secs(30)));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        service.flush_telegram(&mut state, Deadline::now()).await;
+        let Some(DeliveryJob::Telegram {
+            job: TelegramDeliveryJob::Archive(batch),
+            ..
+        }) = pop_ready(&service, &mut state).await
+        else {
+            panic!("missing digest")
+        };
+        let card = crate::webhooks::telegram::format::render_generic_event(
+            &batch.event,
+            &Default::default(),
+        );
+        assert!(card.text.contains("<b>16</b> 个待整理文件"));
+        assert!(card.text.contains("平局 × 8"));
+        assert!(card.text.contains("低&lt;置信度&gt; × 8"));
+        assert_eq!(state.queues.count, 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_washes_never_absorb_new_arrivals_or_their_edits() -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let mut ep = telegram_endpoint()?;
+        ep.event_ids.insert("archive.washed".into());
+        service
+            .configs
+            .write()
+            .await
+            .endpoints
+            .insert(ep.id, Arc::new(ep.clone()));
+        let mut state = DispatchState::default();
+        for item in [11, 12] {
+            service
+                .handle_event(wash_event(item, Some(42)), &mut state)
+                .await?;
+            flush_episode(&service, &mut state, &ep, item).await;
+            state.queues.wake_due(Deadline::now());
+        }
+        let jobs: Vec<_> = state
+            .queues
+            .queued_jobs(ep.id)
+            .filter_map(|delivery| match delivery {
+                DeliveryJob::Telegram { job, .. } => Some(job),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(jobs.len(), 2);
+        assert_ne!(jobs[0].edit_key(&ep), jobs[1].edit_key(&ep));
+        assert!(jobs.iter().any(|job| matches!(
+            job, TelegramDeliveryJob::SeriesBatch { version_ids, .. } if version_ids == &[11, 12]
+        )));
+        assert!(jobs.iter().any(|job| matches!(
+            job, TelegramDeliveryJob::Archive(batch) if batch.series_message(None, Deadline::now()).total_count == 2
+        )));
+        Ok(())
+    }
 
     async fn flush_episode(
         service: &WebhookService,

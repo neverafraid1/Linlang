@@ -2,12 +2,13 @@
 //! labels cross the boundary into a card. No playback or delivery URLs are used.
 
 use emby_core::webhook::{
-    ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind, UserWebhookKind, WebhookEvent,
+    ArchiveWashNotification, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
+    UserWebhookKind, WebhookEvent,
 };
 use emby_db::models::MediaItemRow;
 use serde_json::Value;
 
-use crate::webhooks::payload::is_remote_url_path;
+use crate::webhooks::payload::{archive_display_text, display_text, is_remote_url_path};
 
 /// Visible UTF-16 code units allowed in a photo caption.
 pub const TELEGRAM_CAPTION_UTF16_LIMIT: usize = 1024;
@@ -92,14 +93,22 @@ pub fn utf16_visible_len(html: &str) -> usize {
 /// Shorten balanced HTML, reserving one visible unit for an ellipsis and
 /// closing the surviving tags in reverse order without copying attributes.
 pub fn truncate_html_to_utf16_limit(html: &str, max_utf16: usize) -> String {
+    truncate_html(html, max_utf16, usize::MAX)
+}
+
+fn truncate_html(html: &str, max_utf16: usize, max_bytes: usize) -> String {
     if max_utf16 == 0 {
         return String::new();
     }
-    if utf16_visible_len(html) <= max_utf16 {
+    if html.len() <= max_bytes && utf16_visible_len(html) <= max_utf16 {
         return html.to_owned();
+    }
+    if max_bytes < '…'.len_utf8() {
+        return String::new();
     }
 
     let mut open = Vec::new();
+    let mut closing_bytes = 0;
     let mut remaining = max_utf16 - 1;
     let mut end = 0;
     let mut last_text_end = 0;
@@ -107,15 +116,21 @@ pub fn truncate_html_to_utf16_limit(html: &str, max_utf16: usize) -> String {
         if units > remaining {
             break;
         }
+        if units > 0 && end + token.len() + closing_bytes + '…'.len_utf8() > max_bytes {
+            break;
+        }
         if units > 0 {
             remaining -= units;
             last_text_end = end + token.len();
         } else if token.starts_with("</") {
-            open.pop();
+            if let Some((name, _)) = open.pop() {
+                closing_bytes -= str::len(name) + 3;
+            }
         } else if !token.ends_with("/>")
             && let Some(name) = token.trim_matches(['<', '>']).split_whitespace().next()
         {
             open.push((name, end));
+            closing_bytes += name.len() + 3;
         }
         end += token.len();
     }
@@ -800,82 +815,6 @@ pub struct GenericEventContext<'a> {
     pub client_name: Option<&'a str>,
 }
 
-fn looks_like_unix_path_token(word: &str) -> bool {
-    let token = word.trim_matches([
-        '\'', '"', '`', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', ':', '“', '”', '‘', '’',
-        '（', '）', '【', '】', '《', '》', '，', '；', '：',
-    ]);
-    token.starts_with("~/")
-        || token
-            .strip_prefix('/')
-            .is_some_and(|rest| rest.contains('/'))
-}
-
-fn has_windows_drive_path(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.windows(3).enumerate().any(|(i, window)| {
-        window[0].is_ascii_alphabetic()
-            && window[1] == b':'
-            && window[2] == b'/'
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-    })
-}
-
-fn is_path_prefix_boundary(prev: Option<char>) -> bool {
-    prev.is_none_or(|ch| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '\'' | '"'
-                    | '`'
-                    | '('
-                    | '['
-                    | '{'
-                    | '<'
-                    | ','
-                    | ';'
-                    | ':'
-                    | '“'
-                    | '‘'
-                    | '（'
-                    | '【'
-                    | '《'
-            )
-    })
-}
-
-fn has_spaced_unix_path(text: &str) -> bool {
-    let mut prev = None;
-    for (idx, ch) in text.char_indices() {
-        if ch == '/' && is_path_prefix_boundary(prev) {
-            let rest = &text[idx + 1..];
-            let starts_segment = rest.chars().next().is_some_and(|next| {
-                !next.is_whitespace() && !matches!(next, '/' | '\'' | '"' | ')' | ']' | '}')
-            });
-            if starts_segment && rest.contains('/') {
-                return true;
-            }
-        }
-        prev = Some(ch);
-    }
-    false
-}
-
-// Omit the whole field if a title or task error contains a private path.
-fn display_text(raw: &str) -> Option<&str> {
-    let text = raw.trim();
-    if text.is_empty()
-        || text.contains('\\')
-        || is_remote_url_path(text)
-        || has_windows_drive_path(text)
-        || has_spaced_unix_path(text)
-        || text.split_whitespace().any(looks_like_unix_path_token)
-    {
-        return None;
-    }
-    Some(text)
-}
-
 fn title_with_year(name: &str, year: Option<i32>) -> String {
     let title = escape_html(display_text(name).unwrap_or("未命名"));
     match year {
@@ -886,7 +825,11 @@ fn title_with_year(name: &str, year: Option<i32>) -> String {
 
 fn card_title(kind: MediaKind, name: &str, year: Option<i32>) -> String {
     let title = escape_html(display_text(name).unwrap_or("未命名"));
-    let mut line = format!("{} <b>{title}</b>", kind.icon());
+    title_line(kind.icon(), &title, year)
+}
+
+fn title_line(icon: &str, title: &str, year: Option<i32>) -> String {
+    let mut line = format!("{icon} <b>{title}</b>");
     if let Some(year) = year {
         line.push_str(&format!(" <i>({year})</i>"));
     }
@@ -894,14 +837,29 @@ fn card_title(kind: MediaKind, name: &str, year: Option<i32>) -> String {
 }
 
 fn subtitle(row: &MediaItemRow, run_time_ticks: Option<i64>) -> String {
+    let minutes = run_time_ticks
+        .filter(|&ticks| ticks > 0)
+        .map(|ticks| (ticks / 600_000_000).max(1));
+    media_subtitle(
+        row.community_rating,
+        array(&row.genres)
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(display_text),
+        minutes,
+    )
+}
+
+fn media_subtitle<'a>(
+    rating: Option<f32>,
+    genres: impl Iterator<Item = &'a str>,
+    minutes: Option<i64>,
+) -> String {
     let mut parts = Vec::new();
-    if let Some(rating) = row.community_rating.filter(|r| r.is_finite() && *r > 0.0) {
+    if let Some(rating) = rating.filter(|r| r.is_finite() && *r > 0.0) {
         parts.push(format!("⭐️ <b>{rating:.1}</b> / 10"));
     }
-    let genres = array(&row.genres)
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(display_text)
+    let genres = genres
         .take(3)
         .map(escape_html)
         .collect::<Vec<_>>()
@@ -909,8 +867,7 @@ fn subtitle(row: &MediaItemRow, run_time_ticks: Option<i64>) -> String {
     if !genres.is_empty() {
         parts.push(genres);
     }
-    if let Some(ticks) = run_time_ticks.filter(|&ticks| ticks > 0) {
-        let minutes = (ticks / 600_000_000).max(1);
+    if let Some(minutes) = minutes.filter(|&m| m > 0) {
         parts.push(format!("{minutes} 分钟"));
     }
     parts.join("  ·  ")
@@ -983,6 +940,14 @@ fn card_lines(lines: [String; 3]) -> String {
         .join("\n")
 }
 
+fn media_effect(rating: Option<f32>) -> TelegramEffect {
+    if rating.is_some_and(|r| r.is_finite() && r >= 8.0) {
+        TelegramEffect::Fire
+    } else {
+        TelegramEffect::Party
+    }
+}
+
 fn media_card(
     kind: MediaKind,
     item: &MediaItemRow,
@@ -1000,17 +965,9 @@ fn media_card(
     }
     append_blockquote(&mut html, rows);
     append_synopsis(&mut html, overview, max_utf16);
-    let effect = if item
-        .community_rating
-        .is_some_and(|r| r.is_finite() && r >= 8.0)
-    {
-        TelegramEffect::Fire
-    } else {
-        TelegramEffect::Party
-    };
     RenderedTelegramMessage {
         buttons: kind.buttons(&item.provider_ids),
-        effect: Some(effect),
+        effect: Some(media_effect(item.community_rating)),
         ..RenderedTelegramMessage::new(&html, max_utf16)
     }
 }
@@ -1113,6 +1070,121 @@ fn batch_detail(spans: &[EpisodeSpan], total_count: usize) -> String {
     }
     detail.push_str(&format!(" · <code>{summary}</code>"));
     detail
+}
+
+fn wash_rows(
+    summary: &ArchiveWashNotification,
+    batch: Option<(&[EpisodeSpan], usize)>,
+) -> Vec<String> {
+    let mut rows = Vec::new();
+    if let Some((spans, total)) = batch {
+        rows.push(batch_detail(spans, total));
+    } else if let Some(label) = summary
+        .season_episode
+        .as_deref()
+        .and_then(archive_display_text)
+    {
+        rows.push(format!("📺 <b>剧集</b>　{}", code_html(label)));
+    }
+    let quality = |label: &str| code_html(archive_display_text(label).unwrap_or("未知"));
+    rows.push(format!(
+        "⬆️ <b>升级</b>　{} → {}",
+        quality(&summary.old_quality_label),
+        quality(&summary.new_quality_label)
+    ));
+    let old = summary.old_score;
+    let new = summary.new_score;
+    let delta = new - old;
+    if delta.is_finite() {
+        rows.push(format!(
+            "📈 <b>评分</b>　<code>{old:.1}</code> → <code>{new:.1}</code>（<b>{delta:+.1}</b>）"
+        ));
+    }
+    if let Some(audio) = summary
+        .audio_label
+        .as_deref()
+        .and_then(archive_display_text)
+    {
+        rows.push(format!("🔊 <b>音轨</b>　{}", code_html(audio)));
+    }
+    let size = |bytes: Option<u64>| bytes.filter(|&n| n > 0).map(format_byte_size);
+    let old = size(summary.old_size_bytes);
+    let new = size(summary.new_size_bytes);
+    if old.is_some() || new.is_some() {
+        rows.push(format!(
+            "💾 <b>体积</b>　{} → {}",
+            code_html(old.as_deref().unwrap_or("未知")),
+            code_html(new.as_deref().unwrap_or("未知"))
+        ));
+    }
+    if let Some(group) = summary
+        .release_group
+        .as_deref()
+        .and_then(archive_display_text)
+    {
+        rows.push(format!("👥 <b>组名</b>　{}", code_html(group)));
+    }
+    if let Some(library) = archive_display_text(&summary.library_name) {
+        let mut line = format!("📂 <b>片库</b>　{}", escape_html(library));
+        if let Some(bucket) = summary
+            .edition_bucket
+            .as_deref()
+            .and_then(archive_display_text)
+        {
+            line.push_str(&format!("（{} 桶）", escape_html(bucket)));
+        }
+        rows.push(line);
+    }
+    rows
+}
+
+/// Keep the comparison from the committed plan even if the item is washed
+/// again before its queued notification is delivered.
+pub fn render_wash_card(
+    summary: &ArchiveWashNotification,
+    batch: Option<(&[EpisodeSpan], usize)>,
+    limit: usize,
+) -> RenderedTelegramMessage {
+    let title = archive_display_text(&summary.title)
+        .or_else(|| {
+            summary
+                .original_title
+                .as_deref()
+                .and_then(archive_display_text)
+        })
+        .unwrap_or("未命名");
+    let mut html = title_line("♻️", &escape_html(title), summary.year);
+    html.push_str(" · 洗版升级");
+    let subtitle = media_subtitle(
+        summary.rating,
+        summary
+            .genres
+            .iter()
+            .filter_map(|genre| archive_display_text(genre)),
+        summary.runtime_minutes,
+    );
+    if !subtitle.is_empty() {
+        html.push('\n');
+        html.push_str(&subtitle);
+    }
+    append_blockquote(&mut html, &wash_rows(summary, batch));
+    append_synopsis(
+        &mut html,
+        summary.overview.as_deref().and_then(archive_display_text),
+        limit,
+    );
+    let kind = if batch.is_some() || matches!(&*summary.media_type, "Episode" | "Series") {
+        MediaKind::Series
+    } else {
+        MediaKind::Movie
+    };
+    let ids = serde_json::json!({"Tmdb": summary.tmdb_id, "Imdb": summary.imdb_id});
+    RenderedTelegramMessage {
+        text: truncate_html(&html, limit, limit),
+        caption_limit: limit,
+        buttons: kind.buttons(&ids),
+        effect: Some(media_effect(summary.rating)),
+    }
 }
 
 /// Render compressed episode ranges and the total batch size, never the sample file size.
@@ -1231,8 +1303,43 @@ fn display_fields<const N: usize>(fields: [Option<&str>; N]) -> String {
         .join(" · ")
 }
 
+fn confirmation_detail(task: &str, count: usize, reasons: &[(String, usize)]) -> String {
+    let mut detail = format!("有 <b>{count}</b> 个待整理文件需要人工确认");
+    let mut rows = Vec::new();
+    // Leave room for all previewed counts and the review-queue instructions.
+    let label = |text: &str| truncate_html(&escape_html(text), 256, 256);
+    if let Some(name) = archive_display_text(task) {
+        rows.push(format!("📋 <b>任务</b>　{}", label(name)));
+    }
+    let labels = reasons
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .filter_map(|(reason, n)| Some(format!("{} × {n}", label(archive_display_text(reason)?))))
+        .take(DEFAULT_BULK_DIGEST_PREVIEW_LIMIT)
+        .collect::<Vec<_>>();
+    if !labels.is_empty() {
+        rows.push(format!("🔎 <b>原因</b>　{}", labels.join(" / ")));
+    }
+    append_blockquote(&mut detail, &rows);
+    detail.push_str("\n\n请前往 Linlang 管理端「归档与洗版 → 待确认」处理");
+    detail
+}
+
 fn event_body(event: &WebhookEvent, ctx: &GenericEventContext<'_>) -> (&'static str, String) {
     match event {
+        WebhookEvent::ArchiveWashed { summary, .. } => (
+            "♻️ 洗版升级",
+            display_fields([archive_display_text(&summary.title)]),
+        ),
+        WebhookEvent::ArchiveNeedsConfirmation {
+            task_name,
+            pending_count,
+            reason_counts,
+            ..
+        } => (
+            "⚠️ 归档待确认",
+            confirmation_detail(task_name, *pending_count, reason_counts),
+        ),
         WebhookEvent::LibraryNew { item_ids, .. } => (
             "📥 新增媒体",
             ctx.item_title
@@ -1518,6 +1625,128 @@ mod tests {
             url: "https://www.imdb.com/title/tt0070643/".into(),
         };
         [tmdb, imdb]
+    }
+
+    #[test]
+    fn wash_card_compares_committed_versions_and_escapes_all_display_fields() {
+        let mut summary = ArchiveWashNotification {
+            title: "盗梦 <&>".into(),
+            year: Some(2010),
+            media_type: "Movie".into(),
+            rating: Some(8.4),
+            genres: vec!["动作".into(), "科幻 & 冒险".into()],
+            runtime_minutes: Some(148),
+            overview: Some("简介 <b> & \"test\"".into()),
+            old_quality_label: "1080p WEB-DL".into(),
+            new_quality_label: "4K Remux DV/HDR10".into(),
+            old_score: 18.2,
+            new_score: 46.8,
+            audio_label: Some("DTS-HD MA 5.1".into()),
+            old_size_bytes: Some(5_153_960_755),
+            new_size_bytes: Some(75_634_307_891),
+            release_group: Some("F&D".into()),
+            library_name: "外语电影".into(),
+            edition_bucket: Some("Best".into()),
+            tmdb_id: Some("31587".into()),
+            imdb_id: Some("tt0070643".into()),
+            ..Default::default()
+        };
+        let card = render_wash_card(&summary, None, TELEGRAM_CAPTION_UTF16_LIMIT);
+        assert_eq!(card.buttons, expected_buttons(true));
+        assert_eq!(card.effect, Some(TelegramEffect::Fire));
+        assert_eq!(
+            card.text,
+            concat!(
+                "♻️ <b>盗梦 &lt;&amp;&gt;</b> <i>(2010)</i> · 洗版升级\n",
+                "⭐️ <b>8.4</b> / 10  ·  动作 · 科幻 &amp; 冒险  ·  148 分钟\n\n",
+                "<blockquote>⬆️ <b>升级</b>　<code>1080p WEB-DL</code> → <code>4K Remux DV/HDR10</code>\n",
+                "📈 <b>评分</b>　<code>18.2</code> → <code>46.8</code>（<b>+28.6</b>）\n",
+                "🔊 <b>音轨</b>　<code>DTS-HD MA 5.1</code>\n",
+                "💾 <b>体积</b>　<code>4.8 GB</code> → <code>70.44 GB</code>\n",
+                "👥 <b>组名</b>　<code>F&amp;D</code>\n",
+                "📂 <b>片库</b>　外语电影（Best 桶）</blockquote>\n\n",
+                "<blockquote expandable>📖 简介 &lt;b&gt; &amp; &quot;test&quot;</blockquote>"
+            )
+        );
+        summary.media_type = "Episode".into();
+        summary.season_episode = Some("S02E03".into());
+        summary.rating = None;
+        summary.overview = Some("字🔥&<".repeat(5000).into());
+        summary.new_quality_label = "<4K> & HDR".into();
+        summary.release_group = Some("/private/secret".into());
+        for limit in [TELEGRAM_CAPTION_UTF16_LIMIT, TELEGRAM_TEXT_UTF16_LIMIT] {
+            let episode = render_wash_card(&summary, None, limit);
+            assert_eq!(episode.buttons, expected_buttons(false));
+            assert_eq!(episode.effect, Some(TelegramEffect::Party));
+            assert!(episode.text.contains("S02E03"));
+            assert!(episode.text.contains("&lt;4K&gt; &amp; HDR"));
+            assert!(episode.text.ends_with("…</blockquote>"));
+            assert!(!episode.text.contains("本次入库"));
+            assert!(!episode.text.contains("secret"));
+            assert!(episode.text.len() <= limit && utf16_visible_len(&episode.text) <= limit);
+            assert_balanced(&episode.text);
+        }
+        summary.tmdb_id = Some("22?secret".into());
+        summary.imdb_id = Some("https://private".into());
+        assert!(render_wash_card(&summary, None, 1024).buttons.is_empty());
+    }
+
+    #[test]
+    fn archive_cards_drop_private_labels_and_preserve_html_at_small_budgets() {
+        let summary = ArchiveWashNotification {
+            title: "https://private.invalid/item".into(),
+            original_title: Some("安全 & <标题>".into()),
+            media_type: "Movie".into(),
+            genres: vec!["/private/user".into(), "动作".into()],
+            library_name: "电影 <&>".into(),
+            edition_bucket: Some("Best & <1>".into()),
+            overview: Some("token=private".into()),
+            old_quality_label: "1080p".into(),
+            new_quality_label: "4K DV/HDR10".into(),
+            audio_label: Some("DTS <&>".into()),
+            release_group: Some(r"C:\private\group".into()),
+            old_score: f64::NAN,
+            ..Default::default()
+        };
+        let card = render_wash_card(&summary, None, 1024);
+        assert!(card.text.contains("安全 &amp; &lt;标题&gt;"));
+        assert!(card.text.contains("4K DV/HDR10"));
+        assert!(card.text.contains("DTS &lt;&amp;&gt;"));
+        assert!(
+            card.text
+                .contains("电影 &lt;&amp;&gt;（Best &amp; &lt;1&gt; 桶）")
+        );
+        assert!(!card.text.contains("private"));
+        assert!(!card.text.contains("NaN"));
+        for limit in 0..card.text.len() {
+            let text = truncate_html(&card.text, limit, limit);
+            assert!(text.len() <= limit);
+            assert_balanced(&text);
+        }
+    }
+
+    #[test]
+    fn confirmation_digest_escapes_labels_and_omits_credentials_and_paths() {
+        let event = WebhookEvent::ArchiveNeedsConfirmation {
+            library_id: 7,
+            task_id: uuid::Uuid::nil(),
+            task_name: "TV <&>".into(),
+            pending_count: 5,
+            reason_counts: vec![
+                ("低<置信度> & 平局".into(), 2),
+                ("https://host/private".into(), 1),
+                ("/nas/private".into(), 1),
+                ("password=private".into(), 1),
+            ],
+        };
+        let msg = render_generic_event(&event, &GenericEventContext::default());
+        assert!(msg.text.contains("有 <b>5</b> 个待整理文件需要人工确认"));
+        assert!(msg.text.contains("TV &lt;&amp;&gt;"));
+        assert!(msg.text.contains("低&lt;置信度&gt; &amp; 平局 × 2"));
+        assert!(msg.text.contains("归档与洗版 → 待确认"));
+        assert!(!msg.text.contains("private"));
+        assert!(msg.buttons.is_empty() && msg.effect.is_none());
+        assert_balanced(&msg.text);
     }
 
     #[test]

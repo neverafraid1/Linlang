@@ -1,6 +1,7 @@
 //! Lightweight strongly-typed events published to the asynchronous Webhook
 //! dispatcher via `ServiceFactory::emit_webhook`.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -98,8 +99,52 @@ pub struct DeletedItemSummary {
     pub provider_ids: Value,
 }
 
+/// Display-only snapshot from the committed wash plan. Keep immutable labels
+/// compact in the bounded event channel, without paths or delivery credentials.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveWashNotification {
+    pub title: Box<str>,
+    pub original_title: Option<Box<str>>,
+    pub year: Option<i32>,
+    pub media_type: Box<str>,
+    /// For example `S01E03` or `S01E03-E04`.
+    pub season_episode: Option<Box<str>>,
+    pub rating: Option<f32>,
+    pub genres: Vec<String>,
+    pub runtime_minutes: Option<i64>,
+    pub overview: Option<Box<str>>,
+    pub library_name: Box<str>,
+    pub edition_bucket: Option<Box<str>>,
+    pub old_quality_label: Box<str>,
+    pub new_quality_label: Box<str>,
+    pub old_score: f64,
+    pub new_score: f64,
+    pub audio_label: Option<Box<str>>,
+    pub old_size_bytes: Option<u64>,
+    pub new_size_bytes: Option<u64>,
+    pub release_group: Option<Box<str>>,
+    pub tmdb_id: Option<Box<str>>,
+    pub imdb_id: Option<Box<str>>,
+}
+
 #[derive(Debug, Clone)]
 pub enum WebhookEvent {
+    /// Public item/version and parent series IDs, as on the committed item.
+    ArchiveWashed {
+        library_id: i64,
+        item_id: i64,
+        series_id: Option<i64>,
+        summary: ArchiveWashNotification,
+    },
+    /// Counts of newly pending files in this publication, grouped by reason.
+    ArchiveNeedsConfirmation {
+        library_id: i64,
+        task_id: Uuid,
+        task_name: String,
+        pending_count: usize,
+        reason_counts: Vec<(String, usize)>,
+    },
     LibraryNew {
         library_id: i64,
         item_ids: Vec<i64>,
@@ -155,8 +200,26 @@ pub enum WebhookEvent {
 }
 
 impl WebhookEvent {
+    pub fn library_id(&self) -> Option<i64> {
+        match self {
+            Self::ArchiveWashed { library_id, .. }
+            | Self::ArchiveNeedsConfirmation { library_id, .. }
+            | Self::LibraryNew { library_id, .. }
+            | Self::LibraryDeleted { library_id, .. } => Some(*library_id),
+            Self::Playback { library_id, .. } | Self::ItemUserData { library_id, .. } => {
+                *library_id
+            }
+            Self::User { .. }
+            | Self::ScheduledTask { .. }
+            | Self::AdminNotification { .. }
+            | Self::SystemStartup => None,
+        }
+    }
+
     pub fn event_id(&self) -> &'static str {
         match self {
+            Self::ArchiveWashed { .. } => "archive.washed",
+            Self::ArchiveNeedsConfirmation { .. } => "archive.needs_confirmation",
             Self::LibraryNew { .. } => "library.new",
             Self::LibraryDeleted { .. } => "library.deleted",
             Self::Playback { kind, .. } => kind.event_id(),
@@ -166,5 +229,49 @@ impl WebhookEvent {
             Self::AdminNotification { .. } => "notifications.admin",
             Self::SystemStartup => "system.serverstartup",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_event_ids_and_committed_summary_round_trip() -> serde_json::Result<()> {
+        let summary = ArchiveWashNotification {
+            title: "盗梦空间".into(),
+            media_type: "Movie".into(),
+            library_name: "外语电影".into(),
+            old_quality_label: "1080p".into(),
+            new_quality_label: "4K".into(),
+            old_score: 18.2,
+            new_score: 46.8,
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(&summary)?;
+        assert_eq!(
+            serde_json::from_value::<ArchiveWashNotification>(json.clone())?,
+            summary
+        );
+        json["source_path"] = "/private/file".into();
+        assert!(serde_json::from_value::<ArchiveWashNotification>(json).is_err());
+        let washed = WebhookEvent::ArchiveWashed {
+            library_id: 1,
+            item_id: 2,
+            series_id: None,
+            summary,
+        };
+        let review = WebhookEvent::ArchiveNeedsConfirmation {
+            library_id: 3,
+            task_id: Uuid::nil(),
+            task_name: "Archive".into(),
+            pending_count: 2,
+            reason_counts: vec![("平局".into(), 2)],
+        };
+        assert_eq!(washed.event_id(), "archive.washed");
+        assert_eq!(review.event_id(), "archive.needs_confirmation");
+        assert_eq!(washed.library_id(), Some(1));
+        assert_eq!(review.library_id(), Some(3));
+        Ok(())
     }
 }

@@ -92,6 +92,17 @@ pub fn notification_categories() -> Vec<NotificationCategoryInfo> {
             ],
         ),
         category(
+            "archive",
+            "Archive",
+            &[
+                ("archive.washed", "Media version upgraded"),
+                (
+                    "archive.needs_confirmation",
+                    "Archive files need confirmation",
+                ),
+            ],
+        ),
+        category(
             "playback",
             "Playback",
             &[
@@ -328,6 +339,8 @@ mod tests {
         for expected in [
             "library.new",
             "library.deleted",
+            "archive.washed",
+            "archive.needs_confirmation",
             "playback.start",
             "playback.pause",
             "playback.unpause",

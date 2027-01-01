@@ -1,13 +1,19 @@
 //! Pure comparison for an already identified entity. The caller supplies all
 //! its candidate versions, including different editions, and checks playback
 //! before executing an upgrade.
+mod decimal;
+
 use crate::config::{
     ArchiveConfigError, ArchiveDisposalConfig, ArchiveQualityProfileConfig, ArchiveWashConfig,
     DisposalPolicy, HardRejectRule, SourceDisposalPolicy, WashMode, WeightedDimension,
     compile_pattern,
 };
+use crate::eligibility::video_stem;
 use crate::spec::{CanonicalMediaSpec, TriState};
+use decimal::Decimal;
 use serde::Serialize;
+
+const BYTES_PER_GB: f64 = 1_073_741_824.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ScoreBounds {
@@ -15,22 +21,36 @@ pub struct ScoreBounds {
     pub max_possible: f64,
 }
 
-impl ScoreBounds {
-    fn exact(value: f64) -> Self {
+#[derive(Clone, Copy)]
+struct ExactBounds {
+    min: Decimal,
+    max: Decimal,
+}
+
+impl ExactBounds {
+    fn point(value: Decimal) -> Self {
         Self {
-            min_possible: value,
-            max_possible: value,
+            min: value,
+            max: value,
         }
     }
 
-    fn add(&mut self, other: Self) -> Result<(), ArchiveConfigError> {
-        self.min_possible += other.min_possible;
-        self.max_possible += other.max_possible;
-        if self.min_possible.is_finite() && self.max_possible.is_finite() {
-            Ok(())
+    fn add(&mut self, other: Self) {
+        self.min = self.min + other.min;
+        self.max = self.max + other.max;
+    }
+
+    fn report(self) -> Result<ScoreBounds, ArchiveConfigError> {
+        let min_possible = self.min.report()?;
+        let max_possible = if self.min == self.max {
+            min_possible
         } else {
-            Err(ArchiveConfigError::Invalid("weighted score overflow"))
-        }
+            self.max.report()?
+        };
+        Ok(ScoreBounds {
+            min_possible,
+            max_possible,
+        })
     }
 }
 
@@ -146,6 +166,7 @@ fn evidence<'a>(
 fn score_dimension(
     spec: &CanonicalMediaSpec,
     dim: &WeightedDimension,
+    total: &mut ExactBounds,
 ) -> Result<DimensionScore, ArchiveConfigError> {
     let value = evidence(spec, &dim.name)?;
     let mut matched = None;
@@ -157,27 +178,31 @@ fn score_dimension(
             }
         }
     }
-    let (points, bounds) = if *value == TriState::Unknown {
+    let range = if *value == TriState::Unknown {
         // Even the most specific tier list may miss, so include zero on both
-        // sides of the interval, including for entirely negative profiles.
-        let mut range = ScoreBounds::exact(0.);
-        for tier in &dim.tiers {
-            let score = tier.score * dim.weight;
-            range.min_possible = range.min_possible.min(score);
-            range.max_possible = range.max_possible.max(score);
+        // sides. Weights are nonnegative, so only weight the two extrema.
+        let (low, high) = dim.tiers.iter().fold((0_f64, 0_f64), |(low, high), tier| {
+            (low.min(tier.score), high.max(tier.score))
+        });
+        ExactBounds {
+            min: Decimal::product(low, dim.weight)?,
+            max: Decimal::product(high, dim.weight)?,
         }
-        (None, range)
     } else {
-        let score = matched.map_or(0., |tier| tier.score * dim.weight);
-        (Some(score), ScoreBounds::exact(score))
+        ExactBounds::point(Decimal::product(
+            matched.map_or(0., |tier| tier.score),
+            dim.weight,
+        )?)
     };
+    total.add(range);
+    let bounds = range.report()?;
     Ok(DimensionScore {
         name: dim.name.clone(),
         evidence: value.clone(),
         weight: dim.weight,
         matched_pattern: matched.map(|tier| tier.pattern.clone()),
         tier_score: matched.map(|tier| tier.score),
-        points,
+        points: (*value != TriState::Unknown).then_some(bounds.min_possible),
         bounds,
     })
 }
@@ -203,40 +228,44 @@ fn bucket(
 fn score_validated(
     spec: &CanonicalMediaSpec,
     p: &ArchiveQualityProfileConfig,
-) -> Result<ScoreBreakdown, ArchiveConfigError> {
+) -> Result<(ScoreBreakdown, ExactBounds), ArchiveConfigError> {
+    let mut exact = ExactBounds::point(Decimal::ZERO);
     let dimensions = p
         .dimensions
         .iter()
-        .map(|dim| score_dimension(spec, dim))
+        .map(|dim| score_dimension(spec, dim, &mut exact))
         .collect::<Result<Vec<_>, _>>()?;
-    let size_gb = spec.size_bytes.map(|n| n as f64 / 1_073_741_824.);
-    let bonus = size_gb.map(|gb| (p.size_weight * (gb + 1.).ln()).min(p.max_size_bonus));
-    let mut bounds = ScoreBounds::exact(0.);
-    for dim in &dimensions {
-        bounds.add(dim.bounds)?;
-    }
-    let possible_bonus = if p.size_weight == 0. {
-        0.
+    let size_gb = spec.size_bytes.map(|n| n as f64 / BYTES_PER_GB);
+    let cap = if p.size_weight == 0. {
+        Decimal::ZERO
     } else {
-        p.max_size_bonus
+        Decimal::product(p.max_size_bonus, 1.)?
     };
-    bounds.add(bonus.map_or(
-        ScoreBounds {
-            min_possible: 0.,
-            max_possible: possible_bonus,
+    // Only the logarithm is approximate. Its decimal value participates
+    // in the same exact multiplication, cap and sum as the weighted tiers.
+    let bonus = size_gb
+        .map(|gb| Decimal::product(p.size_weight, (gb + 1.).ln()))
+        .transpose()?
+        .map(|b| b.min(cap));
+    exact.add(bonus.map_or(
+        ExactBounds {
+            min: Decimal::ZERO,
+            max: cap,
         },
-        ScoreBounds::exact,
-    ))?;
+        ExactBounds::point,
+    ));
+    let bounds = exact.report()?;
     let complete =
-        (bonus.is_some() || possible_bonus == 0.) && dimensions.iter().all(|d| d.points.is_some());
-    Ok(ScoreBreakdown {
+        (bonus.is_some() || cap == Decimal::ZERO) && dimensions.iter().all(|d| d.points.is_some());
+    let score = ScoreBreakdown {
         edition_bucket: bucket(spec, p)?,
         dimensions,
         size_gb,
-        capped_size_bonus: bonus,
+        capped_size_bonus: bonus.map(Decimal::report).transpose()?,
         total: complete.then_some(bounds.min_possible),
         bounds,
-    })
+    };
+    Ok((score, exact))
 }
 
 pub fn score_spec(
@@ -244,7 +273,7 @@ pub fn score_spec(
     profile: &ArchiveQualityProfileConfig,
 ) -> Result<ScoreBreakdown, ArchiveConfigError> {
     profile.validate()?;
-    score_validated(spec, profile)
+    score_validated(spec, profile).map(|(score, _)| score)
 }
 
 /// Can also be called before probing with just basename and extension evidence.
@@ -255,7 +284,11 @@ pub fn hard_reject<'a>(
     for rule in rules {
         rule.validate()?;
         let hit = match rule {
-            HardRejectRule::Tag { pattern } => compile_pattern(pattern)?.is_match(&spec.filename),
+            HardRejectRule::Tag { pattern } => {
+                let re = compile_pattern(pattern)?;
+                let stem = video_stem(&spec.filename).unwrap_or(&spec.filename);
+                re.is_match(stem) || spec.release_group.known().is_some_and(|s| re.is_match(s))
+            }
             HardRejectRule::Dimension { name, pattern } => {
                 let re = compile_pattern(pattern)?;
                 evidence(spec, name)?
@@ -282,33 +315,39 @@ enum Outcome {
     Lower,
 }
 
-fn comparison(new: &ScoreBreakdown, old: &ScoreBreakdown, wash: &ArchiveWashConfig) -> Outcome {
+fn comparison(
+    new: ExactBounds,
+    old: ExactBounds,
+    sizes: Option<(u64, u64)>,
+    wash: &ArchiveWashConfig,
+) -> Result<Outcome, ArchiveConfigError> {
     use ConfirmationReason::*;
     use Outcome::*;
     // Complete evidence is a point interval. A decision is deterministic only
     // when the entire difference interval falls in a single decision band.
-    let (min_diff, max_diff) = if wash.wash_mode == WashMode::SizeOnly {
-        let Some((a, b)) = new.size_gb.zip(old.size_gb) else {
-            return Confirm(IncompleteEvidence);
+    let (min_diff, max_diff, unit) = if wash.wash_mode == WashMode::SizeOnly {
+        let Some((a, b)) = sizes else {
+            return Ok(Confirm(IncompleteEvidence));
         };
-        (a - b, a - b)
+        let diff = Decimal::bytes(a) - Decimal::bytes(b);
+        (diff, diff, BYTES_PER_GB)
     } else {
-        (
-            new.bounds.min_possible - old.bounds.max_possible,
-            new.bounds.max_possible - old.bounds.min_possible,
-        )
+        (new.min - old.max, new.max - old.min, 1.)
     };
-    if min_diff >= -wash.tie_band && max_diff <= wash.tie_band {
+    let tie = Decimal::product(wash.tie_band, unit)?;
+    let lower = Decimal::ZERO - tie;
+    let margin = Decimal::product(wash.upgrade_margin, unit)?;
+    Ok(if min_diff >= lower && max_diff <= tie {
         Confirm(TieBand)
-    } else if min_diff > wash.upgrade_margin {
+    } else if min_diff > margin {
         Upgrade
-    } else if min_diff > wash.tie_band && max_diff <= wash.upgrade_margin {
+    } else if min_diff > tie && max_diff <= margin {
         BelowMargin
-    } else if max_diff < -wash.tie_band {
+    } else if max_diff < lower {
         Lower
     } else {
         Confirm(IncompleteEvidence)
-    }
+    })
 }
 
 fn decide(
@@ -324,19 +363,24 @@ fn decide(
     disposal.validate()?;
     profile.validate()?;
     let rejected = hard_reject(incoming, &profile.hard_reject_tags)?;
-    let report = DecisionReport {
-        incoming: score_validated(incoming, profile)?,
-        incumbents: incumbents
-            .iter()
-            .map(|c| {
-                Ok(IncumbentScore {
-                    version_id: c.version_id,
-                    score: score_validated(&c.spec, profile)?,
-                })
-            })
-            .collect::<Result<_, ArchiveConfigError>>()?,
+    let (score, bounds) = score_validated(incoming, profile)?;
+    let mut report = DecisionReport {
+        incoming: score,
+        incumbents: Vec::with_capacity(incumbents.len()),
         wash_mode: wash.wash_mode,
     };
+    let mut matching = None;
+    let mut multiple = false;
+    for candidate in incumbents {
+        let (score, exact) = score_validated(&candidate.spec, profile)?;
+        if score.edition_bucket == report.incoming.edition_bucket {
+            multiple = matching.replace((candidate, exact)).is_some();
+        }
+        report.incumbents.push(IncumbentScore {
+            version_id: candidate.version_id,
+            score,
+        });
+    }
     if let Some(rule) = rejected {
         return Ok(HardReject {
             rule: rule.clone(),
@@ -344,18 +388,14 @@ fn decide(
             report,
         });
     }
-    let mut matching = incumbents
-        .iter()
-        .zip(&report.incumbents)
-        .filter(|(_, i)| i.score.edition_bucket == report.incoming.edition_bucket);
-    let Some((old, scored)) = matching.next() else {
+    let Some((old, old_bounds)) = matching else {
         return Ok(if incumbents.is_empty() {
             NewArrival { report }
         } else {
             KeepMultiVersion { report }
         });
     };
-    if matching.next().is_some() {
+    if multiple {
         return Ok(NeedsConfirmation {
             reason: MultipleIncumbents,
             report,
@@ -378,7 +418,8 @@ fn decide(
             report,
         });
     }
-    Ok(match comparison(&report.incoming, &scored.score, wash) {
+    let sizes = incoming.size_bytes.zip(old.spec.size_bytes);
+    Ok(match comparison(bounds, old_bounds, sizes, wash)? {
         Outcome::Confirm(reason) => NeedsConfirmation { reason, report },
         Outcome::Upgrade => WashUpgrade {
             version_id: old.version_id,
@@ -491,31 +532,29 @@ mod tests {
         let score = report.incoming;
         assert_eq!(score.edition_bucket, "IMAX Enhanced");
         let expected = [
-            ("video_format", 1.35, 24.),
-            ("audio_codec", 1.15, 16.),
-            ("resource_type", 1.10, 24.),
-            ("dolby_vision", 1.10, 8.),
-            ("file_extension", 1., 4.),
-            ("dynamic_range", 0.90, 8.),
-            ("color_depth", 0.45, 4.),
-            ("video_codec", 0.35, 4.),
-            ("subtitle", 0.35, 4.),
-            ("release_group", 0.30, 1.),
-            ("frame_rate", 0.02, 2.),
+            ("video_format", 1.35, 24., 32.4),
+            ("audio_codec", 1.15, 16., 18.4),
+            ("resource_type", 1.10, 24., 26.4),
+            ("dolby_vision", 1.10, 8., 8.8),
+            ("file_extension", 1., 4., 4.),
+            ("dynamic_range", 0.90, 8., 7.2),
+            ("color_depth", 0.45, 4., 1.8),
+            ("video_codec", 0.35, 4., 1.4),
+            ("subtitle", 0.35, 4., 1.4),
+            ("release_group", 0.30, 1., 0.3),
+            ("frame_rate", 0.02, 2., 0.04),
         ];
-        let mut sum = 0.;
         assert_eq!(score.dimensions.len(), expected.len());
-        for (dim, (name, weight, tier)) in score.dimensions.iter().zip(expected) {
+        for (dim, (name, weight, tier, points)) in score.dimensions.iter().zip(expected) {
             assert_eq!(dim.name, name);
             assert!(dim.matched_pattern.is_some());
             assert_eq!(dim.weight, weight);
             assert_eq!(dim.tier_score, Some(tier));
-            assert_eq!(dim.points, Some(weight * tier));
-            sum += weight * tier;
+            assert_eq!(dim.points, Some(points));
         }
         let bonus = 0.15 * 4_f64.ln();
         assert_eq!(score.capped_size_bonus, Some(bonus));
-        assert_eq!(score.total, Some(sum + bonus));
+        assert_eq!(score.total, Some(102.14 + bonus));
     }
 
     #[test]
@@ -642,6 +681,148 @@ mod tests {
     }
 
     #[test]
+    fn fractional_interval_starting_at_the_upgrade_margin_needs_confirmation() {
+        let mut profile = ArchiveQualityProfileConfig::default();
+        profile.dimensions[0].weight = 1.;
+        profile.dimensions[0].tiers[2].score = 2.2;
+        profile.dimensions[0].tiers[3].score = 1.2;
+        profile.dimensions[4].weight = 0.;
+        profile.dimensions[9].weight = 0.1;
+        let new = CanonicalMediaSpec {
+            release_group: Unknown,
+            ..film()
+        };
+        let old = [candidate(CanonicalMediaSpec {
+            video_format: Known("720p".into()),
+            ..film()
+        })];
+        let wash = ArchiveWashConfig {
+            wash_mode: WashMode::MetaWeight,
+            tie_band: 0.5,
+            upgrade_margin: 1.,
+            ..Default::default()
+        };
+        let check = |new: &CanonicalMediaSpec, profile: &ArchiveQualityProfileConfig| {
+            evaluate_decision(
+                new,
+                &old,
+                &wash,
+                &ArchiveDisposalConfig::recycle_dir("/bin"),
+                profile,
+            )
+        };
+        let NeedsConfirmation {
+            reason: IncompleteEvidence,
+            report,
+        } = check(&new, &profile)
+        else {
+            panic!("the difference interval [1.0, 1.1] crosses the strict upgrade boundary")
+        };
+        assert_eq!(
+            report.incoming.bounds,
+            ScoreBounds {
+                min_possible: 2.2,
+                max_possible: 2.3
+            }
+        );
+        assert_eq!(report.incumbents[0].score.total, Some(1.2));
+        assert!(matches!(check(&film(), &profile), SkipBelowMargin { .. }));
+        profile.dimensions[0].tiers[2].score = 2.2001;
+        assert!(matches!(check(&new, &profile), WashUpgrade { .. }));
+    }
+
+    #[test]
+    fn decimal_products_sums_and_both_tie_endpoints_are_exact() {
+        let check = |new, old, weight, tie_band, upgrade_margin| {
+            let mut profile = ArchiveQualityProfileConfig::default();
+            profile.dimensions[0].weight = weight;
+            profile.dimensions[0].tiers[2].score = new;
+            profile.dimensions[0].tiers[3].score = old;
+            let wash = ArchiveWashConfig {
+                wash_mode: WashMode::MetaWeight,
+                tie_band,
+                upgrade_margin,
+                ..Default::default()
+            };
+            let incumbent = CanonicalMediaSpec {
+                video_format: Known("720p".into()),
+                ..film()
+            };
+            evaluate_decision(
+                &film(),
+                &[candidate(incumbent)],
+                &wash,
+                &ArchiveDisposalConfig::recycle_dir("/bin"),
+                &profile,
+            )
+        };
+        // Both scores also include the mkv tier.
+        for (new, old) in [(4.3, 3.8), (3.8, 4.3)] {
+            assert!(matches!(
+                check(new, old, 1., 0.5, 1.),
+                NeedsConfirmation {
+                    reason: TieBand,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            check(4., 3., 0.1, 0., 0.1),
+            SkipBelowMargin { .. }
+        ));
+        assert!(matches!(check(0.6, 0.5, 1., 0., 0.09), WashUpgrade { .. }));
+        assert!(matches!(check(0.6, 0., 1., 0.5, 0.5), WashUpgrade { .. }));
+        assert!(matches!(
+            check(2.2_f64.next_up(), 1.2, 1., 0.5, 1.),
+            WashUpgrade { .. }
+        ));
+    }
+
+    #[test]
+    fn capped_size_bonus_reaches_but_does_not_cross_the_margin() {
+        let mut profile = ArchiveQualityProfileConfig {
+            size_weight: 1.,
+            max_size_bonus: 0.1,
+            ..Default::default()
+        };
+        profile.dimensions[0].weight = 1.;
+        profile.dimensions[0].tiers[2].score = 2.1;
+        profile.dimensions[0].tiers[3].score = 1.2;
+        profile.dimensions[4].weight = 0.;
+        let new = CanonicalMediaSpec {
+            size_bytes: Some(1 << 30),
+            ..film()
+        };
+        let old = candidate(CanonicalMediaSpec {
+            video_format: Known("720p".into()),
+            ..film()
+        });
+        let SkipBelowMargin { report } = decide(&new, &[old], WashMode::MetaWeight, &profile)
+        else {
+            panic!("2.1 + 0.1 - 1.2 is exactly the margin")
+        };
+        assert_eq!(report.incoming.capped_size_bonus, Some(0.1));
+        assert_eq!(report.incoming.total, Some(2.2));
+    }
+
+    #[test]
+    fn size_only_preserves_a_single_byte_around_the_margin() {
+        let new = CanonicalMediaSpec {
+            size_bytes: Some(u64::MAX),
+            ..film()
+        };
+        let old = |diff| {
+            candidate(CanonicalMediaSpec {
+                size_bytes: Some(u64::MAX - diff),
+                ..film()
+            })
+        };
+        let check = |diff| decide(&new, &[old(diff)], WashMode::SizeOnly, &Default::default());
+        assert!(matches!(check(1 << 30), SkipBelowMargin { .. }));
+        assert!(matches!(check((1 << 30) + 1), WashUpgrade { .. }));
+    }
+
+    #[test]
     fn uncertain_advantage_entirely_below_margin_skips() {
         let mut profile = ArchiveQualityProfileConfig::default();
         profile.dimensions[0].weight = 1.;
@@ -734,6 +915,32 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn persisted_tags_match_stems_and_groups_but_group_vetoes_ignore_titles() {
+        let spec = |filename: &str| {
+            let parsed = parse_media_name(filename, &[], &[]).unwrap();
+            let facts = ContainerFactsInput {
+                filename: filename.into(),
+                ..Default::default()
+            };
+            merge_spec(Some(&facts), &parsed, None)
+        };
+        let bad = spec("Movie.1995.1080p-Bad.mkv");
+        let good = spec("Bad Boys.1995.1080p-GOOD.mkv");
+        let tags = [serde_json::from_str(r#"{"tag":{"pattern":"^Bad$"}}"#).unwrap()];
+        let groups = [HardRejectRule::Dimension {
+            name: "release_group".into(),
+            pattern: "Bad".into(),
+        }];
+        for rules in [&tags, &groups] {
+            assert!(hard_reject(&bad, rules).unwrap().is_some());
+            assert!(hard_reject(&good, rules).unwrap().is_none());
+        }
+        let title = spec("Bad.mkv");
+        assert!(hard_reject(&title, &tags).unwrap().is_some());
+        assert!(hard_reject(&title, &groups).unwrap().is_none());
     }
 
     #[test]

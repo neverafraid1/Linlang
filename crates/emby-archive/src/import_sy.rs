@@ -5,6 +5,7 @@ use crate::config::{
     HardRejectRule, Object, RewriteRule, ScoreTier, TextMatch, compile_pattern,
     validate_number_tokens,
 };
+use crate::parser::resource_type_names;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
@@ -109,21 +110,63 @@ impl ImportMatcher {
         }
     }
 
-    fn veto(&self, dimension: &str) -> Option<HardRejectRule> {
-        match self {
-            Self::Extension(extension) => Some(HardRejectRule::Extension {
+    // A resource label outside the parser's vocabulary can only be observed
+    // in the original name. Never promote an arbitrary field regex to a tag.
+    fn resource_tag(&self) -> Result<Option<Self>, ArchiveConfigError> {
+        let canonical = match self {
+            Self::Literal(label) => resource_type_names().any(|s| s.eq_ignore_ascii_case(label)),
+            _ => {
+                let re = compile_pattern(&self.pattern())?;
+                resource_type_names().any(|s| re.is_match(s))
+            }
+        };
+        if canonical {
+            return Ok(None);
+        }
+        if matches!(self, Self::AsciiWord { .. }) {
+            return Ok(Some(self.clone()));
+        }
+        if let Self::Regex(pattern) = self {
+            let body = pattern.strip_prefix("(?i)").unwrap_or(pattern);
+            if body.is_empty() || regex::escape(body) != body {
+                return Err(ArchiveConfigError::Invalid(
+                    "regex matches no canonical resource type and cannot safely become a filename tag",
+                ));
+            }
+        }
+        Ok(Some(Self::AsciiWord {
+            pattern: self.pattern(),
+        }))
+    }
+
+    fn veto(self, dimension: &str) -> Result<(Self, HardRejectRule), ArchiveConfigError> {
+        if dimension == "resource_type"
+            && let Some(tag) = self.resource_tag()?
+        {
+            let rule = HardRejectRule::Tag {
+                pattern: tag.pattern(),
+            };
+            return Ok((tag, rule));
+        }
+        let rule = match &self {
+            Self::Extension(extension) => HardRejectRule::Extension {
                 extension: extension.clone(),
-            }),
+            },
             // Moving this regex to a whole-filename match would widen its scope.
-            _ if dimension == "file_extension" => None,
-            _ if dimension == "custom_attributes" => Some(HardRejectRule::Tag {
+            _ if dimension == "file_extension" => {
+                return Err(ArchiveConfigError::Invalid(
+                    "an extension regex cannot safely reject a whole filename",
+                ));
+            }
+            _ if dimension == "custom_attributes" => HardRejectRule::Tag {
                 pattern: self.pattern(),
-            }),
-            _ => Some(HardRejectRule::Dimension {
+            },
+            _ => HardRejectRule::Dimension {
                 name: dimension.into(),
                 pattern: self.pattern(),
-            }),
-        }
+            },
+        };
+        Ok((self, rule))
     }
 }
 
@@ -342,16 +385,19 @@ impl SymediaImportReport {
             Err(e) => return Err(e.into()),
         };
         if item.score <= -100. {
-            let Some(rule) = matcher.veto(name) else {
-                self.diagnostic(
-                    DiagnosticKind::UnsupportedRegex,
-                    location,
-                    source,
-                    "an extension regex cannot safely reject a whole filename",
-                );
-                return Ok(None);
+            let (matcher, rule) = match matcher.veto(name) {
+                Ok(veto) => veto,
+                Err(e) => {
+                    self.diagnostic(DiagnosticKind::UnsupportedRegex, location, source, e);
+                    return Ok(None);
+                }
             };
             rule.validate()?;
+            let scope = if name == "resource_type" && matches!(rule, HardRejectRule::Tag { .. }) {
+                " for a non-canonical resource type using a token-bounded filename or release group tag"
+            } else {
+                ""
+            };
             self.matchers.push(matcher);
             self.profile.hard_reject_tags.push(rule);
             self.diagnostic(
@@ -359,7 +405,7 @@ impl SymediaImportReport {
                 location,
                 source,
                 format!(
-                    "score {} proposed as a hard reject, review before enabling",
+                    "score {} proposed as a hard reject{scope}, review before enabling",
                     item.score
                 ),
             );
@@ -814,7 +860,15 @@ fn keyword(line: &str) -> Result<Option<RewriteRule>, ArchiveConfigError> {
 
 impl SymediaImportReport {
     fn keywords(&mut self, raw: &str) -> Result<(), ImportError> {
-        let lines: Vec<String> = if raw.trim_start().starts_with('[') {
+        let trimmed = raw.trim_start();
+        // Only an arrow outside the leading character class disambiguates a
+        // line rule. An arrow inside a JSON string must not mask a bad array.
+        let line_rule = trimmed
+            .lines()
+            .next()
+            .and_then(|line| line.split_once("=>"))
+            .is_some_and(|(left, _)| left.contains(']') && !left.contains('"'));
+        let lines: Vec<String> = if trimmed.starts_with('[') && !line_rule {
             serde_json::from_str(raw)?
         } else {
             raw.lines().map(str::to_owned).collect()
@@ -867,8 +921,9 @@ pub fn import_symedia_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ArchiveDisposalConfig;
     use crate::parser::parse_media_name;
-    use crate::scoring::{hard_reject, score_spec};
+    use crate::scoring::{ArchiveDecision, evaluate_decision, hard_reject, score_spec};
     use crate::spec::{ContainerFactsInput, merge_spec};
 
     fn weights(raw: &str) -> Result<SymediaImportReport, ImportError> {
@@ -903,22 +958,19 @@ mod tests {
         assert!(!regex.is_match("Remux2"));
         let parsed = parse_media_name("Film.Remux.mkv", &[], &[]).unwrap();
         let score = score_spec(&merge_spec(None, &parsed, None), &report.profile).unwrap();
-        assert_eq!(score.dimensions[2].points, Some(24. * 1.1));
+        assert_eq!(score.dimensions[2].points, Some(26.4));
         assert!(
             report
                 .diagnostics
                 .iter()
                 .any(|d| d.source == "(?<=Blu)Ray" && d.kind == DiagnosticKind::UnsupportedRegex)
         );
-        assert!(
-            report
-                .diagnostics
-                .iter()
-                .any(|d| d.source == "AI超分" && d.kind == DiagnosticKind::HardRejectSuggested)
-        );
+        assert!(report.diagnostics.iter().any(|d| d.source == "AI超分"
+            && d.kind == DiagnosticKind::HardRejectSuggested
+            && d.message.contains("non-canonical resource type")
+            && d.message.contains("token-bounded")));
         assert!(matches!(&report.profile.hard_reject_tags[..],
-                [HardRejectRule::Dimension { name, pattern }]
-                if name == "resource_type" && pattern.contains("AI超分")));
+                [HardRejectRule::Tag { pattern }] if pattern.contains("AI超分")));
     }
 
     #[test]
@@ -949,6 +1001,97 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.source.contains("foo") && d.kind == DiagnosticKind::UnsupportedRegex)
+        );
+    }
+
+    #[test]
+    fn imported_resource_tags_veto_whole_tokens_alongside_canonical_sources() {
+        let report = weights(
+            r#"{
+            "resourceType":{"AI超分":-500,"AIUpscale":-500,"AI放大":-500,"HDTV":-500},
+            "releaseGroup":{"Bad":-500}
+        }"#,
+        )
+        .unwrap();
+        let evaluate = |filename: &str| {
+            let parsed = parse_media_name(filename, &[], &[]).unwrap();
+            let facts = ContainerFactsInput {
+                filename: filename.into(),
+                ..Default::default()
+            };
+            let spec = merge_spec(Some(&facts), &parsed, None);
+            evaluate_decision(
+                &spec,
+                &[],
+                &Default::default(),
+                &ArchiveDisposalConfig::recycle_dir("/bin"),
+                &report.profile,
+            )
+        };
+        for filename in [
+            "Film.2024.AI超分.Remux.mkv",
+            "Film.2024_aiupscale_Remux.mkv",
+            "Film.2024.AI放大.Remux.mkv",
+        ] {
+            let ArchiveDecision::HardReject {
+                rule: HardRejectRule::Tag { .. },
+                report,
+                ..
+            } = evaluate(filename)
+            else {
+                panic!("missed resource tag in {filename}")
+            };
+            assert_eq!(
+                report.incoming.dimensions[2].evidence.known().unwrap(),
+                "Remux"
+            );
+        }
+        for filename in [
+            "Bad Boys.1995.1080p-GOOD.mkv",
+            "Film.2024.XAI超分.Remux.mkv",
+            "Film.2024.AIUpscale2.Remux.mkv",
+            "Film.2024.HDTV.Remux.mkv",
+        ] {
+            assert!(
+                matches!(evaluate(filename), ArchiveDecision::NewArrival { .. }),
+                "{filename}"
+            );
+        }
+        assert!(
+            matches!(evaluate("Film.2024.HDTV.mkv"), ArchiveDecision::HardReject {
+            rule: HardRejectRule::Dimension { name, .. }, ..
+        } if name == "resource_type")
+        );
+    }
+
+    #[test]
+    fn resource_veto_regexes_preserve_boundaries_or_require_review() {
+        let report = weights(
+            r#"{"resourceType":[
+            {"regex":"(?i)(?<![A-Za-z0-9])(?:AIUpscale|AI超分)(?![A-Za-z0-9])","score":-500},
+            {"regex":"^AI.*$","score":-500},
+            {"regex":"(?i)^remux$","score":-500}
+        ]}"#,
+        )
+        .unwrap();
+        let [
+            HardRejectRule::Tag { pattern },
+            HardRejectRule::Dimension { name, .. },
+        ] = &report.profile.hard_reject_tags[..]
+        else {
+            panic!("unexpected resource veto scope")
+        };
+        assert_eq!(name, "resource_type");
+        let re = compile_pattern(pattern).unwrap();
+        assert!(re.is_match("Film.aiupscale.Remux"));
+        assert!(!re.is_match("Film.XAI超分.Remux"));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::UnsupportedRegex
+                    && d.source == "^AI.*$"
+                    && d.message.contains("no canonical resource type"))
         );
     }
 
@@ -1123,6 +1266,23 @@ tv:
     }
 
     #[test]
+    fn leading_character_class_with_an_arrow_is_a_line_rewrite() {
+        let input = SymediaImportInput {
+            custom_keywords: Some("[abc] => x".into()),
+            ..Default::default()
+        };
+        let report = import_symedia_rules(&input).unwrap();
+        assert!(report.diagnostics.is_empty());
+        assert_eq!(
+            report.naming.rewrite_rules,
+            [RewriteRule::FilenameReplace {
+                pattern: TextMatch::Regex("[abc]".into()),
+                replacement: "x".into()
+            }]
+        );
+    }
+
+    #[test]
     fn malformed_keyword_arrays_never_fall_back_to_regexes() {
         for raw in [
             "[null]",
@@ -1131,6 +1291,7 @@ tv:
             "[false]",
             "[invalid]",
             r#"["ok",null]"#,
+            r#"["[abc] => x",null]"#,
             r#"["a",]"#,
         ] {
             let input = SymediaImportInput {

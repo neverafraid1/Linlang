@@ -44,6 +44,18 @@ pub struct ParsedMediaName {
 
 type Tags = Vec<(&'static str, Regex)>;
 
+const RESOURCE_TYPES: &[(&str, &str)] = &[
+    ("Remux", "remux"),
+    ("UHD BluRay", "uhd[ ._-]*blu[ ._-]*ray"),
+    ("BluRay", "blu[ ._-]*ray"),
+    ("WEB-DL", "web[ ._-]*dl"),
+    ("HDTV", "hdtv"),
+];
+
+pub(crate) fn resource_type_names() -> impl Iterator<Item = &'static str> {
+    RESOURCE_TYPES.iter().map(|&(name, _)| name)
+}
+
 struct Patterns {
     bare_provider: Regex,
     provider_tag: Regex,
@@ -92,13 +104,7 @@ impl Patterns {
                 ("Uncut", "uncut|未删减版"),
                 ("Unrated", "unrated|未分级版"),
             ])?,
-            sources: tags(&[
-                ("Remux", "remux"),
-                ("UHD BluRay", "uhd[ ._-]*blu[ ._-]*ray"),
-                ("BluRay", "blu[ ._-]*ray"),
-                ("WEB-DL", "web[ ._-]*dl"),
-                ("HDTV", "hdtv"),
-            ])?,
+            sources: tags(RESOURCE_TYPES)?,
         })
     }
 

@@ -100,17 +100,24 @@ fn lossless_number(token: &str, scores_only: bool) -> Result<bool, ArchiveConfig
         return Ok(token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok());
     }
     let value: f64 = serde_json::from_str(token)?;
-    let canonical = if value.fract() == 0.0 {
+    if value.fract() == 0.0 {
         // A float's shortest decimal can hide rounding of large integers.
         let integer = value as i128;
         if !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&integer) {
             return Ok(false);
         }
-        integer.to_string()
+    }
+    Ok(decimal_parts(token) == Some(score_parts(value)?))
+}
+
+// Use the same decimal representation for persisted values and score arithmetic.
+pub(crate) fn score_parts(value: f64) -> Result<(i128, i64), ArchiveConfigError> {
+    let canonical = if value.fract() == 0.0 && value.abs() < u64::MAX as f64 {
+        (value as i128).to_string()
     } else {
         serde_json::to_string(&value)?
     };
-    Ok(decimal_parts(token).is_some_and(|parts| Some(parts) == decimal_parts(&canonical)))
+    decimal_parts(&canonical).ok_or(Invalid("invalid decimal score"))
 }
 
 // Compare decimal values, allowing equivalent spellings such as 0.10 and 1e-1.
@@ -451,7 +458,7 @@ impl WeightedDimension {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum HardRejectRule {
-    /// Legacy tag rules target the original basename.
+    /// Legacy tags match the original filename stem or a known release group.
     Tag {
         pattern: String,
     },

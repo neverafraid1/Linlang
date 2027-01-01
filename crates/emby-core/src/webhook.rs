@@ -104,6 +104,8 @@ pub struct DeletedItemSummary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ArchiveWashNotification {
+    /// Post-commit media version revision. In-place washes keep the same item ID.
+    pub committed_content_revision: i64,
     pub title: Box<str>,
     pub original_title: Option<Box<str>>,
     pub year: Option<i32>,
@@ -239,6 +241,7 @@ mod tests {
     #[test]
     fn archive_event_ids_and_committed_summary_round_trip() -> serde_json::Result<()> {
         let summary = ArchiveWashNotification {
+            committed_content_revision: 7,
             title: "盗梦空间".into(),
             media_type: "Movie".into(),
             library_name: "外语电影".into(),
@@ -249,6 +252,7 @@ mod tests {
             ..Default::default()
         };
         let mut json = serde_json::to_value(&summary)?;
+        assert_eq!(json["committed_content_revision"], 7);
         assert_eq!(
             serde_json::from_value::<ArchiveWashNotification>(json.clone())?,
             summary

@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::types::{EMBY_COMPAT_VERSION, emby_date};
-use crate::webhooks::catalog::{NotificationSampleInfo, NotificationSamplePart};
+use crate::webhooks::catalog::{
+    DEFAULT_SERVER_NAME, NotificationSampleInfo, NotificationSamplePart,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -167,7 +169,10 @@ fn is_path_prefix_boundary(prev: Option<char>) -> bool {
                     | '<'
                     | ','
                     | ';'
+                    | '='
                     | ':'
+                    | '：'
+                    | '＝'
                     | '“'
                     | '‘'
                     | '（'
@@ -177,15 +182,19 @@ fn is_path_prefix_boundary(prev: Option<char>) -> bool {
     })
 }
 
-fn has_spaced_unix_path(text: &str) -> bool {
+// A slash introducing a path segment can follow a field assignment or an
+// opening delimiter. Infix slashes and spaced separators are display text.
+fn has_unix_path(text: &str) -> bool {
     let mut prev = None;
     for (idx, ch) in text.char_indices() {
+        if ch == '~' && text[idx..].starts_with("~/") && is_path_prefix_boundary(prev) {
+            return true;
+        }
         if ch == '/' && is_path_prefix_boundary(prev) {
             let rest = &text[idx + 1..];
-            let starts_segment = rest.chars().next().is_some_and(|next| {
+            if rest.chars().next().is_some_and(|next| {
                 !next.is_whitespace() && !matches!(next, '/' | '\'' | '"' | ')' | ']' | '}')
-            });
-            if starts_segment && rest.contains('/') {
+            }) {
                 return true;
             }
         }
@@ -201,7 +210,7 @@ pub(super) fn display_text(raw: &str) -> Option<&str> {
         || text.contains('\\')
         || is_remote_url_path(text)
         || has_windows_drive_path(text)
-        || has_spaced_unix_path(text)
+        || has_unix_path(text)
         || text.split_whitespace().any(looks_like_unix_path_token)
     {
         return None;
@@ -522,6 +531,7 @@ pub(super) fn build_wash_payload(
     let title = archive_display_text(&summary.title).unwrap_or("未命名");
     let mut item = json!({
         "Id": item_id.to_string(),
+        "CommittedContentRevision": summary.committed_content_revision,
         "LibraryId": library_id.to_string(),
         "SeriesId": series_id.map(|id| id.to_string()),
         "Name": title,
@@ -541,7 +551,7 @@ pub(super) fn build_wash_payload(
         ..WebhookPayload::new(
             "archive.washed",
             format!("{title} · 洗版升级"),
-            server_name,
+            archive_display_text(server_name).unwrap_or(DEFAULT_SERVER_NAME),
             server_id,
         )
     }
@@ -576,7 +586,7 @@ pub(super) fn build_confirmation_payload(
         ..WebhookPayload::new(
             "archive.needs_confirmation",
             format!("有 {pending_count} 个待整理文件需要人工确认"),
-            server_name,
+            archive_display_text(server_name).unwrap_or(DEFAULT_SERVER_NAME),
             server_id,
         )
     }
@@ -820,6 +830,48 @@ pub(super) fn build_startup_payload(server_name: &str, server_id: &str) -> Webho
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn archive_http_redacts_embedded_paths_without_losing_slash_labels() -> serde_json::Result<()> {
+        for path in [
+            "source_path=/mnt/private/movie.mkv",
+            r"path=C:\private\movie.mkv",
+            "path=C:/private/movie.mkv",
+            "path:/private",
+            "error(/private)",
+            "error[/private]",
+            "source='/private'",
+            "source=\"/private\"",
+            "source=~/private/movie.mkv",
+        ] {
+            let summary = ArchiveWashNotification {
+                title: path.into(),
+                old_quality_label: "DV/HDR10".into(),
+                new_quality_label: "4K Remux DV/HDR10".into(),
+                release_group: Some(path.into()),
+                ..Default::default()
+            };
+            let wash = serde_json::to_value(build_wash_payload(1, 2, None, &summary, path, "id"))?;
+            assert_eq!(wash["Item"]["OldQuality"], "DV/HDR10");
+            assert_eq!(wash["Item"]["NewQuality"], "4K Remux DV/HDR10");
+            assert!(!wash.to_string().contains("private"), "{path}");
+            let review = serde_json::to_value(build_confirmation_payload(
+                1,
+                Uuid::nil(),
+                path,
+                2,
+                &[(path.into(), 1), ("8.4 / 10".into(), 1)],
+                path,
+                "id",
+            ))?;
+            assert_eq!(
+                review["Item"]["ReasonCounts"],
+                json!([{"Reason":"8.4 / 10","Count":1}])
+            );
+            assert!(!review.to_string().contains("private"), "{path}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn archive_webhooks_expose_only_scoped_display_data() -> serde_json::Result<()> {

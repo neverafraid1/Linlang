@@ -324,32 +324,24 @@ pub(in crate::webhooks) struct ArchiveKey {
     event_kind: ArchiveKind,
 }
 
-/// Retain one committed comparison as the representative for the series,
-/// plus bounded identifiers and episode coverage for subsequent edits.
+/// Keep one snapshot per pending item. A second wash of any episode needs
+/// that episode's own baseline, even if another episode represents the series.
 #[derive(Clone)]
 pub(in crate::webhooks) struct ArchiveBatch {
     pub key: ArchiveKey,
     pub event: Arc<WebhookEvent>,
-    episodes: Vec<(i64, Option<EpisodeSpan>)>,
+    pub other_episodes: Vec<Arc<WebhookEvent>>,
+    combined_wash: bool,
     overflow: usize,
 }
 
 impl ArchiveBatch {
     pub fn new(endpoint: &NotificationEndpoint, event: Arc<WebhookEvent>) -> Option<Self> {
-        let mut episodes = Vec::new();
         let event_kind = match event.as_ref() {
             WebhookEvent::ArchiveWashed {
-                item_id,
                 series_id: Some(series),
-                summary,
                 ..
-            } if endpoint.group_items => {
-                episodes.push((
-                    *item_id,
-                    summary.season_episode.as_deref().and_then(wash_span),
-                ));
-                ArchiveKind::WashSeries(*series)
-            }
+            } if endpoint.group_items => ArchiveKind::WashSeries(*series),
             WebhookEvent::ArchiveWashed { item_id, .. } => ArchiveKind::WashItem(*item_id),
             WebhookEvent::ArchiveNeedsConfirmation { task_id, .. } => {
                 ArchiveKind::Confirmation(*task_id)
@@ -364,7 +356,8 @@ impl ArchiveBatch {
                 event_kind,
             },
             event,
-            episodes,
+            other_episodes: Vec::new(),
+            combined_wash: false,
             overflow: 0,
         })
     }
@@ -394,8 +387,8 @@ impl ArchiveBatch {
         })
     }
 
-    pub fn episode_bytes(&self) -> usize {
-        self.episodes.capacity() * size_of::<(i64, Option<EpisodeSpan>)>()
+    fn washes(&self) -> impl Iterator<Item = &Arc<WebhookEvent>> {
+        std::iter::once(&self.event).chain(&self.other_episodes)
     }
 
     pub fn merge(&mut self, incoming: &Self) -> bool {
@@ -420,18 +413,73 @@ impl ArchiveBatch {
             add_reasons(counts, reason_counts);
             return true;
         }
-        let before = (self.episodes.len(), self.overflow);
+        let mut changed = incoming.overflow > 0;
         self.overflow = self.overflow.saturating_add(incoming.overflow);
-        for &(id, span) in &incoming.episodes {
-            if !self.episodes.iter().any(|entry| entry.0 == id) {
-                if self.episodes.len() < MAX_SERIES_BATCH_VERSION_IDS {
-                    self.episodes.push((id, span));
-                } else {
-                    self.overflow = self.overflow.saturating_add(1);
-                }
-            }
+        for event in &incoming.other_episodes {
+            changed |= self.merge_wash(event, false);
         }
-        before != (self.episodes.len(), self.overflow)
+        changed |= self.merge_wash(&incoming.event, incoming.combined_wash);
+        changed
+    }
+
+    fn merge_wash(&mut self, incoming: &Arc<WebhookEvent>, combined: bool) -> bool {
+        let WebhookEvent::ArchiveWashed {
+            item_id, summary, ..
+        } = incoming.as_ref()
+        else {
+            return false;
+        };
+        let same_item = |event: &Arc<WebhookEvent>| {
+            matches!(
+                event.as_ref(), WebhookEvent::ArchiveWashed { item_id: id, .. } if id == item_id
+            )
+        };
+        let other = if same_item(&self.event) {
+            None
+        } else if let Some(other) = self
+            .other_episodes
+            .iter_mut()
+            .find(|event| same_item(event))
+        {
+            Some(other)
+        } else {
+            self.add_episode(Arc::clone(incoming), combined);
+            return true;
+        };
+        let current = other.as_deref().unwrap_or(&self.event);
+        let WebhookEvent::ArchiveWashed { summary: first, .. } = current.as_ref() else {
+            return false;
+        };
+        // A replay cannot roll back the comparison or extend the debounce.
+        if summary.committed_content_revision <= first.committed_content_revision {
+            return false;
+        }
+        // Promote the upgraded item and retain its original pre-wash values.
+        let mut latest = incoming.as_ref().clone();
+        if let WebhookEvent::ArchiveWashed { summary, .. } = &mut latest {
+            summary.old_quality_label = first.old_quality_label.clone();
+            summary.old_score = first.old_score;
+            summary.old_size_bytes = first.old_size_bytes;
+        }
+        if let Some(other) = other {
+            std::mem::swap(&mut self.event, other);
+        }
+        self.event = Arc::new(latest);
+        self.combined_wash = true;
+        true
+    }
+
+    fn add_episode(&mut self, mut event: Arc<WebhookEvent>, combined: bool) {
+        // A whole debounce window may join a previously queued series.
+        if combined {
+            std::mem::swap(&mut self.event, &mut event);
+            self.combined_wash = true;
+        }
+        if self.other_episodes.len() + 1 < MAX_SERIES_BATCH_VERSION_IDS {
+            self.other_episodes.push(event);
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
+        }
     }
 
     pub fn series_message(
@@ -450,15 +498,24 @@ impl ArchiveBatch {
             total_count: 0,
             total_bytes: 0,
         });
+        if self.edit_key().is_none() {
+            return message;
+        }
         let mut spans = Vec::new();
         let mut numbered = Vec::new();
         let mut unnumbered = Vec::new();
-        for &(id, span) in &self.episodes {
-            if let Some(span) = span {
+        for event in self.washes() {
+            let WebhookEvent::ArchiveWashed {
+                item_id, summary, ..
+            } = event.as_ref()
+            else {
+                continue;
+            };
+            if let Some(span) = summary.season_episode.as_deref().and_then(wash_span) {
                 spans.push(span);
-                numbered.push(id);
+                numbered.push(*item_id);
             } else {
-                unnumbered.push(id);
+                unnumbered.push(*item_id);
             }
         }
         message.merge_batch(&spans, &numbered, &unnumbered, self.overflow, 0, now);

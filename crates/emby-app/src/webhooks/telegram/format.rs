@@ -738,8 +738,12 @@ pub struct RenderedTelegramMessage {
 
 impl RenderedTelegramMessage {
     fn new(html: &str, max_utf16: usize) -> Self {
+        Self::with_limits(html, max_utf16, usize::MAX)
+    }
+
+    fn with_limits(html: &str, max_utf16: usize, max_bytes: usize) -> Self {
         Self {
-            text: truncate_html_to_utf16_limit(html, max_utf16),
+            text: truncate_html(html, max_utf16, max_bytes),
             caption_limit: max_utf16,
             buttons: Vec::new(),
             effect: None,
@@ -919,16 +923,22 @@ fn append_blockquote(html: &mut String, rows: &[String]) {
     }
 }
 
-fn append_synopsis(html: &mut String, overview: Option<&str>, max_utf16: usize) {
+fn append_synopsis(html: &mut String, overview: Option<&str>, max_utf16: usize, max_bytes: usize) {
     let Some(text) = overview.and_then(display_text) else {
         return;
     };
     let prefix = "\n\n<blockquote expandable>📖 ";
-    let room = max_utf16.saturating_sub(utf16_visible_len(html) + utf16_visible_len(prefix));
-    if room > 0 {
+    let suffix = "</blockquote>";
+    let units = max_utf16.saturating_sub(utf16_visible_len(html) + utf16_visible_len(prefix));
+    let bytes = max_bytes.saturating_sub(html.len() + prefix.len() + suffix.len());
+    if units == 0 || bytes == 0 {
+        return;
+    }
+    let synopsis = truncate_html(&escape_html(text), units, bytes);
+    if !synopsis.is_empty() {
         html.push_str(prefix);
-        html.push_str(&truncate_html_to_utf16_limit(&escape_html(text), room));
-        html.push_str("</blockquote>");
+        html.push_str(&synopsis);
+        html.push_str(suffix);
     }
 }
 
@@ -964,7 +974,7 @@ fn media_card(
         html.push_str(&subtitle);
     }
     append_blockquote(&mut html, rows);
-    append_synopsis(&mut html, overview, max_utf16);
+    append_synopsis(&mut html, overview, max_utf16, usize::MAX);
     RenderedTelegramMessage {
         buttons: kind.buttons(&item.provider_ids),
         effect: Some(media_effect(item.community_rating)),
@@ -1153,8 +1163,16 @@ pub fn render_wash_card(
                 .and_then(archive_display_text)
         })
         .unwrap_or("未命名");
-    let mut html = title_line("♻️", &escape_html(title), summary.year);
-    html.push_str(" · 洗版升级");
+    // Reserve the complete comparison before allocating space to escaped
+    // metadata. An HTML byte budget also bounds the visible UTF-16 length.
+    let mut comparison = String::new();
+    append_blockquote(&mut comparison, &wash_rows(summary, batch));
+    let heading = " · 洗版升级";
+    let fixed = title_line("♻️", "", summary.year).len() + heading.len() + comparison.len();
+    let room = limit.saturating_sub(fixed);
+    let title = truncate_html(&escape_html(title), room, room);
+    let mut html = title_line("♻️", &title, summary.year);
+    html.push_str(heading);
     let subtitle = media_subtitle(
         summary.rating,
         summary
@@ -1163,14 +1181,17 @@ pub fn render_wash_card(
             .filter_map(|genre| archive_display_text(genre)),
         summary.runtime_minutes,
     );
+    let room = limit.saturating_sub(html.len() + 1 + comparison.len());
+    let subtitle = truncate_html(&subtitle, room, room);
     if !subtitle.is_empty() {
         html.push('\n');
         html.push_str(&subtitle);
     }
-    append_blockquote(&mut html, &wash_rows(summary, batch));
+    html.push_str(&comparison);
     append_synopsis(
         &mut html,
         summary.overview.as_deref().and_then(archive_display_text),
+        limit,
         limit,
     );
     let kind = if batch.is_some() || matches!(&*summary.media_type, "Episode" | "Series") {
@@ -1412,9 +1433,21 @@ pub fn render_generic_event(
     ctx: &GenericEventContext<'_>,
 ) -> RenderedTelegramMessage {
     let (action, detail) = event_body(event, ctx);
-    let origin = display_fields([Some(ctx.server_name), ctx.library_name]);
+    let (origin, max_bytes) = match event {
+        WebhookEvent::ArchiveNeedsConfirmation { .. } | WebhookEvent::ArchiveWashed { .. } => (
+            display_fields([
+                archive_display_text(ctx.server_name),
+                ctx.library_name.and_then(archive_display_text),
+            ]),
+            TELEGRAM_TEXT_UTF16_LIMIT,
+        ),
+        _ => (
+            display_fields([Some(ctx.server_name), ctx.library_name]),
+            usize::MAX,
+        ),
+    };
     let html = card_lines([format!("<b>{action}</b>"), detail, origin]);
-    RenderedTelegramMessage::new(&html, TELEGRAM_TEXT_UTF16_LIMIT)
+    RenderedTelegramMessage::with_limits(&html, TELEGRAM_TEXT_UTF16_LIMIT, max_bytes)
 }
 
 /// Render the notification settings test without disclosing endpoint details.
@@ -1689,6 +1722,99 @@ mod tests {
         summary.tmdb_id = Some("22?secret".into());
         summary.imdb_id = Some("https://private".into());
         assert!(render_wash_card(&summary, None, 1024).buttons.is_empty());
+    }
+
+    #[test]
+    fn oversized_wash_metadata_leaves_room_for_the_comparison() {
+        let mut summary = ArchiveWashNotification {
+            original_title: Some("&".repeat(250).into()),
+            year: Some(2026),
+            genres: vec!["<🔥>".repeat(500)],
+            overview: Some("&".repeat(2000).into()),
+            old_quality_label: "1080p".into(),
+            new_quality_label: "4K Remux DV/HDR10".into(),
+            old_score: 18.2,
+            new_score: 46.8,
+            release_group: Some("F&D".into()),
+            ..Default::default()
+        };
+        for title in ["&".repeat(250), String::new(), "Short & sweet".into()] {
+            summary.title = title.into();
+            let card = render_wash_card(&summary, None, TELEGRAM_CAPTION_UTF16_LIMIT);
+            assert!(card.text.contains("&amp;"));
+            assert!(card.text.contains("洗版升级"));
+            assert!(card.text.contains("<blockquote>⬆️ <b>升级</b>"));
+            assert!(
+                card.text
+                    .contains("<code>1080p</code> → <code>4K Remux DV/HDR10</code>")
+            );
+            assert!(card.text.contains("<b>+28.6</b>"));
+            assert!(
+                card.text
+                    .contains("<b>组名</b>　<code>F&amp;D</code></blockquote>")
+            );
+            assert!(card.text.len() <= TELEGRAM_CAPTION_UTF16_LIMIT);
+            assert!(utf16_visible_len(&card.text) <= TELEGRAM_CAPTION_UTF16_LIMIT);
+            assert_balanced(&card.text);
+        }
+    }
+
+    #[test]
+    fn archive_telegram_redacts_embedded_paths_and_keeps_technical_labels() {
+        let summary = ArchiveWashNotification {
+            title: "source_path=/mnt/private/movie.mkv".into(),
+            original_title: Some("Safe".into()),
+            old_quality_label: "DV/HDR10".into(),
+            new_quality_label: "4K Remux DV/HDR10".into(),
+            overview: Some("8.4 / 10".into()),
+            release_group: Some(r"path=C:\private\movie.mkv".into()),
+            ..Default::default()
+        };
+        let card = render_wash_card(&summary, None, TELEGRAM_CAPTION_UTF16_LIMIT);
+        assert!(!card.text.contains("private"));
+        assert!(card.text.contains("<b>Safe</b>"));
+        assert!(
+            card.text
+                .contains("<code>DV/HDR10</code> → <code>4K Remux DV/HDR10</code>")
+        );
+        assert!(card.text.contains("8.4 / 10"));
+        let review = WebhookEvent::ArchiveNeedsConfirmation {
+            library_id: 7,
+            task_id: uuid::Uuid::nil(),
+            task_name: r"path=C:\private\movie.mkv".into(),
+            pending_count: 1,
+            reason_counts: vec![("source_path=/mnt/private/movie.mkv".into(), 1)],
+        };
+        let digest = render_generic_event(
+            &review,
+            &GenericEventContext {
+                server_name: "server=/mnt/private",
+                ..Default::default()
+            },
+        );
+        assert!(!digest.text.contains("private"));
+    }
+
+    #[test]
+    fn confirmation_digest_bounds_the_final_escaped_server_name() {
+        let event = WebhookEvent::ArchiveNeedsConfirmation {
+            library_id: 7,
+            task_id: uuid::Uuid::nil(),
+            task_name: "TV".into(),
+            pending_count: 1,
+            reason_counts: vec![("平局".into(), 1)],
+        };
+        let ctx = GenericEventContext {
+            server_name: &"服务🔥&".repeat(2000),
+            ..Default::default()
+        };
+        let msg = render_generic_event(&event, &ctx);
+        assert!(msg.text.contains("归档与洗版 → 待确认"));
+        assert!(msg.text.contains("服务🔥&amp;"));
+        assert!(msg.text.ends_with('…'));
+        assert!(msg.text.len() <= TELEGRAM_TEXT_UTF16_LIMIT);
+        assert!(utf16_visible_len(&msg.text) <= TELEGRAM_TEXT_UTF16_LIMIT);
+        assert_balanced(&msg.text);
     }
 
     #[test]

@@ -1867,6 +1867,7 @@ pub(super) fn wash_event(item_id: i64, series_id: Option<i64>) -> WebhookEvent {
         item_id,
         series_id,
         summary: emby_core::webhook::ArchiveWashNotification {
+            committed_content_revision: 1,
             title: "Show".into(),
             media_type: if series_id.is_some() {
                 "Episode"
@@ -1880,6 +1881,8 @@ pub(super) fn wash_event(item_id: i64, series_id: Option<i64>) -> WebhookEvent {
             new_quality_label: "4K".into(),
             old_score: 18.2,
             new_score: 46.8,
+            old_size_bytes: Some(1_000),
+            new_size_bytes: Some(4_000),
             ..Default::default()
         },
     }
@@ -1902,6 +1905,134 @@ mod tests {
             pending_count: 2,
             reason_counts: vec![("平局".into(), 1), ("低<置信度>".into(), 1)],
         }
+    }
+
+    fn remux_event(item_id: i64, series_id: Option<i64>) -> WebhookEvent {
+        let mut event = wash_event(item_id, series_id);
+        if let WebhookEvent::ArchiveWashed { summary, .. } = &mut event {
+            summary.committed_content_revision = 2;
+            summary.old_quality_label = "4K".into();
+            summary.new_quality_label = "4K Remux".into();
+            summary.old_score = 46.8;
+            summary.new_score = 65.0;
+            summary.old_size_bytes = Some(4_000);
+            summary.new_size_bytes = Some(9_000);
+            summary.release_group = Some("RemuxGroup".into());
+        }
+        event
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successive_movie_washes_keep_http_revisions_and_coalesce_unsent_telegram()
+    -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let http = sample_config();
+        let telegram = telegram_endpoint()?;
+        let (http_id, telegram_id) = (http.id, telegram.id);
+        for mut endpoint in [http, telegram] {
+            endpoint.event_ids.insert("archive.washed".into());
+            service
+                .configs
+                .write()
+                .await
+                .endpoints
+                .insert(endpoint.id, Arc::new(endpoint));
+        }
+        let mut state = DispatchState::default();
+        for event in [wash_event(11, None), remux_event(11, None)] {
+            service.handle_event(event, &mut state).await?;
+        }
+        let mut http_jobs = state.queues.queued_jobs(http_id);
+        for (revision, old, new) in [(1, "1080p", "4K"), (2, "4K", "4K Remux")] {
+            let Some(DeliveryJob::Webhook(body)) = http_jobs.next() else {
+                panic!("missing committed wash")
+            };
+            let payload: Value = serde_json::from_str(&body.json)?;
+            let item = &payload["Item"];
+            assert_eq!(item["Id"], "11");
+            assert_eq!(item["CommittedContentRevision"], revision);
+            assert_eq!(item["OldQuality"], old);
+            assert_eq!(item["NewQuality"], new);
+        }
+        assert!(http_jobs.next().is_none());
+        assert_coalesced_wash(&state, telegram_id, 0);
+        Ok(())
+    }
+
+    fn assert_coalesced_wash(state: &DispatchState, id: Uuid, episodes: usize) {
+        let mut jobs = state.queues.queued_jobs(id);
+        let Some(DeliveryJob::Telegram {
+            job: TelegramDeliveryJob::Archive(batch),
+            ..
+        }) = jobs.next()
+        else {
+            panic!("missing Telegram wash")
+        };
+        assert!(jobs.next().is_none());
+        let WebhookEvent::ArchiveWashed {
+            item_id, summary, ..
+        } = batch.event.as_ref()
+        else {
+            panic!("expected a wash")
+        };
+        assert_eq!(*item_id, 11);
+        assert_eq!(summary.committed_content_revision, 2);
+        assert_eq!(summary.old_quality_label.as_ref(), "1080p");
+        assert_eq!(summary.new_quality_label.as_ref(), "4K Remux");
+        assert_eq!((summary.old_score, summary.new_score), (18.2, 65.0));
+        assert_eq!(
+            (summary.old_size_bytes, summary.new_size_bytes),
+            (Some(1_000), Some(9_000))
+        );
+        assert_eq!(summary.release_group.as_deref(), Some("RemuxGroup"));
+        assert_eq!(
+            batch.series_message(None, Deadline::now()).total_count,
+            episodes
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successive_series_washes_keep_per_episode_baselines_across_windows()
+    -> anyhow::Result<()> {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let mut endpoint = telegram_endpoint()?;
+        endpoint.event_ids.insert("archive.washed".into());
+        let id = endpoint.id;
+        service
+            .configs
+            .write()
+            .await
+            .endpoints
+            .insert(id, Arc::new(endpoint));
+        // Cover one window, a combined window joining a queued sibling,
+        // and a second revision arriving after the first window flushed.
+        for flush_after in [None, Some(10), Some(11)] {
+            let mut state = DispatchState::default();
+            let mut other = wash_event(10, Some(42));
+            if let WebhookEvent::ArchiveWashed { summary, .. } = &mut other {
+                summary.old_quality_label = "720p".into();
+            }
+            for (item, event) in [(10, other), (11, wash_event(11, Some(42)))] {
+                service.handle_event(event, &mut state).await?;
+                if flush_after == Some(item) {
+                    tokio::time::advance(Duration::from_secs(5)).await;
+                    service.flush_telegram(&mut state, Deadline::now()).await;
+                }
+            }
+            service
+                .handle_event(remux_event(11, Some(42)), &mut state)
+                .await?;
+            let due = state.deadline();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            for replay in [remux_event(11, Some(42)), wash_event(11, Some(42))] {
+                service.handle_event(replay, &mut state).await?;
+                assert_eq!(state.deadline(), due);
+            }
+            tokio::time::advance(Duration::from_secs(4)).await;
+            service.flush_telegram(&mut state, Deadline::now()).await;
+            assert_coalesced_wash(&state, id, 2);
+        }
+        Ok(())
     }
 
     #[tokio::test]

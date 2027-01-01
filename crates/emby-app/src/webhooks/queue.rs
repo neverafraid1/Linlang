@@ -199,7 +199,7 @@ impl TelegramDeliveryJob {
                 });
                 size_of_val(units.as_slice()) + versions.sum::<usize>()
             }
-            Self::GenericEvent { event } => size_of::<WebhookEvent>() + event_heap_bytes(event),
+            Self::GenericEvent { event } => event.heap_bytes(),
         };
         size_of::<Self>() + heap
     }
@@ -234,7 +234,6 @@ impl TelegramDeliveryJob {
     }
 }
 
-// Charge the allocation behind each Arc to every destination retaining it.
 fn event_heap_bytes(event: &WebhookEvent) -> usize {
     match event {
         WebhookEvent::ArchiveWashed { summary, .. } => {
@@ -344,12 +343,23 @@ impl HeapBytes for Box<str> {
     }
 }
 
+// Charge the allocation behind each Arc to every destination retaining it.
+impl HeapBytes for Arc<WebhookEvent> {
+    fn heap_bytes(&self) -> usize {
+        size_of::<WebhookEvent>() + event_heap_bytes(self)
+    }
+}
+
 impl HeapBytes for ArchiveBatch {
     fn heap_bytes(&self) -> usize {
         size_of::<Self>()
-            + size_of::<WebhookEvent>()
-            + event_heap_bytes(&self.event)
-            + self.episode_bytes()
+            + self.event.heap_bytes()
+            + self.other_episodes.capacity() * size_of::<Arc<WebhookEvent>>()
+            + self
+                .other_episodes
+                .iter()
+                .map(HeapBytes::heap_bytes)
+                .sum::<usize>()
     }
 }
 

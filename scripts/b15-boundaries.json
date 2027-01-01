@@ -83,6 +83,10 @@
       "emby-scraping"
     ],
     [
+      "emby-archive",
+      "emby-core"
+    ],
+    [
       "emby-catalog",
       "emby-core"
     ],
@@ -198,6 +202,7 @@
   "production_packages": [
     "emby-api",
     "emby-app",
+    "emby-archive",
     "emby-catalog",
     "emby-clouddrive",
     "emby-core",

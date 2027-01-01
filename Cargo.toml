@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/emby-core",
+    "crates/emby-archive",
     "crates/emby-dto",
     "crates/emby-db",
     "crates/emby-media",

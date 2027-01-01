@@ -74,6 +74,7 @@ B15_SERVER_PG19_ORIGINS = {
 B15_PRODUCTION_MEMBERS = {
     "emby-dto": "crates/emby-dto",
     "emby-core": "crates/emby-core",
+    "emby-archive": "crates/emby-archive",
     "emby-db": "crates/emby-db",
     "emby-scanner": "crates/emby-scanner",
     "emby-media": "crates/emby-media",
@@ -91,6 +92,7 @@ B15_PRODUCTION_MEMBERS = {
 B15_ALLOWED_INTERNAL = {
     "emby-dto": set(),
     "emby-core": set(),
+    "emby-archive": {"emby-core"},
     "emby-db": {"emby-core"},
     "emby-scanner": {"emby-core"},
     "emby-media": {"emby-core"},
@@ -102,6 +104,7 @@ B15_ALLOWED_INTERNAL = {
     "emby-playback": {"emby-core", "emby-db", "emby-dto"},
     "emby-catalog": {"emby-core", "emby-db", "emby-dto"},
     "emby-app": {
+        "emby-archive",
         "emby-library", "emby-scraping",
         "emby-catalog",
         "emby-clouddrive",
@@ -125,6 +128,7 @@ B15_ALLOWED_INTERNAL = {
 B15_TEST_MEMBERS = {"emby-integration-tests": "tests"}
 B15_ALLOWED_TEST_INTERNAL = {
     "emby-integration-tests": {
+        "emby-archive",
         "emby-playback",
         "emby-app", "emby-api", "emby-clouddrive", "emby-core", "emby-db", "emby-media",
         "emby-metadata", "emby-scraping", "linlang-server",
@@ -136,7 +140,14 @@ B15_EDGES = {
     for source, targets in (B15_ALLOWED_INTERNAL | B15_ALLOWED_TEST_INTERNAL).items()
     for target in targets
 }
+# Consumers land separately. Require a snapshot refresh when either manifest
+# starts consuming the domain crate, while keeping every existing edge required.
+B15_PLANNED_EDGES = {
+    ("emby-app", "emby-archive"),
+    ("emby-integration-tests", "emby-archive"),
+}
 LOWER_CRATES = (
+    "emby-archive",
     "emby-catalog",
     "emby-playback",
     "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
@@ -164,6 +175,9 @@ SAFE_SEAORM_VALUE_ALIASES = frozenset({
     "DateTimeWithTimeZone",
     "Decimal",
 })
+ARCHIVE_FORBIDDEN = (B15_PACKAGES - {"emby-core"}) | {
+    "tokio", "sqlx", "sea-orm", "axum", "tower", "tower-http", "reqwest",
+}
 MANIFEST_RULES = {
     "emby-app": (
         "emby-app-manifest",
@@ -180,6 +194,7 @@ MANIFEST_RULES = {
         for crate in NON_DB_LOWER_CRATES
     },
     "emby-core": ("lower-crate-dag", {"emby-app", "emby-api", "linlang-server", "sea-orm", "axum", "redis", "sqlx", "emby-dto"}),
+    "emby-archive": ("lower-crate-dag", ARCHIVE_FORBIDDEN),
     **{
         crate: ("lower-crate-dag", B15_PACKAGES | {"sea-orm"})
         for crate in ("emby-cover-render", "emby-clouddrive")
@@ -190,6 +205,7 @@ SOURCE_RULES = {
     "emby-app": ("emby-app-no-http", {"axum", "tower", "tower_http", "sea_orm", "sqlx"}),
     "emby-server": ("non-db-no-sea-orm", {"sea_orm"}),
     **{crate: ("non-db-no-sea-orm", {"sea_orm"}) for crate in NON_DB_LOWER_CRATES},
+    "emby-archive": ("archive-domain", {name.replace("-", "_") for name in ARCHIVE_FORBIDDEN}),
 }
 
 
@@ -394,7 +410,7 @@ def workspace_violations(root: Path, members, declarations):
             reason = " (reverse dependency on the integration tests)"
         yield path, line, "b15-dependency", f"{source} must not depend on {target}{reason}"
 
-    for source, target in sorted(B15_EDGES - locations.keys()):
+    for source, target in sorted(B15_EDGES - B15_PLANNED_EDGES - locations.keys()):
         path = root / expected[source] / "Cargo.toml"
         yield path, 1, "b15-dependency", f"missing required workspace edge {source} -> {target}"
 
@@ -2595,7 +2611,7 @@ def b15_snapshot(edges, fields, uses, routes, candidates):
     }
 
 
-def valid_b15_snapshot(data) -> bool:
+def valid_b15_snapshot(data, edges) -> bool:
     """A malformed allowance must never disable a comparison or grant an unlimited count."""
     def strings(value):
         return isinstance(value, list) and all(isinstance(s, str) and s for s in value)
@@ -2607,11 +2623,11 @@ def valid_b15_snapshot(data) -> bool:
     if data.get("production_packages") != sorted(B15_PRODUCTION_MEMBERS):
         return False
     if data.get("production_edges") != sorted(
-        [a, b] for a, b in B15_EDGES if a in B15_PRODUCTION_MEMBERS
+        [a, b] for a, b in edges if a in B15_PRODUCTION_MEMBERS
     ):
         return False
     if data.get("test_packages") != {
-        name: sorted(targets) for name, targets in B15_ALLOWED_TEST_INTERNAL.items()
+        name: sorted(b for a, b in edges if a == name) for name in B15_TEST_MEMBERS
     }:
         return False
     fields = data.get("state_fields")
@@ -2645,6 +2661,7 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         return
     problems = list(workspace_violations(root, members, declarations))
     yield from problems
+    edges = {edge for edge, _, _ in declarations}
     fields = {name: {} for name in STATE_SOURCES}
     if not write_baseline:
         try:
@@ -2652,7 +2669,7 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
         except (OSError, ValueError) as error:
             yield baseline, getattr(error, "lineno", 1), "b15-baseline", f"cannot read baseline: {error}"
             return
-        if not valid_b15_snapshot(saved):
+        if not valid_b15_snapshot(saved, edges):
             yield baseline, 1, "b15-baseline", "invalid B-15 snapshot schema or workspace graph"
             return
     if write_baseline and problems:
@@ -2676,9 +2693,8 @@ def b15_violations(root: Path, *, write_baseline: bool = False):
                 path, line = sites[0]
                 yield path, line, "b15-route-edge", f"cannot baseline cross-router call {key}"
             return
-        edges = {edge for edge, _, _ in declarations}
         snapshot = b15_snapshot(edges, fields, uses, routes, candidates)
-        if not valid_b15_snapshot(snapshot):
+        if not valid_b15_snapshot(snapshot, edges):
             yield baseline, 1, "b15-baseline", "cannot register retired state or router dependencies"
             return
         baseline.parent.mkdir(parents=True, exist_ok=True)

@@ -94,6 +94,7 @@ WORKDIR /app
 # Cache dependencies layer - copy manifests first
 COPY Cargo.toml Cargo.lock ./
 COPY crates/emby-core/Cargo.toml crates/emby-core/
+COPY crates/emby-archive/Cargo.toml crates/emby-archive/
 COPY crates/emby-dto/Cargo.toml crates/emby-dto/
 COPY crates/emby-db/Cargo.toml crates/emby-db/
 COPY crates/emby-media/Cargo.toml crates/emby-media/
@@ -113,10 +114,11 @@ COPY tests/Cargo.toml tests/
 # Create dummy source files to cache dependencies. These artifacts deliberately
 # remain in the intermediate layer so an external registry cache can restore
 # them on GitHub's ephemeral runners; cache mounts would not survive a runner.
-RUN mkdir -p crates/emby-core/src crates/emby-dto/src crates/emby-db/src \
+RUN mkdir -p crates/emby-core/src crates/emby-archive/src crates/emby-dto/src crates/emby-db/src \
     crates/emby-media/src crates/emby-cover-render/src crates/emby-scanner/src crates/emby-metadata/src crates/emby-scraping/src crates/emby-library/src \
     crates/emby-clouddrive/src crates/emby-playback/src crates/emby-catalog/src crates/emby-app/src crates/emby-api/src crates/emby-server/src tests && \
     echo "pub fn placeholder() {}" > crates/emby-core/src/lib.rs && \
+    echo "pub fn placeholder() {}" > crates/emby-archive/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-dto/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-db/src/lib.rs && \
     echo "pub fn placeholder() {}" > crates/emby-media/src/lib.rs && \

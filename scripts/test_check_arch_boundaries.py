@@ -27,6 +27,7 @@ B15_BASELINE = "scripts/b15-boundaries.json"
 W0_DEPENDENCIES = {
     "emby-dto": (),
     "emby-core": (),
+    "emby-archive": ("emby-core",),
     "emby-db": ("emby-core",),
     "emby-scanner": ("emby-core",),
     "emby-media": ("emby-core",),
@@ -1101,8 +1102,8 @@ jobs:
         self.write_pg19_config(ledger)
 
     def check_w1_workspace_edges(self, snapshot: dict) -> None:
-        self.assertEqual(len(snapshot["production_packages"]), 15)
-        self.assertEqual(len(snapshot["production_edges"]), 46)
+        self.assertEqual(len(snapshot["production_packages"]), 16)
+        self.assertEqual(len(snapshot["production_edges"]), 47)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         integration = "emby-integration-tests"
         self.assertCountEqual(snapshot["test_packages"][integration], W0_TEST_DEPENDENCIES)
@@ -1242,6 +1243,15 @@ jobs:
             with self.subTest(ci_command=replacement):
                 self.write(CI_WORKFLOW, workflow.replace(command, replacement))
                 self.assert_pg19_violation()
+
+    def test_archive_consumers_require_an_exact_snapshot_when_added(self) -> None:
+        self.write_b15_workspace(baseline=True)
+        for member, path in ((APP, "../emby-archive"), ("tests", "../crates/emby-archive")):
+            with self.subTest(member=member):
+                self.append_fixture(f"{member}/Cargo.toml", f'emby-archive = {{ path = "{path}" }}')
+                self.assertIn("b15-baseline", self.b15_failure())
+                self.write_b15_baseline()
+                self.assert_clean()
 
     def test_b15_resolves_workspace_alias_target_and_optional_edges(self) -> None:
         self.write_b15_workspace()
@@ -3016,9 +3026,9 @@ path = "external.rs"
 
         self.assertEqual(snapshot["state_fields"], {"AppState": [], "ApiState": []})
         self.assertEqual(snapshot["route_edges"], {})
-        self.assertEqual(len(snapshot["production_packages"]), 15)
+        self.assertEqual(len(snapshot["production_packages"]), 16)
         self.assertCountEqual(snapshot["production_packages"], W0_DEPENDENCIES)
-        self.assertEqual(len(snapshot["production_edges"]), 46)
+        self.assertEqual(len(snapshot["production_edges"]), 47)
         self.assertCountEqual(map(tuple, snapshot["production_edges"]), W0_PRODUCTION_EDGES)
         audit = snapshot["manual_audit"]
         self.assertIsInstance(audit["limitations"], list)
@@ -3196,8 +3206,21 @@ db = { package = "sqlx", version = "0.9" }
 """)
         self.assert_violation(path, 4, "emby-api-manifest")
 
+    def test_archive_rejects_runtime_database_and_http_dependencies(self) -> None:
+        manifest = "crates/emby-archive/Cargo.toml"
+        source = "crates/emby-archive/src/lib.rs"
+        for package in ("tokio", "sqlx", "sea-orm", "axum", "tower", "tower-http", "reqwest", "emby-db"):
+            with self.subTest(package=package):
+                self.write(manifest, f'[dependencies]\nalias = {{ package = "{package}" }}')
+                self.assert_violation(manifest, 2, "lower-crate-dag")
+                self.write(manifest, "[dependencies]")
+                self.write(source, f'use {package.replace("-", "_")} as alias;')
+                self.assert_violation(source, 1, "archive-domain")
+                self.write(source, "")
+
     def test_all_lower_crates_reject_upward_dependencies(self) -> None:
         for crate in (
+            "emby-archive",
             "emby-core", "emby-dto", "emby-db", "emby-media", "emby-scanner",
             "emby-metadata", "emby-library", "emby-scraping", "emby-clouddrive", "emby-cover-render",
         ):

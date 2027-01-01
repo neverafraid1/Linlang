@@ -25,7 +25,7 @@ use crate::{
         FileRequest, FindFileByPathRequest, GetMountPointsResult, GetTokenRequest, JwtToken,
         ListSubFileRequest, MountPoint, MoveFileConflictPolicy, MoveFileRequest,
         PrefetchFileRangesReply, PrefetchFileRangesRequest, ProtoDecode, ProtoEncode,
-        RenameFileRequest, SubFilesReply,
+        RenameFileRequest, SubFilesReply, WireMoveFileConflictPolicy,
     },
 };
 
@@ -51,17 +51,51 @@ pub(crate) enum MountReadMode {
     Cached,
 }
 
-// reqwest errors are not Clone. Preserve explicit gRPC statuses and the
-// transport retry classification when sharing a failure across waiters.
-fn shared_failure(error: GrpcWebError) -> (GrpcStatus, String) {
-    match error {
-        GrpcWebError::Grpc { status, message } => (status, message),
-        error if error.is_transient() => (GrpcStatus::Unavailable, error.to_string()),
-        error => (GrpcStatus::Unknown, error.to_string()),
+// reqwest errors are not Clone. Keep status, response evidence and retry
+// classification intact across token waiters and cached discovery failures.
+#[derive(Clone)]
+struct SharedFailure {
+    status: GrpcStatus,
+    message: String,
+    saw_data_frame: bool,
+}
+
+impl From<&GrpcWebError> for SharedFailure {
+    fn from(error: &GrpcWebError) -> Self {
+        match error {
+            GrpcWebError::Grpc {
+                status,
+                message,
+                saw_data_frame,
+            } => Self {
+                status: *status,
+                message: message.clone(),
+                saw_data_frame: *saw_data_frame,
+            },
+            other => Self {
+                status: if other.is_transient() {
+                    GrpcStatus::Unavailable
+                } else {
+                    GrpcStatus::Unknown
+                },
+                message: other.to_string(),
+                saw_data_frame: false,
+            },
+        }
     }
 }
 
-type TokenResult = Result<String, (GrpcStatus, String)>;
+impl From<SharedFailure> for GrpcWebError {
+    fn from(error: SharedFailure) -> Self {
+        Self::Grpc {
+            status: error.status,
+            message: error.message,
+            saw_data_frame: error.saw_data_frame,
+        }
+    }
+}
+
+type TokenResult = Result<String, SharedFailure>;
 
 #[derive(Default)]
 struct JwtState {
@@ -86,7 +120,7 @@ struct MountCacheState {
     /// erasing `last_good`.
     fresh_until: Option<Instant>,
     /// Most recent refresh failure and timestamp used for error-retry cooldown.
-    last_failure: Option<(GrpcStatus, String, Instant)>,
+    last_failure: Option<(SharedFailure, Instant)>,
 }
 
 pub struct CloudDriveClient {
@@ -227,6 +261,7 @@ impl CloudDriveClient {
             return Err(GrpcWebError::Grpc {
                 status: GrpcStatus::Unauthenticated,
                 message: "No CloudDrive API token or username configured.".into(),
+                saw_data_frame: false,
             });
         }
 
@@ -252,7 +287,7 @@ impl CloudDriveClient {
             .borrow_and_update()
             .clone()
             .ok_or_else(|| GrpcWebError::Framing("Missing token refresh result".into()))?;
-        result.map_err(|(status, message)| GrpcWebError::Grpc { status, message })
+        result.map_err(GrpcWebError::from)
     }
 
     // The refresh owns its RPC even if the first waiting request disconnects.
@@ -267,7 +302,7 @@ impl CloudDriveClient {
         tokio::spawn(async move {
             let result = Self::mint_token(&channel, &request)
                 .await
-                .map_err(shared_failure);
+                .map_err(|error| SharedFailure::from(&error));
             let mut state = cache.lock().await;
             state.cached = result.as_ref().ok().map(|token| CachedJwt {
                 token: token.clone(),
@@ -289,6 +324,7 @@ impl CloudDriveClient {
         if !reply.success || reply.token.is_empty() {
             return Err(GrpcWebError::Grpc {
                 status: GrpcStatus::Unauthenticated,
+                saw_data_frame: true,
                 message: if reply.error_message.is_empty() {
                     "Login failed.".into()
                 } else {
@@ -305,12 +341,13 @@ impl CloudDriveClient {
         rejected_token: &str,
     ) -> Result<String, GrpcWebError> {
         match error {
+            // A mutation may already have taken effect once any message
+            // arrived. Only an explicit, payload-free rejection permits retry.
             GrpcWebError::Grpc {
                 status: GrpcStatus::Unauthenticated,
+                saw_data_frame: false,
                 ..
-            } if self.config.api_token.is_empty() => {
-                self.resolve_bearer_token(Some(rejected_token)).await
-            }
+            } if self.uses_password_auth() => self.resolve_bearer_token(Some(rejected_token)).await,
             other => Err(other),
         }
     }
@@ -434,6 +471,7 @@ impl CloudDriveClient {
                     .map_err(|_| GrpcWebError::Grpc {
                         status: GrpcStatus::Unavailable,
                         message: "Mount refresh in progress".into(),
+                        saw_data_frame: false,
                     })?
             }
             None => lock.await,
@@ -465,16 +503,13 @@ impl CloudDriveClient {
         {
             return Some(Ok(mounts.clone()));
         }
-        if let Some((status, message, failed_at)) = guard.last_failure.as_ref()
+        if let Some((error, failed_at)) = guard.last_failure.as_ref()
             && failed_at.elapsed() < self.mount_failure_backoff
         {
             if let Some(stale_mounts) = guard.last_good.as_ref() {
                 return Some(Ok(stale_mounts.clone()));
             }
-            return Some(Err(GrpcWebError::Grpc {
-                status: *status,
-                message: message.clone(),
-            }));
+            return Some(Err(error.clone().into()));
         }
         None
     }
@@ -494,6 +529,7 @@ impl CloudDriveClient {
                 Err(GrpcWebError::Grpc {
                     status: GrpcStatus::Unavailable,
                     message: "Playback mount discovery timed out".into(),
+                    saw_data_frame: false,
                 })
             }),
             None => rpc.await,
@@ -508,17 +544,11 @@ impl CloudDriveClient {
             }
             Err(error) => {
                 let mut cache = self.mount_cache.write().await;
-                let transient = error.is_transient();
-                if !transient {
+                if !error.is_transient() {
                     cache.last_good = None;
                     cache.fresh_until = None;
                 }
-                let status = match &error {
-                    GrpcWebError::Grpc { status, .. } => *status,
-                    _ if transient => GrpcStatus::Unavailable,
-                    _ => GrpcStatus::Unknown,
-                };
-                cache.last_failure = Some((status, error.to_string(), Instant::now()));
+                cache.last_failure = Some((SharedFailure::from(&error), Instant::now()));
                 Err(error)
             }
         }
@@ -577,6 +607,7 @@ impl CloudDriveClient {
                 )),
                 Err(GrpcWebError::Grpc {
                     status: GrpcStatus::NotFound,
+                    saw_data_frame: false,
                     ..
                 }) => Ok(None),
                 Err(error) => Err(error),
@@ -631,6 +662,7 @@ impl CloudDriveClient {
             return Err(GrpcWebError::Grpc {
                 status: GrpcStatus::AlreadyExists,
                 message: "CloudDrive2 destination exists".into(),
+                saw_data_frame: true,
             });
         }
         Ok(())
@@ -647,11 +679,14 @@ impl CloudDriveClient {
         let (_, name) = split_file_path(src)?;
         validate_cloud_path(dst_parent)?;
         let destination = child_path(dst_parent, name);
-        let conflict_policy = if conflict == MoveFileConflictPolicy::Abort {
-            self.require_absent(&destination).await?;
-            MoveFileConflictPolicy::Skip
-        } else {
-            conflict
+        let conflict_policy = match conflict {
+            MoveFileConflictPolicy::Overwrite => WireMoveFileConflictPolicy::Overwrite,
+            MoveFileConflictPolicy::Rename => WireMoveFileConflictPolicy::Rename,
+            MoveFileConflictPolicy::Skip => WireMoveFileConflictPolicy::Skip,
+            MoveFileConflictPolicy::Abort => {
+                self.require_absent(&destination).await?;
+                WireMoveFileConflictPolicy::Skip
+            }
         };
         let result: FileOperationResult = self
             .authenticated_unary(
@@ -669,6 +704,7 @@ impl CloudDriveClient {
         {
             return Err(GrpcWebError::Grpc {
                 status: GrpcStatus::FailedPrecondition,
+                saw_data_frame: true,
                 message: "MoveFile did not confirm the destination. Reconcile before continuing."
                     .into(),
             });
@@ -722,6 +758,7 @@ impl CloudDriveClient {
         let same_file = |file: &CloudDriveFile| {
             !before.id.is_empty()
                 && file.id == before.id
+                && file.cloud_api == before.cloud_api
                 && file.size == before.size
                 && file.is_directory == before.is_directory
                 && file.write_time_unix_secs == before.write_time_unix_secs
@@ -1197,6 +1234,19 @@ mod tests {
         (server, client)
     }
 
+    async fn password_client(
+        state: &Arc<MockState>,
+    ) -> Result<(MockServer, CloudDriveClient), GrpcWebError> {
+        let server = MockServer::start(state.clone()).await;
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            username: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        })?;
+        Ok((server, client))
+    }
+
     #[tokio::test]
     async fn stat_and_listing_retry_transients_only_and_discard_partial_streams() {
         let state = MockState::new();
@@ -1276,7 +1326,7 @@ mod tests {
         assert!(matches!(
             state.write_calls.lock().unwrap().as_slice(),
             [RecordedWrite::Move(MoveFileRequest {
-                conflict_policy: MoveFileConflictPolicy::Skip,
+                conflict_policy: WireMoveFileConflictPolicy::Skip,
                 ..
             })]
         ));
@@ -1332,6 +1382,136 @@ mod tests {
                 Reconciliation::Ambiguous
             );
         }
+    }
+
+    #[tokio::test]
+    async fn contradictory_backend_identity_blocks_both_reconciliation_outcomes()
+    -> Result<(), GrpcWebError> {
+        use crate::proto::CloudApi;
+
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        let api = CloudApi {
+            name: "provider".into(),
+            user_name: "account".into(),
+            nick_name: "label".into(),
+        };
+        let before = CloudDriveFile {
+            cloud_api: Some(api.clone()),
+            ..MockState::file("/drive/in/a")
+        };
+        let dst = "/drive/out/a";
+        for other in [
+            Some(CloudApi {
+                name: "other".into(),
+                ..api.clone()
+            }),
+            Some(CloudApi {
+                user_name: "other".into(),
+                ..api.clone()
+            }),
+            Some(CloudApi {
+                nick_name: "other".into(),
+                ..api.clone()
+            }),
+            None,
+        ] {
+            for path in [&before.full_path_name, dst] {
+                *state.remote_files.lock().unwrap() = vec![CloudDriveFile {
+                    full_path_name: path.into(),
+                    cloud_api: other.clone(),
+                    ..before.clone()
+                }];
+                assert_eq!(
+                    client.reconcile_uncertain_move(&before, dst).await?,
+                    Reconciliation::Ambiguous
+                );
+            }
+        }
+        *state.remote_files.lock().unwrap() = vec![CloudDriveFile {
+            full_path_name: dst.into(),
+            ..before.clone()
+        }];
+        assert_eq!(
+            client.reconcile_uncertain_move(&before, dst).await?,
+            Reconciliation::Applied
+        );
+        let unknown = CloudDriveFile {
+            cloud_api: None,
+            ..before
+        };
+        assert_eq!(
+            client.reconcile_uncertain_move(&unknown, dst).await?,
+            Reconciliation::Ambiguous
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_does_not_refresh_or_replay_after_payload_and_unauthenticated_trailer()
+    -> Result<(), GrpcWebError> {
+        let state = MockState::new();
+        let (_server, client) = password_client(&state).await?;
+        let path = "/drive/a";
+        state
+            .remote_files
+            .lock()
+            .unwrap()
+            .push(MockState::file(path));
+        state.write_trailer_status.store(16, Ordering::SeqCst);
+        let result = client.delete_file(path).await;
+        assert!(state.remote_files.lock().unwrap().is_empty());
+        assert_eq!(state.write_calls.lock().unwrap().len(), 1);
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            result,
+            Err(GrpcWebError::Grpc {
+                status: GrpcStatus::Unauthenticated,
+                saw_data_frame: true,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_refreshes_expired_password_token_on_empty_rejection() -> Result<(), GrpcWebError>
+    {
+        let state = MockState::new();
+        let (_server, client) = password_client(&state).await?;
+        client.resolve_bearer_token(None).await?;
+        state.valid_tokens.lock().unwrap().clear();
+        let path = "/drive/a";
+        state
+            .remote_files
+            .lock()
+            .unwrap()
+            .push(MockState::file(path));
+        assert!(client.delete_file(path).await?.success);
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.write_calls.lock().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stat_payload_with_not_found_trailer_cannot_authorize_a_write() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        state
+            .remote_files
+            .lock()
+            .unwrap()
+            .extend([MockState::file("/drive/a"), MockState::file("/drive/b")]);
+        state.stat_trailer_status.store(5, Ordering::SeqCst);
+        assert!(matches!(
+            client.rename_file("/drive/a", "b").await,
+            Err(GrpcWebError::Grpc {
+                status: GrpcStatus::NotFound,
+                saw_data_frame: true,
+                ..
+            })
+        ));
+        assert!(state.write_calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1518,7 +1698,14 @@ mod tests {
                 ..Default::default()
             }]),
             fresh_until: None,
-            last_failure: Some((GrpcStatus::Unavailable, "offline".into(), Instant::now())),
+            last_failure: Some((
+                SharedFailure {
+                    status: GrpcStatus::Unavailable,
+                    message: "offline".into(),
+                    saw_data_frame: false,
+                },
+                Instant::now(),
+            )),
         };
         assert!(client.isolate_probe("/mnt/cd2/a").await);
         assert!(client.manages_path("/mnt/cd2/a").await);
@@ -1635,6 +1822,7 @@ mod tests {
         let denied = GrpcWebError::Grpc {
             status: GrpcStatus::PermissionDenied,
             message: "Permission denied".into(),
+            saw_data_frame: false,
         };
         assert!(matches!(
             client.refresh_token_for_retry(denied, &used_token).await,

@@ -44,6 +44,13 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) prefetch: Arc<PlaybackPrefetchService>,
 }
 
+/// One operation's view of CloudDrive2. Reloads affect newly opened sessions
+/// only. Mount discovery still reads live flags from the pinned server.
+#[derive(Clone)]
+pub struct CloudDriveWriteSession {
+    snapshot: Arc<RuntimeSnapshot>,
+}
+
 /// Subscribes to live [`CloudDriveService::reconfigure`] updates without
 /// exposing internal runtime snapshots.
 pub struct ConfigReloadWatcher {
@@ -321,47 +328,25 @@ impl CloudDriveService {
         }
     }
 
-    /// Discover the backing mount without touching the target file. An
-    /// unavailable configuration cannot establish that a path is local.
-    pub async fn classify_route(&self, server_path: &Path) -> StorageRoute {
-        let Some(path) = server_path.to_str() else {
-            return StorageRoute::unavailable("Server path is not valid UTF-8");
-        };
-        let snap = self.snapshot();
-        match &snap.client {
-            // Playback can tolerate a stale table. A route used for a write
-            // must observe current mount flags and fail on discovery errors.
-            Ok(client) => match client.get_mount_points_fresh().await {
-                Ok(mounts) => PathResolver::classify_route(path, &mounts, client.overrides()),
-                Err(error) => StorageRoute::unavailable(format!(
-                    "CloudDrive2 mount discovery failed: {error}"
-                )),
-            },
-            Err(_) if snap.config_loaded && !snap.config.is_configured() => {
-                match parse_prefix_overrides(&snap.config.path_prefix_overrides) {
-                    Ok(rules) => PathResolver::classify_route(path, &[], &rules),
-                    Err(reason) => StorageRoute::unavailable(reason),
-                }
-            }
-            Err(reason) => StorageRoute::unavailable(reason),
+    /// Pin the current server, credentials and mappings for a whole operation.
+    /// Keep this session from classification through the last write and any
+    /// reconciliation. Separate service calls can observe different reloads.
+    pub fn open_write_session(&self) -> CloudDriveWriteSession {
+        CloudDriveWriteSession {
+            snapshot: self.snapshot(),
         }
     }
 
-    fn file_client(&self) -> Result<Arc<CloudDriveClient>, GrpcWebError> {
-        self.snapshot()
-            .client
-            .clone()
-            .map_err(|message| GrpcWebError::Grpc {
-                status: GrpcStatus::FailedPrecondition,
-                message,
-            })
+    /// For a multi-step write use [`CloudDriveWriteSession::classify_route`].
+    pub async fn classify_route(&self, server_path: &Path) -> StorageRoute {
+        self.open_write_session().classify_route(server_path).await
     }
 
     pub async fn stat_cloud_file(
         &self,
         cloud_path: &str,
     ) -> Result<Option<CloudDriveFile>, GrpcWebError> {
-        self.file_client()?.stat_cloud_file(cloud_path).await
+        self.open_write_session().stat_cloud_file(cloud_path).await
     }
 
     pub async fn list_sub_files(
@@ -369,7 +354,7 @@ impl CloudDriveService {
         cloud_dir: &str,
         force_refresh: bool,
     ) -> Result<Vec<CloudDriveFile>, GrpcWebError> {
-        self.file_client()?
+        self.open_write_session()
             .list_sub_files(cloud_dir, force_refresh)
             .await
     }
@@ -379,7 +364,7 @@ impl CloudDriveService {
         parent: &str,
         name: &str,
     ) -> Result<CreateFolderResult, GrpcWebError> {
-        self.file_client()?.create_folder(parent, name).await
+        self.open_write_session().create_folder(parent, name).await
     }
 
     pub async fn move_file(
@@ -388,7 +373,7 @@ impl CloudDriveService {
         dst_parent: &str,
         conflict: MoveFileConflictPolicy,
     ) -> Result<FileOperationResult, GrpcWebError> {
-        self.file_client()?
+        self.open_write_session()
             .move_file(src, dst_parent, conflict)
             .await
     }
@@ -398,11 +383,11 @@ impl CloudDriveService {
         src: &str,
         new_name: &str,
     ) -> Result<FileOperationResult, GrpcWebError> {
-        self.file_client()?.rename_file(src, new_name).await
+        self.open_write_session().rename_file(src, new_name).await
     }
 
     pub async fn delete_file(&self, path: &str) -> Result<FileOperationResult, GrpcWebError> {
-        self.file_client()?.delete_file(path).await
+        self.open_write_session().delete_file(path).await
     }
 
     /// Both authoritative reads use one runtime snapshot, even during reload.
@@ -411,7 +396,7 @@ impl CloudDriveService {
         before: &CloudDriveFile,
         dst: &str,
     ) -> Result<Reconciliation, GrpcWebError> {
-        self.file_client()?
+        self.open_write_session()
             .reconcile_uncertain_move(before, dst)
             .await
     }
@@ -421,7 +406,7 @@ impl CloudDriveService {
         before: &CloudDriveFile,
         dst: &str,
     ) -> Result<Reconciliation, GrpcWebError> {
-        self.file_client()?
+        self.open_write_session()
             .reconcile_uncertain_rename(before, dst)
             .await
     }
@@ -635,6 +620,114 @@ impl CloudDriveService {
     }
 }
 
+impl CloudDriveWriteSession {
+    /// Discover the backing mount without touching the target file. An
+    /// unavailable configuration cannot establish that a path is local.
+    pub async fn classify_route(&self, server_path: &Path) -> StorageRoute {
+        let Some(path) = server_path.to_str() else {
+            return StorageRoute::unavailable("Server path is not valid UTF-8");
+        };
+        let snap = &self.snapshot;
+        match &snap.client {
+            // Playback can tolerate a stale table. A route used for a write
+            // must observe current mount flags and fail on discovery errors.
+            Ok(client) => match client.get_mount_points_fresh().await {
+                Ok(mounts) => PathResolver::classify_route(path, &mounts, client.overrides()),
+                Err(error) => StorageRoute::unavailable(format!(
+                    "CloudDrive2 mount discovery failed: {error}"
+                )),
+            },
+            Err(_) if snap.config_loaded && !snap.config.is_configured() => {
+                match parse_prefix_overrides(&snap.config.path_prefix_overrides) {
+                    Ok(rules) => PathResolver::classify_route(path, &[], &rules),
+                    Err(reason) => StorageRoute::unavailable(reason),
+                }
+            }
+            Err(reason) => StorageRoute::unavailable(reason),
+        }
+    }
+
+    fn file_client(&self) -> Result<&CloudDriveClient, GrpcWebError> {
+        self.snapshot
+            .client
+            .as_deref()
+            .map_err(|message| GrpcWebError::Grpc {
+                status: GrpcStatus::FailedPrecondition,
+                message: message.clone(),
+                saw_data_frame: false,
+            })
+    }
+
+    pub async fn stat_cloud_file(
+        &self,
+        cloud_path: &str,
+    ) -> Result<Option<CloudDriveFile>, GrpcWebError> {
+        self.file_client()?.stat_cloud_file(cloud_path).await
+    }
+
+    pub async fn list_sub_files(
+        &self,
+        cloud_dir: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<CloudDriveFile>, GrpcWebError> {
+        self.file_client()?
+            .list_sub_files(cloud_dir, force_refresh)
+            .await
+    }
+
+    pub async fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+    ) -> Result<CreateFolderResult, GrpcWebError> {
+        self.file_client()?.create_folder(parent, name).await
+    }
+
+    pub async fn move_file(
+        &self,
+        src: &str,
+        dst_parent: &str,
+        conflict: MoveFileConflictPolicy,
+    ) -> Result<FileOperationResult, GrpcWebError> {
+        self.file_client()?
+            .move_file(src, dst_parent, conflict)
+            .await
+    }
+
+    pub async fn rename_file(
+        &self,
+        src: &str,
+        new_name: &str,
+    ) -> Result<FileOperationResult, GrpcWebError> {
+        self.file_client()?.rename_file(src, new_name).await
+    }
+
+    pub async fn delete_file(&self, path: &str) -> Result<FileOperationResult, GrpcWebError> {
+        self.file_client()?.delete_file(path).await
+    }
+
+    /// Both authoritative reads use one runtime snapshot, even during reload.
+    pub async fn reconcile_uncertain_move(
+        &self,
+        before: &CloudDriveFile,
+        dst: &str,
+    ) -> Result<Reconciliation, GrpcWebError> {
+        self.file_client()?
+            .reconcile_uncertain_move(before, dst)
+            .await
+    }
+
+    pub async fn reconcile_uncertain_rename(
+        &self,
+        before: &CloudDriveFile,
+        dst: &str,
+    ) -> Result<Reconciliation, GrpcWebError> {
+        self.file_client()?
+            .reconcile_uncertain_rename(before, dst)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
@@ -764,6 +857,53 @@ mod tests {
                 .await,
             StorageRoute::Local
         );
+    }
+
+    #[tokio::test]
+    async fn write_session_keeps_classification_and_delete_on_the_same_server_after_reload()
+    -> Result<(), GrpcWebError> {
+        let a = MockState::new();
+        let b = MockState::new();
+        let file = MockState::file("/drive/a");
+        for state in [&a, &b] {
+            state.mounts.lock().unwrap().push(MountPoint {
+                mount_path: "/cd".into(),
+                source_dir: "/drive".into(),
+                is_mounted: true,
+                ..Default::default()
+            });
+            state.remote_files.lock().unwrap().push(file.clone());
+        }
+        let server_a = MockServer::start(a.clone()).await;
+        let server_b = MockServer::start(b.clone()).await;
+        let config = |server: &MockServer| CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/cd=>/media".into(),
+            ..Default::default()
+        };
+        let service = CloudDriveService::new(config(&server_a));
+        let session: crate::CloudDriveWriteSession = service.open_write_session();
+        let StorageRoute::CloudDrive {
+            cloud_path,
+            is_mounted: true,
+            read_only: false,
+            ..
+        } = session.classify_route(Path::new("/media/a")).await
+        else {
+            panic!("expected writable CloudDrive route");
+        };
+        assert_eq!(cloud_path, file.full_path_name);
+        service.reconfigure(config(&server_b));
+
+        assert!(session.delete_file(&cloud_path).await?.success);
+        assert!(session.stat_cloud_file(&cloud_path).await?.is_none());
+        assert_eq!(service.stat_cloud_file(&cloud_path).await?, Some(file));
+        assert_eq!(a.write_calls.lock().unwrap().len(), 1);
+        assert!(b.write_calls.lock().unwrap().is_empty());
+        assert_eq!(a.get_mount_points_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.get_mount_points_calls.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[tokio::test]

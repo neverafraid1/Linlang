@@ -213,21 +213,64 @@ struct MountMatch<'a> {
     tail: String,
 }
 
-impl MountMatch<'_> {
+impl<'a> MountMatch<'a> {
+    fn at_root(raw: &str, mount: &'a MountPoint, root: String) -> Option<Self> {
+        let tail = PathFormat::is_under(raw, &root)?;
+        Some(Self { mount, root, tail })
+    }
+
     fn cloud_path(&self) -> Option<String> {
         join_canonical(&self.mount.source_dir, &self.tail)
     }
 }
 
-fn matching_mounts<'a>(
+// Preserve Windows drive roots and backslash UNC paths. On Unix the OS
+// resolves a leading // like /, even though the portable formatter retains
+// // for UNC round trips.
+fn canonical_write_path(path: &str) -> Option<String> {
+    let mut root = PathFormat::canonical(path)?;
+    if root.contains('\0') || (path.starts_with('\\') && !root.starts_with("//")) {
+        return None;
+    }
+    if cfg!(unix) && path.starts_with("//") && root.starts_with("//") {
+        root.remove(0);
+    }
+    if let Some(unc) = root.strip_prefix("//") {
+        let (host, share) = unc.split_once('/')?;
+        return (!host.is_empty() && !share.is_empty()).then_some(root);
+    }
+    let drive = matches!(root.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]);
+    (root.starts_with('/') || drive).then_some(root)
+}
+
+fn write_mount_matches<'a>(
     raw: &str,
     mounts: &'a [MountPoint],
-) -> impl Iterator<Item = MountMatch<'a>> {
-    mounts.iter().filter_map(move |mount| {
-        let root = PathFormat::canonical(&mount.mount_path)?;
-        let tail = PathFormat::is_under(raw, &root)?;
-        Some(MountMatch { mount, root, tail })
-    })
+) -> Result<Vec<MountMatch<'a>>, &'static str> {
+    let mut matches = Vec::new();
+    for mount in mounts {
+        // Validate every entry before excluding nonmatches. A malformed
+        // nested root could otherwise expose its parent or a local route.
+        let root =
+            canonical_write_path(&mount.mount_path).ok_or("Invalid CloudDrive2 mount root")?;
+        // CD2 can use either separator for its virtual root. A source must
+        // still have a single root and no traversal segments.
+        if !mount
+            .source_dir
+            .strip_prefix(['/', '\\'])
+            .is_some_and(|tail| {
+                !tail.starts_with(['/', '\\'])
+                    && !tail.contains('\0')
+                    && !PathFormat::has_dot_segment(tail)
+            })
+        {
+            return Err("Invalid CloudDrive2 mount source");
+        }
+        if let Some(matched) = MountMatch::at_root(raw, mount, root) {
+            matches.push(matched);
+        }
+    }
+    Ok(matches)
 }
 
 fn override_candidate(
@@ -285,7 +328,10 @@ impl PathResolver {
         let mut best = None;
         let mut best_rank = None;
         for (override_len, cd2_path) in candidates {
-            for matched in matching_mounts(&cd2_path, mounts) {
+            for matched in mounts.iter().filter_map(|mount| {
+                let root = PathFormat::canonical(&mount.mount_path)?;
+                MountMatch::at_root(&cd2_path, mount, root)
+            }) {
                 let rank = (override_len, matched.root.len());
                 if matched.mount.is_mounted
                     && best_rank.is_none_or(|prev| rank > prev)
@@ -299,14 +345,14 @@ impl PathResolver {
         best
     }
 
-    /// For writes, a more specific disabled or broken mapping shadows its
-    /// parent. Playback resolution above intentionally skips disabled mounts.
+    /// For writes, a malformed table blocks classification and a more specific
+    /// disabled mount shadows its parent. Playback skips disabled mounts.
     pub fn classify_route(
         server: &str,
         mounts: &[MountPoint],
         overrides: &[PrefixOverride],
     ) -> StorageRoute {
-        let Some(server) = PathFormat::canonical(server).filter(|s| !s.contains('\0')) else {
+        let Some(server) = canonical_write_path(server) else {
             return StorageRoute::unavailable("Invalid server path");
         };
         let rule = overrides
@@ -325,7 +371,10 @@ impl PathResolver {
         let Some(raw) = raw else {
             return StorageRoute::unavailable("Server path is shadowed by a CloudDrive2 override");
         };
-        let mut matches: Vec<_> = matching_mounts(&raw, mounts).collect();
+        let mut matches = match write_mount_matches(&raw, mounts) {
+            Ok(matches) => matches,
+            Err(reason) => return StorageRoute::unavailable(reason),
+        };
         matches.sort_by_key(|m| std::cmp::Reverse(m.root.len()));
         let Some(best) = matches.first() else {
             return if rule.is_some() {
@@ -482,6 +531,73 @@ mod tests {
         assert!(matches!(
             PathResolver::classify_route("/media/nested/a", &[mount("/cd", "/", true)], &rules),
             StorageRoute::CloudDriveUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_mount_entries_block_local_and_parent_fallback() {
+        for invalid in [
+            mount("", "/drive", true),
+            mount("/cd/nested/..", "/drive", false),
+            mount("/cd/./nested", "/drive", true),
+            mount("/cd/nested\0", "/drive", true),
+            mount("relative", "/drive", true),
+            mount(r"\\server", "/drive", true),
+            mount(r"\\", "/drive", true),
+            mount("/cd/nested", "/drive/../bad", true),
+            mount("/cd/nested", "/drive\0", true),
+            mount("/cd/nested", "//drive/a", true),
+            mount("/cd/nested", "relative", true),
+            mount("/cd/nested", "", true),
+        ] {
+            let mounts = [mount("/cd", "/parent", true), invalid];
+            for path in ["/local/a", "/cd/nested/a"] {
+                assert!(
+                    matches!(
+                        PathResolver::classify_route(path, &mounts, &[]),
+                        StorageRoute::CloudDriveUnavailable { .. }
+                    ),
+                    "{path} with {mounts:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_leading_slashes_cannot_bypass_unix_mounts() -> Result<(), String> {
+        let rules = parse_prefix_overrides("/cd=>/media")?;
+        let mounts = [mount("/cd", "/drive", true)];
+        for path in ["//media/new.mkv", "///media/new.mkv"] {
+            assert_eq!(
+                PathResolver::classify_route(path, &mounts, &rules),
+                PathResolver::classify_route("/media/new.mkv", &mounts, &rules)
+            );
+            assert!(matches!(
+                PathResolver::classify_route(path, &[], &rules),
+                StorageRoute::CloudDriveUnavailable { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classification_preserves_windows_drive_and_unc_mounts() {
+        for root in [r"\\server\share", r"E:\"] {
+            let mounts = [mount(root, r"\drive", true)];
+            assert!(matches!(
+                PathResolver::classify_route(&format!(r"{root}\new.mkv"), &mounts, &[]),
+                StorageRoute::CloudDrive { cloud_path, .. } if cloud_path == "/drive/new.mkv"
+            ));
+        }
+    }
+
+    #[test]
+    fn backslash_cloud_root_routes_to_an_absolute_virtual_path() {
+        let mounts = [mount("/cd", r"\", true)];
+        assert!(matches!(
+            PathResolver::classify_route("/cd/drive/new.mkv", &mounts, &[]),
+            StorageRoute::CloudDrive { cloud_path, .. } if cloud_path == "/drive/new.mkv"
         ));
     }
 

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -22,9 +22,9 @@ use crate::{
     proto::{
         ByteRange, CancelFilePrefetchRequest, CloudDriveFile, CreateFolderRequest,
         CreateFolderResult, FileOperationResult, FileRequest, FileSystemChangeType,
-        FindFileByPathRequest, ListSubFileRequest, MountPoint, MoveFileConflictPolicy,
-        MoveFileRequest, PrefetchFileRangesRequest, ProtoDecode, ProtoEncode, ProtoReader,
-        ProtoWriter, RenameFileRequest, WireType,
+        FindFileByPathRequest, ListSubFileRequest, MountPoint, MoveFileRequest,
+        PrefetchFileRangesRequest, ProtoDecode, ProtoEncode, ProtoReader, ProtoWriter,
+        RenameFileRequest, WireMoveFileConflictPolicy, WireType,
     },
 };
 
@@ -98,6 +98,8 @@ pub(crate) struct MockState {
     pub write_calls: Mutex<Vec<RecordedWrite>>,
     pub write_pause: RpcPause,
     pub truncate_write_reply: AtomicBool,
+    pub write_trailer_status: AtomicI32,
+    pub stat_trailer_status: AtomicI32,
     pub truncated_listings: AtomicUsize,
     pub stat_paths: Mutex<Vec<String>>,
     pub find_failures: Mutex<VecDeque<i32>>,
@@ -258,15 +260,15 @@ fn trailer_frame(status: i32, message: &str) -> Vec<u8> {
 }
 
 fn grpc_ok_response(payloads: &[Vec<u8>]) -> Response {
-    grpc_reply(payloads, false)
+    grpc_reply(payloads, 0, false)
 }
 
-fn grpc_reply(payloads: &[Vec<u8>], truncate: bool) -> Response {
+fn grpc_reply(payloads: &[Vec<u8>], status: i32, truncate: bool) -> Response {
     let mut body = Vec::new();
     for payload in payloads {
         body.extend_from_slice(&encode_data_frame(payload));
     }
-    body.extend_from_slice(&trailer_frame(0, ""));
+    body.extend_from_slice(&trailer_frame(status, ""));
     if truncate {
         body.pop();
     }
@@ -450,7 +452,11 @@ async fn handle_find_file_by_path(
         .iter()
         .find(|file| file.full_path_name == req.path)
     {
-        return grpc_ok_response(&[file.encode()]);
+        return grpc_reply(
+            &[file.encode()],
+            state.stat_trailer_status.load(Ordering::SeqCst),
+            false,
+        );
     }
     let found = state
         .files
@@ -526,7 +532,7 @@ async fn handle_get_sub_files(
             count.checked_sub(1)
         })
         .is_ok();
-    grpc_reply(&[reply.into_bytes()], truncate)
+    grpc_reply(&[reply.into_bytes()], 0, truncate)
 }
 
 async fn handle_write(
@@ -551,7 +557,11 @@ async fn handle_write(
     state.write_pause.pause_if_armed().await;
     let reply = write.apply(&mut state.remote_files.lock().unwrap());
     state.write_calls.lock().unwrap().push(write);
-    grpc_reply(&[reply], state.truncate_write_reply.load(Ordering::SeqCst))
+    grpc_reply(
+        &[reply],
+        state.write_trailer_status.load(Ordering::SeqCst),
+        state.truncate_write_reply.load(Ordering::SeqCst),
+    )
 }
 
 fn operation(path: &str) -> FileOperationResult {
@@ -595,7 +605,7 @@ impl RecordedWrite {
                 let src = &request.the_file_paths[0];
                 let name = src.rsplit('/').next().unwrap();
                 let dst = format!("{}/{name}", request.dest_path.trim_end_matches('/'));
-                if request.conflict_policy == MoveFileConflictPolicy::Skip
+                if request.conflict_policy == WireMoveFileConflictPolicy::Skip
                     && files.iter().any(|f| f.full_path_name == dst)
                 {
                     return FileOperationResult {
@@ -784,4 +794,40 @@ async fn handle_close_reader(
     }
     state.closed_readers.lock().unwrap().push(req.path);
     grpc_ok_response(&[Vec::new()])
+}
+
+#[tokio::test]
+async fn successful_move_path_cannot_confirm_a_replaced_object() -> Result<(), crate::GrpcWebError>
+{
+    let state = MockState::new();
+    let server = MockServer::start(state.clone()).await;
+    let client = crate::CloudDriveClient::new(crate::CloudDriveConfig {
+        cloud_drive_url: server.url.clone(),
+        api_token: "valid-api-token".into(),
+        ..Default::default()
+    })?;
+    let before = MockState::file("/drive/in/a");
+    state.remote_files.lock().unwrap().push(before.clone());
+    // An independent writer replaces the source after preflight. CD2 still
+    // reports the expected path for the object it actually moved.
+    state.write_pause.arm();
+    let (result, ()) = tokio::join!(
+        client.move_file(&before.full_path_name, "/drive/out", Default::default()),
+        async {
+            state.write_pause.wait_for_call().await;
+            state.remote_files.lock().unwrap()[0].id = "replacement".into();
+            state.write_pause.resume();
+        }
+    );
+    let result = result?;
+    assert!(result.success);
+    assert_eq!(result.result_file_paths, ["/drive/out/a"]);
+    assert_eq!(
+        client
+            .reconcile_uncertain_move(&before, "/drive/out/a")
+            .await?,
+        crate::Reconciliation::Ambiguous
+    );
+    assert_eq!(state.write_calls.lock().unwrap().len(), 1);
+    Ok(())
 }

@@ -84,7 +84,13 @@ pub enum GrpcWebError {
     #[error("HTTP status {status}: {body}")]
     HttpStatus { status: u16, body: String },
     #[error("gRPC {status:?}: {message}")]
-    Grpc { status: GrpcStatus, message: String },
+    Grpc {
+        status: GrpcStatus,
+        message: String,
+        /// A terminal error after a message cannot establish rejection
+        /// before execution, even if the message itself was empty.
+        saw_data_frame: bool,
+    },
     #[error("gRPC-Web framing error: {0}")]
     Framing(String),
     #[error("gRPC-Web stream truncated: {0}")]
@@ -239,16 +245,16 @@ pub fn parse_frames<T: ProtoDecode>(body: &[u8]) -> Result<Vec<T>, GrpcWebError>
 
 struct FiniteResponse {
     decoder: FrameDecoder,
-    saw_ok_status: bool,
-    saw_trailer_frame: bool,
+    header_status: Option<GrpcStatus>,
+    trailer: Option<String>,
 }
 
 impl FiniteResponse {
     fn new(status: Option<GrpcStatus>) -> Self {
         Self {
             decoder: FrameDecoder::new(MAX_GRPC_WEB_FRAME_BYTES),
-            saw_ok_status: status == Some(GrpcStatus::Ok),
-            saw_trailer_frame: false,
+            header_status: status,
+            trailer: None,
         }
     }
 
@@ -259,21 +265,15 @@ impl FiniteResponse {
     ) -> Result<(), GrpcWebError> {
         self.decoder.push(chunk);
         while let Some(frame) = self.decoder.next_frame()? {
+            if self.trailer.is_some() {
+                return Err(GrpcWebError::Framing(
+                    "unexpected frame after gRPC-Web trailer".into(),
+                ));
+            }
             match frame {
-                DecodedFrame::Data(bytes) => {
-                    if self.saw_trailer_frame {
-                        return Err(GrpcWebError::Framing(
-                            "unexpected data frame after gRPC-Web trailer".into(),
-                        ));
-                    }
-                    on_message(Rep::decode(&bytes)?)?;
-                }
-                DecodedFrame::Trailer(block) => {
-                    self.saw_trailer_frame = true;
-                    if check_trailer_block(&block)? == Some(GrpcStatus::Ok) {
-                        self.saw_ok_status = true;
-                    }
-                }
+                DecodedFrame::Data(bytes) => on_message(Rep::decode(&bytes)?)?,
+                // Wait for EOF before treating any status as a rejection.
+                DecodedFrame::Trailer(block) => self.trailer = Some(block),
             }
         }
         Ok(())
@@ -285,7 +285,16 @@ impl FiniteResponse {
                 "truncated gRPC-Web frame".into(),
             ));
         }
-        if !self.saw_ok_status {
+        let status = match (self.header_status, self.trailer) {
+            (Some(_), Some(_)) => {
+                return Err(GrpcWebError::Framing(
+                    "unexpected trailer after grpc-status header".into(),
+                ));
+            }
+            (None, Some(block)) => trailer_status(&block, self.decoder.saw_data_frame)?,
+            (header, None) => header,
+        };
+        if status != Some(GrpcStatus::Ok) {
             return Err(GrpcWebError::Framing(
                 "missing gRPC-Web grpc-status trailer".into(),
             ));
@@ -296,6 +305,10 @@ impl FiniteResponse {
 
 /// Parse an HTTP/1-style trailer block (`grpc-status:0\r\ngrpc-message:...`).
 pub fn check_trailer_block(block: &str) -> Result<Option<GrpcStatus>, GrpcWebError> {
+    trailer_status(block, false)
+}
+
+fn trailer_status(block: &str, saw_data_frame: bool) -> Result<Option<GrpcStatus>, GrpcWebError> {
     let mut status: Option<&str> = None;
     let mut message: Option<&str> = None;
 
@@ -310,18 +323,34 @@ pub fn check_trailer_block(block: &str) -> Result<Option<GrpcStatus>, GrpcWebErr
         let name = name.trim();
         let value = value.trim();
         if name.eq_ignore_ascii_case("grpc-status") {
-            status = Some(value);
+            if status.replace(value).is_some() {
+                return Err(GrpcWebError::Framing(
+                    "duplicate grpc-status trailer".into(),
+                ));
+            }
         } else if name.eq_ignore_ascii_case("grpc-message") {
             message = Some(value);
         }
     }
 
-    check_grpc_status_headers(status, message)
+    check_grpc_status_headers(status, message, saw_data_frame)
+}
+
+fn response_status(headers: &header::HeaderMap) -> Result<Option<GrpcStatus>, GrpcWebError> {
+    if headers.get_all("grpc-status").iter().count() > 1 {
+        return Err(GrpcWebError::Framing("duplicate grpc-status header".into()));
+    }
+    check_grpc_status_headers(
+        header_str(headers, "grpc-status"),
+        header_str(headers, "grpc-message"),
+        false,
+    )
 }
 
 fn check_grpc_status_headers(
     status: Option<&str>,
     message: Option<&str>,
+    saw_data_frame: bool,
 ) -> Result<Option<GrpcStatus>, GrpcWebError> {
     let Some(raw_status) = status.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -343,6 +372,7 @@ fn check_grpc_status_headers(
     Err(GrpcWebError::Grpc {
         status: GrpcStatus::from_code(code),
         message: decoded_message,
+        saw_data_frame,
     })
 }
 
@@ -355,6 +385,7 @@ fn header_str<'a>(headers: &'a header::HeaderMap, name: &str) -> Option<&'a str>
 pub struct FrameDecoder {
     buf: BytesMut,
     max_frame_bytes: usize,
+    saw_data_frame: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -368,6 +399,7 @@ impl FrameDecoder {
         Self {
             buf: BytesMut::new(),
             max_frame_bytes,
+            saw_data_frame: false,
         }
     }
 
@@ -402,6 +434,7 @@ impl FrameDecoder {
             let text = String::from_utf8_lossy(&payload).into_owned();
             Ok(Some(DecodedFrame::Trailer(text)))
         } else {
+            self.saw_data_frame = true;
             Ok(Some(DecodedFrame::Data(payload)))
         }
     }
@@ -433,7 +466,7 @@ impl<T: ProtoDecode> GrpcWebStream<T> {
                     }
                     DecodedFrame::Trailer(block) => {
                         self.finished = true;
-                        check_trailer_block(&block)?;
+                        trailer_status(&block, self.decoder.saw_data_frame)?;
                         return Ok(None);
                     }
                 }
@@ -543,6 +576,7 @@ impl GrpcWebChannel {
         reply.ok_or_else(|| GrpcWebError::Grpc {
             status: GrpcStatus::Internal,
             message: format!("{service}/{method} returned no message."),
+            saw_data_frame: false,
         })
     }
 
@@ -569,12 +603,6 @@ impl GrpcWebChannel {
             .send()
             .await?;
 
-        // A gRPC failure (or trailers-only OK) may arrive as HTTP response headers.
-        let header_status = check_grpc_status_headers(
-            header_str(response.headers(), "grpc-status"),
-            header_str(response.headers(), "grpc-message"),
-        )?;
-
         let status = response.status();
         if !status.is_success() {
             let body = response.bytes().await.unwrap_or_default();
@@ -585,6 +613,19 @@ impl GrpcWebChannel {
             });
         }
 
+        // A nonzero status in headers is a trailers-only response. A body
+        // contradicts that claim and must never authorize a resend.
+        let header_status = match response_status(response.headers()) {
+            Ok(status) => status,
+            Err(error) => {
+                if response.chunk().await?.is_some() {
+                    return Err(GrpcWebError::Framing(
+                        "unexpected body after gRPC error header".into(),
+                    ));
+                }
+                return Err(error);
+            }
+        };
         let mut decoder = FiniteResponse::new(header_status);
         let mut total_bytes: usize = 0;
         while let Some(chunk) = response.chunk().await? {
@@ -647,10 +688,7 @@ impl GrpcWebChannel {
             ))
         })??;
 
-        let header_status = check_grpc_status_headers(
-            header_str(response.headers(), "grpc-status"),
-            header_str(response.headers(), "grpc-message"),
-        )?;
+        let header_status = response_status(response.headers())?;
 
         let status = response.status();
         if !status.is_success() {
@@ -685,6 +723,7 @@ mod tests {
             let error = GrpcWebError::Grpc {
                 status: GrpcStatus::from_code(code),
                 message: String::new(),
+                saw_data_frame: false,
             };
             assert_eq!(error.is_transient(), matches!(code, 4 | 8 | 10 | 14));
         }
@@ -704,6 +743,7 @@ mod tests {
             !GrpcWebError::Grpc {
                 status: GrpcStatus::Cancelled,
                 message: "cancelled".into(),
+                saw_data_frame: false,
             }
             .is_transient()
         );
@@ -944,11 +984,51 @@ mod tests {
         let err = parse_frames::<CloudDriveSystemInfo>(&body).unwrap_err();
         assert!(err.is_auth_failure());
         match err {
-            GrpcWebError::Grpc { status, message } => {
+            GrpcWebError::Grpc {
+                status,
+                message,
+                saw_data_frame,
+            } => {
+                assert!(!saw_data_frame);
                 assert_eq!(status, GrpcStatus::Unauthenticated);
                 assert_eq!(message, "Invalid token!");
             }
             other => panic!("expected Grpc error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_message_still_counts_before_unauthenticated_in_a_later_chunk()
+    -> Result<(), GrpcWebError> {
+        let mut response = FiniteResponse::new(None);
+        response.push(&encode_data_frame(&[]), |_: CloudDriveSystemInfo| Ok(()))?;
+        response.push(
+            &make_trailer_frame("grpc-status:16\r\n"),
+            |_: CloudDriveSystemInfo| Ok(()),
+        )?;
+        assert!(matches!(
+            response.finish(),
+            Err(GrpcWebError::Grpc {
+                status: GrpcStatus::Unauthenticated,
+                saw_data_frame: true,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn contradictory_statuses_and_frames_after_a_rejection_are_framing_errors() {
+        let rejection = make_trailer_frame("grpc-status:16\r\n");
+        for body in [
+            make_trailer_frame("grpc-status:0\r\ngrpc-status:16\r\n"),
+            [make_trailer_frame("grpc-status:0\r\n"), rejection.clone()].concat(),
+            [rejection, encode_data_frame(&[])].concat(),
+        ] {
+            assert!(matches!(
+                parse_frames::<CloudDriveSystemInfo>(&body),
+                Err(GrpcWebError::Framing(_))
+            ));
         }
     }
 

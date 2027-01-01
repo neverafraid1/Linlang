@@ -659,23 +659,33 @@ impl_proto_decode!(CreateFolderResult, |out, r| {
     (2, WireType::LengthDelimited) => out.result = Some(FileOperationResult::decode(r.read_bytes()?)?),
 });
 
+/// Client policy. Abort requires checking the destination before and after
+/// the RPC and has no representation in CloudDrive2's wire enum.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MoveFileConflictPolicy {
+    Overwrite,
+    Rename,
+    Skip,
+    #[default]
+    Abort,
+}
+
+/// Only the documented CD2 values can be encoded. When the optional field
+/// is absent, default to the non-overwriting policy.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum MoveFileConflictPolicy {
+pub enum WireMoveFileConflictPolicy {
     Overwrite = 0,
     Rename = 1,
-    Skip = 2,
-    /// Local extension. The published CD2 schema only defines 0..=2.
-    /// CloudDriveClient enforces Abort using Skip and destination checks.
     #[default]
-    Abort = 3,
+    Skip = 2,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MoveFileRequest {
     pub the_file_paths: Vec<String>,
     pub dest_path: String,
-    pub conflict_policy: MoveFileConflictPolicy,
+    pub conflict_policy: WireMoveFileConflictPolicy,
 }
 
 impl ProtoEncode for MoveFileRequest {
@@ -696,10 +706,9 @@ impl_proto_decode!(MoveFileRequest, |out, r| {
     (1, WireType::LengthDelimited) => out.the_file_paths.push(r.read_string()?),
     (2, WireType::LengthDelimited) => out.dest_path = r.read_string()?,
     (3, WireType::Varint) => out.conflict_policy = match r.read_varint()? {
-        0 => MoveFileConflictPolicy::Overwrite,
-        1 => MoveFileConflictPolicy::Rename,
-        2 => MoveFileConflictPolicy::Skip,
-        3 => MoveFileConflictPolicy::Abort,
+        0 => WireMoveFileConflictPolicy::Overwrite,
+        1 => WireMoveFileConflictPolicy::Rename,
+        2 => WireMoveFileConflictPolicy::Skip,
         _ => return Err(ProtoError::InvalidConflictPolicy),
     },
     (3, _) => return Err(ProtoError::InvalidConflictPolicy),
@@ -821,10 +830,15 @@ mod tests {
     }
 
     #[test]
-    fn move_encodes_explicit_policy_and_rejects_unknown_values() {
-        use MoveFileConflictPolicy::*;
-        assert_eq!(MoveFileRequest::default().conflict_policy, Abort);
-        for (value, policy) in [(0, Overwrite), (1, Rename), (2, Skip), (3, Abort)] {
+    fn move_round_trips_only_documented_wire_policies() -> Result<(), ProtoError> {
+        use WireMoveFileConflictPolicy::*;
+        assert_eq!(
+            MoveFileConflictPolicy::default(),
+            MoveFileConflictPolicy::Abort
+        );
+        assert_eq!(MoveFileRequest::default().conflict_policy, Skip);
+        assert_eq!(MoveFileRequest::decode(&[])?.conflict_policy, Skip);
+        for (value, policy) in [(0, Overwrite), (1, Rename), (2, Skip)] {
             let mut wire = b"\x0a\x02/a\x0a\x02/b\x12\x02/d\x18".to_vec();
             wire.push(value);
             round_trip(
@@ -836,7 +850,17 @@ mod tests {
                 &wire,
             );
         }
-        assert!(MoveFileRequest::decode(&[0x18, 4]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn move_rejects_undocumented_wire_policies_and_wrong_wire_type() {
+        for bytes in [&[0x18, 3][..], &[0x18, 4], &[0x18, 0x80, 2], &[0x1a, 0]] {
+            assert_eq!(
+                MoveFileRequest::decode(bytes),
+                Err(ProtoError::InvalidConflictPolicy)
+            );
+        }
     }
 
     #[test]

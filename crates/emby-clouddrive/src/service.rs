@@ -1,20 +1,24 @@
 //! Top-level [`CloudDriveService`] facade coordinating atomic live config
 //! snapshots, client caching, the file-system change monitor, and playback prefetch.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use crate::{
-    client::{CloudDriveClient, MountReadMode},
+    client::{CloudDriveClient, MountReadMode, Reconciliation},
     config::CloudDriveConfig,
+    grpc_web::{GrpcStatus, GrpcWebError},
     models::{
         ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveInfoDto, DirectPlaybackResultDto,
         NotifyFolderResultDto, PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto,
     },
     monitor::{CloudFsChange, FileSystemChangeMonitor},
+    path::{PathResolver, StorageRoute, parse_prefix_overrides},
     prefetch::{PlaybackInstanceKey, PlaybackPrefetchService},
+    proto::{CloudDriveFile, CreateFolderResult, FileOperationResult, MoveFileConflictPolicy},
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +321,111 @@ impl CloudDriveService {
         }
     }
 
+    /// Discover the backing mount without touching the target file. An
+    /// unavailable configuration cannot establish that a path is local.
+    pub async fn classify_route(&self, server_path: &Path) -> StorageRoute {
+        let Some(path) = server_path.to_str() else {
+            return StorageRoute::unavailable("Server path is not valid UTF-8");
+        };
+        let snap = self.snapshot();
+        match &snap.client {
+            // Playback can tolerate a stale table. A route used for a write
+            // must observe current mount flags and fail on discovery errors.
+            Ok(client) => match client.get_mount_points_fresh().await {
+                Ok(mounts) => PathResolver::classify_route(path, &mounts, client.overrides()),
+                Err(error) => StorageRoute::unavailable(format!(
+                    "CloudDrive2 mount discovery failed: {error}"
+                )),
+            },
+            Err(_) if snap.config_loaded && !snap.config.is_configured() => {
+                match parse_prefix_overrides(&snap.config.path_prefix_overrides) {
+                    Ok(rules) => PathResolver::classify_route(path, &[], &rules),
+                    Err(reason) => StorageRoute::unavailable(reason),
+                }
+            }
+            Err(reason) => StorageRoute::unavailable(reason),
+        }
+    }
+
+    fn file_client(&self) -> Result<Arc<CloudDriveClient>, GrpcWebError> {
+        self.snapshot()
+            .client
+            .clone()
+            .map_err(|message| GrpcWebError::Grpc {
+                status: GrpcStatus::FailedPrecondition,
+                message,
+            })
+    }
+
+    pub async fn stat_cloud_file(
+        &self,
+        cloud_path: &str,
+    ) -> Result<Option<CloudDriveFile>, GrpcWebError> {
+        self.file_client()?.stat_cloud_file(cloud_path).await
+    }
+
+    pub async fn list_sub_files(
+        &self,
+        cloud_dir: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<CloudDriveFile>, GrpcWebError> {
+        self.file_client()?
+            .list_sub_files(cloud_dir, force_refresh)
+            .await
+    }
+
+    pub async fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+    ) -> Result<CreateFolderResult, GrpcWebError> {
+        self.file_client()?.create_folder(parent, name).await
+    }
+
+    pub async fn move_file(
+        &self,
+        src: &str,
+        dst_parent: &str,
+        conflict: MoveFileConflictPolicy,
+    ) -> Result<FileOperationResult, GrpcWebError> {
+        self.file_client()?
+            .move_file(src, dst_parent, conflict)
+            .await
+    }
+
+    pub async fn rename_file(
+        &self,
+        src: &str,
+        new_name: &str,
+    ) -> Result<FileOperationResult, GrpcWebError> {
+        self.file_client()?.rename_file(src, new_name).await
+    }
+
+    pub async fn delete_file(&self, path: &str) -> Result<FileOperationResult, GrpcWebError> {
+        self.file_client()?.delete_file(path).await
+    }
+
+    /// Both authoritative reads use one runtime snapshot, even during reload.
+    pub async fn reconcile_uncertain_move(
+        &self,
+        before: &CloudDriveFile,
+        dst: &str,
+    ) -> Result<Reconciliation, GrpcWebError> {
+        self.file_client()?
+            .reconcile_uncertain_move(before, dst)
+            .await
+    }
+
+    pub async fn reconcile_uncertain_rename(
+        &self,
+        before: &CloudDriveFile,
+        dst: &str,
+    ) -> Result<Reconciliation, GrpcWebError> {
+        self.file_client()?
+            .reconcile_uncertain_rename(before, dst)
+            .await
+    }
+
     pub async fn resolve_path(&self, server_path: &str) -> ResolveResultDto {
         if server_path.trim().is_empty() {
             return ResolveResultDto::failed("Path is required.");
@@ -528,6 +637,7 @@ impl CloudDriveService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use super::*;
@@ -535,6 +645,187 @@ mod tests {
         proto::MountPoint,
         test_mock::{MockCloudFile, MockServer, MockState},
     };
+
+    #[tokio::test]
+    async fn classify_new_destination_from_mounts_only() {
+        let state = MockState::new();
+        let root = MountPoint {
+            mount_path: "/cd".into(),
+            source_dir: "/115/library".into(),
+            is_mounted: true,
+            ..Default::default()
+        };
+        state.mounts.lock().unwrap().extend([
+            root.clone(),
+            MountPoint {
+                mount_path: "/cd/ro".into(),
+                read_only: true,
+                ..root.clone()
+            },
+            MountPoint {
+                mount_path: "/cd/off".into(),
+                is_mounted: false,
+                ..root
+            },
+        ]);
+        let server = MockServer::start(state.clone()).await;
+        let service = CloudDriveService::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/cd=>/media".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            service
+                .classify_route(Path::new("/media/new/film.mkv"))
+                .await,
+            crate::StorageRoute::CloudDrive {
+                cloud_path: "/115/library/new/film.mkv".into(),
+                mount_root: "/media".into(),
+                drive_key: "115".into(),
+                read_only: false,
+                is_mounted: true,
+            }
+        );
+        assert!(matches!(
+            service.classify_route(Path::new("/media/ro")).await,
+            StorageRoute::CloudDrive {
+                read_only: true,
+                is_mounted: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            service.classify_route(Path::new("/media/off/new")).await,
+            StorageRoute::CloudDrive {
+                is_mounted: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            service.classify_route(Path::new("/media2/new")).await,
+            StorageRoute::Local
+        );
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 0);
+
+        // Even inside the playback TTL, an outage must block writes.
+        state.get_mount_points_fail_count.store(4, Ordering::SeqCst);
+        assert!(matches!(
+            service.classify_route(Path::new("/media/new")).await,
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
+        assert!(service.get_path_mappings().await.error.is_some());
+        assert!(!service.get_path_mappings_cached().await.mappings.is_empty());
+        assert!(matches!(
+            service.classify_route(Path::new("/media/new")).await,
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn classify_route_fails_closed_for_missing_mounts_and_bad_configuration() {
+        let path = Path::new("/media/new");
+        let state = MockState::new();
+        let server = MockServer::start(state.clone()).await;
+        let config = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/cd=>/media".into(),
+            ..Default::default()
+        };
+        let service = CloudDriveService::new(config.clone());
+        assert!(matches!(
+            service.classify_route(path).await,
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
+        state.get_mount_points_fail_count.store(5, Ordering::SeqCst);
+        let service = CloudDriveService::new(config.clone());
+        assert!(
+            matches!(service.classify_route(path).await, StorageRoute::CloudDriveUnavailable { reason } if !reason.is_empty())
+        );
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 0);
+        let disabled = CloudDriveService::new(CloudDriveConfig {
+            cloud_drive_url: String::new(),
+            ..config
+        });
+        assert!(matches!(
+            disabled.classify_route(path).await,
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
+        let failed = CloudDriveService::from_initial_config(Err("settings unavailable"));
+        assert!(matches!(
+            failed.classify_route(path).await,
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
+        assert!(failed.delete_file("/115/a").await.is_err());
+        assert_eq!(
+            CloudDriveService::new(CloudDriveConfig::default())
+                .classify_route(path)
+                .await,
+            StorageRoute::Local
+        );
+    }
+
+    #[tokio::test]
+    async fn file_facade_preserves_metadata_and_operation_results() -> Result<(), GrpcWebError> {
+        let state = MockState::new();
+        let server = MockServer::start(state.clone()).await;
+        let service = CloudDriveService::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            ..Default::default()
+        });
+        let before = MockState::file("/drive/in/a");
+        state.remote_files.lock().unwrap().push(before.clone());
+        assert_eq!(
+            service.stat_cloud_file("/drive/in/a").await?,
+            Some(before.clone())
+        );
+        let created = service.create_folder("/drive", "out").await?;
+        assert!(
+            created
+                .folder_created
+                .is_some_and(|file| file.is_directory && file.full_path_name == "/drive/out")
+        );
+        assert!(created.result.is_some_and(|result| result.success));
+        assert!(
+            service
+                .move_file("/drive/in/a", "/drive/out", MoveFileConflictPolicy::Skip)
+                .await?
+                .success
+        );
+        assert_eq!(
+            service
+                .reconcile_uncertain_move(&before, "/drive/out/a")
+                .await?,
+            Reconciliation::Applied
+        );
+        let moved = service
+            .list_sub_files("/drive/out", true)
+            .await?
+            .pop()
+            .unwrap();
+        assert_eq!(moved.id, before.id);
+        assert_eq!(moved.write_time_unix_secs, before.write_time_unix_secs);
+        assert_eq!(
+            service
+                .rename_file("/drive/out/a", "b")
+                .await?
+                .result_file_paths,
+            ["/drive/out/b"]
+        );
+        assert_eq!(
+            service
+                .reconcile_uncertain_rename(&moved, "/drive/out/b")
+                .await?,
+            Reconciliation::Applied
+        );
+        assert!(service.delete_file("/drive/out/b").await?.success);
+        assert!(service.stat_cloud_file("/drive/out/b").await?.is_none());
+        let missing = service.delete_file("/drive/out/b").await?;
+        assert!(!missing.success && !missing.error_message.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn service_hot_reconfigure_connects_and_disables_monitor_and_tests_connection() {

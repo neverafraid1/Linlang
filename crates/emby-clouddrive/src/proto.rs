@@ -1,6 +1,6 @@
 //! Minimal zero-dependency Protobuf wire codec and CloudDrive2 message types.
 //!
-//! Field tags mirror `cloudapi/proto/CloudDrive.proto` and the official Emby
+//! Field tags mirror the [CD2 schema](https://www.clouddrive2.com/api/clouddrive.proto) and the official Emby
 //! plugin `CloudDriveMessages.cs`. Unknown fields are skipped for forward
 //! compatibility.
 
@@ -43,6 +43,10 @@ pub enum ProtoError {
     UnknownWireType(u8),
     #[error("protobuf groups are not supported")]
     UnsupportedGroup,
+    #[error("invalid protobuf timestamp")]
+    InvalidTimestamp,
+    #[error("invalid move conflict policy")]
+    InvalidConflictPolicy,
 }
 
 #[derive(Debug, Default)]
@@ -83,9 +87,13 @@ impl ProtoWriter {
     }
 
     pub fn write_bytes(&mut self, field: u32, value: &[u8]) {
-        if value.is_empty() {
-            return;
+        if !value.is_empty() {
+            self.write_present_bytes(field, value);
         }
+    }
+
+    fn write_present_bytes(&mut self, field: u32, value: &[u8]) {
+        // Embedded messages and repeated elements have presence even at length zero.
         self.write_tag(field, WireType::LengthDelimited);
         self.write_raw_varint(value.len() as u64);
         self.buf.extend_from_slice(value);
@@ -357,25 +365,81 @@ impl_proto_decode!(CloudApi, |out, r| {
     (3, WireType::LengthDelimited) => out.nick_name = r.read_string()?,
 });
 
+impl ProtoEncode for CloudApi {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, &self.name);
+        w.write_string(2, &self.user_name);
+        w.write_string(3, &self.nick_name);
+        w.into_bytes()
+    }
+}
+
+fn timestamp_seconds(bytes: &[u8]) -> Result<i64, ProtoError> {
+    let mut r = ProtoReader::new(bytes);
+    let mut seconds = 0;
+    while let Some((field, wire)) = r.read_tag()? {
+        match (field, wire) {
+            (1, WireType::Varint) => seconds = r.read_i64()?,
+            (2, WireType::Varint) => {
+                if r.read_varint()? >= 1_000_000_000 {
+                    return Err(ProtoError::InvalidTimestamp);
+                }
+            }
+            (1 | 2, _) => return Err(ProtoError::InvalidTimestamp),
+            _ => r.skip_field(wire)?,
+        }
+    }
+    if !(-62_135_596_800..=253_402_300_799).contains(&seconds) {
+        return Err(ProtoError::InvalidTimestamp);
+    }
+    Ok(seconds)
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CloudDriveFile {
+    pub id: String,
     pub name: String,
     pub full_path_name: String,
     pub size: i64,
+    pub write_time_unix_secs: Option<i64>,
     pub is_directory: bool,
     pub cloud_api: Option<CloudApi>,
 }
 
 impl_proto_decode!(CloudDriveFile, |out, r| {
+    (1, WireType::LengthDelimited) => out.id = r.read_string()?,
     (2, WireType::LengthDelimited) => out.name = r.read_string()?,
     (3, WireType::LengthDelimited) => out.full_path_name = r.read_string()?,
     (4, WireType::Varint) => out.size = r.read_i64()?,
+    (7, WireType::LengthDelimited) => out.write_time_unix_secs = Some(timestamp_seconds(r.read_bytes()?)?),
+    (7, _) => return Err(ProtoError::InvalidTimestamp),
     (9, WireType::LengthDelimited) => {
         let slice = r.read_bytes()?;
         out.cloud_api = Some(CloudApi::decode(slice)?);
     }
     (30, WireType::Varint) => out.is_directory = r.read_bool()?,
 });
+
+impl ProtoEncode for CloudDriveFile {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, &self.id);
+        w.write_string(2, &self.name);
+        w.write_string(3, &self.full_path_name);
+        w.write_varint(4, self.size as u64);
+        if let Some(seconds) = self.write_time_unix_secs {
+            let mut timestamp = ProtoWriter::new();
+            timestamp.write_varint(1, seconds as u64);
+            w.write_present_bytes(7, &timestamp.into_bytes());
+        }
+        if let Some(api) = &self.cloud_api {
+            w.write_present_bytes(9, &api.encode());
+        }
+        w.write_bool(30, self.is_directory);
+        w.into_bytes()
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SubFilesReply {
@@ -522,9 +586,258 @@ impl ProtoEncode for FileRequest {
     }
 }
 
+impl_proto_decode!(FileRequest, |out, r| {
+    (1, WireType::LengthDelimited) => out.path = r.read_string()?,
+});
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CreateFolderRequest {
+    pub parent_path: String,
+    pub folder_name: String,
+}
+
+impl ProtoEncode for CreateFolderRequest {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, &self.parent_path);
+        w.write_string(2, &self.folder_name);
+        w.into_bytes()
+    }
+}
+
+impl_proto_decode!(CreateFolderRequest, |out, r| {
+    (1, WireType::LengthDelimited) => out.parent_path = r.read_string()?,
+    (2, WireType::LengthDelimited) => out.folder_name = r.read_string()?,
+});
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FileOperationResult {
+    pub success: bool,
+    pub error_message: String,
+    pub result_file_paths: Vec<String>,
+}
+
+impl ProtoEncode for FileOperationResult {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_bool(1, self.success);
+        w.write_string(2, &self.error_message);
+        for path in &self.result_file_paths {
+            w.write_present_bytes(3, path.as_bytes());
+        }
+        w.into_bytes()
+    }
+}
+
+impl_proto_decode!(FileOperationResult, |out, r| {
+    (1, WireType::Varint) => out.success = r.read_bool()?,
+    (2, WireType::LengthDelimited) => out.error_message = r.read_string()?,
+    (3, WireType::LengthDelimited) => out.result_file_paths.push(r.read_string()?),
+});
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CreateFolderResult {
+    pub folder_created: Option<CloudDriveFile>,
+    pub result: Option<FileOperationResult>,
+}
+
+impl ProtoEncode for CreateFolderResult {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        if let Some(file) = &self.folder_created {
+            w.write_present_bytes(1, &file.encode());
+        }
+        if let Some(result) = &self.result {
+            w.write_present_bytes(2, &result.encode());
+        }
+        w.into_bytes()
+    }
+}
+
+impl_proto_decode!(CreateFolderResult, |out, r| {
+    (1, WireType::LengthDelimited) => out.folder_created = Some(CloudDriveFile::decode(r.read_bytes()?)?),
+    (2, WireType::LengthDelimited) => out.result = Some(FileOperationResult::decode(r.read_bytes()?)?),
+});
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MoveFileConflictPolicy {
+    Overwrite = 0,
+    Rename = 1,
+    Skip = 2,
+    /// Local extension. The published CD2 schema only defines 0..=2.
+    /// CloudDriveClient enforces Abort using Skip and destination checks.
+    #[default]
+    Abort = 3,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MoveFileRequest {
+    pub the_file_paths: Vec<String>,
+    pub dest_path: String,
+    pub conflict_policy: MoveFileConflictPolicy,
+}
+
+impl ProtoEncode for MoveFileRequest {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        for path in &self.the_file_paths {
+            w.write_present_bytes(1, path.as_bytes());
+        }
+        w.write_string(2, &self.dest_path);
+        // Optional enum. Explicit Overwrite (0) must retain presence.
+        w.write_tag(3, WireType::Varint);
+        w.write_raw_varint(self.conflict_policy as u64);
+        w.into_bytes()
+    }
+}
+
+impl_proto_decode!(MoveFileRequest, |out, r| {
+    (1, WireType::LengthDelimited) => out.the_file_paths.push(r.read_string()?),
+    (2, WireType::LengthDelimited) => out.dest_path = r.read_string()?,
+    (3, WireType::Varint) => out.conflict_policy = match r.read_varint()? {
+        0 => MoveFileConflictPolicy::Overwrite,
+        1 => MoveFileConflictPolicy::Rename,
+        2 => MoveFileConflictPolicy::Skip,
+        3 => MoveFileConflictPolicy::Abort,
+        _ => return Err(ProtoError::InvalidConflictPolicy),
+    },
+    (3, _) => return Err(ProtoError::InvalidConflictPolicy),
+});
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RenameFileRequest {
+    pub the_file_path: String,
+    pub new_name: String,
+}
+
+impl ProtoEncode for RenameFileRequest {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, &self.the_file_path);
+        w.write_string(2, &self.new_name);
+        w.into_bytes()
+    }
+}
+
+impl_proto_decode!(RenameFileRequest, |out, r| {
+    (1, WireType::LengthDelimited) => out.the_file_path = r.read_string()?,
+    (2, WireType::LengthDelimited) => out.new_name = r.read_string()?,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn round_trip<T: ProtoEncode + ProtoDecode + std::fmt::Debug + PartialEq>(
+        value: T,
+        wire: &[u8],
+    ) {
+        assert_eq!(value.encode(), wire);
+        assert_eq!(T::decode(wire).unwrap(), value);
+    }
+
+    #[test]
+    fn file_metadata_uses_timestamp_seconds_and_preserves_epoch_presence() {
+        let file = CloudDriveFile {
+            id: "i".into(),
+            name: "a".into(),
+            full_path_name: "/a".into(),
+            size: 42,
+            write_time_unix_secs: Some(123),
+            cloud_api: Some(CloudApi {
+                name: "d".into(),
+                user_name: "u".into(),
+                nick_name: "n".into(),
+            }),
+            is_directory: true,
+        };
+        round_trip(file, b"\x0a\x01i\x12\x01a\x1a\x02/a\x20\x2a\x3a\x02\x08\x7b\x4a\x09\x0a\x01d\x12\x01u\x1a\x01n\xf0\x01\x01");
+        round_trip(
+            CloudDriveFile {
+                write_time_unix_secs: Some(0),
+                ..Default::default()
+            },
+            b"\x3a\x00",
+        );
+        assert_eq!(
+            CloudDriveFile::decode(&[]).unwrap().write_time_unix_secs,
+            None
+        );
+        let dated =
+            CloudDriveFile::decode(b"\x3a\x0d\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x10\x7b")
+                .unwrap();
+        assert_eq!(dated.write_time_unix_secs, Some(-1));
+        assert_eq!(CloudDriveFile::decode(&dated.encode()).unwrap(), dated);
+        assert!(CloudDriveFile::decode(b"\x3a\x01\x08").is_err());
+        assert!(CloudDriveFile::decode(b"\x3a\x06\x10\x80\x94\xeb\xdc\x03").is_err());
+    }
+
+    #[test]
+    fn write_messages_match_wire_tags_and_nested_presence() {
+        round_trip(
+            CreateFolderRequest {
+                parent_path: "/a".into(),
+                folder_name: "b".into(),
+            },
+            b"\x0a\x02/a\x12\x01b",
+        );
+        round_trip(
+            CreateFolderResult {
+                folder_created: Some(CloudDriveFile {
+                    id: "i".into(),
+                    ..Default::default()
+                }),
+                result: Some(FileOperationResult {
+                    success: true,
+                    ..Default::default()
+                }),
+            },
+            b"\x0a\x03\x0a\x01i\x12\x02\x08\x01",
+        );
+        round_trip(
+            CreateFolderResult {
+                folder_created: None,
+                result: Some(FileOperationResult::default()),
+            },
+            b"\x12\x00",
+        );
+        round_trip(
+            RenameFileRequest {
+                the_file_path: "/a".into(),
+                new_name: "b".into(),
+            },
+            b"\x0a\x02/a\x12\x01b",
+        );
+        round_trip(FileRequest { path: "/a".into() }, b"\x0a\x02/a");
+        round_trip(
+            FileOperationResult {
+                success: false,
+                error_message: "err".into(),
+                result_file_paths: vec!["/a".into(), "/b".into()],
+            },
+            b"\x12\x03err\x1a\x02/a\x1a\x02/b",
+        );
+    }
+
+    #[test]
+    fn move_encodes_explicit_policy_and_rejects_unknown_values() {
+        use MoveFileConflictPolicy::*;
+        assert_eq!(MoveFileRequest::default().conflict_policy, Abort);
+        for (value, policy) in [(0, Overwrite), (1, Rename), (2, Skip), (3, Abort)] {
+            let mut wire = b"\x0a\x02/a\x0a\x02/b\x12\x02/d\x18".to_vec();
+            wire.push(value);
+            round_trip(
+                MoveFileRequest {
+                    the_file_paths: vec!["/a".into(), "/b".into()],
+                    dest_path: "/d".into(),
+                    conflict_policy: policy,
+                },
+                &wire,
+            );
+        }
+        assert!(MoveFileRequest::decode(&[0x18, 4]).is_err());
+    }
 
     #[test]
     fn system_info_decodes_known_tags_and_skips_unknown_fields() {

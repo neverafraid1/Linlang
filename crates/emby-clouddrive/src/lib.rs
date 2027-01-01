@@ -17,11 +17,11 @@ pub mod service;
 #[cfg(test)]
 pub(crate) mod test_mock;
 
-pub use client::CloudDriveClient;
+pub use client::{CloudDriveClient, Reconciliation};
 pub use config::{CLOUDDRIVE_SETTING_KEY, CloudDriveConfig};
 pub use grpc_web::{GrpcStatus, GrpcWebChannel, GrpcWebError};
 pub use models::*;
 pub use monitor::{CloudFsChange, CloudFsChangeKind, FileSystemChangeMonitor};
-pub use path::{PathFormat, PathResolver, PrefixOverride};
+pub use path::{PathFormat, PathResolver, PrefixOverride, StorageRoute};
 pub use prefetch::{PlaybackInstanceKey, PlaybackPrefetchService};
 pub use service::{CloudDriveService, ConfigReloadWatcher, TestConnectionResult};

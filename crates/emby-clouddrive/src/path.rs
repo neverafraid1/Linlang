@@ -90,6 +90,36 @@ pub struct PrefixOverride {
     pub to: String,
 }
 
+/// Storage backing a server path, independent of the target's existence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageRoute {
+    Local,
+    CloudDrive {
+        cloud_path: String,
+        /// Effective server-side root, including subdirectory overrides.
+        mount_root: String,
+        /// First component of the virtual CD2 path, or "/" for the virtual root.
+        drive_key: String,
+        read_only: bool,
+        is_mounted: bool,
+    },
+    CloudDriveUnavailable {
+        reason: String,
+    },
+}
+
+impl StorageRoute {
+    pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
+        Self::CloudDriveUnavailable {
+            reason: reason.into(),
+        }
+    }
+}
+
+pub(crate) fn drive_key(cloud_path: &str) -> &str {
+    cloud_path.split('/').find(|s| !s.is_empty()).unwrap_or("/")
+}
+
 /// Parse multi-line `cd2_prefix=>server_prefix` override rules.
 /// Sorted by descending canonical `from` length so the most specific rule wins.
 pub fn parse_prefix_overrides(raw: &str) -> Result<Vec<PrefixOverride>, String> {
@@ -177,6 +207,39 @@ pub struct CloudRenameMapping {
 /// Shared bidirectional mount-table resolver (longest-prefix match everywhere).
 pub struct PathResolver;
 
+struct MountMatch<'a> {
+    mount: &'a MountPoint,
+    root: String,
+    tail: String,
+}
+
+impl MountMatch<'_> {
+    fn cloud_path(&self) -> Option<String> {
+        join_canonical(&self.mount.source_dir, &self.tail)
+    }
+}
+
+fn matching_mounts<'a>(
+    raw: &str,
+    mounts: &'a [MountPoint],
+) -> impl Iterator<Item = MountMatch<'a>> {
+    mounts.iter().filter_map(move |mount| {
+        let root = PathFormat::canonical(&mount.mount_path)?;
+        let tail = PathFormat::is_under(raw, &root)?;
+        Some(MountMatch { mount, root, tail })
+    })
+}
+
+fn override_candidate(
+    server: &str,
+    rule: &PrefixOverride,
+    overrides: &[PrefixOverride],
+) -> Option<String> {
+    let tail = PathFormat::is_under(server, &rule.to)?;
+    let raw = join_canonical(&rule.from, &tail)?;
+    (apply_prefix_overrides(&raw, overrides)? == server).then_some(raw)
+}
+
 impl PathResolver {
     fn mount_cloud_to_server(
         cloud_path: &str,
@@ -208,11 +271,7 @@ impl PathResolver {
         // so shadowed raw mount paths never bypass configured overrides.
         let mut candidates: Vec<(usize, String)> = Vec::new();
         for rule in overrides {
-            if let Some(tail) = PathFormat::is_under(&canon_server, &rule.to)
-                && let Some(cd2_path) = join_canonical(&rule.from, &tail)
-                && apply_prefix_overrides(&cd2_path, overrides).as_deref()
-                    == Some(canon_server.as_str())
-            {
+            if let Some(cd2_path) = override_candidate(&canon_server, rule, overrides) {
                 candidates.push((rule.to.len(), cd2_path));
             }
         }
@@ -223,44 +282,82 @@ impl PathResolver {
             candidates.push((0, canon_server.clone()));
         }
 
-        let mut best: Option<(usize, usize, String)> = None;
+        let mut best = None;
+        let mut best_rank = None;
         for (override_len, cd2_path) in candidates {
-            for mount in mounts {
-                if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
-                    continue;
-                }
-                let Some(mount_canon) = PathFormat::canonical(&mount.mount_path) else {
-                    continue;
-                };
-                let Some(tail) = PathFormat::is_under(&cd2_path, &mount_canon) else {
-                    continue;
-                };
-                let rank = (override_len, mount_canon.len());
-                if best
-                    .as_ref()
-                    .is_some_and(|(best_ov, best_mount, _)| rank <= (*best_ov, *best_mount))
+            for matched in matching_mounts(&cd2_path, mounts) {
+                let rank = (override_len, matched.root.len());
+                if matched.mount.is_mounted
+                    && best_rank.is_none_or(|prev| rank > prev)
+                    && let Some(path) = matched.cloud_path()
                 {
-                    continue;
+                    best = Some(path);
+                    best_rank = Some(rank);
                 }
-                let Some(cloud_base) = PathFormat::canonical(&mount.source_dir) else {
-                    continue;
-                };
-                let Some(resolved) = (if cloud_base == "/" {
-                    if tail.is_empty() {
-                        Some("/".to_string())
-                    } else {
-                        Some(tail)
-                    }
-                } else {
-                    join_canonical(&cloud_base, &tail)
-                }) else {
-                    continue;
-                };
-                best = Some((override_len, mount_canon.len(), resolved));
             }
         }
+        best
+    }
 
-        best.map(|(_, _, path)| path)
+    /// For writes, a more specific disabled or broken mapping shadows its
+    /// parent. Playback resolution above intentionally skips disabled mounts.
+    pub fn classify_route(
+        server: &str,
+        mounts: &[MountPoint],
+        overrides: &[PrefixOverride],
+    ) -> StorageRoute {
+        let Some(server) = PathFormat::canonical(server).filter(|s| !s.contains('\0')) else {
+            return StorageRoute::unavailable("Invalid server path");
+        };
+        let rule = overrides
+            .iter()
+            .filter(|r| PathFormat::is_under(&server, &r.to).is_some())
+            .max_by_key(|r| r.to.len());
+        let raw = match rule {
+            Some(rule) => {
+                if overrides.iter().filter(|r| r.to == rule.to).count() > 1 {
+                    return StorageRoute::unavailable("Ambiguous CloudDrive2 prefix override");
+                }
+                override_candidate(&server, rule, overrides)
+            }
+            None => apply_prefix_overrides(&server, overrides).filter(|raw| raw == &server),
+        };
+        let Some(raw) = raw else {
+            return StorageRoute::unavailable("Server path is shadowed by a CloudDrive2 override");
+        };
+        let mut matches: Vec<_> = matching_mounts(&raw, mounts).collect();
+        matches.sort_by_key(|m| std::cmp::Reverse(m.root.len()));
+        let Some(best) = matches.first() else {
+            return if rule.is_some() {
+                StorageRoute::unavailable("No CloudDrive2 mount covers the configured override")
+            } else {
+                StorageRoute::Local
+            };
+        };
+        if matches.get(1).is_some_and(|other| best.root == other.root) {
+            return StorageRoute::unavailable("Ambiguous CloudDrive2 mount root");
+        }
+        let Some(cloud_path) = best
+            .cloud_path()
+            .filter(|p| p.starts_with('/') && !p.starts_with("//") && !p.contains('\0'))
+        else {
+            return StorageRoute::unavailable("Invalid CloudDrive2 mount source");
+        };
+        let mount_root = match rule {
+            Some(r) if PathFormat::is_under(&r.from, &best.root).is_some() => r.to.clone(),
+            _ => match apply_prefix_overrides(&best.root, overrides) {
+                Some(root) => root,
+                None => return StorageRoute::unavailable("Invalid CloudDrive2 mount prefix"),
+            },
+        };
+        let drive_key = drive_key(&cloud_path).to_owned();
+        StorageRoute::CloudDrive {
+            cloud_path,
+            mount_root,
+            drive_key,
+            read_only: best.mount.read_only,
+            is_mounted: best.mount.is_mounted,
+        }
     }
 
     /// Map a CloudDrive virtual path to all matching media-server paths across
@@ -327,6 +424,65 @@ mod tests {
             read_only: false,
             is_mounted,
         }
+    }
+
+    #[test]
+    fn classification_retains_nested_unmounted_mount_and_subdirectory_override() {
+        let mounts = [
+            mount("/cd", "/", true),
+            mount("/cd/115/old", "/other/base", false),
+        ];
+        let rules = parse_prefix_overrides("/cd=>/media\n/cd/115=>/movies").unwrap();
+        assert_eq!(
+            PathResolver::classify_route("/movies/old/new.mkv", &mounts, &rules),
+            StorageRoute::CloudDrive {
+                cloud_path: "/other/base/new.mkv".into(),
+                mount_root: "/movies/old".into(),
+                drive_key: "other".into(),
+                read_only: false,
+                is_mounted: false,
+            }
+        );
+        assert_eq!(
+            PathResolver::classify_route("/movies/new.mkv", &mounts, &rules),
+            StorageRoute::CloudDrive {
+                cloud_path: "/115/new.mkv".into(),
+                mount_root: "/movies".into(),
+                drive_key: "115".into(),
+                read_only: false,
+                is_mounted: true,
+            }
+        );
+        assert_eq!(
+            PathResolver::classify_route("/movies2/new.mkv", &mounts, &rules),
+            StorageRoute::Local
+        );
+        for path in ["/media/115/new.mkv", "/cd/115/new.mkv", "/movies/../local"] {
+            assert!(matches!(
+                PathResolver::classify_route(path, &mounts, &rules),
+                StorageRoute::CloudDriveUnavailable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn broken_or_conflicting_mapping_never_authorizes_a_write() {
+        let rules = parse_prefix_overrides("/cd=>/media").unwrap();
+        for mounts in [
+            vec![],
+            vec![mount("/cd", "/", true), mount("/cd/nested", "", true)],
+            vec![mount("/cd", "/one", true), mount("/cd", "/two", true)],
+        ] {
+            assert!(matches!(
+                PathResolver::classify_route("/media/nested/a", &mounts, &rules),
+                StorageRoute::CloudDriveUnavailable { .. }
+            ));
+        }
+        let rules = parse_prefix_overrides("/cd=>/media\n/offline=>/media/nested").unwrap();
+        assert!(matches!(
+            PathResolver::classify_route("/media/nested/a", &[mount("/cd", "/", true)], &rules),
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
     }
 
     #[test]

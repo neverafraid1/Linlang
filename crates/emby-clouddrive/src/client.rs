@@ -16,14 +16,16 @@ use crate::{
         PathMappingsDto, ResolveResultDto,
     },
     path::{
-        PathFormat, PathResolver, PrefixOverride, apply_prefix_overrides, join_canonical,
-        parse_prefix_overrides,
+        PathFormat, PathResolver, PrefixOverride, apply_prefix_overrides, drive_key,
+        join_canonical, parse_prefix_overrides,
     },
     proto::{
         CancelFilePrefetchRequest, CloudDriveFile, CloudDrivePushMessage, CloudDriveSystemInfo,
-        EmptyReply, EmptyRequest, FileRequest, FindFileByPathRequest, GetMountPointsResult,
-        GetTokenRequest, JwtToken, ListSubFileRequest, MountPoint, PrefetchFileRangesReply,
-        PrefetchFileRangesRequest, ProtoDecode, ProtoEncode, SubFilesReply,
+        CreateFolderRequest, CreateFolderResult, EmptyReply, EmptyRequest, FileOperationResult,
+        FileRequest, FindFileByPathRequest, GetMountPointsResult, GetTokenRequest, JwtToken,
+        ListSubFileRequest, MountPoint, MoveFileConflictPolicy, MoveFileRequest,
+        PrefetchFileRangesReply, PrefetchFileRangesRequest, ProtoDecode, ProtoEncode,
+        RenameFileRequest, SubFilesReply,
     },
 };
 
@@ -32,6 +34,16 @@ pub const DEFAULT_MOUNT_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const MOUNT_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 pub const JWT_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_JWT_REFRESHES_PER_CALL: u8 = 1;
+const MAX_READ_ATTEMPTS: u8 = 3;
+
+/// Observation after an uncertain move or rename. No variant replays a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reconciliation {
+    Applied,
+    NotApplied,
+    /// Both paths, neither path, or insufficient evidence of object identity.
+    Ambiguous,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum MountReadMode {
@@ -520,6 +532,216 @@ impl CloudDriveClient {
         self.authenticated_unary("FindFileByPath", &req).await
     }
 
+    // Each attempt owns its output. A failed stream cannot append partial
+    // results to the next attempt. JWT refresh also consumes an attempt.
+    async fn file_read<T, F, Fut>(&self, mut read: F) -> Result<T, GrpcWebError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = Result<T, GrpcWebError>>,
+    {
+        let mut token = self.resolve_bearer_token(None).await?;
+        let mut refreshed = false;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match read(token.clone()).await {
+                Err(err) if attempts < MAX_READ_ATTEMPTS && err.is_transient() => continue,
+                Err(err) if attempts < MAX_READ_ATTEMPTS && !refreshed => {
+                    token = self.refresh_token_for_retry(err, &token).await?;
+                    refreshed = true;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Only a FindFileByPath NotFound response establishes absence.
+    pub async fn stat_cloud_file(
+        &self,
+        cloud_path: &str,
+    ) -> Result<Option<CloudDriveFile>, GrpcWebError> {
+        validate_cloud_path(cloud_path)?;
+        let request = &FindFileByPathRequest {
+            parent_path: String::new(),
+            path: cloud_path.into(),
+        };
+        self.file_read(|token| async move {
+            let reply: Result<CloudDriveFile, _> = self
+                .channel
+                .unary(CLOUDDRIVE_SERVICE, "FindFileByPath", request, Some(&token))
+                .await;
+            match reply {
+                Ok(file) if file.full_path_name == cloud_path && file.size >= 0 => Ok(Some(file)),
+                Ok(_) => Err(GrpcWebError::Framing(
+                    "FindFileByPath returned inconsistent file metadata".into(),
+                )),
+                Err(GrpcWebError::Grpc {
+                    status: GrpcStatus::NotFound,
+                    ..
+                }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+
+    pub async fn list_sub_files(
+        &self,
+        cloud_dir: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<CloudDriveFile>, GrpcWebError> {
+        validate_cloud_path(cloud_dir)?;
+        let request = &ListSubFileRequest {
+            path: cloud_dir.into(),
+            force_refresh,
+        };
+        self.file_read(|token| async move {
+            let mut files = Vec::new();
+            self.stream_sub_files_once(request, &token, &mut |file| {
+                files.push(file);
+                Ok(())
+            })
+            .await?;
+            Ok(files)
+        })
+        .await
+    }
+
+    // Mutations use only the existing explicit JWT rejection handling. A
+    // transport or framing error may mean the server already applied the RPC.
+    pub async fn create_folder(
+        &self,
+        parent: &str,
+        name: &str,
+    ) -> Result<CreateFolderResult, GrpcWebError> {
+        validate_cloud_path(parent)?;
+        validate_leaf(name)?;
+        self.authenticated_unary(
+            "CreateFolder",
+            &CreateFolderRequest {
+                parent_path: parent.into(),
+                folder_name: name.into(),
+            },
+        )
+        .await
+    }
+
+    async fn require_absent(&self, destination: &str) -> Result<(), GrpcWebError> {
+        if self.stat_cloud_file(destination).await?.is_some() {
+            return Err(GrpcWebError::Grpc {
+                status: GrpcStatus::AlreadyExists,
+                message: "CloudDrive2 destination exists".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Abort is a local policy. Skip protects against a concurrent creation
+    /// between the preflight and MoveFile. Never send an unknown enum to CD2.
+    pub async fn move_file(
+        &self,
+        src: &str,
+        dst_parent: &str,
+        conflict: MoveFileConflictPolicy,
+    ) -> Result<FileOperationResult, GrpcWebError> {
+        let (_, name) = split_file_path(src)?;
+        validate_cloud_path(dst_parent)?;
+        let destination = child_path(dst_parent, name);
+        let conflict_policy = if conflict == MoveFileConflictPolicy::Abort {
+            self.require_absent(&destination).await?;
+            MoveFileConflictPolicy::Skip
+        } else {
+            conflict
+        };
+        let result: FileOperationResult = self
+            .authenticated_unary(
+                "MoveFile",
+                &MoveFileRequest {
+                    the_file_paths: vec![src.into()],
+                    dest_path: dst_parent.into(),
+                    conflict_policy,
+                },
+            )
+            .await?;
+        if conflict == MoveFileConflictPolicy::Abort
+            && result.success
+            && result.result_file_paths != [destination]
+        {
+            return Err(GrpcWebError::Grpc {
+                status: GrpcStatus::FailedPrecondition,
+                message: "MoveFile did not confirm the destination. Reconcile before continuing."
+                    .into(),
+            });
+        }
+        Ok(result)
+    }
+
+    /// CD2 exposes no conflict policy on RenameFile. The caller must also
+    /// serialize mutations of both paths across the check and the RPC.
+    pub async fn rename_file(
+        &self,
+        src: &str,
+        new_name: &str,
+    ) -> Result<FileOperationResult, GrpcWebError> {
+        let (parent, _) = split_file_path(src)?;
+        validate_leaf(new_name)?;
+        self.require_absent(&child_path(parent, new_name)).await?;
+        self.authenticated_unary(
+            "RenameFile",
+            &RenameFileRequest {
+                the_file_path: src.into(),
+                new_name: new_name.into(),
+            },
+        )
+        .await
+    }
+
+    pub async fn delete_file(&self, path: &str) -> Result<FileOperationResult, GrpcWebError> {
+        split_file_path(path)?;
+        self.authenticated_unary("DeleteFile", &FileRequest { path: path.into() })
+            .await
+    }
+
+    /// Supply a pre-write stat and the full expected destination path. A
+    /// matching pathname alone cannot identify the file after response loss.
+    pub async fn reconcile_uncertain_move(
+        &self,
+        before: &CloudDriveFile,
+        dst: &str,
+    ) -> Result<Reconciliation, GrpcWebError> {
+        let src = &before.full_path_name;
+        split_file_path(src)?;
+        split_file_path(dst)?;
+        let source = self.stat_cloud_file(src).await?;
+        let destination = self.stat_cloud_file(dst).await?;
+        // IDs are scoped to a drive. Reused IDs on different backends do
+        // not establish that the requested operation succeeded.
+        if src == dst || drive_key(src) != drive_key(dst) {
+            return Ok(Reconciliation::Ambiguous);
+        }
+        let same_file = |file: &CloudDriveFile| {
+            !before.id.is_empty()
+                && file.id == before.id
+                && file.size == before.size
+                && file.is_directory == before.is_directory
+                && file.write_time_unix_secs == before.write_time_unix_secs
+        };
+        Ok(match (source, destination) {
+            (None, Some(file)) if same_file(&file) => Reconciliation::Applied,
+            (Some(file), None) if same_file(&file) => Reconciliation::NotApplied,
+            _ => Reconciliation::Ambiguous,
+        })
+    }
+
+    /// Like move reconciliation, takes a full destination path.
+    pub async fn reconcile_uncertain_rename(
+        &self,
+        before: &CloudDriveFile,
+        dst: &str,
+    ) -> Result<Reconciliation, GrpcWebError> {
+        self.reconcile_uncertain_move(before, dst).await
+    }
+
     /// Incrementally stream `GetSubFiles`, invoking `on_file` for each child
     /// without buffering the entire directory listing in memory.
     pub async fn stream_sub_files<F>(
@@ -922,12 +1144,326 @@ impl CloudDriveClient {
     }
 }
 
+fn validate_cloud_path(path: &str) -> Result<(), GrpcWebError> {
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\0')
+        || PathFormat::canonical(path).as_deref() != Some(path)
+    {
+        return Err(GrpcWebError::InvalidMapping(
+            "Expected an absolute canonical CloudDrive2 path".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_leaf(name: &str) -> Result<(), GrpcWebError> {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) {
+        return Err(GrpcWebError::InvalidMapping(
+            "Invalid CloudDrive2 file name".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn split_file_path(path: &str) -> Result<(&str, &str), GrpcWebError> {
+    validate_cloud_path(path)?;
+    let (parent, name) = path
+        .rsplit_once('/')
+        .ok_or_else(|| GrpcWebError::InvalidMapping("Missing CloudDrive2 parent".into()))?;
+    validate_leaf(name)?;
+    Ok((if parent.is_empty() { "/" } else { parent }, name))
+}
+
+fn child_path(parent: &str, name: &str) -> String {
+    format!("{}/{name}", parent.trim_end_matches('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
-    use crate::test_mock::{MockCloudFile, MockServer, MockState};
+    use crate::test_mock::{MockCloudFile, MockServer, MockState, RecordedWrite};
+
+    async fn file_client(state: &Arc<MockState>) -> (MockServer, CloudDriveClient) {
+        let server = MockServer::start(state.clone()).await;
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn stat_and_listing_retry_transients_only_and_discard_partial_streams() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        let file = MockState::file("/drive/in/a");
+        state.remote_files.lock().unwrap().push(file.clone());
+        state.find_failures.lock().unwrap().extend([14, 4]);
+        assert_eq!(
+            client.stat_cloud_file("/drive/in/a").await.unwrap(),
+            Some(file.clone())
+        );
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            client.stat_cloud_file("/drive/in/missing").await.unwrap(),
+            None
+        );
+        state.find_failures.lock().unwrap().extend([7, 14, 14, 14]);
+        assert!(
+            client
+                .stat_cloud_file("/drive/in/a")
+                .await
+                .unwrap_err()
+                .is_auth_failure()
+        );
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 5);
+        assert!(
+            client
+                .stat_cloud_file("/drive/in/a")
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 8);
+        state.truncated_listings.store(2, Ordering::SeqCst);
+        assert_eq!(
+            client.list_sub_files("/drive/in", true).await.unwrap(),
+            [file]
+        );
+        assert_eq!(
+            *state.force_refreshed_folders.lock().unwrap(),
+            ["/drive/in"; 3]
+        );
+        state.truncated_listings.store(4, Ordering::SeqCst);
+        assert!(
+            client
+                .list_sub_files("/drive/in", false)
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert_eq!(state.truncated_listings.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn abort_move_uses_documented_skip_and_rejects_existing_destinations() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        state.remote_files.lock().unwrap().extend([
+            MockState::file("/drive/in/a"),
+            MockState::file("/drive/out/a"),
+        ]);
+        assert!(matches!(
+            client
+                .move_file("/drive/in/a", "/drive/out", MoveFileConflictPolicy::Abort)
+                .await,
+            Err(GrpcWebError::Grpc {
+                status: GrpcStatus::AlreadyExists,
+                ..
+            })
+        ));
+        assert!(state.write_calls.lock().unwrap().is_empty());
+        let moved = client
+            .move_file("/drive/in/a", "/drive/new", Default::default())
+            .await
+            .unwrap();
+        assert_eq!(moved.result_file_paths, ["/drive/new/a"]);
+        assert!(matches!(
+            state.write_calls.lock().unwrap().as_slice(),
+            [RecordedWrite::Move(MoveFileRequest {
+                conflict_policy: MoveFileConflictPolicy::Skip,
+                ..
+            })]
+        ));
+    }
+
+    #[tokio::test]
+    async fn abort_rejects_a_skipped_move_when_destination_appears_after_preflight() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        let before = MockState::file("/drive/in/a");
+        let competitor = MockState::file("/drive/out/a");
+        state.remote_files.lock().unwrap().push(before.clone());
+        state.write_pause.arm();
+        let (result, ()) = tokio::join!(
+            client.move_file("/drive/in/a", "/drive/out", MoveFileConflictPolicy::Abort),
+            async {
+                state.write_pause.wait_for_call().await;
+                state.remote_files.lock().unwrap().push(competitor.clone());
+                state.write_pause.resume();
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(GrpcWebError::Grpc {
+                status: GrpcStatus::FailedPrecondition,
+                ..
+            })
+        ));
+        assert_eq!(
+            client
+                .reconcile_uncertain_move(&before, "/drive/out/a")
+                .await
+                .unwrap(),
+            Reconciliation::Ambiguous
+        );
+        assert_eq!(*state.remote_files.lock().unwrap(), [before, competitor]);
+        assert_eq!(state.write_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_or_foreign_identity_cannot_confirm_relocation() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        let mut before = MockState::file("/drive/in/a");
+        for (dst, id) in [("/other/out/a", "same-id"), ("/drive/out/a", "")] {
+            before.id = id.into();
+            *state.remote_files.lock().unwrap() = vec![CloudDriveFile {
+                id: id.into(),
+                ..MockState::file(dst)
+            }];
+            assert_eq!(
+                client.reconcile_uncertain_move(&before, dst).await.unwrap(),
+                Reconciliation::Ambiguous
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_failures_do_not_replay_after_the_server_committed() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        let before = MockState::file("/drive/in/a");
+        state.remote_files.lock().unwrap().push(before.clone());
+        state.truncate_write_reply.store(true, Ordering::SeqCst);
+        assert!(
+            client
+                .create_folder("/drive", "out")
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert!(
+            client
+                .move_file("/drive/in/a", "/drive/out", MoveFileConflictPolicy::Abort)
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert_eq!(
+            client
+                .reconcile_uncertain_move(&before, "/drive/out/a")
+                .await
+                .unwrap(),
+            Reconciliation::Applied
+        );
+        let moved = client
+            .stat_cloud_file("/drive/out/a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            client
+                .rename_file("/drive/out/a", "b")
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert_eq!(
+            client
+                .reconcile_uncertain_rename(&moved, "/drive/out/b")
+                .await
+                .unwrap(),
+            Reconciliation::Applied
+        );
+        assert!(
+            client
+                .delete_file("/drive/out/b")
+                .await
+                .unwrap_err()
+                .is_transient()
+        );
+        assert!(
+            client
+                .stat_cloud_file("/drive/out/b")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(state.write_calls.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn reconciliation_checks_both_paths_and_stable_identity_without_writing() {
+        use Reconciliation::*;
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        let before = MockState::file("/drive/in/a");
+        for (rename, dst) in [(false, "/drive/out/a"), (true, "/drive/in/b")] {
+            let mut moved = MockState::file(dst);
+            moved.id.clone_from(&before.id);
+            for (files, expected) in [
+                (vec![moved.clone()], Applied),
+                (vec![before.clone()], NotApplied),
+                (vec![before.clone(), moved.clone()], Ambiguous),
+                (vec![], Ambiguous),
+                (vec![MockState::file(dst)], Ambiguous),
+                (
+                    vec![CloudDriveFile {
+                        size: before.size + 1,
+                        ..moved.clone()
+                    }],
+                    Ambiguous,
+                ),
+            ] {
+                *state.remote_files.lock().unwrap() = files;
+                state.stat_paths.lock().unwrap().clear();
+                let result = if rename {
+                    client.reconcile_uncertain_rename(&before, dst).await
+                } else {
+                    client.reconcile_uncertain_move(&before, dst).await
+                };
+                assert_eq!(result.unwrap(), expected);
+                assert_eq!(*state.stat_paths.lock().unwrap(), ["/drive/in/a", dst]);
+            }
+        }
+        state.find_failures.lock().unwrap().extend([5, 7]);
+        assert!(
+            client
+                .reconcile_uncertain_move(&before, "/drive/out/a")
+                .await
+                .unwrap_err()
+                .is_auth_failure()
+        );
+        assert!(state.write_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_names_and_failed_preconditions_send_no_writes() {
+        let state = MockState::new();
+        let (_server, client) = file_client(&state).await;
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(client.create_folder("/drive", bad).await.is_err());
+            assert!(client.rename_file("/drive/a", bad).await.is_err());
+        }
+        for bad in ["/", "relative", "/drive/../a", "/drive//a"] {
+            assert!(client.delete_file(bad).await.is_err());
+        }
+        state.find_failures.lock().unwrap().push_back(7);
+        assert!(
+            client
+                .move_file("/drive/in/a", "/drive/out", Default::default())
+                .await
+                .unwrap_err()
+                .is_auth_failure()
+        );
+        assert!(state.write_calls.lock().unwrap().is_empty());
+    }
 
     fn test_mount(mount_path: &str, source_dir: &str) -> MountPoint {
         MountPoint {

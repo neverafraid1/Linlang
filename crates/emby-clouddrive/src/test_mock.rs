@@ -1,5 +1,6 @@
 //! In-process Axum mock gRPC-Web server for `clouddrive.CloudDriveFileSrv` tests.
 
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,7 +10,7 @@ use axum::{
     Router,
     body::Body,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -19,9 +20,11 @@ use tokio::sync::{Notify, mpsc};
 use crate::{
     grpc_web::{TRAILER_FRAME_FLAG, encode_data_frame},
     proto::{
-        ByteRange, CancelFilePrefetchRequest, FileRequest, FileSystemChangeType,
-        FindFileByPathRequest, ListSubFileRequest, MountPoint, PrefetchFileRangesRequest,
-        ProtoReader, ProtoWriter, WireType,
+        ByteRange, CancelFilePrefetchRequest, CloudDriveFile, CreateFolderRequest,
+        CreateFolderResult, FileOperationResult, FileRequest, FileSystemChangeType,
+        FindFileByPathRequest, ListSubFileRequest, MountPoint, MoveFileConflictPolicy,
+        MoveFileRequest, PrefetchFileRangesRequest, ProtoDecode, ProtoEncode, ProtoReader,
+        ProtoWriter, RenameFileRequest, WireType,
     },
 };
 
@@ -32,6 +35,14 @@ pub(crate) struct MockCloudFile {
     pub size: i64,
     pub is_dir: bool,
     pub cloud_api: Option<(String, String, String)>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RecordedWrite {
+    Create(CreateFolderRequest),
+    Move(MoveFileRequest),
+    Rename(RenameFileRequest),
+    Delete(FileRequest),
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +93,14 @@ pub(crate) struct MockState {
     pub mounts: Mutex<Vec<MountPoint>>,
     pub files: Mutex<Vec<MockCloudFile>>,
     pub subfiles: Mutex<std::collections::HashMap<String, Vec<MockCloudFile>>>,
+    /// Mutable entries with stable IDs shared by stat, list and write RPCs.
+    pub remote_files: Mutex<Vec<CloudDriveFile>>,
+    pub write_calls: Mutex<Vec<RecordedWrite>>,
+    pub write_pause: RpcPause,
+    pub truncate_write_reply: AtomicBool,
+    pub truncated_listings: AtomicUsize,
+    pub stat_paths: Mutex<Vec<String>>,
+    pub find_failures: Mutex<VecDeque<i32>>,
     pub get_mount_points_calls: AtomicUsize,
     pub get_token_calls: AtomicUsize,
     pub find_file_calls: AtomicUsize,
@@ -105,6 +124,17 @@ pub(crate) struct MockState {
 }
 
 impl MockState {
+    pub(crate) fn file(path: &str) -> CloudDriveFile {
+        CloudDriveFile {
+            id: format!("id-{path}"),
+            name: path.rsplit('/').next().unwrap().into(),
+            full_path_name: path.into(),
+            size: 123,
+            write_time_unix_secs: Some(1_700_000_000),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             user_name: Mutex::new("cd2-user".into()),
@@ -168,6 +198,19 @@ impl MockServer {
                 post(handle_get_sub_files),
             )
             .route(
+                "/clouddrive.CloudDriveFileSrv/CreateFolder",
+                post(handle_write),
+            )
+            .route("/clouddrive.CloudDriveFileSrv/MoveFile", post(handle_write))
+            .route(
+                "/clouddrive.CloudDriveFileSrv/RenameFile",
+                post(handle_write),
+            )
+            .route(
+                "/clouddrive.CloudDriveFileSrv/DeleteFile",
+                post(handle_write),
+            )
+            .route(
                 "/clouddrive.CloudDriveFileSrv/PushMessage",
                 post(handle_push_message),
             )
@@ -215,11 +258,18 @@ fn trailer_frame(status: i32, message: &str) -> Vec<u8> {
 }
 
 fn grpc_ok_response(payloads: &[Vec<u8>]) -> Response {
+    grpc_reply(payloads, false)
+}
+
+fn grpc_reply(payloads: &[Vec<u8>], truncate: bool) -> Response {
     let mut body = Vec::new();
     for payload in payloads {
         body.extend_from_slice(&encode_data_frame(payload));
     }
     body.extend_from_slice(&trailer_frame(0, ""));
+    if truncate {
+        body.pop();
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/grpc-web+proto")],
@@ -389,6 +439,19 @@ async fn handle_find_file_by_path(
             }
         }
     }
+    state.stat_paths.lock().unwrap().push(req.path.clone());
+    if let Some(status) = state.find_failures.lock().unwrap().pop_front() {
+        return grpc_error_header_response(status, "Injected stat failure");
+    }
+    if let Some(file) = state
+        .remote_files
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|file| file.full_path_name == req.path)
+    {
+        return grpc_ok_response(&[file.encode()]);
+    }
     let found = state
         .files
         .lock()
@@ -448,7 +511,129 @@ async fn handle_get_sub_files(
     for file in list {
         reply.write_bytes(1, &encode_cloud_file(&file));
     }
-    grpc_ok_response(&[reply.into_bytes()])
+    for file in state.remote_files.lock().unwrap().iter() {
+        if file
+            .full_path_name
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| parent == req.path.trim_end_matches('/'))
+        {
+            reply.write_bytes(1, &file.encode());
+        }
+    }
+    let truncate = state
+        .truncated_listings
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            count.checked_sub(1)
+        })
+        .is_ok();
+    grpc_reply(&[reply.into_bytes()], truncate)
+}
+
+async fn handle_write(
+    State(state): State<Arc<MockState>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers) {
+        return resp;
+    }
+    let payload = unwrap_request_frame(&body);
+    let write = match uri.path().rsplit('/').next() {
+        Some("CreateFolder") => {
+            RecordedWrite::Create(CreateFolderRequest::decode(payload).unwrap())
+        }
+        Some("MoveFile") => RecordedWrite::Move(MoveFileRequest::decode(payload).unwrap()),
+        Some("RenameFile") => RecordedWrite::Rename(RenameFileRequest::decode(payload).unwrap()),
+        Some("DeleteFile") => RecordedWrite::Delete(FileRequest::decode(payload).unwrap()),
+        _ => unreachable!(),
+    };
+    state.write_pause.pause_if_armed().await;
+    let reply = write.apply(&mut state.remote_files.lock().unwrap());
+    state.write_calls.lock().unwrap().push(write);
+    grpc_reply(&[reply], state.truncate_write_reply.load(Ordering::SeqCst))
+}
+
+fn operation(path: &str) -> FileOperationResult {
+    FileOperationResult {
+        success: true,
+        result_file_paths: vec![path.into()],
+        ..Default::default()
+    }
+}
+
+fn rejected(reason: &str) -> FileOperationResult {
+    FileOperationResult {
+        error_message: reason.into(),
+        ..Default::default()
+    }
+}
+
+impl RecordedWrite {
+    fn apply(&self, files: &mut Vec<CloudDriveFile>) -> Vec<u8> {
+        match self {
+            Self::Create(request) => {
+                let path = format!(
+                    "{}/{}",
+                    request.parent_path.trim_end_matches('/'),
+                    request.folder_name
+                );
+                let folder = CloudDriveFile {
+                    is_directory: true,
+                    size: 0,
+                    ..MockState::file(&path)
+                };
+                files.push(folder.clone());
+                CreateFolderResult {
+                    folder_created: Some(folder),
+                    result: Some(operation(&path)),
+                }
+                .encode()
+            }
+            Self::Move(request) => {
+                assert_eq!(request.the_file_paths.len(), 1);
+                let src = &request.the_file_paths[0];
+                let name = src.rsplit('/').next().unwrap();
+                let dst = format!("{}/{name}", request.dest_path.trim_end_matches('/'));
+                if request.conflict_policy == MoveFileConflictPolicy::Skip
+                    && files.iter().any(|f| f.full_path_name == dst)
+                {
+                    return FileOperationResult {
+                        success: true,
+                        ..Default::default()
+                    }
+                    .encode();
+                }
+                relocate(files, src, &dst).encode()
+            }
+            Self::Rename(request) => {
+                let (parent, _) = request.the_file_path.rsplit_once('/').unwrap();
+                relocate(
+                    files,
+                    &request.the_file_path,
+                    &format!("{parent}/{}", request.new_name),
+                )
+                .encode()
+            }
+            Self::Delete(request) => {
+                if let Some(index) = files.iter().position(|f| f.full_path_name == request.path) {
+                    files.remove(index);
+                    operation(&request.path).encode()
+                } else {
+                    rejected("Missing file").encode()
+                }
+            }
+        }
+    }
+}
+
+fn relocate(files: &mut [CloudDriveFile], src: &str, dst: &str) -> FileOperationResult {
+    let Some(file) = files.iter_mut().find(|file| file.full_path_name == src) else {
+        return rejected("Missing file");
+    };
+    file.full_path_name = dst.into();
+    file.name = dst.rsplit('/').next().unwrap().into();
+    operation(dst)
 }
 
 async fn handle_push_message(State(state): State<Arc<MockState>>, headers: HeaderMap) -> Response {

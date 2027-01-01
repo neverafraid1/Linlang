@@ -2987,7 +2987,7 @@ path = "external.rs"
         self.assertTrue(all(test.startswith(app_filter) for test in app_pg_tests))
 
         db_tests = self.guard.collect_ignored_pg_tests(root, "emby-db")
-        self.assertEqual(len(db_tests), 21)
+        self.assertEqual(len(db_tests), 28)
         self.assertIn("orm::schema_tests::target_schema_roundtrip", db_tests)
         self.assertEqual(ledger["additional_tests"], entries + [
             {"package": "emby-db", "test": test, "ci_group": "db",

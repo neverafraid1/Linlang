@@ -376,6 +376,55 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg19",
       "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::admission_serializes_wash_and_session_only_binding"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::alternate_playback_requires_a_proven_other_sibling"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::companion_stream_paths_exclude_only_the_incumbent"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::duplicate_canonical_bindings_never_select_a_winner"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::episode_spans_and_specials_use_series_identity"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::wash_preserves_only_version_and_commits_job"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
+      "test": "repo::items::write::archive::pg19::wash_rolls_back_on_revision_and_execution_drift"
+    },
+    {
+      "ci_group": "db",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-db",
       "test": "repo::tasks::tests::finish_nowait_returns_lock_not_available_without_blocking"
     },
     {

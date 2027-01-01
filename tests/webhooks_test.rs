@@ -1606,6 +1606,7 @@ async fn test_webhooks_unrelated_delete_preserves_fifo_but_own_delete_stops_retr
 }
 
 const TEST_BOT_TOKEN: &str = "123456789:AAH_test_token_value_1234567890";
+const PARTY_EFFECT_ID: &str = "5046509860389126442";
 const MOVIE_POSTER_PNG_B64: &str = concat!(
     "iVBORw0KGgoAAAANSUhEUgAAAMgAAAEsAQAAAACugcETAAAAHklEQVR42u3BMQEA",
     "AADCoPVPbQdvoAAAAAAAAADgNx54AAG94zQeAAAAAElFTkSuQmCC",
@@ -1618,6 +1619,8 @@ struct CapturedTelegramRequest {
     fields: HashMap<String, String>,
     photo_bytes: Option<Vec<u8>>,
     json_body: Option<Value>,
+    reply_markup: Option<Value>,
+    message_effect_id: Option<String>,
     received_at: Instant,
 }
 
@@ -1637,12 +1640,19 @@ async fn capture_telegram_photo(
             fields.insert(name, String::from_utf8(bytes.to_vec())?);
         }
     }
+    let reply_markup = fields
+        .get("reply_markup")
+        .map(|raw| serde_json::from_str(raw))
+        .transpose()?;
+    let message_effect_id = fields.remove("message_effect_id");
     Ok(CapturedTelegramRequest {
         bot_segment,
         method: "sendPhoto".into(),
         fields,
         photo_bytes,
         json_body: None,
+        reply_markup,
+        message_effect_id,
         received_at,
     })
 }
@@ -1711,11 +1721,22 @@ fn telegram_router(responder: BotResponder) -> Router {
          uri: Uri,
          Json(body): Json<Value>| async move {
             let (_, method) = uri.path().rsplit_once('/').ok_or(StatusCode::BAD_REQUEST)?;
+            let message_effect_id = body
+                .get("message_effect_id")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or(StatusCode::BAD_REQUEST)
+                })
+                .transpose()?;
             api.respond(CapturedTelegramRequest {
                 bot_segment,
                 method: method.into(),
                 fields: HashMap::new(),
                 photo_bytes: None,
+                reply_markup: body.get("reply_markup").cloned(),
+                message_effect_id,
                 json_body: Some(body),
                 received_at: Instant::now(),
             })
@@ -1771,6 +1792,15 @@ impl CapturedTelegramRequest {
             .get(name)
             .map(String::as_str)
             .with_context(|| format!("missing Telegram field {name}"))
+    }
+
+    fn check_button(&self, text: &str, url: &str) -> anyhow::Result<()> {
+        let markup = self.reply_markup.as_ref().context("missing reply_markup")?;
+        ensure!(
+            markup["inline_keyboard"] == json!([[{"text": text, "url": url}]]),
+            "unexpected keyboard {markup}"
+        );
+        Ok(())
     }
 
     fn photo_caption(&self) -> anyhow::Result<&str> {
@@ -2089,8 +2119,10 @@ async fn check_disabled_telegram(test: &mut TelegramTest<'_>, id: &str) -> anyho
     ensure!(result["StatusCode"] == 200);
 
     let sent = recv_telegram(&mut test.mock.rx, 30).await?;
-    let body = sent.message("<b>Telegram 测试通知</b>")?;
+    let body = sent.message("<b>Linlang 通知已就绪</b>")?;
     ensure!(body["chat_id"] == "-1009876543210");
+    ensure!(sent.message_effect_id.is_none());
+    ensure!(sent.reply_markup.is_none());
     let request = test
         .app
         .get_auth("/Linlang/Webhooks/Deliveries", &test.token);
@@ -2117,17 +2149,7 @@ async fn test_telegram_crud_secret_hygiene_and_disabled_test() -> anyhow::Result
     let mut test = TelegramTest::start(&app).await?;
     let result = async {
         check_telegram_catalog(&app, &test.token).await?;
-        let config = json!({
-            "NotifierKey": "telegram",
-            "FriendlyName": "Telegram Primary",
-            "Enabled": true,
-            "EventIds": ["library.new"],
-            "BotToken": TEST_BOT_TOKEN,
-            "Options": {
-                "ApiBaseUrl": format!("http://{}", test.mock.addr),
-                "ChatId": "-1001234567890"
-            }
-        });
+        let config = telegram_group_config(test.mock.addr);
         let response = app
             .post_auth(CONFIGURED_SERVICES, &test.token)
             .json(&config)
@@ -2144,6 +2166,32 @@ async fn test_telegram_crud_secret_hygiene_and_disabled_test() -> anyhow::Result
     .await;
     test.cleanup().await?;
     result
+}
+
+fn telegram_group_config(addr: SocketAddr) -> Value {
+    json!({
+        "NotifierKey": "telegram",
+        "FriendlyName": "Telegram Primary",
+        "Enabled": true,
+        "EventIds": ["library.new"],
+        "BotToken": TEST_BOT_TOKEN,
+        "Options": {
+            "ApiBaseUrl": format!("http://{addr}"),
+            "ChatId": "-1001234567890"
+        }
+    })
+}
+
+async fn check_telegram_group_test(test: &mut TelegramTest<'_>) -> anyhow::Result<()> {
+    let request = test.app.post_auth("/Linlang/Webhooks/Test", &test.token);
+    let config = telegram_group_config(test.mock.addr);
+    let result = redacted_telegram_json(request.json(&config)).await?;
+    ensure!(result["Ok"] == true);
+    let sent = recv_telegram(&mut test.mock.rx, 30).await?;
+    let body = sent.message("<b>Linlang 通知已就绪</b>")?;
+    ensure!(body["chat_id"] == "-1001234567890");
+    ensure!(sent.message_effect_id.is_none());
+    Ok(())
 }
 
 async fn check_telegram_photo_retry(
@@ -2176,9 +2224,9 @@ async fn check_telegram_photo_retry(
     );
     for expected in [
         "Scarecrow &lt;A&amp;B&gt;",
+        "<blockquote>",
         "<blockquote expandable>",
         "Two drifters &lt;cross&gt; &amp; travel.",
-        "https://www.themoviedb.org/movie/31587",
         "<code>FD</code>",
     ] {
         ensure!(
@@ -2186,6 +2234,12 @@ async fn check_telegram_photo_retry(
             "missing {expected} in {caption}"
         );
     }
+    let url = "https://www.themoviedb.org/movie/31587";
+    ensure!(!caption.contains(url));
+    second.check_button("🎬 TMDB ↗", url)?;
+    ensure!(second.message_effect_id.as_deref() == Some(PARTY_EFFECT_ID));
+    ensure!(first.reply_markup == second.reply_markup);
+    ensure!(first.message_effect_id == second.message_effect_id);
     test.wait_for_library_deliveries(tg_id, 1).await
 }
 
@@ -2199,6 +2253,7 @@ async fn check_telegram_photo_fallback(
         item_type: "Movie".into(),
         name: "Fallback Photo Film".into(),
         overview: Some("Needs text fallback".into()),
+        provider_ids: json!({"Imdb": "tt12345"}),
         path: Some("/media/movies/Fallback.Film.2024.1080p.WEB-DL-GRP.mkv".into()),
         ..Default::default()
     };
@@ -2224,6 +2279,9 @@ async fn check_telegram_photo_fallback(
     let fallback = recv_telegram(&mut test.mock.rx, 30).await?;
     ensure!(photo.photo_caption()?.contains("Fallback Photo Film"));
     let text = fallback.message("Fallback Photo Film")?;
+    fallback.check_button("⭐️ IMDb ↗", "https://www.imdb.com/title/tt12345/")?;
+    ensure!(fallback.message_effect_id.as_deref() == Some(PARTY_EFFECT_ID));
+    ensure!(photo.reply_markup == fallback.reply_markup);
     let retry = recv_telegram(&mut test.mock.rx, 30).await?;
     ensure!(retry.message("Fallback Photo Film")? == text);
     test.wait_for_library_deliveries(tg_id, 2).await?;
@@ -2254,6 +2312,8 @@ async fn check_telegram_unauthorized(
         .await?;
     let failed = recv_telegram(&mut test.mock.rx, 30).await?;
     failed.message("AuthFail401")?;
+    ensure!(failed.reply_markup.is_none());
+    ensure!(failed.message_effect_id.is_none());
     wait_for_telegram_deliveries(test.app, &test.token, tg_id, |records| {
         records.iter().any(is_telegram_auth_failure)
     })
@@ -2290,6 +2350,7 @@ async fn test_telegram_movie_send_photo_and_fallback_on_400_and_429() -> anyhow:
     app.allow_loopback_telegram_for_tests();
     let mut test = TelegramTest::start(&app).await?;
     let result = async {
+        check_telegram_group_test(&mut test).await?;
         let lib_id = test.create_library("movies").await?;
         let movie = MediaItemInsert {
             library_id: lib_id,
@@ -2401,6 +2462,8 @@ async fn check_telegram_series_edit(
         "received {}",
         edit.method
     );
+    edit.check_button("📺 TMDB ↗", "https://www.themoviedb.org/tv/70523")?;
+    ensure!(edit.message_effect_id.is_none());
     let body = edit.json_body.context("missing editMessageCaption JSON")?;
     ensure!(body["message_id"] == 777);
     ensure!(body["chat_id"] == "123456789");
@@ -2445,6 +2508,8 @@ async fn test_telegram_series_batch_coalescing_and_in_place_edit_caption() -> an
         test.emit_library_new(lib_id, vec![ep1, ep2, ep3]);
         let photo = recv_telegram(&mut test.mock.rx, 30).await?;
         let caption = photo.photo_caption()?;
+        photo.check_button("📺 TMDB ↗", "https://www.themoviedb.org/tv/70523")?;
+        ensure!(photo.message_effect_id.as_deref() == Some(PARTY_EFFECT_ID));
         ensure!(
             caption.contains("S01E01–E03"),
             "unexpected caption {caption}"

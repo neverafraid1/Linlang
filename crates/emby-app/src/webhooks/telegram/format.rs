@@ -406,26 +406,30 @@ impl MediaSpecSummary {
         }
     }
 
-    /// Render only technical labels, excluding the per-file size and release group.
-    pub fn format_spec_capsules_html(&self) -> String {
+    fn video_labels(&self) -> impl Iterator<Item = &str> {
         [
             self.resolution.as_deref(),
             self.release_source.as_deref(),
             self.dynamic_range.as_deref(),
             self.video_codec.as_deref(),
-            self.audio.as_deref(),
         ]
         .into_iter()
         .flatten()
         .filter_map(display_text)
-        .map(|text| format!("<code>{}</code>", escape_html(text)))
-        .collect::<Vec<_>>()
-        .join(" ")
+    }
+
+    /// Render only technical labels, excluding the per-file size and release group.
+    pub fn format_spec_capsules_html(&self) -> String {
+        self.video_labels()
+            .chain(self.audio.as_deref().and_then(display_text))
+            .map(code_html)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Render technical labels and the file size when available.
     pub fn format_badges_html(&self) -> String {
-        with_size(self.format_spec_capsules_html(), self.size_bytes, "")
+        with_size(self.format_spec_capsules_html(), self.size_bytes)
     }
 }
 
@@ -507,7 +511,7 @@ fn dynamic_range(stream: &Value) -> Option<String> {
         return None;
     };
     Some(if dv {
-        format!("DV · {range}")
+        format!("DV/{range}")
     } else {
         range.to_owned()
     })
@@ -649,12 +653,16 @@ pub fn format_byte_size(bytes: u64) -> String {
     format!("{number} {unit}")
 }
 
-fn with_size(mut badges: String, bytes: Option<u64>, prefix: &str) -> String {
+fn code_html(value: &str) -> String {
+    format!("<code>{}</code>", escape_html(value))
+}
+
+fn with_size(mut badges: String, bytes: Option<u64>) -> String {
     if let Some(size) = bytes.filter(|&size| size > 0) {
         if !badges.is_empty() {
             badges.push_str(" · ");
         }
-        badges.push_str(&format!("{prefix}<code>{}</code>", format_byte_size(size)));
+        badges.push_str(&format!("<code>{}</code>", format_byte_size(size)));
     }
     badges
 }
@@ -669,11 +677,48 @@ pub fn extract_tmdb_id(provider_ids: &Value) -> Option<String> {
     (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_owned())
 }
 
-/// HTML ready for delivery and the visible UTF-16 budget used to render it.
+/// Accept IMDb title IDs only, including any leading zeroes in the numeric part.
+pub fn extract_imdb_id(provider_ids: &Value) -> Option<String> {
+    let (_, value) = provider_ids
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("Imdb"))?;
+    let id = value.as_str()?;
+    let digits = id.strip_prefix("tt")?;
+    ((5..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| id.to_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InlineButton {
+    pub text: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramEffect {
+    Party,
+    Fire,
+    ThumbsUp,
+}
+
+impl TelegramEffect {
+    pub fn as_effect_id(self) -> &'static str {
+        match self {
+            Self::Party => "5046509860389126442",
+            Self::Fire => "5104841245755180586",
+            Self::ThumbsUp => "5107584321108051014",
+        }
+    }
+}
+
+/// HTML and the accompanying Telegram options, which do not consume caption space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedTelegramMessage {
     pub text: String,
     pub caption_limit: usize,
+    pub buttons: Vec<InlineButton>,
+    pub effect: Option<TelegramEffect>,
 }
 
 impl RenderedTelegramMessage {
@@ -681,7 +726,45 @@ impl RenderedTelegramMessage {
         Self {
             text: truncate_html_to_utf16_limit(html, max_utf16),
             caption_limit: max_utf16,
+            buttons: Vec::new(),
+            effect: None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MediaKind {
+    Movie,
+    Series,
+}
+
+impl MediaKind {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Movie => "🎬",
+            Self::Series => "📺",
+        }
+    }
+
+    fn buttons(self, provider_ids: &Value) -> Vec<InlineButton> {
+        let mut buttons = Vec::new();
+        if let Some(id) = extract_tmdb_id(provider_ids) {
+            let kind = match self {
+                Self::Movie => "movie",
+                Self::Series => "tv",
+            };
+            buttons.push(InlineButton {
+                text: format!("{} TMDB ↗", self.icon()),
+                url: format!("https://www.themoviedb.org/{kind}/{id}"),
+            });
+        }
+        if let Some(id) = extract_imdb_id(provider_ids) {
+            buttons.push(InlineButton {
+                text: "⭐️ IMDb ↗".into(),
+                url: format!("https://www.imdb.com/title/{id}/"),
+            });
+        }
+        buttons
     }
 }
 
@@ -801,38 +884,101 @@ fn title_with_year(name: &str, year: Option<i32>) -> String {
     }
 }
 
-fn header(icon: &str, title: &str, row: &MediaItemRow) -> String {
-    let title = title_with_year(title, row.production_year);
-    let mut line = format!("{icon} <b>{title}</b>");
-    if let Some(rating) = row.community_rating.filter(|r| r.is_finite() && *r > 0.0) {
-        line.push_str(&format!(" · ⭐️ {rating:.1}"));
+fn card_title(kind: MediaKind, name: &str, year: Option<i32>) -> String {
+    let title = escape_html(display_text(name).unwrap_or("未命名"));
+    let mut line = format!("{} <b>{title}</b>", kind.icon());
+    if let Some(year) = year {
+        line.push_str(&format!(" <i>({year})</i>"));
     }
     line
+}
+
+fn subtitle(row: &MediaItemRow, run_time_ticks: Option<i64>) -> String {
+    let mut parts = Vec::new();
+    if let Some(rating) = row.community_rating.filter(|r| r.is_finite() && *r > 0.0) {
+        parts.push(format!("⭐️ <b>{rating:.1}</b> / 10"));
+    }
+    let genres = array(&row.genres)
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(display_text)
+        .take(3)
+        .map(escape_html)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !genres.is_empty() {
+        parts.push(genres);
+    }
+    if let Some(ticks) = run_time_ticks.filter(|&ticks| ticks > 0) {
+        let minutes = (ticks / 600_000_000).max(1);
+        parts.push(format!("{minutes} 分钟"));
+    }
+    parts.join("  ·  ")
 }
 
 fn library_label(name: &str) -> Option<String> {
     Some(format!("📂 {}", escape_html(display_text(name)?)))
 }
 
-fn footer(
+fn storage_row(label: &str, bytes: Option<u64>, group: Option<&str>) -> Option<String> {
+    let group = group.and_then(display_text).map(code_html);
+    let Some(size) = bytes.filter(|&b| b > 0) else {
+        return group.map(|value| format!("👥 <b>组名</b>　{value}"));
+    };
+    let mut line = format!("💾 <b>{label}</b>　<code>{}</code>", format_byte_size(size));
+    if let Some(value) = group {
+        line.push_str(&format!("  ·  👥 {value}"));
+    }
+    Some(line)
+}
+
+fn spec_rows(
+    detail: Option<String>,
+    spec: &MediaSpecSummary,
+    size_label: &str,
+    size_bytes: Option<u64>,
     library_name: Option<&str>,
-    release_group: Option<&str>,
-    provider_ids: &Value,
-    kind: &str,
-) -> String {
-    let mut parts = Vec::new();
-    if let Some(label) = library_name.and_then(library_label) {
-        parts.push(label);
+) -> Vec<String> {
+    let mut rows: Vec<_> = detail.into_iter().collect();
+    let video = spec
+        .video_labels()
+        .map(code_html)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !video.is_empty() {
+        rows.push(format!("🎞 <b>画质</b>　{video}"));
     }
-    if let Some(group) = release_group.and_then(display_text) {
-        parts.push(format!("组名 <code>{}</code>", escape_html(group)));
+    if let Some(audio) = spec.audio.as_deref().and_then(display_text) {
+        rows.push(format!("🔊 <b>音轨</b>　{}", code_html(audio)));
     }
-    if let Some(id) = extract_tmdb_id(provider_ids) {
-        parts.push(format!(
-            r#"<a href="https://www.themoviedb.org/{kind}/{id}">TMDB #{id}</a>"#
-        ));
+    if let Some(line) = storage_row(size_label, size_bytes, spec.release_group.as_deref()) {
+        rows.push(line);
     }
-    parts.join(" · ")
+    if let Some(library) = library_name.and_then(display_text) {
+        rows.push(format!("📂 <b>片库</b>　{}", escape_html(library)));
+    }
+    rows
+}
+
+fn append_blockquote(html: &mut String, rows: &[String]) {
+    if !rows.is_empty() {
+        html.push_str("\n\n<blockquote>");
+        html.push_str(&rows.join("\n"));
+        html.push_str("</blockquote>");
+    }
+}
+
+fn append_synopsis(html: &mut String, overview: Option<&str>, max_utf16: usize) {
+    let Some(text) = overview.and_then(display_text) else {
+        return;
+    };
+    let prefix = "\n\n<blockquote expandable>📖 ";
+    let room = max_utf16.saturating_sub(utf16_visible_len(html) + utf16_visible_len(prefix));
+    if room > 0 {
+        html.push_str(prefix);
+        html.push_str(&truncate_html_to_utf16_limit(&escape_html(text), room));
+        html.push_str("</blockquote>");
+    }
 }
 
 fn card_lines(lines: [String; 3]) -> String {
@@ -844,90 +990,75 @@ fn card_lines(lines: [String; 3]) -> String {
 }
 
 fn media_card(
-    title: String,
-    detail: String,
-    badges: String,
+    kind: MediaKind,
+    item: &MediaItemRow,
+    title: &str,
+    run_time_ticks: Option<i64>,
+    rows: &[String],
     overview: Option<&str>,
-    footer: String,
     max_utf16: usize,
 ) -> RenderedTelegramMessage {
-    let mut html = card_lines([title, detail, badges]);
-    // Each optional line costs one newline in addition to its visible text.
-    let fixed =
-        utf16_visible_len(&html) + utf16_visible_len(&footer) + usize::from(!footer.is_empty());
-    let room = max_utf16.saturating_sub(fixed + 1);
-    if room > 0
-        && let Some(text) = overview.and_then(display_text)
-    {
-        let synopsis = truncate_html_to_utf16_limit(&escape_html(text), room);
-        html.push_str("\n<blockquote expandable>");
-        html.push_str(&synopsis);
-        html.push_str("</blockquote>");
-    }
-    if !footer.is_empty() {
+    let mut html = card_title(kind, title, item.production_year);
+    let subtitle = subtitle(item, run_time_ticks);
+    if !subtitle.is_empty() {
         html.push('\n');
-        html.push_str(&footer);
+        html.push_str(&subtitle);
     }
-    RenderedTelegramMessage::new(&html, max_utf16)
+    append_blockquote(&mut html, rows);
+    append_synopsis(&mut html, overview, max_utf16);
+    let effect = if item
+        .community_rating
+        .is_some_and(|r| r.is_finite() && r >= 8.0)
+    {
+        TelegramEffect::Fire
+    } else {
+        TelegramEffect::Party
+    };
+    RenderedTelegramMessage {
+        buttons: kind.buttons(&item.provider_ids),
+        effect: Some(effect),
+        ..RenderedTelegramMessage::new(&html, max_utf16)
+    }
 }
 
-fn movie_detail(movie: &MediaItemRow) -> String {
-    let genres = array(&movie.genres)
-        .iter()
-        .filter_map(Value::as_str)
-        .filter_map(display_text)
-        .take(3)
-        .map(escape_html)
-        .collect::<Vec<_>>()
-        .join("、");
-    let mut detail = String::from("电影");
-    if !genres.is_empty() {
-        detail.push_str(" · ");
-        detail.push_str(&genres);
-    }
-    if let Some(ticks) = movie.run_time_ticks.filter(|&ticks| ticks > 0) {
-        let minutes = (ticks / 600_000_000).max(1);
-        detail.push_str(&format!(" · {minutes} 分钟"));
-    }
-    detail
-}
-
-/// Render a movie with its probed badges and a validated TMDB movie link.
+/// Render a movie with its probed specifications and validated provider links.
 pub fn render_movie_card(
     movie: &MediaItemRow,
     library_name: Option<&str>,
     max_utf16: usize,
 ) -> RenderedTelegramMessage {
     let spec = MediaSpecSummary::from_item(movie);
+    let rows = spec_rows(None, &spec, "体积", spec.size_bytes, library_name);
     media_card(
-        header("🎬", &movie.name, movie),
-        movie_detail(movie),
-        spec.format_badges_html(),
+        MediaKind::Movie,
+        movie,
+        &movie.name,
+        movie.run_time_ticks,
+        &rows,
         movie.overview.as_deref(),
-        footer(
-            library_name,
-            spec.release_group.as_deref(),
-            &movie.provider_ids,
-            "movie",
-        ),
         max_utf16,
     )
 }
 
 fn episode_detail(episode: &MediaItemRow, series_title: &str) -> String {
-    let mut detail = String::from("更新");
+    let mut detail = String::from("✨ <b>单集更新</b>");
     if let Some(start) = episode.index_number {
         let season = episode
             .parent_index_number
             .map(|n| format!("S{n:02}"))
             .unwrap_or_default();
         let episodes = episode_numbers(start, episode.index_number_end.unwrap_or(start));
-        detail.push_str(&format!(" <b>{season}{episodes}</b>"));
+        detail.push_str(&format!("　<b>{season}{episodes}</b>"));
     }
     if let Some(name) = display_text(&episode.name)
         && name != series_title
     {
-        detail.push_str(&format!(" · 《{}》", escape_html(name)));
+        let separator = if episode.index_number.is_some() {
+            " · "
+        } else {
+            "　"
+        };
+        detail.push_str(&format!("{separator}《{}》", escape_html(name)));
     }
     detail
 }
@@ -944,29 +1075,36 @@ pub fn render_single_episode_card(
     let title = series
         .and_then(|row| display_text(&row.name))
         .or_else(|| episode.series_name.as_deref().and_then(display_text))
-        .unwrap_or(&episode.name);
+        .unwrap_or(episode.name.trim());
     let overview = episode
         .overview
         .as_deref()
         .and_then(display_text)
         .or(show.overview.as_deref());
+    let runtime = episode
+        .run_time_ticks
+        .filter(|&t| t > 0)
+        .or_else(|| show.run_time_ticks.filter(|&t| t > 0));
+    let rows = spec_rows(
+        Some(episode_detail(episode, title)),
+        &spec,
+        "体积",
+        spec.size_bytes,
+        library_name,
+    );
     media_card(
-        header("📺", title, show),
-        episode_detail(episode, title),
-        spec.format_badges_html(),
+        MediaKind::Series,
+        show,
+        title,
+        runtime,
+        &rows,
         overview,
-        footer(
-            library_name,
-            spec.release_group.as_deref(),
-            &show.provider_ids,
-            "tv",
-        ),
         max_utf16,
     )
 }
 
 fn batch_detail(spans: &[EpisodeSpan], total_count: usize) -> String {
-    let mut detail = format!("本次入库 <b>共 {total_count} 集</b>");
+    let mut detail = format!("✨ <b>本次入库</b>　<b>共 {total_count} 集</b>");
     let mut summary = format_episode_spans(spans, DEFAULT_MAX_EPISODE_SEGMENTS);
     if summary.is_empty() {
         return detail;
@@ -979,7 +1117,7 @@ fn batch_detail(spans: &[EpisodeSpan], total_count: usize) -> String {
     if total_count > covered && !summary.ends_with(" 等") {
         summary.push_str(" 等");
     }
-    detail.push_str(&format!("：<b>{summary}</b>"));
+    detail.push_str(&format!(" · <code>{summary}</code>"));
     detail
 }
 
@@ -989,32 +1127,37 @@ pub fn render_series_batch_card(
     max_utf16: usize,
 ) -> RenderedTelegramMessage {
     let series = input.series;
-    let capsules = input
-        .representative_spec
-        .map(MediaSpecSummary::format_spec_capsules_html)
-        .unwrap_or_default();
-    let group = input
-        .representative_spec
-        .and_then(|spec| spec.release_group.as_deref());
+    let empty = MediaSpecSummary::default();
+    let rows = spec_rows(
+        Some(batch_detail(input.spans, input.total_count)),
+        input.representative_spec.unwrap_or(&empty),
+        "总计",
+        Some(input.total_bytes),
+        input.library_name,
+    );
     media_card(
-        header("📺", &series.name, series),
-        batch_detail(input.spans, input.total_count),
-        with_size(capsules, Some(input.total_bytes), "共 "),
+        MediaKind::Series,
+        series,
+        &series.name,
+        series.run_time_ticks,
+        &rows,
         series.overview.as_deref(),
-        footer(input.library_name, group, &series.provider_ids, "tv"),
         max_utf16,
     )
 }
 
 fn digest_entry(entry: &BulkDigestEntry) -> String {
-    let icon = if entry.is_series { "📺" } else { "🎬" };
-    let title = title_with_year(&entry.title, entry.year);
-    let mut line = format!("{icon} {title}");
+    let kind = if entry.is_series {
+        MediaKind::Series
+    } else {
+        MediaKind::Movie
+    };
+    let mut line = card_title(kind, &entry.title, entry.year);
     if let Some(summary) = entry.episode_summary.as_deref().and_then(display_text) {
         line.push_str(" · ");
-        line.push_str(&escape_html(summary));
+        line.push_str(&code_html(summary));
     }
-    with_size(line, entry.size_bytes, "")
+    with_size(line, entry.size_bytes)
 }
 
 /// Show a bounded preview, counting both unlisted and overflow units in the remainder.
@@ -1026,16 +1169,25 @@ pub fn render_bulk_digest(
     max_utf16: usize,
 ) -> RenderedTelegramMessage {
     let shown = entries.len().min(DEFAULT_BULK_DIGEST_PREVIEW_LIMIT);
-    let title = format!("📦 <b>本次入库共 {total_units} 部</b>");
-    let mut lines = vec![with_size(title, Some(total_bytes), "")];
-    lines.extend(entries.iter().take(shown).map(digest_entry));
+    let mut html = format!("📦 <b>批量入库汇总</b>  ·  共 <b>{total_units}</b> 部");
+    let mut rows: Vec<_> = entries.iter().take(shown).map(digest_entry).collect();
     if total_units > shown {
-        lines.push(format!("另有 {} 部", total_units - shown));
+        rows.push(format!("<i>另有 {} 部已折叠</i>", total_units - shown));
+    }
+    append_blockquote(&mut html, &rows);
+    let mut footer = Vec::new();
+    if total_bytes > 0 {
+        let size = format_byte_size(total_bytes);
+        footer.push(format!("💾 <b>总计</b> <code>{size}</code>"));
     }
     if let Some(label) = library_name.and_then(library_label) {
-        lines.push(label);
+        footer.push(label);
     }
-    RenderedTelegramMessage::new(&lines.join("\n"), max_utf16)
+    if !footer.is_empty() {
+        html.push_str("\n\n");
+        html.push_str(&footer.join("  ·  "));
+    }
+    RenderedTelegramMessage::new(&html, max_utf16)
 }
 
 fn playback_action(kind: PlaybackWebhookKind) -> &'static str {
@@ -1165,10 +1317,22 @@ pub fn render_generic_event(
 }
 
 /// Render the notification settings test without disclosing endpoint details.
-pub fn render_test_message(server_name: &str) -> String {
+pub fn render_test_card(server_name: &str) -> RenderedTelegramMessage {
     let name = escape_html(display_text(server_name).unwrap_or("Linlang"));
-    let html = format!("✅ <b>Telegram 测试通知</b>\n{name} 已成功连接 Telegram。");
-    truncate_html_to_utf16_limit(&html, TELEGRAM_TEXT_UTF16_LIMIT)
+    let html = format!(
+        "✨ <b>Linlang 通知已就绪</b>\n\n\
+         <blockquote>📡 <b>渠道</b>　Telegram Bot 原生直连\n\
+         🖼 <b>特性</b>　横版剧照卡片 · 防刷屏聚合 · 原地静默更新\n\
+         🖥 <b>服务</b>　<code>{name}</code></blockquote>"
+    );
+    RenderedTelegramMessage {
+        effect: Some(TelegramEffect::Party),
+        ..RenderedTelegramMessage::new(&html, TELEGRAM_TEXT_UTF16_LIMIT)
+    }
+}
+
+pub fn render_test_message(server_name: &str) -> String {
+    render_test_card(server_name).text
 }
 
 #[cfg(test)]
@@ -1229,7 +1393,7 @@ mod tests {
                 {"Type": "Audio", "Codec": "dts", "ChannelLayout": "stereo"}
             ]}]),
             media_streams: json!([]),
-            provider_ids: json!({"tMdB": "31587"}),
+            provider_ids: json!({"tMdB": "31587", "IMDb": "tt0070643"}),
             image_tags: json!({}),
             backdrop_image_tags: json!([]),
             people: json!([]),
@@ -1318,29 +1482,144 @@ mod tests {
     }
 
     #[test]
-    fn movie_card_escapes_html_formats_specs_and_links_tmdb() {
+    fn imdb_ids_require_a_lowercase_title_prefix_and_five_to_twelve_ascii_digits() {
+        for key in ["Imdb", "imdb", "IMDb"] {
+            for id in ["tt00001", "tt0070643", "tt123456789012"] {
+                assert_eq!(extract_imdb_id(&json!({(key): id})).as_deref(), Some(id));
+            }
+        }
+        for invalid in [
+            "",
+            "tt1234",
+            "tt1234567890123",
+            "tt12a45",
+            "tt１２３４５",
+            "TT12345",
+            " tt12345",
+            "tt12345\n",
+            "tt12345/",
+            "garbage",
+        ] {
+            assert_eq!(extract_imdb_id(&json!({"Imdb": invalid})), None);
+        }
+        assert_eq!(extract_imdb_id(&json!({"Imdb": 12345})), None);
+        assert_eq!(extract_imdb_id(&json!({"other": "tt12345"})), None);
+        assert_eq!(extract_imdb_id(&Value::Null), None);
+    }
+
+    fn expected_buttons(is_movie: bool) -> [InlineButton; 2] {
+        let tmdb = if is_movie {
+            InlineButton {
+                text: "🎬 TMDB ↗".into(),
+                url: "https://www.themoviedb.org/movie/31587".into(),
+            }
+        } else {
+            InlineButton {
+                text: "📺 TMDB ↗".into(),
+                url: "https://www.themoviedb.org/tv/31587".into(),
+            }
+        };
+        let imdb = InlineButton {
+            text: "⭐️ IMDb ↗".into(),
+            url: "https://www.imdb.com/title/tt0070643/".into(),
+        };
+        [tmdb, imdb]
+    }
+
+    #[test]
+    fn movie_card_escapes_html_and_separates_specs_synopsis_and_buttons() {
         let mut movie = item();
         movie.name = "<script>&\"".into();
         let card = render_movie_card(&movie, Some("电影 & 纪录片"), TELEGRAM_CAPTION_UTF16_LIMIT);
         assert_eq!(card.caption_limit, 1024);
+        assert_eq!(card.buttons, expected_buttons(true));
+        assert_eq!(card.effect, Some(TelegramEffect::Party));
         assert_eq!(
             card.text,
             concat!(
-                "🎬 <b>&lt;script&gt;&amp;&quot; (1973)</b> · ⭐️ 7.0\n",
-                "电影 · 剧情、喜剧、冒险 · 112 分钟\n",
-                "<code>4K</code> <code>Remux</code> <code>DV · HDR10</code> ",
-                "<code>H.265</code> <code>DTS 2.0</code> · <code>1 GB</code>\n",
-                "<blockquote expandable>a &lt; b &amp; c &gt; d</blockquote>\n",
-                "📂 电影 &amp; 纪录片 · 组名 <code>FD</code> · ",
-                "<a href=\"https://www.themoviedb.org/movie/31587\">TMDB #31587</a>"
+                "🎬 <b>&lt;script&gt;&amp;&quot;</b> <i>(1973)</i>\n",
+                "⭐️ <b>7.0</b> / 10  ·  剧情 · 喜剧 · 冒险  ·  112 分钟\n\n",
+                "<blockquote>🎞 <b>画质</b>　<code>4K</code> · <code>Remux</code> · ",
+                "<code>DV/HDR10</code> · <code>H.265</code>\n",
+                "🔊 <b>音轨</b>　<code>DTS 2.0</code>\n",
+                "💾 <b>体积</b>　<code>1 GB</code>  ·  👥 <code>FD</code>\n",
+                "📂 <b>片库</b>　电影 &amp; 纪录片</blockquote>\n\n",
+                "<blockquote expandable>📖 a &lt; b &amp; c &gt; d</blockquote>"
             )
         );
+    }
+
+    #[test]
+    fn invalid_provider_ids_omit_only_the_invalid_button() {
+        let mut movie = item();
         for invalid in ["../evil", "", " 31587", "１２", "1\" onclick=\""] {
-            movie.provider_ids = json!({"Tmdb": invalid});
-            let text = render_movie_card(&movie, None, 1024).text;
-            assert!(!text.contains("TMDB") && !text.contains("href"));
-            assert!(!text.contains("private") && !text.contains("/nas"));
+            movie.provider_ids = json!({"Tmdb": invalid, "Imdb": "tt12345?bad"});
+            let card = render_movie_card(&movie, None, 1024);
+            assert!(card.buttons.is_empty());
+            assert!(!card.text.contains("TMDB") && !card.text.contains("href"));
+            assert!(!card.text.contains("private") && !card.text.contains("/nas"));
         }
+        let [tmdb, imdb] = expected_buttons(true);
+        movie.provider_ids = json!({"Tmdb": 31587, "Imdb": "tt0070643"});
+        assert_eq!(render_movie_card(&movie, None, 1024).buttons, [imdb]);
+        movie.provider_ids = json!({"Tmdb": "31587", "Imdb": "TT0070643"});
+        assert_eq!(render_movie_card(&movie, None, 1024).buttons, [tmdb]);
+    }
+
+    #[test]
+    fn movie_card_omits_empty_sections_and_keeps_partial_storage_rows() {
+        let movie = MediaItemRow {
+            name: " ".into(),
+            production_year: None,
+            community_rating: None,
+            genres: json!([]),
+            run_time_ticks: Some(0),
+            overview: None,
+            path: None,
+            media_sources: json!([]),
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            ..item()
+        };
+        let card = render_movie_card(&movie, Some("  "), 1024);
+        assert_eq!(card.text, "🎬 <b>未命名</b>");
+        assert_eq!(
+            storage_row("体积", Some(1), None).as_deref(),
+            Some("💾 <b>体积</b>　<code>1 B</code>")
+        );
+        assert_eq!(
+            storage_row("总计", Some(0), Some("A&B")).as_deref(),
+            Some("👥 <b>组名</b>　<code>A&amp;B</code>")
+        );
+    }
+
+    #[test]
+    fn only_finite_ratings_of_at_least_eight_trigger_fire() {
+        use TelegramEffect::{Fire, Party};
+
+        let mut movie = item();
+        for (rating, effect) in [
+            (Some(8.0), Fire),
+            (Some(9.5), Fire),
+            (Some(7.99), Party),
+            (None, Party),
+            (Some(f32::NAN), Party),
+            (Some(f32::INFINITY), Party),
+            (Some(f32::NEG_INFINITY), Party),
+        ] {
+            movie.community_rating = rating;
+            let card = render_movie_card(&movie, None, 1024);
+            assert_eq!(card.effect, Some(effect));
+            assert_eq!(card.text.contains("⭐️"), rating.is_some_and(f32::is_finite));
+        }
+        assert_eq!(Fire.as_effect_id(), "5104841245755180586");
+        assert_eq!(Party.as_effect_id(), "5046509860389126442");
+        assert_eq!(
+            TelegramEffect::ThumbsUp.as_effect_id(),
+            "5107584321108051014"
+        );
     }
 
     #[test]
@@ -1352,10 +1631,10 @@ mod tests {
             movie.name = title.into();
             let text =
                 render_movie_card(&movie, Some("电影 / 4K"), TELEGRAM_CAPTION_UTF16_LIMIT).text;
-            assert!(text.contains(&format!("<b>{title} (1973)</b>")));
-            assert!(text.contains("电影 · Action / Adventure"));
-            assert!(text.contains("<blockquote expandable>评分 9.0 / 10</blockquote>"));
-            assert!(text.contains("📂 电影 / 4K"));
+            assert!(text.contains(&format!("<b>{title}</b> <i>(1973)</i>")));
+            assert!(text.contains("  ·  Action / Adventure  ·  "));
+            assert!(text.contains("<blockquote expandable>📖 评分 9.0 / 10</blockquote>"));
+            assert!(text.contains("📂 <b>片库</b>　电影 / 4K"));
         }
     }
 
@@ -1412,7 +1691,7 @@ mod tests {
         assert_eq!(spec.release_group, None);
         assert_eq!(spec.resolution.as_deref(), Some("1080p"));
         assert_eq!(spec.video_codec.as_deref(), Some("H.264"));
-        assert_eq!(spec.dynamic_range.as_deref(), Some("DV · HDR10+"));
+        assert_eq!(spec.dynamic_range.as_deref(), Some("DV/HDR10+"));
         assert_eq!(spec.audio.as_deref(), Some("TrueHD Atmos 7.1"));
         assert_eq!(spec.size_bytes, Some(2048));
         movie.path = Some("https://cdn.invalid/Remux-PRIVATE.mkv".into());
@@ -1440,9 +1719,9 @@ mod tests {
             ),
             (
                 json!({"VideoRange": "DV", "ColorTransfer": "smpte2084"}),
-                "DV · HDR10",
+                "DV/HDR10",
             ),
-            (json!({"VideoRangeType": "DOVIWithHLG"}), "DV · HLG"),
+            (json!({"VideoRangeType": "DOVIWithHLG"}), "DV/HLG"),
             (json!({"ExtendedVideoType": "Hdr10Plus"}), "HDR10+"),
             (json!({"ExtendedVideoSubType": "Hdr10"}), "HDR10"),
             (json!({"ColorTransfer": "arib-std-b67"}), "HLG"),
@@ -1502,9 +1781,8 @@ mod tests {
         let text = render_movie_card(&movie, Some("电影"), 1024).text;
         assert!(utf16_visible_len(&text) <= 1024);
         assert_balanced(&text);
-        assert!(text.contains("<blockquote expandable>中文🎬⭐️🔥"));
-        assert!(text.contains("…</blockquote>\n📂 电影"));
-        assert!(text.ends_with("TMDB #31587</a>"));
+        assert!(text.contains("</blockquote>\n\n<blockquote expandable>📖 中文🎬⭐️🔥"));
+        assert!(text.ends_with("…</blockquote>"));
         let nested = concat!(
             r#"<blockquote expandable><b><a href="x"><i><code>"#,
             "中🎬🔥</code></i></a></b></blockquote>"
@@ -1536,6 +1814,36 @@ mod tests {
     }
 
     #[test]
+    fn synopsis_budget_includes_blank_line_book_and_space_before_the_text() {
+        let mut movie = item();
+        movie.overview = None;
+        let base = render_movie_card(&movie, None, 1024).text;
+        let fixed = utf16_visible_len(&base) + 5;
+        movie.overview = Some("&🎬<>".into());
+        for (extra, expected) in [
+            (0, ""),
+            (1, "…"),
+            (2, "&amp;…"),
+            (3, "&amp;…"),
+            (4, "&amp;🎬…"),
+            (5, "&amp;🎬&lt;&gt;"),
+        ] {
+            let limit = fixed + extra;
+            let card = render_movie_card(&movie, None, limit);
+            assert!(utf16_visible_len(&card.text) <= limit);
+            assert_balanced(&card.text);
+            if expected.is_empty() {
+                assert_eq!(card.text, base);
+            } else {
+                assert_eq!(
+                    card.text,
+                    format!("{base}\n\n<blockquote expandable>📖 {expected}</blockquote>")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn short_budgets_still_close_every_tag_and_hide_paths_in_display_fields() {
         let mut movie = item();
         movie.name = "/nas/private/film.mkv".into();
@@ -1561,7 +1869,8 @@ mod tests {
 
     #[test]
     fn series_batch_card_renders_overflow_count() {
-        let series = item();
+        let mut series = item();
+        series.community_rating = Some(8.5);
         let spec = MediaSpecSummary::from_item(&series);
         let spans = compress_episode_spans(&[(1, 1, Some(500))]);
         let input = SeriesBatchCardInput {
@@ -1572,42 +1881,120 @@ mod tests {
             total_bytes: 2 * 1024 * 1024 * 1024,
             library_name: Some("剧集"),
         };
-        let text = render_series_batch_card(&input, 1024).text;
-        assert!(text.contains("本次入库 <b>共 512 集</b>：<b>S01E01–E500 等</b>"));
-        assert!(text.contains("共 <code>2 GB</code>"));
-        assert!(!text.contains("<code>1 GB</code>"));
-        assert!(text.contains("https://www.themoviedb.org/tv/31587"));
+        let card = render_series_batch_card(&input, 1024);
+        assert_eq!(card.buttons, expected_buttons(false));
+        assert_eq!(card.effect, Some(TelegramEffect::Fire));
+        assert!(card.text.contains("📺 <b>Scarecrow</b> <i>(1973)</i>"));
+        assert!(
+            card.text
+                .contains("112 分钟\n\n<blockquote>✨ <b>本次入库</b>")
+        );
+        assert!(
+            card.text
+                .contains("　<b>共 512 集</b> · <code>S01E01–E500 等</code>")
+        );
+        assert!(card.text.contains("💾 <b>总计</b>　<code>2 GB</code>"));
+        assert!(!card.text.contains("<code>1 GB</code>"));
+        assert!(!card.text.contains("https://"));
+        let empty = SeriesBatchCardInput {
+            total_bytes: 0,
+            spans: &[],
+            ..input
+        };
+        let text = render_series_batch_card(&empty, 1024).text;
+        assert!(!text.contains("💾"));
+        assert!(text.contains("👥 <b>组名</b>　<code>FD</code>"));
+        assert!(text.contains("共 512 集</b>\n"));
     }
 
     #[test]
-    fn single_episode_bulk_digest_generic_events_and_test_message_render_safely() {
-        let series = item();
+    fn episode_card_uses_show_buttons_rating_and_fallback_overview() {
+        let mut series = item();
+        series.community_rating = Some(8.0);
         let mut episode = item();
         episode.name = "开端 <&>".into();
         episode.parent_index_number = Some(6);
         episode.index_number = Some(6);
         episode.index_number_end = Some(7);
         episode.overview = None;
-        episode.provider_ids = json!({"Tmdb": "99"});
+        episode.run_time_ticks = Some(1);
+        episode.provider_ids = json!({"Tmdb": "99", "Imdb": "tt12345"});
+        let card = render_single_episode_card(&episode, Some(&series), None, 1024);
+        assert_eq!(card.buttons, expected_buttons(false));
+        assert_eq!(card.effect, Some(TelegramEffect::Fire));
+        assert!(card.text.contains("📺 <b>Scarecrow</b> <i>(1973)</i>"));
+        assert!(card.text.contains("⭐️ <b>8.0</b> / 10"));
+        assert!(card.text.contains(concat!(
+            "  ·  1 分钟\n\n<blockquote>✨ <b>单集更新</b>　",
+            "<b>S06E06–E07</b> · 《开端 &lt;&amp;&gt;》"
+        )));
+        assert!(card.text.contains("<blockquote expandable>📖 a &lt; b"));
+        assert!(!card.text.contains("https://"));
+
+        episode.index_number = None;
+        episode.run_time_ticks = Some(-1);
         let text = render_single_episode_card(&episode, Some(&series), None, 1024).text;
-        assert!(text.contains("📺 <b>Scarecrow (1973)</b>"));
-        assert!(text.contains("更新 <b>S06E06–E07</b> · 《开端 &lt;&amp;&gt;》"));
-        assert!(text.contains("<blockquote expandable>a &lt; b"));
-        assert!(text.contains("/tv/31587"));
+        assert!(
+            text.contains("112 分钟\n\n<blockquote>✨ <b>单集更新</b>　《开端 &lt;&amp;&gt;》")
+        );
+        let orphan = render_single_episode_card(&episode, None, None, 1024);
+        assert!(orphan.text.contains("<blockquote>✨ <b>单集更新</b>\n"));
+        assert_eq!(orphan.buttons[0].url, "https://www.themoviedb.org/tv/99");
+        assert_eq!(orphan.effect, Some(TelegramEffect::Party));
+    }
+
+    #[test]
+    fn digest_groups_the_preview_and_folds_the_remainder_above_the_footer() {
         let entries: Vec<_> = (1..=10)
             .map(|n| BulkDigestEntry {
                 title: format!("作品<{n}>"),
                 year: Some(2024),
                 is_series: n == 1,
-                episode_summary: (n == 1).then(|| "S01E01".into()),
-                size_bytes: None,
+                episode_summary: (n == 1).then(|| "S01E01 & S02E01".into()),
+                size_bytes: (n == 1).then_some(512),
             })
             .collect();
-        let digest = render_bulk_digest(Some("库&"), &entries, 12, 1024, 4096).text;
-        assert!(digest.contains("📺") && digest.contains("S01E01"));
-        assert!(digest.contains("作品&lt;8&gt;") && !digest.contains("作品&lt;9&gt;"));
-        assert!(digest.contains("另有 4 部") && digest.contains("1 KB"));
-        assert!(digest.contains("库&amp;"));
+        let digest = render_bulk_digest(Some("库&"), &entries, 12, 1024, 4096);
+        assert!(digest.buttons.is_empty());
+        assert_eq!(digest.effect, None);
+        assert!(digest.text.starts_with(concat!(
+            "📦 <b>批量入库汇总</b>  ·  共 <b>12</b> 部\n\n",
+            "<blockquote>📺 <b>作品&lt;1&gt;</b> <i>(2024)</i> · ",
+            "<code>S01E01 &amp; S02E01</code> · <code>512 B</code>\n"
+        )));
+        assert!(digest.text.ends_with(concat!(
+            "🎬 <b>作品&lt;8&gt;</b> <i>(2024)</i>\n",
+            "<i>另有 4 部已折叠</i></blockquote>\n\n",
+            "💾 <b>总计</b> <code>1 KB</code>  ·  📂 库&amp;"
+        )));
+        assert!(!digest.text.contains("作品&lt;9&gt;"));
+        assert_eq!(
+            render_bulk_digest(None, &[], 0, 0, 4096).text,
+            "📦 <b>批量入库汇总</b>  ·  共 <b>0</b> 部"
+        );
+    }
+
+    #[test]
+    fn test_card_has_a_party_effect_and_keeps_the_text_api() {
+        let card = render_test_card("Server<&>");
+        assert!(card.buttons.is_empty());
+        assert_eq!(card.effect, Some(TelegramEffect::Party));
+        assert_eq!(card.caption_limit, TELEGRAM_TEXT_UTF16_LIMIT);
+        assert_eq!(render_test_message("Server<&>"), card.text);
+        assert_eq!(
+            card.text,
+            concat!(
+                "✨ <b>Linlang 通知已就绪</b>\n\n",
+                "<blockquote>📡 <b>渠道</b>　Telegram Bot 原生直连\n",
+                "🖼 <b>特性</b>　横版剧照卡片 · 防刷屏聚合 · 原地静默更新\n",
+                "🖥 <b>服务</b>　<code>Server&lt;&amp;&gt;</code></blockquote>"
+            )
+        );
+        assert!(render_test_message("/nas/private").contains("<code>Linlang</code>"));
+    }
+
+    #[test]
+    fn generic_events_are_text_only_and_hide_private_data() {
         let ctx = GenericEventContext {
             server_name: "Server<&>",
             user_name: Some("甲&乙"),
@@ -1618,11 +2005,12 @@ mod tests {
         for (event, expected) in event_cases() {
             let message = render_generic_event(&event, &ctx);
             assert_eq!(message.caption_limit, TELEGRAM_TEXT_UTF16_LIMIT);
+            assert!(message.buttons.is_empty());
+            assert_eq!(message.effect, None);
             assert!(message.text.contains(expected), "{}", message.text);
             assert!(message.text.contains("Server&lt;&amp;&gt;"));
             assert!(!message.text.contains("private"));
         }
-        assert!(render_test_message("Server<&>").contains("Server&lt;&amp;&gt;"));
     }
 
     fn event_cases() -> Vec<(WebhookEvent, &'static str)> {
@@ -1636,7 +2024,7 @@ mod tests {
             series_name: None,
             parent_index_number: None,
             index_number: None,
-            production_year: None,
+            production_year: Some(2020),
             run_time_ticks: None,
             provider_ids: json!({}),
         };
@@ -1653,7 +2041,7 @@ mod tests {
                     library_id: 1,
                     items: vec![deleted],
                 },
-                "已删&lt;&amp;&gt;",
+                "已删&lt;&amp;&gt; (2020)",
             ),
             (
                 WebhookEvent::Playback {

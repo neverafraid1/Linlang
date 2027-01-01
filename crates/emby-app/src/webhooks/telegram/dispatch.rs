@@ -28,9 +28,9 @@ use super::config::{TelegramImageMode, TelegramTarget, normalize_telegram_api_ba
 use super::format::{
     BulkDigestEntry, DEFAULT_MAX_EPISODE_SEGMENTS, EpisodeSpan, GenericEventContext,
     MediaSpecSummary, RenderedTelegramMessage, SeriesBatchCardInput, TELEGRAM_CAPTION_UTF16_LIMIT,
-    TELEGRAM_TEXT_UTF16_LIMIT, compress_episode_spans, format_episode_spans, render_bulk_digest,
-    render_generic_event, render_movie_card, render_series_batch_card, render_single_episode_card,
-    render_test_message,
+    TELEGRAM_TEXT_UTF16_LIMIT, TelegramEffect, compress_episode_spans, format_episode_spans,
+    render_bulk_digest, render_generic_event, render_movie_card, render_series_batch_card,
+    render_single_episode_card, render_test_card,
 };
 use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg_with_abort};
 use super::rate_limit::{ChatThrottle, reserve_chat_for_test};
@@ -273,9 +273,7 @@ pub(in crate::webhooks) async fn send_telegram_test(
         Ok(_reservation) => match deps.client(target).await {
             Err((error, _)) => unsent_record(endpoint, EVENT, None, error),
             Ok(client) => {
-                let action = TelegramApiAction::SendMessage {
-                    text_html: render_test_message(server_name),
-                };
+                let action = Prepared::text(render_test_card(server_name)).action;
                 let outcome = execute_telegram_action(&client, target, &action).await;
                 TelegramWorkerFeedback {
                     chat_key,
@@ -308,17 +306,24 @@ impl Prepared {
     fn text(rendered: RenderedTelegramMessage) -> Self {
         Self::new(TelegramApiAction::SendMessage {
             text_html: rendered.text,
+            inline_buttons: rendered.buttons,
+            effect_id: rendered.effect.map(TelegramEffect::as_effect_id),
         })
     }
 
     fn card(jpeg: Option<Vec<u8>>, render: impl Fn(usize) -> RenderedTelegramMessage) -> Self {
         let text = render(TELEGRAM_TEXT_UTF16_LIMIT);
         match jpeg {
-            Some(jpeg_bytes) => Self::new(TelegramApiAction::SendPhoto {
-                caption_html: render(TELEGRAM_CAPTION_UTF16_LIMIT).text,
-                fallback_text_html: text.text,
-                jpeg_bytes,
-            }),
+            Some(jpeg_bytes) => {
+                let caption = render(TELEGRAM_CAPTION_UTF16_LIMIT);
+                Self::new(TelegramApiAction::SendPhoto {
+                    caption_html: caption.text,
+                    fallback_text_html: text.text,
+                    jpeg_bytes,
+                    inline_buttons: caption.buttons,
+                    effect_id: caption.effect.map(TelegramEffect::as_effect_id),
+                })
+            }
             None => Self::text(text),
         }
     }
@@ -709,18 +714,21 @@ fn edit_series(
     message: &RecentSeriesMessage,
     input: &SeriesBatchCardInput<'_>,
 ) -> TelegramApiAction {
-    let text_html = render_series_batch_card(input, TELEGRAM_TEXT_UTF16_LIMIT).text;
+    let text = render_series_batch_card(input, TELEGRAM_TEXT_UTF16_LIMIT);
     if message.has_photo {
+        let caption = render_series_batch_card(input, TELEGRAM_CAPTION_UTF16_LIMIT);
         TelegramApiAction::EditMessageCaption {
             message_id: message.message_id,
-            caption_html: render_series_batch_card(input, TELEGRAM_CAPTION_UTF16_LIMIT).text,
+            caption_html: caption.text,
+            inline_buttons: caption.buttons,
             fallback_fresh_photo: None,
-            fallback_fresh_text_html: text_html,
+            fallback_fresh_text_html: text.text,
         }
     } else {
         TelegramApiAction::EditMessageText {
             message_id: message.message_id,
-            text_html,
+            text_html: text.text,
+            inline_buttons: text.buttons,
         }
     }
 }
@@ -1191,6 +1199,51 @@ mod tests {
         assert!(card.text.contains("S01E01–E03"));
         assert!(card.text.contains("共 3 集"));
         assert!(!card.text.contains("共 2 集"));
+    }
+
+    #[test]
+    fn edit_series_keeps_both_provider_buttons_on_caption_and_text_edits() {
+        let series = MediaItemRow {
+            r#type: "Series".into(),
+            provider_ids: json!({"Tmdb": "70523", "IMDb": "tt5753856"}),
+            ..emby_db::sample_media_row(false, json!([]), json!({}))
+        };
+        let mut message = merge_series(&[&numbered_episode(1, 1, Some(2))], 0, None);
+        message.message_id = 77;
+        let input = SeriesBatchCardInput {
+            series: &series,
+            spans: &message.merged_spans,
+            total_count: message.total_count,
+            representative_spec: None,
+            total_bytes: message.total_bytes,
+            library_name: None,
+        };
+        message.has_photo = true;
+        let TelegramApiAction::EditMessageCaption {
+            inline_buttons: caption_buttons,
+            ..
+        } = edit_series(&message, &input)
+        else {
+            panic!("expected a caption edit");
+        };
+        message.has_photo = false;
+        let TelegramApiAction::EditMessageText {
+            inline_buttons: text_buttons,
+            ..
+        } = edit_series(&message, &input)
+        else {
+            panic!("expected a text edit");
+        };
+        assert_eq!(caption_buttons, text_buttons);
+        assert_eq!(caption_buttons.len(), 2);
+        assert_eq!(
+            caption_buttons[0].url,
+            "https://www.themoviedb.org/tv/70523"
+        );
+        assert_eq!(
+            caption_buttons[1].url,
+            "https://www.imdb.com/title/tt5753856/"
+        );
     }
 
     #[test]

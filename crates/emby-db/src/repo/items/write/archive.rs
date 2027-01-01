@@ -34,6 +34,7 @@ use crate::{
         archive::{JobPatch, transition_job_cas_tx},
         items::{MediaItemFields, provider_bindings::provider_pairs, version_locks as locks},
         scrape_tracking::normalize_validated_trusted_provider_id_for_type,
+        user_data_key::TRUSTED_PROVIDERS,
     },
 };
 
@@ -89,19 +90,13 @@ impl IncumbentLookupQuery {
                 series_provider_ids
             }
         };
-        let mut pairs = provider_pairs(ids)?;
-        // provider_pairs intentionally drops parent hints for general imports.
-        // An archive identity must account for every supplied field.
+        let pairs = canonical_identities(self.owner_type(), ids)?;
+        // Inputs may contain only direct, trusted IDs. Catalog rows may also
+        // carry unrelated opaque providers that cannot identify an archive.
         if pairs.is_empty() || ids.as_object().is_none_or(|map| map.len() != pairs.len()) {
             return Err(DbError::ValidationError(
                 "Expected direct archive provider IDs".into(),
             ));
-        }
-        for (provider, id) in &mut pairs {
-            *id = normalize_validated_trusted_provider_id_for_type(self.owner_type(), provider, id)
-                .ok_or_else(|| {
-                    DbError::ValidationError(format!("Invalid archive provider ID for {provider}"))
-                })?;
         }
         Ok(pairs)
     }
@@ -118,7 +113,18 @@ impl IncumbentLookupQuery {
     }
 }
 
-fn single_owner(ids: &[Identity], rows: &[(i64, Value)]) -> DbResult<Option<i64>> {
+fn canonical_identities(kind: &str, ids: &Value) -> DbResult<Vec<Identity>> {
+    let mut pairs = provider_pairs(ids)?;
+    pairs.retain(|(provider, _)| TRUSTED_PROVIDERS.contains(&provider.as_str()));
+    for (provider, id) in &mut pairs {
+        *id = normalize_validated_trusted_provider_id_for_type(kind, provider, id).ok_or_else(
+            || DbError::ValidationError(format!("Invalid archive provider ID for {provider}")),
+        )?;
+    }
+    Ok(pairs)
+}
+
+fn single_owner(kind: &str, ids: &[Identity], rows: &[(i64, Value)]) -> DbResult<Option<i64>> {
     let [(owner, stored)] = rows else {
         return if rows.is_empty() {
             Ok(None)
@@ -128,7 +134,7 @@ fn single_owner(ids: &[Identity], rows: &[(i64, Value)]) -> DbResult<Option<i64>
             ))
         };
     };
-    let pairs = provider_pairs(stored)?;
+    let pairs = canonical_identities(kind, stored)?;
     let mut matched = false;
     for (provider, expected) in ids {
         if let Some((_, actual)) = pairs.iter().find(|(name, _)| name == provider) {
@@ -146,18 +152,20 @@ fn single_owner(ids: &[Identity], rows: &[(i64, Value)]) -> DbResult<Option<i64>
     Ok(Some(*owner))
 }
 
-async fn resolve_owner(
-    db: &impl ConnectionTrait,
-    library_id: i64,
-    owner_type: &str,
-    ids: &[Identity],
-) -> DbResult<Option<i64>> {
+fn owner_query(library_id: i64, owner_type: &str, ids: &[Identity]) -> SelectStatement {
     let mut matches = Condition::any();
     for (provider, external_id) in ids {
+        // insert_bindings stores provider_pairs verbatim. Uniqueness is on
+        // that text, so even an exact hit must also check padded aliases.
+        // Movie and Series IDs are direct only. IMDb retains leading zeroes.
+        let canonical = match provider.as_str() {
+            "imdb" => Expr::cust(r#"lower(linlang_trim_ws(external_id) COLLATE "C")"#),
+            _ => Expr::cust("ltrim(linlang_trim_ws(external_id), '0')"),
+        };
         matches = matches.add(
             ProviderCol::Provider
                 .eq(provider.as_str())
-                .and(ProviderCol::ExternalId.eq(external_id.as_str())),
+                .and(canonical.eq(external_id.as_str())),
         );
     }
     let candidates = Query::select()
@@ -168,13 +176,22 @@ async fn resolve_owner(
         .cond_where(matches)
         .take();
     // Check the complete provider map, including conflicts on weaker IDs.
-    let owners = Query::select()
+    Query::select()
         .column(EntCol::Id)
         .column(Catalog::ProviderIds)
         .from_as(Catalog::Table, MediaEntities)
         .and_where(EntCol::Id.in_subquery(candidates))
-        .take();
-    single_owner(ids, &fetch_values(db, &owners).await?)
+        .take()
+}
+
+async fn resolve_owner(
+    db: &impl ConnectionTrait,
+    library_id: i64,
+    owner_type: &str,
+    ids: &[Identity],
+) -> DbResult<Option<i64>> {
+    let owners = owner_query(library_id, owner_type, ids);
+    single_owner(owner_type, ids, &fetch_values(db, &owners).await?)
 }
 
 fn incumbent_query(library_id: i64, owner: i64, query: &IncumbentLookupQuery) -> SelectStatement {
@@ -271,35 +288,90 @@ pub async fn find_incumbents_for_entity_or_episode(
     Ok(result)
 }
 
-fn playback_query(version_id: i64) -> SelectStatement {
+fn playback_query(version_id: i64, locked_entity: Option<i64>) -> SelectStatement {
+    let entity = match locked_entity {
+        Some(id) => Expr::val(id),
+        None => {
+            let owner = Query::select()
+                .column(VerCol::EntityId)
+                .from(MediaVersions)
+                .and_where(VerCol::Id.eq(version_id))
+                .take();
+            Expr::SubQuery(None, Box::new(owner.into()))
+        }
+    };
+    let versions = Query::select()
+        .column(VerCol::Id)
+        .from(MediaVersions)
+        .and_where(Expr::col(VerCol::EntityId).eq(entity))
+        .take();
+    // The session names the logical item. Read its player state and all
+    // possible source owners in the same snapshot, even outside a wash.
     Query::select()
-        .column(SessionCol::Id)
+        .expr(Expr::cust(
+            "capabilities #>> '{LinlangSessionState,PlayerState,MediaSourceId}'",
+        ))
+        .expr(Expr::cust_with_expr(
+            "ARRAY $1",
+            Expr::SubQuery(None, Box::new(versions.clone().into())),
+        ))
         .from(Sessions)
         .and_where(Expr::cust("sessions.is_active = TRUE"))
-        .and_where(SessionCol::NowPlayingItemId.eq(version_id))
-        .limit(1)
+        .and_where(
+            SessionCol::NowPlayingItemId
+                .eq(version_id)
+                .or(SessionCol::NowPlayingItemId.in_subquery(versions)),
+        )
         .take()
 }
 
+fn source_version(source: &str) -> Option<i64> {
+    let source = source.strip_prefix("mediasource_")?;
+    let id = match source.split_once('_') {
+        Some((id, index)) => {
+            if !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            index.parse::<usize>().ok()?;
+            id
+        }
+        None => source,
+    };
+    if id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+fn blocks_wash(version_id: i64, source: Option<&str>, versions: &[i64]) -> bool {
+    // Only a positively identified, different sibling is safe to ignore.
+    source
+        .and_then(source_version)
+        .is_none_or(|id| id == version_id || !versions.contains(&id))
+}
+
+async fn actively_playing(
+    db: &impl ConnectionTrait,
+    version_id: i64,
+    locked_entity: Option<i64>,
+) -> DbResult<bool> {
+    let sessions: Vec<(Option<String>, Vec<i64>)> =
+        fetch_values(db, &playback_query(version_id, locked_entity)).await?;
+    Ok(sessions
+        .iter()
+        .any(|(source, versions)| blocks_wash(version_id, source.as_deref(), versions)))
+}
+
 pub async fn is_version_actively_playing(pool: &PgPool, version_id: i64) -> DbResult<bool> {
-    Ok(orm_db(pool)
-        .query_one(&playback_query(version_id))
-        .await?
-        .is_some())
+    actively_playing(&orm_db(pool), version_id, None).await
 }
 
 fn reference_query(exclude_version_id: Option<i64>, path: &str) -> SelectStatement {
-    // Match the partial GIN index in 003_stream_path_references.sql verbatim.
-    let stream_path = Expr::cust_with_values(
-        "media_streams @? '$[*].Path' AND
-         jsonb_path_query_array(media_streams, 'strict $[*] ? (exists(@.Path)).Path') ? $1",
-        [path],
-    );
     let mut query = Query::select();
     query
         .column(VerCol::Id)
         .from(MediaVersions)
-        .and_where(VerCol::Path.eq(path).or(stream_path));
+        .and_where(VerCol::Path.eq(path).or(streams::stream_path_matches(path)));
     if let Some(id) = exclude_version_id {
         query.and_where(VerCol::Id.ne(id));
     }
@@ -396,6 +468,25 @@ fn prepare_sources(media: &mut ProbedMediaFields, version_id: i64, path: &str) -
     Ok(())
 }
 
+// Mirror emby_archive::PersistedArchiveSpec at the persistence boundary.
+// An omitted scored attribute and a confirmed absence (null) are distinct.
+fn valid_archive_spec(value: &Value) -> bool {
+    let Some(spec) = value.as_object() else {
+        return false;
+    };
+    spec.contains_key("edition")
+        && spec.iter().all(|(key, value)| {
+            matches!(key.as_str(), "edition" | "resource_type" | "release_group")
+                && (value.is_null()
+                    || value.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.trim() == s
+                            && !s.contains(['/', '\\'])
+                            && !s.chars().any(char::is_control)
+                    }))
+        })
+}
+
 impl ArchiveWashCommitInput {
     fn prepare(&mut self) -> DbResult<Vec<Identity>> {
         validate_target(
@@ -422,14 +513,7 @@ impl ArchiveWashCommitInput {
                 "Invalid archive wash checkpoint".into(),
             ));
         }
-        if !self.operation_plan.is_object()
-            || !self.archive_spec.as_object().is_some_and(|spec| {
-                spec.iter().all(|(key, value)| {
-                    matches!(key.as_str(), "edition" | "resource_type" | "release_group")
-                        && (value.is_null() || value.is_string())
-                })
-            })
-        {
+        if !self.operation_plan.is_object() || !valid_archive_spec(&self.archive_spec) {
             return Err(DbError::ValidationError(
                 "Invalid archive plan or specification".into(),
             ));
@@ -519,6 +603,34 @@ fn wash_target_query(input: &ArchiveWashCommitInput, owner: i64) -> SelectStatem
         .take()
 }
 
+// A dedicated two-int namespace cannot collide with the catalog's bigint
+// provider/source keys. Each transaction takes just one admission lock, after
+// any provider locks and before *any* catalog, user or session row locks.
+fn admission_lock(entity: Expr, shared: bool) -> Expr {
+    const PLAYBACK: i32 = 0x504c4159;
+    let sql = if shared {
+        "pg_advisory_xact_lock_shared($1, hashint8($2))"
+    } else {
+        "pg_advisory_xact_lock($1, hashint8($2))"
+    };
+    Expr::cust_with_exprs(sql, [Expr::val(PLAYBACK), entity])
+}
+
+/// Resolve without row locks. The report rechecks this optimistic owner
+/// under the version lock before publishing a new binding.
+pub(in crate::repo) async fn lock_playback_admission(
+    tx: &DatabaseTransaction,
+    item_id: i64,
+) -> DbResult<Option<i64>> {
+    let select = Query::select()
+        .column(VerCol::EntityId)
+        .expr(admission_lock(Expr::col(VerCol::EntityId), true))
+        .from(MediaVersions)
+        .and_where(VerCol::Id.eq(item_id))
+        .take();
+    fetch_optional_value(tx, &select).await
+}
+
 async fn lock_incumbent(
     tx: &DatabaseTransaction,
     input: &ArchiveWashCommitInput,
@@ -527,6 +639,10 @@ async fn lock_incumbent(
     let library = input.library_id;
     let kind = input.identity.owner_type();
     locks::lock_provider_identities(tx, library, kind, ids).await?;
+    let admission = Query::select()
+        .expr(admission_lock(Expr::val(input.target_entity_id), false))
+        .take();
+    tx.query_one(&admission).await?;
     locks::pin_library_key_share(tx, library).await?;
     let owner = resolve_owner(tx, library, kind, ids)
         .await?
@@ -606,7 +722,7 @@ async fn replace_incumbent(
     {
         return Err(path_collision());
     }
-    if tx.query_one(&playback_query(version)).await?.is_some() {
+    if actively_playing(tx, version, Some(input.target_entity_id)).await? {
         return Err(DbError::Conflict("Archive incumbent is playing".into()));
     }
     // The shared invalidation advances the revision exactly once and clears
@@ -731,9 +847,9 @@ mod tests {
                 ("tvdb".into(), "8".into())
             ]
         );
-        assert_eq!(single_owner(&ids, &[])?, None);
+        assert_eq!(single_owner("Movie", &ids, &[])?, None);
         assert_eq!(
-            single_owner(&ids, &[(22, json!({"Tmdb":"123"}))])?,
+            single_owner("Movie", &ids, &[(22, json!({"Tmdb":"123"}))])?,
             Some(22)
         );
         for rows in [
@@ -741,7 +857,7 @@ mod tests {
             vec![(22, json!({"Tmdb":"123"})), (35, json!({"Tvdb":"8"}))],
         ] {
             assert!(matches!(
-                single_owner(&ids, &rows),
+                single_owner("Movie", &ids, &rows),
                 Err(DbError::Conflict(_))
             ));
         }
@@ -754,6 +870,45 @@ mod tests {
             !sql.contains("primary_version_id") && !sql.contains("LIMIT"),
             "{sql}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_aliases_are_symmetric_and_corrupt_bindings_fail_closed() -> DbResult<()> {
+        for (incoming, stored) in [("123", "00123"), ("00123", "123")] {
+            let ids = IncumbentLookupQuery::Movie {
+                provider_ids: json!({"Tmdb":incoming,"Imdb":"TT007"}),
+            }
+            .identities()?;
+            let row = (22, json!({"Tmdb":stored, "IMDB":"tt007"}));
+            assert_eq!(single_owner("Movie", &ids, &[row])?, Some(22));
+            let sql = owner_query(7, "Movie", &ids).to_string(PostgresQueryBuilder);
+            assert!(
+                sql.contains("ltrim(linlang_trim_ws(external_id), '0')) = '123'"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("lower(linlang_trim_ws(external_id)") && sql.contains("'tt007'"),
+                "{sql}"
+            );
+            for invalid in [
+                json!({"Tmdb":"123","Tvdb":"not-an-id"}),
+                json!({"Tmdb":"123","tmdb":"00123"}),
+                json!({"Tmdb":"123","Imdb":"tt7"}),
+                json!({"Tmdb":"123:1"}),
+                json!({"Tmdb":null}),
+            ] {
+                assert!(single_owner("Movie", &ids, &[(22, invalid)]).is_err());
+            }
+            assert!(matches!(
+                single_owner(
+                    "Movie",
+                    &ids,
+                    &[(22, json!({"Tmdb":"123"})), (35, json!({"Tmdb":"00123"}))]
+                ),
+                Err(DbError::Conflict(_))
+            ));
+        }
         Ok(())
     }
 
@@ -816,7 +971,7 @@ mod tests {
         Ok(())
     }
 
-    fn wash() -> ArchiveWashCommitInput {
+    pub(super) fn wash() -> ArchiveWashCommitInput {
         ArchiveWashCommitInput {
             job_id: Uuid::new_v4(),
             execution_id: Uuid::new_v4(),
@@ -1005,11 +1160,774 @@ mod tests {
         assert!(!all.contains("<>"), "{all}");
     }
 
+    #[tokio::test]
+    async fn archive_spec_requires_lossless_attributes_before_begin() -> DbResult<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused_test")?;
+        pool.close().await;
+        for spec in [
+            json!({"edition": null}),
+            json!({"edition": "Final Cut", "release_group": null}),
+            json!({"edition": null, "resource_type": null, "release_group": "组 A"}),
+            json!({"edition": "Extended", "resource_type": "BluRay"}),
+        ] {
+            let mut input = wash();
+            input.archive_spec = spec.clone();
+            input.prepare()?;
+            assert_eq!(input.archive_spec, spec);
+        }
+        let mut invalid = vec![
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"release_group":null}),
+            json!({"edition":null,"extra":null}),
+        ];
+        for key in ["edition", "resource_type", "release_group"] {
+            for value in [
+                json!(""),
+                json!(" "),
+                json!(" cut"),
+                json!("cut\u{3000}"),
+                json!("a/b"),
+                json!("a\\b"),
+                json!("a\nb"),
+                json!("a\u{7f}b"),
+                json!(1),
+                json!(true),
+                json!([]),
+                json!({}),
+            ] {
+                let mut spec = json!({"edition":null});
+                spec[key] = value;
+                invalid.push(spec);
+            }
+        }
+        for archive_spec in invalid {
+            let input = ArchiveWashCommitInput {
+                archive_spec,
+                ..wash()
+            };
+            assert!(matches!(
+                commit_archive_wash_tx(&pool, input).await,
+                Err(DbError::ValidationError(_))
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
-    fn only_active_sessions_pointing_at_the_physical_version_block_a_wash() {
-        let sql = playback_query(73).to_string(PostgresQueryBuilder);
-        assert!(sql.contains("sessions.is_active = TRUE"), "{sql}");
-        assert!(sql.contains(r#""now_playing_item_id" = 73"#), "{sql}");
-        assert!(!sql.contains("position_ticks"), "{sql}");
+    fn playback_checks_logical_and_direct_sessions_even_without_an_owner() {
+        for entity in [None, Some(11)] {
+            let sql = playback_query(53, entity).to_string(PostgresQueryBuilder);
+            assert!(sql.contains("sessions.is_active = TRUE"), "{sql}");
+            assert!(sql.contains(r#""now_playing_item_id" = 53"#), "{sql}");
+            assert!(sql.contains(r#""now_playing_item_id" IN (SELECT"#), "{sql}");
+            assert!(
+                sql.contains("LinlangSessionState,PlayerState,MediaSourceId"),
+                "{sql}"
+            );
+            assert!(
+                sql.contains("ARRAY (SELECT") && !sql.contains("LIMIT"),
+                "{sql}"
+            );
+        }
+        assert!(blocks_wash(53, Some("mediasource_42"), &[]));
+    }
+
+    #[test]
+    fn alternate_and_ambiguous_sources_block_only_proven_siblings_are_exempt() {
+        let siblings = [42, 53];
+        assert!(blocks_wash(53, None, &siblings));
+        for source in [
+            "mediasource_53",
+            "mediasource_53_1",
+            "",
+            "42",
+            "unknown",
+            "mediasource_99",
+            "mediasource_042",
+            "mediasource_+42",
+            "mediasource_42_",
+            "mediasource_42_x",
+            "mediasource_42_1_2",
+            "mediasource_42_-1",
+            "mediasource_42_999999999999999999999999",
+            " mediasource_42",
+        ] {
+            assert!(blocks_wash(53, Some(source), &siblings), "{source}");
+        }
+        for source in ["mediasource_42", "mediasource_42_1"] {
+            assert!(!blocks_wash(53, Some(source), &siblings), "{source}");
+        }
+    }
+
+    #[test]
+    fn playback_and_wash_share_one_advisory_key_with_compatible_reader_modes() {
+        let render = |shared| {
+            Query::select()
+                .expr(admission_lock(Expr::val(11_i64), shared))
+                .to_string(PostgresQueryBuilder)
+        };
+        let writer = render(false);
+        assert!(
+            writer.contains("pg_advisory_xact_lock(") && writer.contains("hashint8(11)"),
+            "{writer}"
+        );
+        assert_eq!(
+            render(true),
+            writer.replace("xact_lock(", "xact_lock_shared(")
+        );
+    }
+}
+
+#[cfg(test)]
+mod pg19 {
+    use super::*;
+    use crate::{
+        entities::{
+            archive_jobs, archive_naming_rules, archive_tasks, content_identities, images,
+            libraries, media_entities, media_entity_provider_ids, media_presentations,
+            media_versions, sessions, user_item_data, user_track_selections, users,
+        },
+        repo::playstate::{NowPlaying, ReportWrite, commit_report},
+    };
+    use futures_util::FutureExt;
+    use sea_orm::{ActiveModelTrait, EntityTrait, QueryFilter, QuerySelect, Set};
+    use serde_json::json;
+    use std::{
+        panic::AssertUnwindSafe,
+        time::{Duration, Instant},
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    struct Fixture {
+        pool: PgPool,
+        library: i64,
+        // Use one unique key across tables so even partial fixtures are removable.
+        key: Uuid,
+    }
+
+    async fn with_library(test: impl AsyncFnOnce(&Fixture) -> TestResult) -> TestResult {
+        let pool = crate::pool::migrated_test_pool(5).await?;
+        let key = Uuid::new_v4();
+        let library = libraries::ActiveModel {
+            name: Set(format!("Archive {key}")),
+            r#type: Set("mixed".into()),
+            ..Default::default()
+        }
+        .insert(&orm_db(&pool))
+        .await?
+        .id;
+        let f = Fixture { pool, library, key };
+        let result = AssertUnwindSafe(test(&f)).catch_unwind().await;
+        let cleanup = begin_tx(&f.pool).await?;
+        let db = cleanup.conn();
+        let contents = MediaEntities::find()
+            .select_only()
+            .column(EntCol::ContentId)
+            .filter(EntCol::LibraryId.eq(library))
+            .into_tuple::<i64>()
+            .all(db)
+            .await?;
+        archive_jobs::Entity::delete_by_id(key).exec(db).await?;
+        archive_tasks::Entity::delete_by_id(key).exec(db).await?;
+        archive_naming_rules::Entity::delete_by_id(key)
+            .exec(db)
+            .await?;
+        sessions::Entity::delete_by_id(key.to_string())
+            .exec(db)
+            .await?;
+        users::Entity::delete_by_id(key).exec(db).await?;
+        libraries::Entity::delete_by_id(library).exec(db).await?;
+        for content in contents {
+            content_identities::Entity::delete_by_id(content)
+                .exec(db)
+                .await?;
+        }
+        cleanup.commit().await?;
+        match result {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    impl Fixture {
+        async fn entity(
+            &self,
+            tx: &DatabaseTransaction,
+            kind: &str,
+            parent: Option<(i64, &str)>,
+            index: Option<i32>,
+            end: Option<i32>,
+        ) -> TestResult<media_entities::Model> {
+            Ok(media_entities::ActiveModel {
+                library_id: Set(self.library),
+                name: Set(format!("{kind} {}", self.key)),
+                r#type: Set(kind.into()),
+                content_id: Set(crate::repo::user_data_key::allocate(tx, kind).await?),
+                tv_parent_id: Set(parent.map(|(id, _)| id)),
+                tv_parent_type: Set(parent.map(|(_, kind)| kind.to_owned())),
+                index_number: Set(index),
+                index_number_end: Set(end),
+                locked_fields: Set(json!(["Images"])),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?)
+        }
+
+        async fn bind(
+            &self,
+            tx: &DatabaseTransaction,
+            entity: &media_entities::Model,
+            external_id: &str,
+        ) -> TestResult {
+            media_entity_provider_ids::ActiveModel {
+                entity_id: Set(entity.id),
+                library_id: Set(self.library),
+                media_type: Set(entity.r#type.clone()),
+                provider: Set("tmdb".into()),
+                external_id: Set(external_id.into()),
+            }
+            .insert(tx)
+            .await?;
+            Ok(())
+        }
+
+        async fn version(
+            &self,
+            tx: &DatabaseTransaction,
+            entity: i64,
+            path: &str,
+        ) -> TestResult<i64> {
+            let group = media_presentations::ActiveModel {
+                library_id: Set(self.library),
+                entity_id: Set(entity),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?;
+            let companion = format!("/{}/shared.srt", self.key);
+            Ok(media_versions::ActiveModel {
+                library_id: Set(self.library),
+                entity_id: Set(entity),
+                presentation_id: Set(group.id),
+                path: Set(Some(path.to_owned())),
+                content_revision: Set(5),
+                size: Set(Some(1024)),
+                run_time_ticks: Set(Some(50_000_000_000)),
+                media_streams: Set(json!([{"Type":"Video","Codec":"h264"},
+                    {"Type":"Subtitle","IsExternal":true,"Path":companion}])),
+                chapters: Set(json!([{"StartPositionTicks":1}])),
+                intro_start_ticks: Set(Some(2)),
+                intro_end_ticks: Set(Some(3)),
+                credits_start_ticks: Set(Some(4)),
+                extra_data: Set(json!({"CreditsEndTicks":5,"credits_end_ticks":5,"keep":true})),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?
+            .id)
+        }
+
+        async fn moving_job(
+            &self,
+            tx: &DatabaseTransaction,
+            input: &ArchiveWashCommitInput,
+        ) -> TestResult {
+            let name = self.key.to_string();
+            archive_naming_rules::ActiveModel {
+                id: Set(self.key),
+                name: Set(name.clone()),
+                config: Set(json!({})),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?;
+            archive_tasks::ActiveModel {
+                id: Set(self.key),
+                name: Set(name.clone()),
+                source_path: Set("/pending".into()),
+                default_dest_root: Set("/library".into()),
+                default_library_id: Set(self.library),
+                naming_rule_id: Set(self.key),
+                filter_config: Set(json!({})),
+                wash_config: Set(json!({})),
+                disposal_config: Set(json!({})),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?;
+            archive_jobs::ActiveModel {
+                id: Set(input.job_id),
+                task_id: Set(Some(self.key)),
+                task_name_snapshot: Set(name),
+                execution_id: Set(Some(input.execution_id)),
+                status: Set("moving".into()),
+                source_path: Set("/pending/new.mkv".into()),
+                source_size: Set(65536),
+                source_fingerprint: Set("new".into()),
+                operation_plan: Set(Some(json!({"files":[]}))),
+                ..Default::default()
+            }
+            .insert(tx)
+            .await?;
+            Ok(())
+        }
+
+        async fn movie(&self, alternate: bool) -> TestResult<ArchiveWashCommitInput> {
+            let mut input = tests::wash();
+            input.library_id = self.library;
+            input.job_id = self.key;
+            let tx = begin_tx(&self.pool).await?;
+            let db = tx.conn();
+            let movie = self.entity(db, "Movie", None, None, None).await?;
+            self.bind(db, &movie, "00123").await?;
+            if alternate {
+                self.version(db, movie.id, "/library/primary.mkv").await?;
+            }
+            input.target_entity_id = movie.id;
+            input.target_version_id = self.version(db, movie.id, &input.expected_path).await?;
+            self.moving_job(db, &input).await?;
+            tx.commit().await?;
+            Ok(input)
+        }
+
+        async fn session(&self, entity: i64) -> TestResult<i64> {
+            let db = orm_db(&self.pool);
+            let id = self.key.to_string();
+            sessions::ActiveModel {
+                id: Set(id.clone()),
+                device_id: Set(id),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            MediaEntities::find_by_id(entity)
+                .one(&db)
+                .await?
+                .and_then(|row| row.primary_version_id)
+                .ok_or_else(|| "missing primary version".into())
+        }
+
+        async fn start(&self, item: i64, player: Value) -> TestResult {
+            let caps = json!({"LinlangSessionState":{"PlayerState":player}});
+            let changed = commit_report(
+                &self.pool,
+                ReportWrite {
+                    session_id: &self.key.to_string(),
+                    item_id: item,
+                    now_playing: NowPlaying::Start {
+                        position: None,
+                        capabilities: Some(&caps),
+                    },
+                    previous: None,
+                    history: None,
+                    activity: None,
+                    tracks: None,
+                },
+            )
+            .await?;
+            assert!(changed);
+            Ok(())
+        }
+
+        async fn checkpoint(
+            &self,
+            version: i64,
+        ) -> TestResult<(media_versions::Model, archive_jobs::Model)> {
+            let db = orm_db(&self.pool);
+            let version = MediaVersions::find_by_id(version)
+                .one(&db)
+                .await?
+                .ok_or("missing version")?;
+            let job = archive_jobs::Entity::find_by_id(self.key)
+                .one(&db)
+                .await?
+                .ok_or("missing job")?;
+            Ok((version, job))
+        }
+
+        async fn seed_preferences(
+            &self,
+            input: &ArchiveWashCommitInput,
+        ) -> TestResult<(images::Model, user_item_data::Model)> {
+            let db = orm_db(&self.pool);
+            let movie = MediaEntities::find_by_id(input.target_entity_id)
+                .one(&db)
+                .await?
+                .ok_or("missing movie")?;
+            let image = images::ActiveModel {
+                entity_id: Set(Some(movie.id)),
+                image_type: Set("Primary".into()),
+                path: Set("/library/poster.jpg".into()),
+                tag: Set("original".into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            users::ActiveModel {
+                id: Set(self.key),
+                name: Set(self.key.to_string()),
+                password_hash: Set("unused".into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            crate::repo::playstate::record_playback_progress(
+                &self.pool,
+                self.key,
+                input.target_version_id,
+                10_000_000_000,
+                Some(50_000_000_000),
+                Some(false),
+                chrono::Utc::now(),
+            )
+            .await?;
+            let data = user_item_data::Entity::find_by_id((self.key, movie.content_id))
+                .one(&db)
+                .await?
+                .ok_or("missing resume data")?;
+            user_track_selections::ActiveModel {
+                user_id: Set(self.key),
+                version_id: Set(input.target_version_id),
+                track_type: Set("subtitle".into()),
+                selection: Set(json!({"Index":3})),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?;
+            Ok((image, data))
+        }
+
+        async fn has_selection(&self, version: i64) -> TestResult<bool> {
+            Ok(
+                TrackSelections::find_by_id((self.key, version, "subtitle".to_owned()))
+                    .one(&orm_db(&self.pool))
+                    .await?
+                    .is_some(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn wash_preserves_only_version_and_commits_job() -> TestResult {
+        with_library(async |f| {
+            let input = f.movie(false).await?;
+            let (image, data) = f.seed_preferences(&input).await?;
+            let db = orm_db(&f.pool);
+            let id = input.target_version_id;
+            let entity = input.target_entity_id;
+            let (old, moving) = f.checkpoint(id).await?;
+            assert_eq!(moving.status, "moving");
+            assert!(f.has_selection(id).await?);
+            let outcome = commit_archive_wash_tx(&f.pool, input.clone()).await?;
+            let (new, job) = f.checkpoint(id).await?;
+            assert_eq!(
+                (outcome.target_entity_id, outcome.target_version_id),
+                (entity, id)
+            );
+            assert_eq!(outcome.committed_content_revision, old.content_revision + 1);
+            assert_eq!(
+                (new.entity_id, new.id, new.presentation_id),
+                (entity, id, old.presentation_id)
+            );
+            assert_eq!(new.content_revision, outcome.committed_content_revision);
+            assert_eq!(new.path.as_ref(), Some(&input.new_path));
+            assert_eq!(new.size, input.media.size);
+            assert_eq!(new.media_streams, input.media.media_streams);
+            assert_eq!(new.media_sources[0]["Path"], input.new_path);
+            assert_eq!(new.media_sources[0]["Id"], format!("mediasource_{id}"));
+            assert_eq!(
+                new.extra_data,
+                json!({"keep":true, "archive_spec": input.archive_spec})
+            );
+            assert_eq!(new.chapters, json!([]));
+            assert_eq!(
+                (
+                    new.intro_start_ticks,
+                    new.intro_end_ticks,
+                    new.credits_start_ticks
+                ),
+                (None, None, None)
+            );
+            assert!(!f.has_selection(id).await?);
+            let movie = MediaEntities::find_by_id(entity)
+                .one(&db)
+                .await?
+                .ok_or("missing movie")?;
+            assert_eq!(movie.primary_version_id, Some(id));
+            assert_eq!(movie.content_id, data.content_id);
+            assert_eq!(movie.locked_fields, json!(["Images"]));
+            assert_eq!(
+                images::Entity::find_by_id(image.id).one(&db).await?,
+                Some(image)
+            );
+            assert_eq!(data.resume_version_id, Some(id));
+            assert_eq!(
+                user_item_data::Entity::find_by_id((f.key, movie.content_id))
+                    .one(&db)
+                    .await?,
+                Some(data)
+            );
+            assert_eq!(job.status, "disposing_old");
+            assert_eq!(job.execution_id, moving.execution_id);
+            assert_eq!(job.target_entity_id, Some(entity));
+            assert_eq!(job.target_version_id, Some(id));
+            assert_eq!(job.committed_content_revision, Some(new.content_revision));
+            assert_eq!(job.target_path, new.path);
+            assert_eq!(job.operation_plan, Some(input.operation_plan));
+            assert_eq!(job.recycle_paths, input.recycle_paths);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn wash_rolls_back_on_revision_and_execution_drift() -> TestResult {
+        with_library(async |f| {
+            let input = f.movie(false).await?;
+            f.seed_preferences(&input).await?;
+            let id = input.target_version_id;
+            let original = f.checkpoint(id).await?;
+            let mut stale = input.clone();
+            stale.expected_content_revision -= 1;
+            let mut lost = input;
+            lost.execution_id = Uuid::new_v4();
+            for (attempt, reason) in [(stale, "revision"), (lost, "lost its moving execution")] {
+                let result = commit_archive_wash_tx(&f.pool, attempt).await;
+                assert!(
+                    matches!(&result, Err(DbError::Conflict(s)) if s.contains(reason)),
+                    "{result:?}"
+                );
+                assert_eq!(f.checkpoint(id).await?, original);
+                assert!(f.has_selection(id).await?);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn alternate_playback_requires_a_proven_other_sibling() -> TestResult {
+        with_library(async |f| {
+            let input = f.movie(true).await?;
+            let alt = input.target_version_id;
+            let primary = f.session(input.target_entity_id).await?;
+            assert_ne!(primary, alt);
+            let before = f.checkpoint(alt).await?;
+            let source = |id| json!({"MediaSourceId":format!("mediasource_{id}")});
+            // A direct session survives loss of its catalog row.
+            f.start(-alt, source(primary)).await?;
+            assert!(is_version_actively_playing(&f.pool, -alt).await?);
+            for state in [
+                source(alt),
+                json!({"MediaSourceId":format!("mediasource_{alt}_1")}),
+                json!({}),
+                json!({"MediaSourceId":null}),
+                json!({"MediaSourceId":""}),
+                json!({"MediaSourceId":"opaque"}),
+                json!({"MediaSourceId":42}),
+                source(i64::MAX),
+                json!({"MediaSourceId":format!("mediasource_{primary}_bad")}),
+            ] {
+                f.start(primary, state).await?;
+                assert!(is_version_actively_playing(&f.pool, alt).await?);
+                let result = commit_archive_wash_tx(&f.pool, input.clone()).await;
+                assert!(
+                    matches!(&result, Err(DbError::Conflict(s)) if s.contains("playing")),
+                    "{result:?}"
+                );
+                assert_eq!(f.checkpoint(alt).await?, before);
+            }
+            f.start(primary, source(primary)).await?;
+            assert!(is_version_actively_playing(&f.pool, primary).await?);
+            assert!(!is_version_actively_playing(&f.pool, alt).await?);
+            f.start(
+                primary,
+                json!({"MediaSourceId":format!("mediasource_{primary}_2")}),
+            )
+            .await?;
+            commit_archive_wash_tx(&f.pool, input).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn wait_for_admission(blocker: &DatabaseTransaction) -> TestResult {
+        let query = Query::select()
+            .expr(Expr::cust(
+                "EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            ))
+            .take();
+        let start = Instant::now();
+        while fetch_optional_value::<bool>(blocker, &query).await? != Some(true) {
+            if start.elapsed() > Duration::from_secs(10) {
+                return Err("no peer waiting on the admission lock".into());
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn admission_serializes_wash_and_session_only_binding() -> TestResult {
+        with_library(async |f| {
+            let mut input = f.movie(true).await?;
+            let primary = f.session(input.target_entity_id).await?;
+            let alt = input.target_version_id;
+            let ids = input.prepare()?;
+            let tx = begin_tx(&f.pool).await?;
+            wash_in_tx(tx.conn(), input.clone(), &ids).await?;
+            // Hold the real wash between its check and commit. The report
+            // binds a different row, so a version-only lock cannot pass.
+            let release = async {
+                wait_for_admission(tx.conn()).await?;
+                assert!(!is_version_actively_playing(&f.pool, alt).await?);
+                tx.rollback().await?;
+                TestResult::Ok(())
+            };
+            let start = f.start(
+                primary,
+                json!({"MediaSourceId":format!("mediasource_{alt}")}),
+            );
+            let (release, start) = tokio::join!(release, start);
+            release?;
+            start?;
+            assert!(is_version_actively_playing(&f.pool, alt).await?);
+
+            // A report that wins admission must publish before the wash
+            // takes any catalog lock or reads the active session snapshot.
+            f.start(
+                primary,
+                json!({"MediaSourceId":format!("mediasource_{primary}")}),
+            )
+            .await?;
+            assert!(!is_version_actively_playing(&f.pool, alt).await?);
+            let tx = begin_tx(&f.pool).await?;
+            assert_eq!(
+                lock_playback_admission(tx.conn(), primary).await?,
+                Some(input.target_entity_id)
+            );
+            let publish = async {
+                wait_for_admission(tx.conn()).await?;
+                locks::lock_entities_ordered(tx.conn(), &[input.target_entity_id]).await?;
+                Sessions::update_many()
+                    .filter(SessionCol::Id.eq(f.key.to_string()))
+                    .col_expr(SessionCol::Capabilities, Expr::val(json!({})))
+                    .exec(tx.conn())
+                    .await?;
+                tx.commit().await?;
+                TestResult::Ok(())
+            };
+            let (published, result) =
+                tokio::join!(publish, commit_archive_wash_tx(&f.pool, input.clone()));
+            published?;
+            assert!(matches!(result, Err(DbError::Conflict(s)) if s.contains("playing")));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn episode_spans_and_specials_use_series_identity() -> TestResult {
+        with_library(async |f| {
+            let tx = begin_tx(&f.pool).await?;
+            let db = tx.conn();
+            let series = f.entity(db, "Series", None, None, None).await?;
+            f.bind(db, &series, "123").await?;
+            let episode = async |number, end, path: &str| -> TestResult<i64> {
+                let season = f
+                    .entity(
+                        db,
+                        "Season",
+                        Some((series.id, "Series")),
+                        Some(number),
+                        None,
+                    )
+                    .await?;
+                let episode = f
+                    .entity(db, "Episode", Some((season.id, "Season")), Some(1), end)
+                    .await?;
+                f.version(db, episode.id, path).await
+            };
+            let multi = episode(1, Some(2), "/tv/S01E01-E02.mkv").await?;
+            let special = episode(0, None, "/tv/S00E01.mkv").await?;
+            tx.commit().await?;
+            let lookup = async |season_number, episode_start, episode_end| {
+                find_incumbents_for_entity_or_episode(
+                    &f.pool,
+                    f.library,
+                    &IncumbentLookupQuery::Episode {
+                        series_provider_ids: json!({"Tmdb":"00123"}),
+                        season_number,
+                        episode_start,
+                        episode_end,
+                    },
+                )
+                .await
+            };
+            let ids = |rows: &[MediaItemRow]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+            let partial = lookup(1, 2, 2).await?;
+            assert!(partial.exact_matches.is_empty());
+            assert_eq!(ids(&partial.overlapping_spans), [multi]);
+            let exact = lookup(1, 1, 2).await?;
+            assert_eq!(ids(&exact.exact_matches), [multi]);
+            assert!(exact.overlapping_spans.is_empty());
+            let specials = lookup(0, 1, 1).await?;
+            assert_eq!(ids(&specials.exact_matches), [special]);
+            assert!(specials.overlapping_spans.is_empty());
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn companion_stream_paths_exclude_only_the_incumbent() -> TestResult {
+        with_library(async |f| {
+            let input = f.movie(false).await?;
+            let path = format!("/{}/shared.srt", f.key);
+            let exclude = Some(input.target_version_id);
+            assert!(is_path_referenced_elsewhere(&f.pool, None, &path).await?);
+            assert!(!is_path_referenced_elsewhere(&f.pool, exclude, &path).await?);
+            let tx = begin_tx(&f.pool).await?;
+            f.version(tx.conn(), input.target_entity_id, "/library/sibling.mkv")
+                .await?;
+            tx.commit().await?;
+            assert!(is_path_referenced_elsewhere(&f.pool, exclude, &path).await?);
+            assert!(!is_path_referenced_elsewhere(&f.pool, exclude, &format!("{path}.bak")).await?);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL 19"]
+    async fn duplicate_canonical_bindings_never_select_a_winner() -> TestResult {
+        with_library(async |f| {
+            let input = f.movie(false).await?;
+            let tx = begin_tx(&f.pool).await?;
+            let other = f.entity(tx.conn(), "Movie", None, None, None).await?;
+            f.bind(tx.conn(), &other, "123").await?;
+            tx.commit().await?;
+            assert!(matches!(
+                find_incumbents_for_entity_or_episode(&f.pool, f.library, &input.identity).await,
+                Err(DbError::Conflict(_))
+            ));
+            assert!(matches!(
+                commit_archive_wash_tx(&f.pool, input).await,
+                Err(DbError::Conflict(_))
+            ));
+            Ok(())
+        })
+        .await
     }
 }

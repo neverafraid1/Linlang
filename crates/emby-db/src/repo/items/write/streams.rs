@@ -8,15 +8,20 @@ use super::*;
 use crate::entities::media_versions::{Column as VerCol, Entity as MediaVersions};
 use crate::orm::{orm_db, orm_err};
 
+/// Match the partial GIN index in 003_stream_path_references.sql verbatim.
+pub(super) fn stream_path_matches(path: &str) -> Expr {
+    Expr::cust_with_values(
+        "media_streams @? '$[*].Path' AND
+         jsonb_path_query_array(media_streams, 'strict $[*] ? (exists(@.Path)).Path') ? $1",
+        [path],
+    )
+}
+
 async fn has_stream_path_on(db: &impl ConnectionTrait, path: &str) -> DbResult<bool> {
     Ok(MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
-        .filter(Expr::cust_with_values(
-            "media_streams @? '$[*].Path' AND
-             jsonb_path_query_array(media_streams, 'strict $[*] ? (exists(@.Path)).Path') ? $1",
-            [path],
-        ))
+        .filter(stream_path_matches(path))
         .into_tuple::<i64>()
         .one(db)
         .await

@@ -1,18 +1,27 @@
 //! Commit the synchronous effects of a single accepted playback report.
+use std::collections::HashMap;
+
 use super::local::{
     normalized_playback_state, record_playback_progress_on, record_playback_started_on,
 };
 use crate::{
     DbError, DbResult, PgPool, begin_tx,
-    entities::sessions::{Column, Entity as Sessions},
-    orm::{orm_db, orm_err},
+    entities::{
+        media_versions::{Column as Version, Entity as Versions},
+        sessions::{Column, Entity as Sessions},
+    },
+    orm::{fetch_optional_value, orm_db, orm_err},
     repo::{
-        activity, locks::pin_users_ordered, track_selections::TrackSelectionWrite,
+        activity, items::lock_playback_admission, locks::pin_users_ordered,
+        track_selections::TrackSelectionWrite,
         user_data_key::resolve_version_content_ids_locked_orm,
     },
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, sea_query::Expr};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    sea_query::{Expr, LockType, Query},
+};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -100,6 +109,11 @@ impl HistoryWrite {
 }
 
 impl NowPlaying<'_> {
+    fn needs_admission(&self) -> bool {
+        // A capabilities-only progress update can switch MediaSourceId.
+        !self.is_empty() && !matches!(self, Self::Stop { .. })
+    }
+
     fn is_empty(&self) -> bool {
         matches!(
             self,
@@ -120,6 +134,18 @@ impl NowPlaying<'_> {
             return Ok(false);
         }
         let mut update = Sessions::update_many().filter(Column::Id.eq(session_id));
+        if matches!(
+            self,
+            Self::Stop { .. } | Self::Progress { replace: None, .. }
+        ) {
+            // A delayed stop or source update cannot change another item's
+            // player state under the old item's admission lock.
+            update = update.filter(
+                Condition::any()
+                    .add(Column::NowPlayingItemId.is_null())
+                    .add(Column::NowPlayingItemId.eq(item_id)),
+            );
+        }
         let (replacement, capabilities) = match self {
             Self::Start {
                 position,
@@ -132,15 +158,7 @@ impl NowPlaying<'_> {
                 replace.map(|position| (Some(item_id), position)),
                 capabilities,
             ),
-            Self::Stop { capabilities } => {
-                // A delayed stop must never clear the next item's queue or player state.
-                update = update.filter(
-                    Condition::any()
-                        .add(Column::NowPlayingItemId.is_null())
-                        .add(Column::NowPlayingItemId.eq(item_id)),
-                );
-                (Some((None, None)), capabilities)
-            }
+            Self::Stop { capabilities } => (Some((None, None)), capabilities),
         };
         if let Some((item, position)) = replacement {
             update = update
@@ -153,6 +171,36 @@ impl NowPlaying<'_> {
         }
         Ok(update.exec(db).await.map_err(orm_err)?.rows_affected > 0)
     }
+}
+
+async fn lock_report_catalog(
+    tx: &DatabaseTransaction,
+    admission: Option<i64>,
+    mut ids: Vec<i64>,
+) -> DbResult<HashMap<i64, i64>> {
+    let Some(item) = admission else {
+        return resolve_version_content_ids_locked_orm(tx, &ids).await;
+    };
+    let owner = lock_playback_admission(tx, item).await?;
+    let mut check = Query::select();
+    check
+        .column(Version::EntityId)
+        .from(Versions)
+        .and_where(Version::Id.eq(item));
+    let keys = if ids.is_empty() {
+        // Session-only binding. This is the sole catalog row we need.
+        check.lock(LockType::Share);
+        HashMap::new()
+    } else {
+        // Include the logical version in the same ordered entity/version
+        // pass as the prior item, resolved source, series and track writes.
+        ids.push(item);
+        resolve_version_content_ids_locked_orm(tx, &ids).await?
+    };
+    if fetch_optional_value::<i64>(tx, &check).await? != owner {
+        return Err(DbError::Conflict("Playback item changed owner".into()));
+    }
+    Ok(keys)
 }
 
 /// Returns whether the session row changed. API keys may have no session row,
@@ -172,8 +220,8 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         .chain(history.map(|change| (item_id, change)))
         .filter_map(|(item, change)| Some((item, change.prepare(item)?)))
         .collect();
-    if observations.is_empty() && activity.is_none() {
-        // A pause or player-state change needs only the guarded session UPDATE.
+    let admission = now_playing.needs_admission().then_some(item_id);
+    if admission.is_none() && observations.is_empty() && activity.is_none() {
         let Some(tracks) = &tracks else {
             return now_playing.apply(&orm_db(pool), session_id, item_id).await;
         };
@@ -183,7 +231,7 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         }
     }
     let tx = begin_tx(pool).await?;
-    // Follow the batch writer's lock order: version, entity, users, history.
+    // Admission precedes catalog rows, then users, history and session.
     // Pin activity owners before touching sessions to avoid inverting login
     // and user-deletion transactions, which take the user lock first.
     let mut ids = Vec::new();
@@ -197,7 +245,7 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         ids.push(tracks.version_id);
         ids.extend(tracks.series_id);
     }
-    let keys = resolve_version_content_ids_locked_orm(tx.conn(), &ids).await?;
+    let keys = lock_report_catalog(tx.conn(), admission, ids).await?;
     let mut history: Vec<_> = observations
         .into_iter()
         .filter_map(|(item, change)| {
@@ -257,6 +305,38 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_covers_start_rebinding_and_capabilities_only_progress() {
+        for change in [
+            NowPlaying::Start {
+                position: None,
+                capabilities: None,
+            },
+            NowPlaying::Progress {
+                replace: Some(None),
+                capabilities: None,
+            },
+            NowPlaying::Progress {
+                replace: Some(Some(1)),
+                capabilities: None,
+            },
+            NowPlaying::Progress {
+                replace: None,
+                capabilities: Some(&Value::Null),
+            },
+        ] {
+            assert!(change.needs_admission());
+        }
+        assert!(!NowPlaying::Stop { capabilities: None }.needs_admission());
+        assert!(
+            !NowPlaying::Progress {
+                replace: None,
+                capabilities: None
+            }
+            .needs_admission()
+        );
+    }
 
     #[tokio::test]
     async fn empty_or_non_resumable_heartbeats_never_open_a_transaction() {

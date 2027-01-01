@@ -18,6 +18,7 @@ mod version_locks;
 pub(super) use version_locks::{lock_item_for_edit, lock_version_owners};
 mod versions;
 mod write;
+pub(super) use write::archive::lock_playback_admission;
 
 /// Physical versions and atomic catalog checkpoints for archive operations.
 pub mod archive {
@@ -29,8 +30,10 @@ pub mod archive {
         is_path_referenced_elsewhere, is_version_actively_playing,
     };
 
-    /// Use the transaction that inserted the arrival. Roll it back on a lost
-    /// execution (false) or an error, including any new hierarchy rows.
+    /// Borrow the caller's `&DbTransaction` for the same transaction that inserted
+    /// the arrival. The wrapper keeps SeaORM private (`emby-db-no-public-sea-orm`).
+    /// The caller must roll back the insertion and hierarchy changes on false
+    /// (lost execution) or error.
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_arrival_job_in_tx(
         tx: &crate::DbTransaction,

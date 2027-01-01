@@ -243,6 +243,29 @@ fn canonical_write_path(path: &str) -> Option<String> {
     (root.starts_with('/') || drive).then_some(root)
 }
 
+fn normalize_write_overrides(
+    overrides: &[PrefixOverride],
+) -> Result<Vec<PrefixOverride>, &'static str> {
+    let mut normalized = Vec::with_capacity(overrides.len());
+    let mut seen_from = std::collections::HashSet::with_capacity(overrides.len());
+    let mut seen_to = std::collections::HashSet::with_capacity(overrides.len());
+    for rule in overrides {
+        let from = canonical_write_path(&rule.from).ok_or("Invalid CloudDrive2 prefix override")?;
+        let to = canonical_write_path(&rule.to).ok_or("Invalid CloudDrive2 prefix override")?;
+        if !seen_from.insert(from.clone()) || !seen_to.insert(to.clone()) {
+            return Err("Ambiguous CloudDrive2 prefix override");
+        }
+        normalized.push(PrefixOverride { from, to });
+    }
+    normalized.sort_by(|a, b| {
+        b.from
+            .len()
+            .cmp(&a.from.len())
+            .then_with(|| a.from.cmp(&b.from))
+    });
+    Ok(normalized)
+}
+
 fn write_mount_matches<'a>(
     raw: &str,
     mounts: &'a [MountPoint],
@@ -355,18 +378,17 @@ impl PathResolver {
         let Some(server) = canonical_write_path(server) else {
             return StorageRoute::unavailable("Invalid server path");
         };
+        let overrides = match normalize_write_overrides(overrides) {
+            Ok(rules) => rules,
+            Err(reason) => return StorageRoute::unavailable(reason),
+        };
         let rule = overrides
             .iter()
             .filter(|r| PathFormat::is_under(&server, &r.to).is_some())
             .max_by_key(|r| r.to.len());
         let raw = match rule {
-            Some(rule) => {
-                if overrides.iter().filter(|r| r.to == rule.to).count() > 1 {
-                    return StorageRoute::unavailable("Ambiguous CloudDrive2 prefix override");
-                }
-                override_candidate(&server, rule, overrides)
-            }
-            None => apply_prefix_overrides(&server, overrides).filter(|raw| raw == &server),
+            Some(rule) => override_candidate(&server, rule, &overrides),
+            None => apply_prefix_overrides(&server, &overrides).filter(|raw| raw == &server),
         };
         let Some(raw) = raw else {
             return StorageRoute::unavailable("Server path is shadowed by a CloudDrive2 override");
@@ -394,7 +416,7 @@ impl PathResolver {
         };
         let mount_root = match rule {
             Some(r) if PathFormat::is_under(&r.from, &best.root).is_some() => r.to.clone(),
-            _ => match apply_prefix_overrides(&best.root, overrides) {
+            _ => match apply_prefix_overrides(&best.root, &overrides) {
                 Some(root) => root,
                 None => return StorageRoute::unavailable("Invalid CloudDrive2 mount prefix"),
             },
@@ -577,6 +599,51 @@ mod tests {
                 PathResolver::classify_route(path, &[], &rules),
                 StorageRoute::CloudDriveUnavailable { .. }
             ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn double_leading_slash_override_targets_normalize_consistently_for_writes()
+    -> Result<(), String> {
+        let rules = parse_prefix_overrides("/cd=>//media")?;
+        let mounts = [mount("/cd", "/drive", true)];
+        for path in ["/media/new.mkv", "//media/new.mkv", "///media/new.mkv"] {
+            assert_eq!(
+                PathResolver::classify_route(path, &mounts, &rules),
+                StorageRoute::CloudDrive {
+                    cloud_path: "/drive/new.mkv".into(),
+                    mount_root: "/media".into(),
+                    drive_key: "drive".into(),
+                    read_only: false,
+                    is_mounted: true,
+                }
+            );
+            assert!(matches!(
+                PathResolver::classify_route(path, &[], &rules),
+                StorageRoute::CloudDriveUnavailable { .. }
+            ));
+        }
+
+        // Duplicate or invalid normalized override rules must fail closed instead of falling back to Local.
+        for bad_rules in [
+            parse_prefix_overrides("/cd1=>/media\n/cd2=>//media")?,
+            parse_prefix_overrides("/cd=>/media\n//cd=>/movies")?,
+            vec![PrefixOverride {
+                from: "relative".into(),
+                to: "/media".into(),
+            }],
+        ] {
+            for path in ["/media/new.mkv", "//media/new.mkv", "/local/new.mkv"] {
+                assert!(
+                    matches!(
+                        PathResolver::classify_route(path, &mounts, &bad_rules),
+                        StorageRoute::CloudDriveUnavailable { .. }
+                    ),
+                    "{path} with {bad_rules:?}"
+                );
+            }
         }
         Ok(())
     }

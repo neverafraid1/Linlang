@@ -140,19 +140,24 @@ impl Patterns {
             .flat_map(|tag| extract_provider_ids_from_text(tag.as_str()))
     }
 
-    // A retarget must remove every observed ID, even inside a release label.
-    // Keep that separate from title parsing, which consumes whole labels.
-    fn strip_ids_for_retarget(&self, tagged: &str) -> String {
-        let stripped = self
-            .provider_tag
-            .replace_all(tagged, |tag: &regex::Captures<'_>| {
-                strip_provider_id_tags(&tag[0])
-            });
-        if stripped.len() == tagged.len() {
-            return stripped.into_owned();
+    // Title matching and retargeting must see the same remaining text, even
+    // when several provider tags share a wrapper with a release label.
+    fn strip_provider_tags<'a>(&self, tagged: &'a str) -> Cow<'a, str> {
+        if !tagged.contains(['[', '{', '(']) {
+            return Cow::Borrowed(tagged);
         }
-        // Match core's whitespace normalization when at least one ID was removed.
-        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+        let mut clean = String::with_capacity(tagged.len());
+        let mut start = 0;
+        for tag in self.provider_tag.find_iter(tagged) {
+            if !strip_provider_id_tags(tag.as_str()).is_empty() {
+                continue;
+            }
+            append_words(&mut clean, &tagged[start..tag.start()]);
+            let tail = strip_provider_wrappers(&mut clean, &tagged[tag.end()..]);
+            start = tagged.len() - tail.len();
+        }
+        append_words(&mut clean, &tagged[start..]);
+        Cow::Owned(clean)
     }
 
     fn folder_season(&self, directory: &str) -> Option<i32> {
@@ -242,13 +247,14 @@ impl Patterns {
     }
 
     fn title_year(&self, raw: &str, group: Option<&str>) -> (String, Option<i32>) {
-        let stripped = strip_provider_id_tags(raw);
+        let stripped = self.strip_provider_tags(raw);
         let mut title = stripped.trim();
         if let Some(group) = group {
             let bracket = format!("[{group}]");
             title = title
                 .trim_start_matches(&bracket)
-                .trim_end_matches(&bracket);
+                .trim_end_matches(&bracket)
+                .trim();
             if let Some(start) = title.len().checked_sub(group.len())
                 && title
                     .get(start..)
@@ -282,6 +288,42 @@ impl Patterns {
         let year = year.and_then(|m| m.as_str().parse().ok());
         (clean_release_title(trim_separators(title)), year)
     }
+}
+
+// Treat removed tokens as word boundaries without padding bracket contents.
+fn append_words(out: &mut String, text: &str) {
+    for word in text.split_whitespace() {
+        if !out.is_empty() && !out.ends_with(['[', '(', '{']) && !word.starts_with([']', ')', '}'])
+        {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+}
+
+// Only peel pairs around the tag just removed. A separate [ID] can be a title word.
+fn strip_provider_wrappers<'a>(left: &mut String, mut right: &'a str) -> &'a str {
+    loop {
+        let rest = right.trim_start();
+        let open = match rest.chars().next() {
+            Some(']') => '[',
+            Some(')') => '(',
+            Some('}') => '{',
+            _ => break,
+        };
+        let Some((prefix, label)) = left.rsplit_once(open) else {
+            break;
+        };
+        if !label.is_empty()
+            && !label.eq_ignore_ascii_case("id")
+            && !label.eq_ignore_ascii_case("ids")
+        {
+            break;
+        }
+        left.truncate(prefix.trim_end().len());
+        right = &rest[1..];
+    }
+    right
 }
 
 fn bracketed_year(title: &str, range: Range<usize>) -> bool {
@@ -436,7 +478,7 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn parse(&self, stem: &str) -> (ParsedMediaName, Option<Range<usize>>) {
         let (episode, range) = self.patterns.episode(stem, self.folder_season).unzip();
-        let untagged = strip_provider_id_tags(stem);
+        let untagged = self.patterns.strip_provider_tags(stem);
         let release_group = self.patterns.release_group(&untagged, self.groups);
         let head = range.as_ref().map_or(stem, |r| &stem[..r.start]);
         let (mut title, mut year) = self.patterns.title_year(head, release_group.as_deref());
@@ -511,7 +553,7 @@ impl Parser<'_> {
                     stem.replace_range(range, &marker);
                     if let Some(id) = target_provider_id {
                         let target = format!("{{{id}}}");
-                        *stem = format!("{} {target}", self.patterns.strip_ids_for_retarget(stem));
+                        *stem = format!("{} {target}", self.patterns.strip_provider_tags(stem));
                         providers.retarget(&target);
                     }
                 }
@@ -692,6 +734,71 @@ mod tests {
             parsed.provider_ids,
             HashMap::from([("Tmdb".into(), "123".into())])
         );
+    }
+
+    #[test]
+    fn nested_provider_tags_before_episode_leave_no_label_when_retargeting() {
+        let parsed = parse_media_name(
+            "Show [IDs {tmdb-222} {tvdb-72}] S02E01.mkv",
+            &[offset("Show", 2, 52)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(parsed.title, "Show");
+        assert_eq!(
+            parsed.provider_ids.get("Tmdb").map(String::as_str),
+            Some("123")
+        );
+        assert_eq!(parsed.provider_ids.get("Tvdb"), None);
+        let episode = parsed.episode.unwrap();
+        assert_eq!(episode.season, 1);
+        assert_eq!(episode.span.start(), 53);
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(parsed.release_group, None);
+    }
+
+    #[test]
+    fn retargeting_removes_empty_and_label_only_provider_wrappers() {
+        for wrapper in [
+            "[ {tmdb-222} ]",
+            "({tmdb-222})",
+            "{ [tmdb-222] }",
+            "( IDs {tmdb-222} {tvdb-72} )",
+            "{ids [tmdb-222] [tvdb-72]}",
+            "[IDs ({tmdb-222})]",
+        ] {
+            let name = format!("Show {wrapper} S02E01 [ SubGroup ].mkv");
+            let parsed = parse_media_name(&name, &[offset("Show", 2, 52)], &[]).unwrap();
+            assert_eq!(parsed.title, "Show", "{name}");
+            assert_eq!(parsed.episode.unwrap().span.start(), 53, "{name}");
+            assert_eq!(parsed.release_group.as_deref(), Some("SubGroup"), "{name}");
+        }
+    }
+
+    #[test]
+    fn retargeting_keeps_bracketed_title_words_and_edition() {
+        let parsed = parse_media_name(
+            "[ SubGroup ] Show [ The {tmdb-222} Lost ] Years S02E01 [ Director's Cut ].mkv",
+            &[offset("Show [The Lost] Years", 2, 52)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(parsed.title, "Show [The Lost] Years");
+        assert_eq!(parsed.episode.unwrap().span.start(), 53);
+        assert_eq!(parsed.release_group.as_deref(), Some("SubGroup"));
+        assert_eq!(parsed.edition.as_deref(), Some("Director's Cut"));
+    }
+
+    #[test]
+    fn retargeting_only_removes_labels_around_provider_tags() {
+        let parsed = parse_media_name(
+            "The [ID] File[IDs {tmdb-222}]S02E01.mkv",
+            &[offset("The [ID] File", 2, 52)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(parsed.title, "The [ID] File");
+        assert_eq!(parsed.episode.unwrap().span.start(), 53);
     }
 
     #[test]

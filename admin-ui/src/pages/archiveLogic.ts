@@ -1,6 +1,6 @@
 import type {
   ArchiveDecision, ArchiveDiagnosticKind, ArchiveEditionBucketRule, ArchiveEvidence, ArchiveImportDiagnostic,
-  ArchiveJobStatus, ArchiveMediaType, ArchiveQualityProfileConfig, ArchiveResolveAction,
+  ArchiveJob, ArchiveJobStatus, ArchiveMediaType, ArchiveQualityProfileConfig, ArchiveResolveAction,
   ArchiveResolveRequest, ArchiveTask, UpsertArchiveTaskRequest,
 } from '../api'
 
@@ -56,6 +56,18 @@ export const jobStatuses = {
   skipped: { label: '已跳过', tone: 'neutral' },
   failed_needs_review: { label: '失败待复核', tone: 'danger' },
 } as const satisfies Record<ArchiveJobStatus, { label: string; tone: string }>
+
+type ReviewJob = Pick<ArchiveJob, 'Status' | 'CommittedContentRevision' | 'TaskId'>
+
+export function allowedResolveActions(job: ReviewJob): ArchiveResolveAction[] {
+  if (job.Status !== 'needs_confirmation' && job.Status !== 'failed_needs_review') return []
+  if (job.CommittedContentRevision != null || job.TaskId == null) return ['abandon']
+  return ['wash_replace', 'keep_multi_version', 'discard_source', 'retry', 'abandon']
+}
+
+export function canReviewJob(job: ReviewJob) {
+  return allowedResolveActions(job).length > 0
+}
 
 const decisions: Record<string, string> = {
   unidentified: '低置信度', disc_package: '原盘', missing_video: '缺失视频信息',

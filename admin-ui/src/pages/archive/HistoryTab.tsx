@@ -7,7 +7,7 @@ import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { Select } from '../../components/ui/select'
 import { SwitchRow } from '../../components/ui/switch'
 import { formatBytes, formatDateTime } from '../../lib/format'
-import { decisionLabel, jobStatuses } from '../archiveLogic'
+import { canReviewJob, decisionLabel, jobStatuses } from '../archiveLogic'
 import { JobList } from './JobList'
 import { ReviewActions } from './ReviewQueueTab'
 import { comparisonVersion, Delta, ScoreDiff, scoreReport } from './ScoreDiff'
@@ -20,7 +20,7 @@ const roles: Record<ArchiveFileRole, string> = {
 function HistoryEntry({ job, reload }: { job: ArchiveJob; reload: () => void }) {
   const status = jobStatuses[job.Status]
   const old = comparisonVersion(job.ScoreReport, job.TargetVersionId)
-  const reviewable = job.Status === 'failed_needs_review' && job.CommittedContentRevision == null && job.TaskId
+  const reviewable = canReviewJob(job)
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 text-sm">

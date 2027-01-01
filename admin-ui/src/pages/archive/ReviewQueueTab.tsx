@@ -6,7 +6,7 @@ import { Field, Input } from '../../components/ui/input'
 import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { useFeedback } from '../../components/Feedback'
 import { formatBytes, formatDateTime } from '../../lib/format'
-import { buildResolution, decisionLabel, type IdentityDraft } from '../archiveLogic'
+import { allowedResolveActions, buildResolution, decisionLabel, type IdentityDraft } from '../archiveLogic'
 import { Choice, PathLine } from './shared'
 import { ScoreDiff, scoreReport } from './ScoreDiff'
 import { ReviewCount } from './ReviewCount'
@@ -113,6 +113,8 @@ export function ReviewActions({ job, reload }: { job: ArchiveJob; reload: () => 
   const [target, setTarget] = useState<number | undefined>(incumbents.length === 1 ? incumbents[0].version_id : undefined)
   const [manualId, setManualId] = useState('')
   const selected = incumbents.length ? target : /^[1-9]\d*$/.test(manualId) ? Number(manualId) : undefined
+  const allowed = allowedResolveActions(job)
+  const abandonOnly = allowed.length === 1 && allowed[0] === 'abandon'
 
   async function resolve(action: ArchiveResolveAction) {
     setBusy(true)
@@ -134,15 +136,25 @@ export function ReviewActions({ job, reload }: { job: ArchiveJob; reload: () => 
 
   return (
     <fieldset disabled={busy} className="min-w-0 space-y-3">
-      <ScoreDiff decision={job.ScoreReport} target={selected} select={setTarget} />
-      {!incumbents.length && <Field label="替换目标版本 ID（仅洗版替换时必填）">
-        <Input aria-label="替换目标版本 ID" inputMode="numeric" className="max-w-xs" value={manualId} onChange={e => setManualId(e.target.value)} />
-      </Field>}
-      <IdentityEditor job={job} draft={draft} update={patch => setDraft({ ...draft, ...patch })} />
-      {incumbents.length > 1 && !target && <p className="text-xs text-warning">当前旧版仅供比较。洗版前请先选择一个替换目标。</p>}
+      {abandonOnly ? <>
+        <AlertBanner tone="info">
+          {job.CommittedContentRevision != null && '媒体库变更已成功提交。'}
+          {job.TaskId == null && '关联的归档任务已移除。'}
+          无法再移动文件或重试。仅可选择「忽略放弃」，将此作业标记为已跳过。
+        </AlertBanner>
+        <ScoreDiff decision={job.ScoreReport} target={job.TargetVersionId} />
+      </> : <>
+        <ScoreDiff decision={job.ScoreReport} target={selected} select={setTarget} />
+        {!incumbents.length && <Field label="替换目标版本 ID（仅洗版替换时必填）">
+          <Input aria-label="替换目标版本 ID" inputMode="numeric" className="max-w-xs" value={manualId} onChange={e => setManualId(e.target.value)} />
+        </Field>}
+        <IdentityEditor job={job} draft={draft} update={patch => setDraft({ ...draft, ...patch })} />
+        {incumbents.length > 1 && !target && <p className="text-xs text-warning">当前旧版仅供比较。洗版前请先选择一个替换目标。</p>}
+      </>}
       <div className="flex flex-wrap gap-2">
         {(Object.keys(actions) as ArchiveResolveAction[]).map(action => (
-          <Button key={action} disabled={busy || (action === 'wash_replace' && !selected)} onClick={() => void resolve(action)}
+          <Button key={action} disabled={busy || !allowed.includes(action) || (action === 'wash_replace' && !selected)}
+            onClick={() => void resolve(action)}
             variant={action === 'wash_replace' ? 'primary' : action === 'discard_source' ? 'danger-subtle' : 'secondary'}>
             {actions[action]}
           </Button>

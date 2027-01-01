@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { api, type ArchiveQualityProfileConfig } from '../api.js'
 import { ARCHIVE_EVENTS, buildNotificationPayload, emptyEditor, emptyTelegramEditor } from './webhookLogic.js'
 import {
-  archiveRoute, buildResolution, decisionLabel, diffEvidence, dimensionLabels, evidenceText,
+  allowedResolveActions, archiveRoute, buildResolution, canReviewJob, decisionLabel, diffEvidence, dimensionLabels, evidenceText,
   formatDiagnostic, importAllowed, jobStatuses, newTask, profilePreset, scoreDelta, singleBucket, taskRequest,
   validateTaskLimits,
 } from './archiveLogic.js'
@@ -94,6 +94,39 @@ test('status catalog covers all job states and raw reasons stay visible', () => 
   assert.equal(decisionLabel('missing_video'), '缺失视频信息')
   assert.equal(decisionLabel('disc_package'), '原盘')
   assert.equal(decisionLabel('future'), 'future')
+})
+
+for (const status of ['needs_confirmation', 'failed_needs_review'] as const) {
+  test(`${status} allows all resolutions before commit with an attached task`, () => {
+    const job = { Status: status, TaskId: 'task', CommittedContentRevision: null }
+    assert.deepEqual(allowedResolveActions(job), ['wash_replace', 'keep_multi_version', 'discard_source', 'retry', 'abandon'])
+    assert.equal(canReviewJob(job), true)
+  })
+
+  test(`${status} stays reviewable only for abandon after commit or task removal`, () => {
+    for (const job of [
+      { Status: status, TaskId: 'task', CommittedContentRevision: 42 },
+      { Status: status, TaskId: null, CommittedContentRevision: null },
+      { Status: status, TaskId: null, CommittedContentRevision: 42 },
+    ]) {
+      assert.deepEqual(allowedResolveActions(job), ['abandon'])
+      assert.equal(canReviewJob(job), true)
+    }
+  })
+}
+
+test('terminal and in-progress jobs never allow review, even after commit or task removal', () => {
+  for (const status of [
+    'completed', 'skipped', 'observing', 'queued', 'evaluating', 'deferred_in_use', 'moving', 'disposing_old', 'rejecting_source',
+  ] as const) {
+    for (const job of [
+      { Status: status, TaskId: 'task', CommittedContentRevision: null },
+      { Status: status, TaskId: null, CommittedContentRevision: 42 },
+    ]) {
+      assert.deepEqual(allowedResolveActions(job), [], status)
+      assert.equal(canReviewJob(job), false, status)
+    }
+  }
 })
 
 test('resolve requires exactly one replacement and preserves season zero and full spans', () => {

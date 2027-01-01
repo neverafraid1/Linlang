@@ -252,12 +252,57 @@ async fn supplied_mount_keeps_its_guards_alongside_archive_protection() -> anyho
         .await?;
     assert_eq!(inventory.scanned_paths.len(), 2);
     assert_eq!(inventory.changes.inserted, 0);
-    let phase = scan.protect_archive_paths();
     let moves = scan.indexer().pending_renames();
     assert!(moves.iter().any(|p| p.covers(&old)));
     assert!(moves.iter().any(|p| p.covers(&new)));
-    drop(phase);
     assert!(caller.is_protected(41, &old));
     assert!(!caller.is_protected(41, &new));
+    Ok(())
+}
+
+#[tokio::test]
+async fn supplied_mount_observes_archive_guards_registered_mid_scan() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let state = crate::runtime::tests::test_state();
+    let mount = SharedMountProtection::default();
+    let caller = with_mount_protection(&mount, |g| g.path_protection());
+    let caller_path = temp.path().join("caller.mkv");
+    let _caller_guard = caller.protect_path(None, caller_path.clone());
+    let scan = movie_scan(&state.indexer(), temp.path(), Some(&mount)).await?;
+    let incoming = temp.path().join("Incoming.mkv");
+    let missing = temp.path().join("Missing.mkv");
+    tokio::fs::write(&incoming, b"video").await?;
+
+    // Hold the walker until discover has entered its receive loop.
+    let io = &scan.state.budget.io_semaphore;
+    let permits = io
+        .acquire_many(u32::try_from(io.available_permits())?)
+        .await?;
+    let mut discovery =
+        std::pin::pin!(scan.discover(vec![ScanTarget::RecursiveDir(temp.path().into())]));
+    assert!(futures_util::poll!(&mut discovery).is_pending());
+    let archive = &state.indexing.path_protection;
+    let guard = archive.protect_pair(Some(41), missing.clone(), incoming.clone());
+    let indexer = scan.indexer();
+    let protected =
+        |path: &std::path::Path| indexer.pending_renames().iter().any(|p| p.covers(path));
+    assert!(protected(&incoming));
+    drop(permits);
+    let inventory = discovery.await?;
+    assert!(inventory.errors.is_empty(), "{:?}", inventory.errors);
+    assert_eq!(inventory.scanned_paths, [incoming.to_string_lossy()]);
+    assert_eq!(inventory.changes.inserted, 0);
+    assert!(protected(&missing));
+    drop(guard);
+
+    // Reconciliation reads the pending list again after absence probes, just
+    // before deleting. A previously eligible missing file must now be excluded.
+    assert!(!protected(&missing));
+    let late = archive.protect_path(None, missing.clone());
+    assert!(protected(&missing));
+    assert!(with_mount_protection(&mount, |g| g.is_path_rename_protected(41, &missing)));
+    drop(late);
+    assert!(!protected(&missing));
+    assert!(protected(&caller_path));
     Ok(())
 }

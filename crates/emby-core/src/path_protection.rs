@@ -66,11 +66,28 @@ struct PathProtectionInner {
 #[derive(Clone, Default, Debug)]
 pub struct PathProtectionRegistry {
     inner: Arc<PathProtectionInner>,
+    additional: Vec<Arc<PathProtectionInner>>,
 }
 
 impl PathProtectionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Read live guards from both registries, keeping new registrations on
+    /// this one. Rebinding a mount never duplicates a store or copies guards.
+    pub fn with_protections_from(&self, other: &Self) -> Self {
+        let mut view = self.clone();
+        for store in other.stores() {
+            if !view.stores().any(|existing| Arc::ptr_eq(existing, store)) {
+                view.additional.push(Arc::clone(store));
+            }
+        }
+        view
+    }
+
+    fn stores(&self) -> impl Iterator<Item = &Arc<PathProtectionInner>> {
+        std::iter::once(&self.inner).chain(&self.additional)
     }
 
     /// Register one or more paths (files or directory subtrees) under
@@ -176,26 +193,33 @@ impl PathProtectionRegistry {
     }
 
     pub fn is_protected_at(&self, library_id: i64, path: &Path, now: Instant) -> bool {
-        let entries = lock_unpoisoned(&self.inner.entries);
-        let matches_scope = |scope: Option<i64>| {
-            entries
-                .get(&scope)
-                .is_some_and(|list| list.iter().any(|entry| entry.covers_at(path, now)))
-        };
-        matches_scope(Some(library_id)) || matches_scope(None)
+        self.any_entry(Some(library_id), |_, entry| entry.covers_at(path, now))
     }
 
     /// Returns `true` if any active protection exists for `library_id` or
     /// unresolved (`None`) libraries.
     pub fn has_any_for_library(&self, library_id: i64) -> bool {
         let now = Instant::now();
-        let entries = lock_unpoisoned(&self.inner.entries);
-        let has_scope = |scope: Option<i64>| {
-            entries
-                .get(&scope)
-                .is_some_and(|v| v.iter().any(|entry| entry.is_active_at(now)))
-        };
-        has_scope(Some(library_id)) || has_scope(None)
+        self.any_entry(Some(library_id), |_, entry| entry.is_active_at(now))
+    }
+
+    fn any_entry(
+        &self,
+        library_id: Option<i64>,
+        matches: impl Fn(&Arc<PathProtectionInner>, &ProtectedPathEntry) -> bool,
+    ) -> bool {
+        self.stores().any(|store| {
+            let entries = lock_unpoisoned(&store.entries);
+            let has_match = |entry: &ProtectedPathEntry| matches(store, entry);
+            match library_id {
+                Some(_) => [library_id, None].into_iter().any(|scope| {
+                    entries
+                        .get(&scope)
+                        .is_some_and(|list| list.iter().any(has_match))
+                }),
+                None => entries.values().flatten().any(has_match),
+            }
+        })
     }
 
     /// Snapshot all protected path sets active for `library_id` (including
@@ -209,15 +233,17 @@ impl PathProtectionRegistry {
         library_id: i64,
         now: Instant,
     ) -> Vec<Vec<PathBuf>> {
-        let entries = lock_unpoisoned(&self.inner.entries);
         let mut result = Vec::new();
-        for scope in [Some(library_id), None] {
-            if let Some(list) = entries.get(&scope) {
-                result.extend(
-                    list.iter()
-                        .filter(|entry| entry.is_active_at(now))
-                        .map(|entry| entry.paths.clone()),
-                );
+        for store in self.stores() {
+            let entries = lock_unpoisoned(&store.entries);
+            for scope in [Some(library_id), None] {
+                if let Some(list) = entries.get(&scope) {
+                    result.extend(
+                        list.iter()
+                            .filter(|entry| entry.is_active_at(now))
+                            .map(|entry| entry.paths.clone()),
+                    );
+                }
             }
         }
         result
@@ -231,15 +257,10 @@ impl PathProtectionRegistry {
         path: &Path,
         exclude_handle: Option<&PathProtectionHandle>,
     ) -> bool {
-        let excluded_id = exclude_handle
-            .filter(|handle| Arc::ptr_eq(&handle.guard.inner, &self.inner))
-            .map(PathProtectionHandle::id);
-        self.has_other_protection_by_ids(
+        self.has_other_protection_excluding(
             library_id,
             path,
-            excluded_id.as_slice(),
-            false,
-            Instant::now(),
+            exclude_handle.map_or(&[], std::slice::from_ref),
         )
     }
 
@@ -252,8 +273,7 @@ impl PathProtectionRegistry {
         path: &Path,
         exclude_handles: &[PathProtectionHandle],
     ) -> bool {
-        let excluded_ids = self.excluded_ids(exclude_handles);
-        self.has_other_protection_by_ids(library_id, path, &excluded_ids, false, Instant::now())
+        self.has_other_protection(library_id, path, exclude_handles, false, Instant::now())
     }
 
     /// Returns `true` if `path` is covered by another active rename **source**
@@ -280,57 +300,41 @@ impl PathProtectionRegistry {
         exclude_handles: &[PathProtectionHandle],
         now: Instant,
     ) -> bool {
-        let excluded_ids = self.excluded_ids(exclude_handles);
-        self.has_other_protection_by_ids(library_id, path, &excluded_ids, true, now)
+        self.has_other_protection(library_id, path, exclude_handles, true, now)
     }
 
-    fn excluded_ids(&self, exclude_handles: &[PathProtectionHandle]) -> Vec<u64> {
-        exclude_handles
-            .iter()
-            .filter(|handle| Arc::ptr_eq(&handle.guard.inner, &self.inner))
-            .map(PathProtectionHandle::id)
-            .collect()
-    }
-
-    fn has_other_protection_by_ids(
+    fn has_other_protection(
         &self,
         library_id: Option<i64>,
         path: &Path,
-        excluded_ids: &[u64],
+        exclude_handles: &[PathProtectionHandle],
         source_only: bool,
         now: Instant,
     ) -> bool {
-        let entries = lock_unpoisoned(&self.inner.entries);
-        let has_match = |list: &[ProtectedPathEntry]| {
-            list.iter().any(|entry| {
-                !excluded_ids.contains(&entry.id)
-                    && if source_only {
-                        entry.covers_source_at(path, now)
-                    } else {
-                        entry.covers_at(path, now)
-                    }
-            })
-        };
-        match library_id {
-            Some(lib_id) => {
-                entries
-                    .get(&Some(lib_id))
-                    .is_some_and(|list| has_match(list.as_slice()))
-                    || entries
-                        .get(&None)
-                        .is_some_and(|list| has_match(list.as_slice()))
-            }
-            None => entries.values().any(|list| has_match(list.as_slice())),
-        }
+        self.any_entry(library_id, |store, entry| {
+            // IDs are unique only within a single store.
+            !exclude_handles
+                .iter()
+                .any(|handle| handle.id() == entry.id && Arc::ptr_eq(&handle.guard.inner, store))
+                && if source_only {
+                    entry.covers_source_at(path, now)
+                } else {
+                    entry.covers_at(path, now)
+                }
+        })
     }
 
     /// Total number of active protection entries across all libraries.
     pub fn active_count(&self) -> usize {
         let now = Instant::now();
-        let entries = lock_unpoisoned(&self.inner.entries);
-        entries
-            .values()
-            .map(|list| list.iter().filter(|entry| entry.is_active_at(now)).count())
+        self.stores()
+            .map(|store| {
+                lock_unpoisoned(&store.entries)
+                    .values()
+                    .flatten()
+                    .filter(|entry| entry.is_active_at(now))
+                    .count()
+            })
             .sum()
     }
 
@@ -392,6 +396,36 @@ impl From<PathProtectionGuard> for PathProtectionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composed_view_keeps_live_stores_distinct_even_with_equal_guard_ids() {
+        let shared = PathProtectionRegistry::new();
+        let caller = PathProtectionRegistry::new();
+        let view = shared.with_protections_from(&caller);
+        let view = shared.with_protections_from(&view);
+        let path = PathBuf::from("/media/film.mkv");
+        let own = PathProtectionHandle::from(view.protect_path(Some(1), path.clone()));
+        let peer = PathProtectionHandle::from(caller.protect_rename(None, [], [path.clone()]));
+        assert_eq!(own.id(), peer.id());
+        assert!(shared.is_protected(1, &path));
+        assert_eq!(view.active_count(), 2);
+        assert!(view.has_other_protection_for(Some(1), &path, Some(&own)));
+        assert!(!view.has_other_source_protection_excluding(
+            Some(1),
+            &path,
+            std::slice::from_ref(&own)
+        ));
+        assert!(view.has_other_source_protection_excluding(
+            None,
+            &path,
+            std::slice::from_ref(&peer)
+        ));
+        drop(own);
+        assert!(view.has_any_for_library(1));
+        assert_eq!(view.protected_paths_for_library(1), [vec![path]]);
+        drop(peer);
+        assert!(view.is_empty());
+    }
 
     #[test]
     fn guard_protects_subtrees_without_matching_siblings_and_releases_on_drop() {

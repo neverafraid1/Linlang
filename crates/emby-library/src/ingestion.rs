@@ -264,10 +264,32 @@ fn path_covered_by_pending_renames(moves: &[Arc<RenamePaths>], path: &Path) -> b
     moves.iter().any(|paths| paths.covers(path))
 }
 
-fn retain_unprotected_pending_files(pending: &mut Vec<NewFile>, moves: &[Arc<RenamePaths>]) {
-    if !moves.is_empty() {
-        pending.retain(|file| !path_covered_by_pending_renames(moves, &file.discovered.media_path));
+impl NewFile {
+    // Build the stream list at the write boundary, including after a parent
+    // refresh or a fallback from a partitioned insert to an individual one.
+    fn prepare_for_write(
+        &mut self,
+        moves: &[Arc<RenamePaths>],
+        replacing: Option<&serde_json::Value>,
+    ) -> bool {
+        if path_covered_by_pending_renames(moves, &self.discovered.media_path) {
+            return false;
+        }
+        // A wrong-type rebuild deletes the old version and its references.
+        if replacing.is_some_and(|streams| protected_subtitles(streams, moves).next().is_some()) {
+            return false;
+        }
+        self.row.media_streams = serde_json::Value::Array(companion_subtitles(
+            &self.discovered,
+            &self.file_stem,
+            moves,
+        ));
+        true
     }
+}
+
+fn retain_unprotected_pending_files(pending: &mut Vec<NewFile>, moves: &[Arc<RenamePaths>]) {
+    pending.retain_mut(|file| file.prepare_for_write(moves, None));
 }
 
 fn missing_tv_parent_id(
@@ -482,7 +504,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         scan: &LibraryIndexer<'_>,
         mut file: NewFile,
     ) -> anyhow::Result<()> {
-        if path_covered_by_pending_renames(&scan.pending_renames(), &file.discovered.media_path) {
+        if !file.prepare_for_write(&scan.pending_renames(), None) {
             return Ok(());
         }
         let result = match items::insert_with_status(scan.db, &file.row).await {
@@ -496,10 +518,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 };
                 self.tv_cache.evict_parent(stale_id);
                 self.refresh_new_file_tv_hierarchy(scan, &mut file).await?;
-                if path_covered_by_pending_renames(
-                    &scan.pending_renames(),
-                    &file.discovered.media_path,
-                ) {
+                if !file.prepare_for_write(&scan.pending_renames(), None) {
                     return Ok(());
                 }
                 items::insert_with_status(scan.db, &file.row).await?
@@ -581,7 +600,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         observed: &ScannerMediaItemRow,
         mut file: NewFile,
     ) -> anyhow::Result<()> {
-        if path_covered_by_pending_renames(&scan.pending_renames(), &file.discovered.media_path) {
+        if !file.prepare_for_write(&scan.pending_renames(), Some(&observed.media_streams)) {
             return Ok(());
         }
         let (id, entity, created, cleanup) =
@@ -598,10 +617,9 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                     };
                     self.tv_cache.evict_parent(stale_id);
                     self.refresh_new_file_tv_hierarchy(scan, &mut file).await?;
-                    if path_covered_by_pending_renames(
-                        &scan.pending_renames(),
-                        &file.discovered.media_path,
-                    ) {
+                    if !file
+                        .prepare_for_write(&scan.pending_renames(), Some(&observed.media_streams))
+                    {
                         return Ok(());
                     }
                     items::replace_scanned_version(scan.db, scan.lib, observed, &file.row).await?
@@ -689,7 +707,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                         scan,
                         &discovered,
                         existing,
-                        raw_file_stem,
                         &file_stem,
                         resolved_strm_target,
                         prefetched_local_existing,
@@ -755,9 +772,20 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         new_target: Option<String>,
         content_changed: bool,
         replacement_size: Option<i64>,
-        siblings: &[serde_json::Value],
     ) -> anyhow::Result<ExistingScanOutcome> {
-        let build_update = |current_tv: Option<&ResolvedTvHierarchy>| items::ScanUpdate {
+        let prepare = |existing: &ScannerMediaItemRow| {
+            let moves = scan.pending_renames();
+            if path_covered_by_pending_renames(&moves, &discovered.media_path) {
+                return None;
+            }
+            Some(reconcile_companions(
+                discovered,
+                file_stem,
+                &existing.media_streams,
+                &moves,
+            ))
+        };
+        let build_update = |current_tv: Option<&ResolvedTvHierarchy>, siblings| items::ScanUpdate {
             display_name: display_name.clone(),
             new_target: new_target.clone(),
             replace_content: content_changed,
@@ -775,8 +803,11 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 ),
             }),
         };
+        let Some(siblings) = prepare(existing) else {
+            return Ok(ExistingScanOutcome::Deferred);
+        };
         let applied = match existing
-            .apply_scan(scan.db, build_update(tv.as_ref()))
+            .apply_scan(scan.db, build_update(tv.as_ref(), &siblings))
             .await
         {
             Ok(outcome) => outcome,
@@ -805,12 +836,11 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 self.changes.hierarchy_changed |=
                     refreshed.series.catalog_changed || refreshed.season.catalog_changed;
                 *tv = Some(refreshed);
-                if path_covered_by_pending_renames(&scan.pending_renames(), &discovered.media_path)
-                {
+                let Some(siblings) = prepare(existing) else {
                     return Ok(ExistingScanOutcome::Deferred);
-                }
+                };
                 existing
-                    .apply_scan(scan.db, build_update(tv.as_ref()))
+                    .apply_scan(scan.db, build_update(tv.as_ref(), &siblings))
                     .await?
             }
         };
@@ -826,7 +856,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
         mut existing: ScannerMediaItemRow,
-        raw_file_stem: &str,
         file_stem: &str,
         target: Option<String>,
         prefetched_local_size: Option<Result<Option<i64>, ScanReadError>>,
@@ -869,15 +898,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 )
             }
         };
-        if path_covered_by_pending_renames(&scan.pending_renames(), &discovered.media_path) {
-            return Ok(());
-        }
         let display_name = target
             .as_ref()
             .and_then(|_| decode_percent_encoded_display_text(&existing.name));
         let content_changed = source_change == SourceChange::Replaced;
-        let siblings =
-            build_external_subtitle_streams(&discovered.subtitle_paths, raw_file_stem, file_stem);
         let new_target = target.filter(|_| source_change != SourceChange::Unchanged);
         let write = match self
             .apply_existing_scan(
@@ -890,7 +914,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 new_target,
                 content_changed,
                 replacement_size,
-                &siblings,
             )
             .await?
         {
@@ -966,11 +989,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         prefetched_local_size: Option<Result<i64, ScanReadError>>,
     ) -> anyhow::Result<MediaItemInsert> {
         let lib = scan.lib;
-        let raw_file_stem = discovered
-            .media_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown");
         let parsed_file_name = parse_media_name(file_stem);
         let movie_folder = is_movie_collection_type(&lib.r#type)
             .then(|| movie_folder_context(&discovered.media_path, scan.library_paths, file_stem))
@@ -1028,8 +1046,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             (name, year, item_type, json!({}))
         };
 
-        let external_subtitle_streams =
-            build_external_subtitle_streams(&discovered.subtitle_paths, raw_file_stem, file_stem);
         Ok(MediaItemInsert {
             sort_name: Some(name.to_lowercase()),
             name,
@@ -1049,7 +1065,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             container,
             size,
             is_folder: false,
-            media_streams: serde_json::Value::Array(external_subtitle_streams),
             // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
             strm_target,
             source_group: automatic_source_group(
@@ -1144,15 +1159,64 @@ pub fn is_directory_container(item_type: &str) -> bool {
     matches!(item_type, "Series" | "Season" | "Folder" | "BoxSet")
 }
 
+fn protected_subtitles<'a>(
+    existing: &'a serde_json::Value,
+    moves: &'a [Arc<RenamePaths>],
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    existing.as_array().into_iter().flatten().filter(|stream| {
+        stream["Type"] == "Subtitle"
+            && emby_core::media_info::subtitle_is_external(stream) == Some(true)
+            && stream["Path"]
+                .as_str()
+                .is_some_and(|path| path_covered_by_pending_renames(moves, Path::new(path)))
+    })
+}
+
+fn reconcile_companions(
+    discovered: &DiscoveredItem,
+    file_stem: &str,
+    existing: &serde_json::Value,
+    moves: &[Arc<RenamePaths>],
+) -> Vec<serde_json::Value> {
+    let mut desired = companion_subtitles(discovered, file_stem, moves);
+    if !moves.is_empty() {
+        // The scanner treats an omitted sibling as deleted. Keep the exact
+        // prior track even when the protected path was absent during the walk.
+        desired.extend(protected_subtitles(existing, moves).cloned());
+    }
+    desired
+}
+
+fn companion_subtitles(
+    discovered: &DiscoveredItem,
+    file_stem: &str,
+    moves: &[Arc<RenamePaths>],
+) -> Vec<serde_json::Value> {
+    let raw = discovered
+        .media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown");
+    build_external_subtitle_streams(&discovered.subtitle_paths, raw, file_stem, moves)
+}
+
 fn build_external_subtitle_streams(
     subtitle_paths: &[PathBuf],
     raw_video_stem: &str,
     decoded_video_stem: &str,
+    moves: &[Arc<RenamePaths>],
 ) -> Vec<serde_json::Value> {
+    if subtitle_paths.is_empty() {
+        return Vec::new();
+    }
     let mut streams = Vec::with_capacity(subtitle_paths.len());
     let raw_stem_lower = raw_video_stem.to_lowercase();
     let decoded_stem_lower = decoded_video_stem.to_lowercase();
-    for (idx, sub_path) in subtitle_paths.iter().enumerate() {
+    for (idx, sub_path) in subtitle_paths
+        .iter()
+        .filter(|path| !path_covered_by_pending_renames(moves, path))
+        .enumerate()
+    {
         let Some(ext) = sub_path
             .extension()
             .and_then(|e| e.to_str())
@@ -1484,6 +1548,50 @@ mod tests {
     }
 
     #[test]
+    fn protected_companions_skip_arrivals_and_preserve_absent_external_tracks() {
+        let incoming = PathBuf::from("/lib/Movie.en.srt");
+        let absent = PathBuf::from("/lib/Movie.fr.srt");
+        let ordinary = PathBuf::from("/lib/Movie.ja.srt");
+        let mut file = NewFile {
+            discovered: DiscoveredItem {
+                media_path: "/lib/Movie.mkv".into(),
+                subtitle_paths: vec![incoming.clone(), ordinary.clone()],
+                nfo_path: None,
+                image_paths: vec![],
+                mediainfo_sidecar_path: None,
+            },
+            row: MediaItemInsert::default(),
+            file_stem: "Movie".into(),
+        };
+        let existing = json!([
+            {"Type":"Subtitle","IsExternal":true,"Path":absent,"Index":7,"Language":"fr","IsForced":true},
+            {"Type":"Subtitle","IsExternal":true,"Path":"/lib/Movie.de.srt","Index":8},
+            {"Type":"Subtitle","IsExternal":false,"Path":incoming,"Index":9}
+        ]);
+        let mount = MountProtectionState::new();
+        let guard = mount
+            .path_protection
+            .protect_pair(Some(1), absent, incoming.clone());
+        let moves = mount.all_pending_renames(1);
+        assert!(file.prepare_for_write(&moves, None));
+        let desired = reconcile_companions(&file.discovered, "Movie", &existing, &moves);
+        assert_eq!(desired.len(), 2);
+        assert_eq!(desired[0]["Path"], json!(ordinary));
+        assert_eq!(desired[0]["Index"], 0);
+        assert_eq!(desired[1], existing[0]);
+        assert_eq!(file.row.media_streams, json!([desired[0]]));
+        assert!(!file.prepare_for_write(&moves, Some(&existing)));
+
+        drop(guard);
+        let moves = mount.all_pending_renames(1);
+        assert!(file.prepare_for_write(&moves, Some(&existing)));
+        let desired = reconcile_companions(&file.discovered, "Movie", &existing, &moves);
+        assert_eq!(desired.len(), 2);
+        assert_eq!(desired[0]["Path"], json!(incoming));
+        assert_eq!(file.row.media_streams, json!(desired));
+    }
+
+    #[test]
     fn missing_tv_parent_id_matches_only_confirmed_missing_parent_of_item() {
         let missing_series = emby_db::DbError::MissingParent(10);
         assert_eq!(
@@ -1527,7 +1635,7 @@ mod tests {
             PathBuf::from("/lib/Movie%20Name%20%282024%29.en.default.sdh.ass"),
             PathBuf::from("/lib/Movie Name (2024).ja.hi.vtt"),
         ];
-        let streams = build_external_subtitle_streams(&subs, raw_stem, &decoded_stem);
+        let streams = build_external_subtitle_streams(&subs, raw_stem, &decoded_stem, &[]);
         assert_eq!(streams.len(), 3);
 
         assert_eq!(streams[0]["Language"], "zh");

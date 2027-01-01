@@ -134,6 +134,8 @@ impl IdentifiedWork {
         self.original_language = detail.original_language.or(self.original_language.take());
         if !detail.origin_countries.is_empty() {
             self.origin_countries = detail.origin_countries;
+        } else if self.origin_countries.is_empty() {
+            self.origin_countries = detail.production_countries;
         }
         self.vote_average = detail.community_rating.or(self.vote_average);
         self.overview = detail.overview.or(self.overview.take());
@@ -249,6 +251,15 @@ async fn detail(
     }
 }
 
+// Search rows can carry a requested crosswalk ID. Only a detail response
+// reporting its own lookup key can confirm identities for this work.
+fn confirms_lookup(key: &str, id: &str, known: &Ids, returned: &Ids) -> bool {
+    returned
+        .iter()
+        .any(|(provider, actual)| provider.trim().eq_ignore_ascii_case(key) && actual.trim() == id)
+        && compare_identity(known, returned) != IdentityMatch::Conflict
+}
+
 async fn resolve_hit(
     source: Source<'_>,
     tmdb: Option<&dyn WorkProvider>,
@@ -266,25 +277,28 @@ async fn resolve_hit(
     let Some(primary) = detail(source.provider, id, kind).await? else {
         return Ok(Missing);
     };
-    if compare_identity(&evidence, &primary.provider_ids) == IdentityMatch::Conflict {
+    if !confirms_lookup(source.key, id, &evidence, &primary.provider_ids) {
         return Ok(Ambiguous(vec![]));
     }
-    merge_provider_ids(&mut evidence, &primary.provider_ids);
+    let mut verified = Ids::new();
+    merge_provider_ids(&mut verified, &primary.provider_ids);
     let mut work = IdentifiedWork::from_hit(source, result);
-    work.apply_detail(primary, &evidence);
+    work.apply_detail(primary, &verified);
 
     // TVDB supplies localized genres only. Follow its verified TMDB crosswalk
     // for raw categories without ever issuing a title search.
     if source.key == "Tvdb"
         && let Some(tmdb) = tmdb
-        && let Some(id) = evidence.get("Tmdb")
+        && let Some(id) = verified.get("Tmdb")
         && let Some(extra) = detail(tmdb, id, kind).await?
     {
-        if compare_identity(&evidence, &extra.provider_ids) == IdentityMatch::Conflict {
+        if !confirms_lookup("Tmdb", id, &verified, &extra.provider_ids)
+            || compare_identity(&evidence, &extra.provider_ids) == IdentityMatch::Conflict
+        {
             return Ok(Ambiguous(vec![]));
         }
-        merge_provider_ids(&mut evidence, &extra.provider_ids);
-        work.apply_detail(extra, &evidence);
+        merge_provider_ids(&mut verified, &extra.provider_ids);
+        work.apply_detail(extra, &verified);
     }
     if work.title.trim().is_empty() {
         return Ok(Missing);
@@ -293,7 +307,7 @@ async fn resolve_hit(
         return Ok(UniqueStrongMatch(work));
     }
     if !explicit.iter().all(|(key, id)| {
-        evidence
+        verified
             .get(key)
             .is_some_and(|actual| actual.eq_ignore_ascii_case(id))
     }) {
@@ -386,6 +400,7 @@ mod tests {
     #[derive(Default)]
     struct Provider {
         hits: Vec<MetadataSearchResult>,
+        returned_ids: Option<Ids>,
         searches: AtomicUsize,
         lookups: AtomicUsize,
         missing: bool,
@@ -467,11 +482,13 @@ mod tests {
                 community_rating: Some(8.5),
                 overview: Some("Summary".into()),
                 backdrop_url: Some("https://example.org/scene.jpg".into()),
-                provider_ids: HashMap::from([
-                    ("Tmdb".into(), "42".into()),
-                    ("Tvdb".into(), "23".into()),
-                    ("Imdb".into(), "tt0042".into()),
-                ]),
+                provider_ids: self.returned_ids.clone().unwrap_or_else(|| {
+                    HashMap::from([
+                        ("Tmdb".into(), "42".into()),
+                        ("Tvdb".into(), "23".into()),
+                        ("Imdb".into(), "tt0042".into()),
+                    ])
+                }),
                 ..Default::default()
             })
         }
@@ -647,6 +664,89 @@ mod tests {
         ));
         assert_eq!(provider.searches.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_and_crosswalk_details_must_return_the_requested_work_id()
+    -> Result<(), ScrapeError> {
+        for (key, requested) in [("Tvdb", "23"), ("Tmdb", "42")] {
+            let mut query = query();
+            query
+                .explicit_provider_ids
+                .insert(key.into(), requested.into());
+            for returned in [None, Some("99")] {
+                let mut ids = Ids::from([("Imdb".into(), "tt0042".into())]);
+                if let Some(returned) = returned {
+                    ids.insert(key.into(), returned.into());
+                }
+                let provider = Provider {
+                    tvdb: key == "Tvdb",
+                    returned_ids: Some(ids),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    pre_identify_media(&provider.registry(), &query).await?,
+                    PreIdentifyOutcome::Ambiguous(vec![])
+                );
+                assert_eq!(provider.searches.load(Ordering::Relaxed), 0);
+                if key == "Tmdb" {
+                    let tvdb = Provider {
+                        tvdb: true,
+                        ..Default::default()
+                    };
+                    let registry = ProviderRegistry {
+                        tmdb: Some(&provider),
+                        tvdb: Some(&tvdb),
+                    };
+                    let mut via_tvdb = query.clone();
+                    via_tvdb.explicit_provider_ids = Ids::from([("Tvdb".into(), "23".into())]);
+                    assert_eq!(
+                        pre_identify_media(&registry, &via_tvdb).await?,
+                        PreIdentifyOutcome::Ambiguous(vec![])
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_crosswalk_alone_cannot_verify_an_explicit_id() -> Result<(), ScrapeError> {
+        let provider = Provider {
+            returned_ids: Some(Ids::from([("Tmdb".into(), "42".into())])),
+            ..Default::default()
+        };
+        let mut query = query();
+        query
+            .explicit_provider_ids
+            .insert("Tvdb".into(), "23".into());
+        let PreIdentifyOutcome::Ambiguous(works) =
+            pre_identify_media(&provider.registry(), &query).await?
+        else {
+            panic!("unconfirmed crosswalk was accepted");
+        };
+        assert_eq!(works[0].tvdb_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn production_country_is_only_used_without_search_or_detail_origin() {
+        let mut work = IdentifiedWork {
+            origin_countries: vec!["JP".into()],
+            ..Default::default()
+        };
+        let mut detail = MetadataResult {
+            production_countries: vec!["US".into()],
+            ..Default::default()
+        };
+        work.apply_detail(detail.clone(), &Ids::new());
+        assert_eq!(work.origin_countries, ["JP"]);
+        work.origin_countries.clear();
+        work.apply_detail(detail.clone(), &Ids::new());
+        assert_eq!(work.origin_countries, ["US"]);
+        detail.origin_countries = vec!["KR".into()];
+        work.apply_detail(detail, &Ids::new());
+        assert_eq!(work.origin_countries, ["KR"]);
     }
 
     #[tokio::test]

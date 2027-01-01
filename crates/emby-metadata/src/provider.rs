@@ -835,6 +835,8 @@ pub struct MetadataResult {
     pub genre_ids: Vec<i32>,
     pub original_language: Option<String>,
     pub origin_countries: Vec<String>,
+    /// Production ISO codes are distinct from origin codes and localized location names.
+    pub production_countries: Vec<String>,
     pub tags: Vec<String>,
     pub studios: Vec<String>,
     pub production_locations: Vec<String>,

@@ -230,6 +230,18 @@ fn merge_tvdb_remote_ids(
     }
 }
 
+fn tvdb_work_ids(
+    id: Option<i64>,
+    remote_ids: Option<Vec<TvdbRemoteId>>,
+) -> HashMap<String, String> {
+    let mut ids = HashMap::new();
+    if let Some(id) = id {
+        ids.insert("Tvdb".into(), id.to_string());
+    }
+    merge_tvdb_remote_ids(&mut ids, remote_ids.into_iter().flatten());
+    ids
+}
+
 #[derive(Deserialize)]
 struct TvdbData<T> {
     data: T,
@@ -764,6 +776,7 @@ impl TvdbProvider {
     ) -> ProviderResult<MetadataResult> {
         #[derive(Deserialize)]
         struct Movie {
+            id: Option<i64>,
             name: Option<String>,
             overview: Option<String>,
             image: Option<String>,
@@ -796,8 +809,7 @@ impl TvdbProvider {
         let translations = movie.translations.unwrap_or_default();
         let premiere_date = non_empty_owned(movie.first_release.and_then(|release| release.date));
         let year = provider_year(movie.year.as_deref(), premiere_date.as_deref());
-        let mut provider_ids = HashMap::from([("Tvdb".into(), external_id.to_string())]);
-        merge_tvdb_remote_ids(&mut provider_ids, movie.remote_ids.unwrap_or_default());
+        let provider_ids = tvdb_work_ids(movie.id, movie.remote_ids);
         let (actors, directors) = parse_tvdb_characters(movie.characters.as_deref().unwrap_or(&[]));
 
         Ok(MetadataResult {
@@ -1160,6 +1172,7 @@ impl MetadataProvider for TvdbProvider {
 
         #[derive(Deserialize)]
         struct TvdbSeries {
+            id: Option<i64>,
             #[serde(rename = "remoteIds")]
             remote_ids: Option<Vec<TvdbRemoteId>>,
             name: Option<String>,
@@ -1200,9 +1213,7 @@ impl MetadataProvider for TvdbProvider {
         let end_date = non_empty_owned(series.last_aired);
         let year = provider_year(None, premiere_date.as_deref());
 
-        let mut provider_ids = HashMap::new();
-        provider_ids.insert("Tvdb".into(), external_id.to_string());
-        merge_tvdb_remote_ids(&mut provider_ids, series.remote_ids.unwrap_or_default());
+        let provider_ids = tvdb_work_ids(series.id, series.remote_ids);
 
         let (actors, directors) =
             parse_tvdb_characters(series.characters.as_deref().unwrap_or(&[]));
@@ -1900,6 +1911,39 @@ mod shared_limiter_tests {
     }
 
     #[tokio::test]
+    async fn work_details_use_only_the_returned_tvdb_id() -> crate::error::ProviderResult<()> {
+        use crate::provider::{MediaType, MetadataProvider};
+
+        let (base_url, handle) = start_mock_tvdb_server(|method, target| match (method, target) {
+            ("POST", "/login") => (200, r#"{"data":{"token":"jwt-test"}}"#.into()),
+            (
+                "GET",
+                "/movies/23/extended?meta=translations" | "/series/23/extended?meta=translations",
+            ) => (200, r#"{"data":{"id":99,"name":"Other work"}}"#.into()),
+            (
+                "GET",
+                "/movies/24/extended?meta=translations" | "/series/24/extended?meta=translations",
+            ) => (
+                200,
+                r#"{"data":{"name":"No ID","remoteIds":[{"sourceName":"IMDB","id":"tt123"}]}}"#
+                    .into(),
+            ),
+            _ => (404, r#"{"data":null}"#.into()),
+        })
+        .await;
+        let provider = tvdb_for_mock(&base_url);
+        for kind in [MediaType::Movie, MediaType::Series] {
+            let other = provider.get_metadata("23", kind, None).await?;
+            assert_eq!(other.provider_ids["Tvdb"], "99");
+            let missing = provider.get_metadata("24", kind, None).await?;
+            assert!(!missing.provider_ids.contains_key("Tvdb"));
+            assert_eq!(missing.provider_ids["Imdb"], "tt123");
+        }
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn movie_translations_season_aired_min_and_id_only_search_work()
     -> crate::error::ProviderResult<()> {
         use crate::provider::{MediaType, MetadataProvider, MetadataSearchQuery};
@@ -1950,6 +1994,7 @@ mod shared_limiter_tests {
                 200,
                 serde_json::json!({
                     "data": {
+                        "id": 81189,
                         "name": "Breaking Bad",
                         "overview": "Chemistry teacher",
                         "image": "https://img/bb.jpg",

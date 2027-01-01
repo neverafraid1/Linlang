@@ -60,6 +60,10 @@ pub struct MediaStream {
     pub extended_video_sub_type_description: Option<String>,
     pub video_range: Option<String>,
     pub video_range_type: Option<String>,
+    pub dv_profile: Option<u8>,
+    pub dv_bl_signal_compatibility_id: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_atmos: bool,
     pub localized_default: Option<String>,
     pub localized_forced: Option<String>,
     pub display_language: Option<String>,
@@ -198,6 +202,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_trips_probe_facts_and_accepts_older_streams() -> serde_json::Result<()> {
+        let video = serde_json::json!({
+            "Type": "Video",
+            "ExtendedVideoType": "DolbyVisionWithHlg",
+            "VideoRangeType": "DOVIWithHLG",
+            "DvProfile": 8,
+            "DvBlSignalCompatibilityId": 4
+        });
+        let stream: MediaStream = serde_json::from_value(video.clone())?;
+        assert_eq!(stream.dv_profile, Some(8));
+        assert_eq!(stream.dv_bl_signal_compatibility_id, Some(4));
+        let encoded = serde_json::to_value(stream)?;
+        for key in [
+            "ExtendedVideoType",
+            "VideoRangeType",
+            "DvProfile",
+            "DvBlSignalCompatibilityId",
+        ] {
+            assert_eq!(encoded[key], video[key]);
+        }
+        assert!(encoded.get("IsAtmos").is_none());
+        let audio: MediaStream =
+            serde_json::from_value(serde_json::json!({"Type":"Audio","IsAtmos":true}))?;
+        assert!(audio.is_atmos);
+        assert_eq!(serde_json::to_value(audio)?["IsAtmos"], true);
+        let old: MediaStream = serde_json::from_value(
+            serde_json::json!({"Type":"Video", "VideoRangeType":"DoviProfile5"}),
+        )?;
+        assert_eq!(old.dv_profile, None);
+        assert!(!old.is_atmos);
+        Ok(())
+    }
 
     #[test]
     fn serializes_whole_codec_levels_like_emby() {

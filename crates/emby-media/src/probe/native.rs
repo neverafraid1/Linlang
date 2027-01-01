@@ -438,14 +438,21 @@ pub(super) fn probe_sync_with_timeout(
                 ms.average_frame_rate = rational_frame_rate(avg_rate);
                 ms.real_frame_rate = rational_frame_rate(r_rate);
 
-                // Check FFmpeg coded side data (`AV_PKT_DATA_DOVI_CONF`) first,
-                // falling back to stream metadata tag `dv_profile`.
-                let detected_dv = detect_dovi_profile_from_codecpar(codecpar_ptr).or_else(|| {
-                    // SAFETY: `metadata_ptr` belongs to `stream_ptr` for this iteration.
-                    unsafe { dict_get_str(metadata_ptr, c"dv_profile") }
-                        .and_then(|dv| dv.parse::<u8>().ok())
+                // SAFETY: Both pointers belong to the current open stream.
+                let (dovi, hdr10_plus) = unsafe { video_side_data_from_codecpar(codecpar_ptr) };
+                let dovi = dovi.or_else(|| {
+                    // SAFETY: Tag values are parsed while the stream is alive.
+                    let tag = |key| {
+                        unsafe { dict_get_str(metadata_ptr, key) }?
+                            .parse::<u8>()
+                            .ok()
+                    };
+                    Some(DoviConfInfo {
+                        dv_profile: tag(c"dv_profile")?,
+                        bl_compat_id: tag(c"dv_bl_signal_compatibility_id"),
+                    })
                 });
-                apply_video_range_classification(&mut ms, detected_dv);
+                apply_video_range_classification(&mut ms, dovi, hdr10_plus);
             }
             TrackKind::Audio => {
                 // SAFETY: `codecpar_ptr` is non-null and owned by `stream_ptr`.
@@ -539,33 +546,91 @@ pub(super) fn probe_sync_with_timeout(
     })
 }
 
-/// Read `AVDOVIDecoderConfigurationRecord.dv_profile` (byte offset 2) from
-/// FFmpeg's `AVCodecParameters::coded_side_data` (`AV_PKT_DATA_DOVI_CONF`).
-pub(super) fn detect_dovi_profile_from_codecpar(
+/// `AVDOVIDecoderConfigurationRecord` has no fixed ABI size. Its first eight
+/// bytes are version (two bytes), profile, level, RPU/EL/BL flags and BL ID.
+fn parse_dovi_conf_bytes(bytes: &[u8]) -> Option<DoviConfInfo> {
+    if bytes.len() < 3 {
+        return None;
+    }
+    Some(DoviConfInfo {
+        dv_profile: bytes[2],
+        bl_compat_id: (bytes.len() >= 8).then(|| bytes[7]),
+    })
+}
+
+/// HDR10+ can also occur exclusively on decoded frames. This container probe
+/// only reports positive evidence from coded side data.
+pub(super) unsafe fn video_side_data_from_codecpar(
     codecpar: *const ffmpeg_sys_next::AVCodecParameters,
-) -> Option<u8> {
-    // SAFETY: Caller passes a valid `AVCodecParameters` pointer (or null). We
-    // bounds-check `nb_coded_side_data`, pointer nullability, and side-data byte
-    // length (`>= 3` for `dv_version_major`, `dv_version_minor`, `dv_profile`)
-    // before reading byte 2.
+) -> (Option<DoviConfInfo>, bool) {
+    use ffmpeg_sys_next::AVPacketSideDataType::{
+        AV_PKT_DATA_DOVI_CONF, AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
+    };
+
+    // SAFETY: The caller owns a live non-null codecpar and its side data.
+    // FFmpeg selects the requested type without materializing other C enum
+    // discriminants in Rust. Only the bounded DV prefix is borrowed.
     unsafe {
-        if codecpar.is_null() {
-            return None;
-        }
         let count = (*codecpar).nb_coded_side_data;
         let side_data = (*codecpar).coded_side_data;
         if count <= 0 || side_data.is_null() {
-            return None;
+            return (None, false);
         }
-        let entries = std::slice::from_raw_parts(side_data, count as usize);
-        for entry in entries {
-            if entry.type_ == ffmpeg_sys_next::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF
-                && !entry.data.is_null()
-                && entry.size >= 3
-            {
-                return Some(*entry.data.add(2));
+        let get = |kind| {
+            ffmpeg_sys_next::av_packet_side_data_get(side_data, count, kind)
+                .as_ref()
+                .filter(|entry| !entry.data.is_null() && entry.size > 0)
+        };
+        let dovi = get(AV_PKT_DATA_DOVI_CONF).and_then(|entry| {
+            parse_dovi_conf_bytes(std::slice::from_raw_parts(entry.data, entry.size.min(8)))
+        });
+        (dovi, get(AV_PKT_DATA_DYNAMIC_HDR10_PLUS).is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dovi_conf_uses_base_layer_id_at_offset_seven_not_level() {
+        for (profile, id, range) in [
+            (8, 1, DynamicRange::DolbyVisionWithHdr10),
+            (7, 6, DynamicRange::DolbyVisionWithHdr10),
+            (8, 4, DynamicRange::DolbyVisionWithHlg),
+            (5, 0, DynamicRange::DolbyVision),
+        ] {
+            let bytes = [1, 0, profile, 9, 1, 0, 1, id, 0];
+            for len in [8, 9] {
+                let mut track = Track::default();
+                apply_video_range_classification(
+                    &mut track,
+                    parse_dovi_conf_bytes(&bytes[..len]),
+                    false,
+                );
+                assert_eq!(track.dv_profile, Some(profile));
+                assert_eq!(track.dv_bl_signal_compatibility_id, Some(id));
+                assert_eq!(track.dynamic_range.as_ref(), Some(&range));
             }
         }
-        None
+    }
+
+    #[test]
+    fn truncated_dovi_conf_keeps_only_available_fields() {
+        let bytes = [1, 0, 8, 4, 1, 0, 1];
+        for len in 0..3 {
+            assert!(parse_dovi_conf_bytes(&bytes[..len]).is_none());
+        }
+        for len in 3..=7 {
+            let mut track = Track::default();
+            apply_video_range_classification(
+                &mut track,
+                parse_dovi_conf_bytes(&bytes[..len]),
+                false,
+            );
+            assert_eq!(track.dv_profile, Some(8));
+            assert_eq!(track.dv_bl_signal_compatibility_id, None);
+            assert_eq!(track.dynamic_range, Some(DynamicRange::DolbyVision));
+        }
     }
 }

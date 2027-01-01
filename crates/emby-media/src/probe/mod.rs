@@ -120,13 +120,22 @@ pub enum TrackKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DynamicRange {
     DolbyVision,
+    DolbyVisionWithHdr10,
+    DolbyVisionWithHlg,
     Hdr10,
+    Hdr10Plus,
     HyperLogGamma,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Track {
     pub kind: TrackKind,
     pub dynamic_range: Option<DynamicRange>,
+    pub dv_profile: Option<u8>,
+    /// Raw Dolby Vision base-layer ID, absent when the record was truncated.
+    pub dv_bl_signal_compatibility_id: Option<u8>,
+    /// A positive profile match. A missing profile cannot rule out Atmos.
+    #[serde(default)]
+    pub is_atmos: bool,
     pub index: i32,
     pub codec: Option<String>,
     pub is_default: bool,

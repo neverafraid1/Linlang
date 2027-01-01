@@ -38,6 +38,10 @@ const AAC_CODEC_ID_RAW: std::ffi::c_int =
     ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_AAC as std::ffi::c_int;
 const DTS_CODEC_ID_RAW: std::ffi::c_int =
     ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_DTS as std::ffi::c_int;
+const TRUEHD_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_TRUEHD as std::ffi::c_int;
+const EAC3_CODEC_ID_RAW: std::ffi::c_int =
+    ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_EAC3 as std::ffi::c_int;
 const H264_CODEC_ID_RAW: std::ffi::c_int =
     ffmpeg_sys_next::AVCodecID::AV_CODEC_ID_H264 as std::ffi::c_int;
 const HEVC_CODEC_ID_RAW: std::ffi::c_int =
@@ -58,6 +62,12 @@ fn audio_profile_name_raw(
     profile: std::ffi::c_int,
 ) -> Option<&'static str> {
     match codec_id {
+        TRUEHD_CODEC_ID_RAW if profile == ffmpeg_sys_next::AV_PROFILE_TRUEHD_ATMOS => {
+            Some(TRUEHD_ATMOS)
+        }
+        EAC3_CODEC_ID_RAW if profile == ffmpeg_sys_next::AV_PROFILE_EAC3_DDP_ATMOS => {
+            Some(DDP_ATMOS)
+        }
         AAC_CODEC_ID_RAW => match profile {
             AV_PROFILE_AAC_MAIN => Some("Main"),
             AV_PROFILE_AAC_LOW => Some("LC"),
@@ -254,7 +264,9 @@ pub(super) unsafe fn populate_audio_stream_params(
         ms.channels = (nb_channels > 0).then_some(nb_channels);
         ms.sample_rate = (sample_rate > 0).then_some(sample_rate);
         ms.channel_layout = channel_layout_label(ms.channels);
-        ms.profile = audio_profile_name_raw(codec_id, profile).map(str::to_string);
+        let name = audio_profile_name_raw(codec_id, profile);
+        ms.is_atmos = matches!(name, Some(TRUEHD_ATMOS | DDP_ATMOS));
+        ms.profile = name.map(str::to_string);
         ms.bit_rate = positive_bitrate_i32(bit_rate);
         ms.bit_depth = audio_bit_depth_raw(codec_id, profile)
             .or_else(|| (bits_per_raw_sample > 0).then_some(bits_per_raw_sample));

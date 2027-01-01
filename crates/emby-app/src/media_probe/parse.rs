@@ -147,6 +147,9 @@ fn project_track(track: Track) -> MediaStream {
     let Track {
         kind,
         dynamic_range,
+        dv_profile,
+        dv_bl_signal_compatibility_id,
+        is_atmos,
         index,
         codec,
         is_default,
@@ -186,13 +189,19 @@ fn project_track(track: Track) -> MediaStream {
     use emby_dto::enums::ExtendedVideoTypes;
     let extended_video_type = dynamic_range.map(|range| match range {
         DynamicRange::DolbyVision => ExtendedVideoTypes::DolbyVision,
+        DynamicRange::DolbyVisionWithHdr10 => ExtendedVideoTypes::DolbyVisionWithHdr10,
+        DynamicRange::DolbyVisionWithHlg => ExtendedVideoTypes::DolbyVisionWithHlg,
         DynamicRange::Hdr10 => ExtendedVideoTypes::Hdr10,
+        DynamicRange::Hdr10Plus => ExtendedVideoTypes::Hdr10Plus,
         DynamicRange::HyperLogGamma => ExtendedVideoTypes::HyperLogGamma,
     });
     MediaStream {
         stream_type,
         delivery_method,
         extended_video_type,
+        dv_profile,
+        dv_bl_signal_compatibility_id,
+        is_atmos,
         index,
         codec,
         is_default,
@@ -220,5 +229,43 @@ fn project_track(track: Track) -> MediaStream {
         is_text_subtitle_stream,
         supports_external_stream,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emby_dto::enums::ExtendedVideoTypes;
+
+    #[test]
+    fn project_track_preserves_dovi_hdr10_plus_and_atmos() -> Result<(), String> {
+        let facts = emby_media::probe::parse_ffprobe(&serde_json::json!({"streams":[
+            {"codec_type":"video", "profile":"Main 10", "side_data_list":[
+                {"dv_profile":8, "dv_bl_signal_compatibility_id":1}
+            ]},
+            {"codec_type":"video", "side_data_list":[{"side_data_type":"HDR10+ Dynamic Metadata (SMPTE 2094-40)"}]},
+            {"codec_type":"audio", "codec_name":"eac3", "profile":"E-AC-3 JOC"}
+        ]}))?;
+        let streams: Vec<_> = facts.tracks.into_iter().map(project_track).collect();
+        let [dv, plus, audio] = streams.as_slice() else {
+            return Err("expected two videos and one audio track".into());
+        };
+        assert_eq!(dv.video_range_type.as_deref(), Some("DOVIWithHDR10"));
+        assert_eq!(
+            dv.extended_video_type,
+            Some(ExtendedVideoTypes::DolbyVisionWithHdr10)
+        );
+        assert_eq!(dv.profile.as_deref(), Some("Main 10"));
+        assert_eq!(dv.dv_profile, Some(8));
+        assert_eq!(dv.dv_bl_signal_compatibility_id, Some(1));
+        assert_eq!(plus.video_range_type.as_deref(), Some("HDR10Plus"));
+        assert_eq!(
+            plus.extended_video_type,
+            Some(ExtendedVideoTypes::Hdr10Plus)
+        );
+        assert_eq!(plus.dv_profile, None);
+        assert!(audio.is_atmos);
+        assert_eq!(audio.profile.as_deref(), Some("DDP Atmos"));
+        Ok(())
     }
 }

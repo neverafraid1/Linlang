@@ -30,6 +30,45 @@ fn stream_bit_rate(obj: &Map<String, Value>) -> Option<i32> {
         .map(|bps| i32::try_from(bps).unwrap_or(i32::MAX))
 }
 
+fn is_hdr10_plus(entry: &Value) -> bool {
+    let Some(name) = entry.get("side_data_type").and_then(Value::as_str) else {
+        return false;
+    };
+    // Packet and frame metadata use different names for SMPTE ST 2094-40.
+    let name = name.to_ascii_lowercase();
+    name.contains("hdr10+") || name.contains("2094-40") || name == "hdr10plus"
+}
+
+fn apply_ffprobe_video_range(ms: &mut Track, obj: &Map<String, Value>) {
+    let entries = obj
+        .get("side_data_list")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let dovi = entries.iter().find_map(|entry| {
+        let field = |key: &str| u8::try_from(entry.get(key)?.as_u64()?).ok();
+        let conf = DoviConfInfo {
+            dv_profile: field("dv_profile")?,
+            bl_compat_id: field("dv_bl_signal_compatibility_id"),
+        };
+        Some((conf, entry))
+    });
+    apply_video_range_classification(
+        ms,
+        dovi.map(|(conf, _)| conf),
+        entries.iter().any(is_hdr10_plus),
+    );
+
+    // Legacy sidecars with just a profile tag used a profile-specific label.
+    // Keep that wire format for untyped, profile-only imports.
+    if let Some((conf, entry)) = dovi
+        && entry.get("side_data_type").is_none()
+        && entry.get("dv_bl_signal_compatibility_id").is_none()
+    {
+        ms.video_range_type = Some(format!("DoviProfile{}", conf.dv_profile));
+    }
+}
+
 pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
     let raw_streams = value
         .get("streams")
@@ -108,20 +147,7 @@ pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
                     .get("r_frame_rate")
                     .and_then(Value::as_str)
                     .and_then(parse_ffprobe_rate);
-                let mut stream_dovi = None;
-                if let Some(side_data) = obj.get("side_data_list").and_then(Value::as_array) {
-                    for entry in side_data {
-                        if let Some(p) = entry
-                            .get("dv_profile")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| u8::try_from(v).ok())
-                        {
-                            stream_dovi = Some(p);
-                            break;
-                        }
-                    }
-                }
-                apply_video_range_classification(&mut ms, stream_dovi);
+                apply_ffprobe_video_range(&mut ms, obj);
             }
             TrackKind::Audio => {
                 ms.channels = strict_i32_field(obj, "channels");
@@ -129,7 +155,14 @@ pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
                 ms.channel_layout = nonempty_str_field(obj, "channel_layout")
                     .map(str::to_string)
                     .or_else(|| channel_layout_label(ms.channels));
-                ms.profile = nonempty_str_field(obj, "profile").map(str::to_string);
+                let profile = nonempty_str_field(obj, "profile");
+                let atmos = ms
+                    .codec
+                    .as_deref()
+                    .zip(profile)
+                    .and_then(|(codec, profile)| atmos_profile(codec, profile));
+                ms.is_atmos = atmos.is_some();
+                ms.profile = atmos.or(profile).map(str::to_string);
                 ms.bit_rate = stream_bit_rate(obj);
             }
             TrackKind::Subtitle => {
@@ -218,6 +251,94 @@ fn json_as_f64(value: &Value) -> Option<f64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn imports_dovi_and_hdr10_plus_side_data_without_inferring_a_base_layer() -> Result<(), String>
+    {
+        let facts = parse_ffprobe(&json!({"streams": [
+            {"codec_type":"video", "color_transfer":"smpte2084", "side_data_list":[
+                {"side_data_type":"HDR10+ Dynamic Metadata (SMPTE 2094-40)"},
+                {"side_data_type":"DOVI configuration record", "dv_profile":7, "dv_level":4, "dv_bl_signal_compatibility_id":6}
+            ]},
+            {"codec_type":"video", "side_data_list":[{"dv_profile":8, "dv_bl_signal_compatibility_id":4}]},
+            {"codec_type":"video", "side_data_list":[{"dv_profile":5, "dv_bl_signal_compatibility_id":0}]},
+            {"codec_type":"video", "color_transfer":"smpte2084", "side_data_list":[
+                {"side_data_type":"HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+            ]},
+            {"codec_type":"video", "color_transfer":"smpte2084", "side_data_list":[{"side_data_type":"Mastering display metadata"}]},
+            {"codec_type":"video", "color_transfer":"arib-std-b67"},
+            {"codec_type":"video", "side_data_list":[{"dv_profile":8, "dv_bl_signal_compatibility_id":257}]}
+        ]}))?;
+        let types: Vec<_> = facts
+            .tracks
+            .iter()
+            .filter_map(|t| t.video_range_type.as_deref())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "DOVIWithHDR10",
+                "DOVIWithHLG",
+                "DOVI",
+                "HDR10Plus",
+                "HDR10",
+                "HLG",
+                "DOVI"
+            ]
+        );
+        assert_eq!(facts.tracks[0].dv_profile, Some(7));
+        assert_eq!(facts.tracks[0].dv_bl_signal_compatibility_id, Some(6));
+        assert_eq!(facts.tracks[3].dynamic_range, Some(DynamicRange::Hdr10Plus));
+        assert_eq!(facts.tracks[6].dv_bl_signal_compatibility_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_dovi_without_compatibility_does_not_borrow_from_other_records() -> Result<(), String> {
+        let facts = parse_ffprobe(&json!({"streams": [
+            {"codec_type":"video", "color_transfer":"smpte2084", "side_data_list":[
+                {"side_data_type":"DOVI configuration record", "dv_profile":8, "dv_level":1},
+                {"dv_bl_signal_compatibility_id":4}
+            ]},
+            {"codec_type":"video", "side_data_list":[{"dv_profile":5}]}
+        ]}))?;
+        assert_eq!(facts.tracks[0].video_range_type.as_deref(), Some("DOVI"));
+        assert_eq!(facts.tracks[0].dv_bl_signal_compatibility_id, None);
+        assert_eq!(facts.tracks[1].dv_profile, Some(5));
+        assert_eq!(facts.tracks[1].dv_bl_signal_compatibility_id, None);
+        assert_eq!(
+            facts.tracks[1].video_range_type.as_deref(),
+            Some("DoviProfile5")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn imports_ffmpeg_atmos_and_joc_profiles_and_preserves_plain_audio() -> Result<(), String> {
+        let facts = parse_ffprobe(&json!({"streams": [
+            {"codec_type":"audio", "codec_name":"truehd", "profile":"Dolby TrueHD + Dolby Atmos"},
+            {"codec_type":"audio", "codec_name":"eac3", "profile":"Dolby Digital Plus + Dolby Atmos"},
+            {"codec_type":"audio", "codec_name":"eac3", "profile":"E-AC-3 JOC"},
+            {"codec_type":"audio", "codec_name":"eac3"},
+            {"codec_type":"audio", "codec_name":"aac", "profile":"LC"}
+        ]}))?;
+        let profiles: Vec<_> = facts
+            .tracks
+            .iter()
+            .map(|t| (t.profile.as_deref(), t.is_atmos))
+            .collect();
+        assert_eq!(
+            profiles,
+            [
+                (Some("TrueHD Atmos"), true),
+                (Some("DDP Atmos"), true),
+                (Some("DDP Atmos"), true),
+                (None, false),
+                (Some("LC"), false),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn parse_ffprobe_extracts_video_and_audio_bit_rates_and_mkv_bps_fallback() {

@@ -47,34 +47,112 @@ pub(super) fn pixel_bit_depth(pixel_format: &str) -> Option<i32> {
     }
 }
 
-/// Derive Emby's `VideoRange` (`"HDR"` / `"SDR"`), `VideoRangeType`, and
-/// `ExtendedVideoType` from color transfer characteristics and Dolby Vision profile.
-pub(super) fn apply_video_range_classification(ms: &mut Track, dovi_profile: Option<u8>) {
-    if let Some(p) = dovi_profile {
-        ms.video_range = Some("HDR".into());
-        ms.video_range_type = Some(format!("DoviProfile{p}"));
-        ms.dynamic_range = Some(DynamicRange::DolbyVision);
-        return;
+#[derive(Clone, Copy)]
+pub(super) struct DoviConfInfo {
+    pub dv_profile: u8,
+    pub bl_compat_id: Option<u8>,
+}
+
+/// Only the compatibility ID identifies a Dolby Vision base layer. PQ alone
+/// also occurs on streams without an HDR10-compatible base layer.
+pub(super) fn apply_video_range_classification(
+    ms: &mut Track,
+    dovi: Option<DoviConfInfo>,
+    hdr10_plus: bool,
+) {
+    ms.dv_profile = dovi.map(|conf| conf.dv_profile);
+    ms.dv_bl_signal_compatibility_id = dovi.and_then(|conf| conf.bl_compat_id);
+    let (range, label) = if let Some(conf) = dovi {
+        match conf.bl_compat_id {
+            Some(1 | 6) => (DynamicRange::DolbyVisionWithHdr10, "DOVIWithHDR10"),
+            Some(4) => (DynamicRange::DolbyVisionWithHlg, "DOVIWithHLG"),
+            _ => (DynamicRange::DolbyVision, "DOVI"),
+        }
+    } else if hdr10_plus {
+        (DynamicRange::Hdr10Plus, "HDR10Plus")
+    } else {
+        match ms
+            .color_transfer
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("smpte2084" | "smpte428") => (DynamicRange::Hdr10, "HDR10"),
+            Some("arib-std-b67") => (DynamicRange::HyperLogGamma, "HLG"),
+            _ => {
+                ms.dynamic_range = None;
+                ms.video_range = Some("SDR".into());
+                ms.video_range_type = Some("SDR".into());
+                return;
+            }
+        }
+    };
+    ms.dynamic_range = Some(range);
+    ms.video_range = Some("HDR".into());
+    ms.video_range_type = Some(label.into());
+}
+
+pub(super) const TRUEHD_ATMOS: &str = "TrueHD Atmos";
+pub(super) const DDP_ATMOS: &str = "DDP Atmos";
+
+pub(super) fn atmos_profile(codec: &str, profile: &str) -> Option<&'static str> {
+    let has = |token: &str| {
+        profile
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case(token))
+    };
+    match codec.to_ascii_lowercase().as_str() {
+        "truehd" if has("atmos") => Some(TRUEHD_ATMOS),
+        "eac3" | "e-ac-3" | "ddp" if has("atmos") || has("joc") => Some(DDP_ATMOS),
+        _ => None,
     }
-    let transfer = ms
-        .color_transfer
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    match transfer.as_str() {
-        "smpte2084" | "smpte428" => {
-            ms.video_range = Some("HDR".into());
-            ms.video_range_type = Some("HDR10".into());
-            ms.dynamic_range = Some(DynamicRange::Hdr10);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_classification_prioritizes_dovi_then_hdr10_plus_then_transfer() {
+        for (id, plus, transfer, expected) in [
+            (Some(1), true, "smpte2084", "DOVIWithHDR10"),
+            (Some(6), false, "smpte2084", "DOVIWithHDR10"),
+            (Some(4), false, "arib-std-b67", "DOVIWithHLG"),
+            (Some(0), false, "smpte2084", "DOVI"),
+            (Some(255), false, "smpte2084", "DOVI"),
+            (None, true, "smpte2084", "HDR10Plus"),
+            (None, false, "smpte2084", "HDR10"),
+            (None, false, "arib-std-b67", "HLG"),
+            (None, false, "bt709", "SDR"),
+        ] {
+            let mut track = Track {
+                color_transfer: Some(transfer.into()),
+                ..Default::default()
+            };
+            let dovi = id.map(|id| DoviConfInfo {
+                dv_profile: 8,
+                bl_compat_id: Some(id),
+            });
+            apply_video_range_classification(&mut track, dovi, plus);
+            assert_eq!(track.video_range_type.as_deref(), Some(expected));
+            assert_eq!(
+                track.video_range.as_deref(),
+                Some(if expected == "SDR" { "SDR" } else { "HDR" })
+            );
         }
-        "arib-std-b67" => {
-            ms.video_range = Some("HDR".into());
-            ms.video_range_type = Some("HLG".into());
-            ms.dynamic_range = Some(DynamicRange::HyperLogGamma);
-        }
-        _ => {
-            ms.video_range = Some("SDR".into());
-            ms.video_range_type = Some("SDR".into());
-        }
+    }
+
+    #[test]
+    fn atmos_requires_the_matching_codec_and_profile() {
+        assert_eq!(
+            atmos_profile("truehd", "Dolby TrueHD + Dolby Atmos"),
+            Some("TrueHD Atmos")
+        );
+        assert_eq!(atmos_profile("eac3", "E-AC-3 JOC"), Some("DDP Atmos"));
+        assert_eq!(atmos_profile("eac3", "DDP Atmos"), Some("DDP Atmos"));
+        assert_eq!(atmos_profile("truehd", "TrueHD"), None);
+        assert_eq!(atmos_profile("truehd", "JOC"), None);
+        assert_eq!(atmos_profile("eac3", "Dolby Digital Plus"), None);
+        assert_eq!(atmos_profile("aac", "Atmos"), None);
     }
 }

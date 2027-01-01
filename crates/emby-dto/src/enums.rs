@@ -48,6 +48,8 @@ pub enum ExtendedVideoTypes {
     Hdr10Plus,
     HyperLogGamma,
     DolbyVision,
+    DolbyVisionWithHdr10,
+    DolbyVisionWithHlg,
 }
 
 /// Emby enum: `LocationType`

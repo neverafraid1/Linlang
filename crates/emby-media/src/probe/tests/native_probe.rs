@@ -153,7 +153,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
     }
     let mut hdr_ms = Track::default();
     unsafe { populate_video_stream_params(&mut hdr_ms, hevc.as_ptr()) };
-    apply_video_range_classification(&mut hdr_ms, None);
+    apply_video_range_classification(&mut hdr_ms, None, false);
     assert_eq!(hdr_ms.width, Some(3840));
     assert_eq!(hdr_ms.height, Some(2160));
     assert_eq!(hdr_ms.profile.as_deref(), Some("Main 10"));
@@ -242,10 +242,75 @@ fn safely_handles_corrupt_vui_discriminants_and_dovi_side_data() {
         let p = dovi_params.as_mut_ptr();
         (*p).coded_side_data = &mut side_data_entry;
         (*p).nb_coded_side_data = 1;
-        let detected = detect_dovi_profile_from_codecpar(p);
+        let (dovi, hdr10_plus) = video_side_data_from_codecpar(p);
         (*p).coded_side_data = std::ptr::null_mut();
         (*p).nb_coded_side_data = 0;
-        assert_eq!(detected, Some(8));
+        assert_eq!(
+            dovi.map(|conf| (conf.dv_profile, conf.bl_compat_id)),
+            Some((8, None))
+        );
+        assert!(!hdr10_plus);
+    }
+}
+
+#[test]
+fn detects_hdr10_plus_on_codec_parameters() {
+    use ffmpeg_sys_next as ffi;
+
+    let mut params = OwnedCodecParameters::new();
+    let mut data = [1_u8];
+    let mut entry = ffi::AVPacketSideData {
+        data: data.as_mut_ptr(),
+        size: data.len(),
+        type_: ffi::AVPacketSideDataType::AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
+    };
+    // SAFETY: The borrowed side data is detached before the parameters are freed.
+    let (dovi, hdr10_plus) = unsafe {
+        let p = params.as_mut_ptr();
+        (*p).coded_side_data = &mut entry;
+        (*p).nb_coded_side_data = 1;
+        let detected = video_side_data_from_codecpar(p);
+        (*p).coded_side_data = std::ptr::null_mut();
+        (*p).nb_coded_side_data = 0;
+        detected
+    };
+    let mut track = Track::default();
+    apply_video_range_classification(&mut track, dovi, hdr10_plus);
+    assert_eq!(track.dynamic_range, Some(DynamicRange::Hdr10Plus));
+}
+
+#[test]
+fn native_atmos_profiles_are_codec_specific() {
+    use ffmpeg_sys_next::{self as ffi, AVCodecID::*};
+
+    for (codec, profile, label) in [
+        (
+            AV_CODEC_ID_TRUEHD,
+            ffi::AV_PROFILE_TRUEHD_ATMOS,
+            Some("TrueHD Atmos"),
+        ),
+        (
+            AV_CODEC_ID_EAC3,
+            ffi::AV_PROFILE_EAC3_DDP_ATMOS,
+            Some("DDP Atmos"),
+        ),
+        (AV_CODEC_ID_TRUEHD, -99, None),
+        (AV_CODEC_ID_EAC3, -99, None),
+        (AV_CODEC_ID_DTS, 30, Some("DTS-ES")),
+    ] {
+        let mut params = OwnedCodecParameters::new();
+        let mut track = Track::default();
+        // SAFETY: This test owns the allocated parameters for the entire call.
+        unsafe {
+            (*params.as_mut_ptr()).codec_id = codec;
+            (*params.as_mut_ptr()).profile = profile;
+            populate_audio_stream_params(&mut track, params.as_ptr());
+        }
+        assert_eq!(track.profile.as_deref(), label);
+        assert_eq!(
+            track.is_atmos,
+            matches!(label, Some("TrueHD Atmos" | "DDP Atmos"))
+        );
     }
 }
 

@@ -88,6 +88,8 @@ impl PathFormat {
 pub struct PrefixOverride {
     pub from: String,
     pub to: String,
+    pub(crate) from_is_unc: bool,
+    pub(crate) to_is_unc: bool,
 }
 
 /// Storage backing a server path, independent of the target's existence.
@@ -140,16 +142,25 @@ pub fn parse_prefix_overrides(raw: &str) -> Result<Vec<PrefixOverride>, String> 
         if rhs.contains("=>") {
             return Err(invalid());
         }
-        let Some(from) = PathFormat::canonical(lhs.trim()) else {
+        let lhs_trimmed = lhs.trim();
+        let rhs_trimmed = rhs.trim();
+        let from_is_unc = lhs_trimmed.starts_with(r"\\");
+        let to_is_unc = rhs_trimmed.starts_with(r"\\");
+        let Some(from) = PathFormat::canonical(lhs_trimmed) else {
             return Err(invalid());
         };
-        let Some(to) = PathFormat::canonical(rhs.trim()) else {
+        let Some(to) = PathFormat::canonical(rhs_trimmed) else {
             return Err(invalid());
         };
         if !sources.insert(from.clone()) {
             return Err(format!("Duplicate CloudDrive path prefix on line {number}"));
         }
-        rules.push(PrefixOverride { from, to });
+        rules.push(PrefixOverride {
+            from,
+            to,
+            from_is_unc,
+            to_is_unc,
+        });
     }
     rules.sort_by(|a, b| {
         b.from
@@ -228,11 +239,15 @@ impl<'a> MountMatch<'a> {
 // resolves a leading // like /, even though the portable formatter retains
 // // for UNC round trips.
 fn canonical_write_path(path: &str) -> Option<String> {
+    canonical_write_path_with_unc(path, path.starts_with(r"\\"))
+}
+
+fn canonical_write_path_with_unc(path: &str, preserve_unc: bool) -> Option<String> {
     let mut root = PathFormat::canonical(path)?;
     if root.contains('\0') || (path.starts_with('\\') && !root.starts_with("//")) {
         return None;
     }
-    if cfg!(unix) && path.starts_with("//") && root.starts_with("//") {
+    if cfg!(unix) && !preserve_unc && path.starts_with("//") && root.starts_with("//") {
         root.remove(0);
     }
     if let Some(unc) = root.strip_prefix("//") {
@@ -250,12 +265,21 @@ fn normalize_write_overrides(
     let mut seen_from = std::collections::HashSet::with_capacity(overrides.len());
     let mut seen_to = std::collections::HashSet::with_capacity(overrides.len());
     for rule in overrides {
-        let from = canonical_write_path(&rule.from).ok_or("Invalid CloudDrive2 prefix override")?;
-        let to = canonical_write_path(&rule.to).ok_or("Invalid CloudDrive2 prefix override")?;
+        let from_is_unc = rule.from_is_unc || rule.from.starts_with(r"\\");
+        let to_is_unc = rule.to_is_unc || rule.to.starts_with(r"\\");
+        let from = canonical_write_path_with_unc(&rule.from, from_is_unc)
+            .ok_or("Invalid CloudDrive2 prefix override")?;
+        let to = canonical_write_path_with_unc(&rule.to, to_is_unc)
+            .ok_or("Invalid CloudDrive2 prefix override")?;
         if !seen_from.insert(from.clone()) || !seen_to.insert(to.clone()) {
             return Err("Ambiguous CloudDrive2 prefix override");
         }
-        normalized.push(PrefixOverride { from, to });
+        normalized.push(PrefixOverride {
+            from,
+            to,
+            from_is_unc,
+            to_is_unc,
+        });
     }
     normalized.sort_by(|a, b| {
         b.from
@@ -633,6 +657,8 @@ mod tests {
             vec![PrefixOverride {
                 from: "relative".into(),
                 to: "/media".into(),
+                from_is_unc: false,
+                to_is_unc: false,
             }],
         ] {
             for path in ["/media/new.mkv", "//media/new.mkv", "/local/new.mkv"] {
@@ -657,6 +683,28 @@ mod tests {
                 StorageRoute::CloudDrive { cloud_path, .. } if cloud_path == "/drive/new.mkv"
             ));
         }
+    }
+
+    #[test]
+    fn classification_preserves_unc_override_targets_without_falling_back_to_local()
+    -> Result<(), String> {
+        let rules = parse_prefix_overrides(r"/cd=>\\nas\share")?;
+        let mounts = [mount("/cd", "/drive", true)];
+        assert_eq!(
+            PathResolver::classify_route(r"\\nas\share\new.mkv", &mounts, &rules),
+            StorageRoute::CloudDrive {
+                cloud_path: "/drive/new.mkv".into(),
+                mount_root: "//nas/share".into(),
+                drive_key: "drive".into(),
+                read_only: false,
+                is_mounted: true,
+            }
+        );
+        assert!(matches!(
+            PathResolver::classify_route(r"\\nas\share\new.mkv", &[], &rules),
+            StorageRoute::CloudDriveUnavailable { .. }
+        ));
+        Ok(())
     }
 
     #[test]

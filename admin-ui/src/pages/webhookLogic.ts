@@ -10,6 +10,10 @@ export const TELEGRAM_PLUGIN_ID = 'f4b9e6a2-7c31-4d8e-9a52-1b6e4c8d3f01'
 export const TELEGRAM_SETUP_MODULE_URL = 'web/configurationpage?name=telegrameditorjs'
 export const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
 export const WEBHOOK_DEFAULT_EVENTS = ['library.new', 'playback.start', 'playback.stop'] as const
+export const ARCHIVE_EVENTS = {
+  'archive.washed': '洗版升级',
+  'archive.needs_confirmation': '归档待确认',
+} as const
 export const TELEGRAM_RECOMMENDED_EVENTS = ['library.new', 'scheduledtasks.failed', 'user.authenticationfailed'] as const
 export const TELEGRAM_IMAGE_MODE_LABELS: Record<TelegramImageMode, string> = {
   backdrop_first: '横版背景图优先',

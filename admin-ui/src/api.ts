@@ -8,6 +8,7 @@ import { systemClient } from './api/clients/system.js'
 import { integrationsClient } from './api/clients/integrations.js'
 import { playbackClient } from './api/clients/playback.js'
 import { migrationClient } from './api/clients/migration.js'
+import { archiveClient } from './api/index.js'
 
 export { ApiError } from './lib/httpError.js'
 export * from './api/models/index.js'
@@ -15,6 +16,7 @@ export { captureSession, imageUrl, logSocketUrl, remoteImageUrl, watchIdentity }
 export { retryAdminEvents, subscribeAdminEvents, type AdminWsEvent } from './api/adminEvents.js'
 
 export const api = {
+  archive: archiveClient,
   ...usersClient,
   ...librariesClient,
   ...coverGeneratorClient,

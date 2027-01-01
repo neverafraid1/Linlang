@@ -3,6 +3,7 @@ import { Outlet, NavLink, useLocation, useNavigate } from 'react-router'
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
 import {
   Activity,
+  Archive,
   ArrowRightLeft,
   BarChart3,
   Clock3,
@@ -39,7 +40,8 @@ import linlangMark from '../assets/linlang-mark.svg'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 import type { CurrentUserContext } from '../lib/useCurrentUser'
-import { AlertBanner, LoadingState } from './ui/primitives'
+import { AlertBanner, Badge, LoadingState } from './ui/primitives'
+import { ReviewCount, useReviewCount } from '../pages/archive/ReviewCount'
 import { Button } from './ui/button'
 import {
   DropdownMenu,
@@ -90,10 +92,16 @@ const navGroups: NavGroup[] = [
     ],
   },
   {
-    label: '管理',
+    label: '媒体管理',
     items: [
       { to: '/libraries', label: '媒体库', icon: FolderKanban, adminOnly: true },
+      { to: '/archive', label: '归档与洗版', icon: Archive, adminOnly: true },
       { to: '/metadata', label: '元数据', icon: PenLine, adminOnly: true },
+    ],
+  },
+  {
+    label: '管理',
+    items: [
       { to: '/users', label: '用户', icon: Users, adminOnly: true },
       { to: '/sessions', label: '活跃会话', icon: MonitorSmartphone, adminOnly: true },
       { to: '/devices', label: '设备', icon: Smartphone, adminOnly: true },
@@ -149,6 +157,9 @@ export default function Layout() {
   const [quickSearch, setQuickSearch] = useState('')
 
   const isAdmin = currentUser?.isAdmin === true
+  const [navVisited, setNavVisited] = useState(false)
+  const eagerCount = location.pathname === '/dashboard' || location.pathname === '/archive'
+  const reviews = useReviewCount(isAdmin && (eagerCount || mobileOpen || navVisited))
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -304,7 +315,8 @@ export default function Layout() {
           </Button>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5" aria-label="主导航">
+        <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-5" aria-label="主导航"
+          onPointerEnter={() => setNavVisited(true)} onFocusCapture={() => setNavVisited(true)}>
           {visibleGroups.map(group => (
             <div key={group.label}>
               <div className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-ink-faint">
@@ -328,6 +340,9 @@ export default function Layout() {
                     >
                       <Icon className="h-[17px] w-[17px] shrink-0" strokeWidth={1.85} />
                       <span className="truncate">{item.label}</span>
+                      {item.to === '/archive' && !!reviews.count && (
+                        <Badge tone="warning" className="ml-auto">{reviews.count}</Badge>
+                      )}
                     </NavLink>
                   )
                 })}
@@ -455,9 +470,11 @@ export default function Layout() {
             )}
             <div key={location.pathname} className="page-enter">
               <Suspense fallback={<LoadingState />}>
-                <Outlet context={{
-                  user: currentUser, isAdmin, loading: userLoading, refresh: loadCurrentUser,
-                } satisfies CurrentUserContext} />
+                <ReviewCount.Provider value={reviews}>
+                  <Outlet context={{
+                    user: currentUser, isAdmin, loading: userLoading, refresh: loadCurrentUser,
+                  } satisfies CurrentUserContext} />
+                </ReviewCount.Provider>
               </Suspense>
             </div>
           </div>

@@ -2,7 +2,7 @@ import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } fro
 import { StringListInput } from '../components/StringListInput'
 import { TelegramEditorFields } from './TelegramEditorFields'
 import {
-  buildNotificationPayload, compactUserId, DEFAULT_TELEGRAM_API_BASE_URL, emptyEditor, emptyTelegramEditor,
+  ARCHIVE_EVENTS, buildNotificationPayload, compactUserId, DEFAULT_TELEGRAM_API_BASE_URL, emptyEditor, emptyTelegramEditor,
   fromNotificationInfo, isTelegramNotifier, normalizeTelegramApiBaseUrl, normalizeTelegramImageMode,
   switchEditorChannel, TELEGRAM_IMAGE_MODE_LABELS, TELEGRAM_RECOMMENDED_EVENTS, toggleWebhookUser,
   webhookScope, type EditorFormState, type NotificationChannel,
@@ -54,6 +54,7 @@ import { formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
 
 const CATEGORY_LABELS: Record<string, string> = {
+  archive: '归档与洗版',
   library: '媒体库',
   playback: '播放',
   userdata: '用户状态',
@@ -63,6 +64,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 }
 
 const EVENT_LABELS: Record<string, string> = {
+  ...ARCHIVE_EVENTS,
   'library.new': '新增媒体入库',
   'library.deleted': '媒体已删除',
   'playback.start': '开始播放',
@@ -846,7 +848,7 @@ export default function WebhooksPage() {
                             <span className="truncate font-medium">
                               {EVENT_LABELS[ev.Id] || ev.Name}
                             </span>
-                            <span className="ml-auto font-mono text-[10px] text-ink-faint">
+                            <span className="ml-auto min-w-0 break-all text-right font-mono text-[10px] text-ink-faint">
                               {ev.Id}
                             </span>
                           </label>

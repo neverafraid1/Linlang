@@ -17,6 +17,7 @@ import ScrobbleProviderPage from './pages/ScrobbleProviderPage'
 const DashboardPage = lazy(() => import('./pages/DashboardPage'))
 const UsersPage = lazy(() => import('./pages/UsersPage'))
 const LibrariesPage = lazy(() => import('./pages/LibrariesPage'))
+const ArchivePage = lazy(() => import('./pages/ArchivePage'))
 const SessionsPage = lazy(() => import('./pages/SessionsPage'))
 const ScheduledTasksPage = lazy(() => import('./pages/ScheduledTasksPage'))
 const LogsPage = lazy(() => import('./pages/LogsPage'))
@@ -68,6 +69,7 @@ export default function App() {
         <Route path="search" element={<SearchPage />} />
         <Route path="users" element={<RequireAdmin><UsersPage /></RequireAdmin>} />
         <Route path="libraries" element={<RequireAdmin><LibrariesPage /></RequireAdmin>} />
+        <Route path="archive" element={<RequireAdmin><ArchivePage /></RequireAdmin>} />
         <Route path="library-display" element={<LibraryDisplayPage />} />
         <Route path="enhancements" element={<RequireAdmin><EnhancementsPage /></RequireAdmin>} />
         <Route path="smart-curation" element={<RequireAdmin><SmartCurationPage /></RequireAdmin>} />

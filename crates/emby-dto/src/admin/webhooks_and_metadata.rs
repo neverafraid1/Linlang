@@ -11,7 +11,7 @@ fn default_notifier_key() -> String {
     "webhooks".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct UserNotificationInfo {
@@ -51,6 +51,13 @@ pub struct UserNotificationInfo {
     #[serde(default)]
     #[cfg_attr(feature = "ts-bindings", ts(type = "Record<string, string>"))]
     pub options: HashMap<String, String>,
+    // Request-only. Never echo the Telegram bot token to the client.
+    #[serde(default, skip_serializing)]
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub bot_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub has_bot_token: Option<bool>,
     // Request-only. Never echo header values to the client.
     #[serde(default, skip_serializing)]
     #[cfg_attr(feature = "ts-bindings", ts(optional, type = "Record<string, string>"))]
@@ -63,6 +70,19 @@ pub struct UserNotificationInfo {
     pub has_custom_headers: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub custom_header_names: Vec<String>,
+}
+
+impl std::fmt::Debug for UserNotificationInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserNotificationInfo")
+            .field("notifier_key", &self.notifier_key)
+            .field("id", &self.id)
+            .field("enabled", &self.enabled)
+            .field("bot_token", &"[REDACTED]")
+            .field("has_bot_token", &self.has_bot_token)
+            .field("has_custom_headers", &self.has_custom_headers)
+            .finish_non_exhaustive()
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -87,6 +107,8 @@ pub struct WebhookDeliveryRecord {
     pub timestamp: DateTime<Utc>,
     pub endpoint_id: String,
     pub endpoint_name: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub notifier_key: Option<String>,
     pub target_host: String,
     pub event: String,
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
@@ -176,6 +198,28 @@ mod tests {
             "Options": {"Url": "https://example.org/hooks", "EnableMultipartFormData": "false"},
             "HasCustomHeaders": true, "CustomHeaderNames": ["X-Example"]
         }))
+    }
+
+    #[test]
+    fn telegram_bot_token_is_write_only_and_never_serialized() -> serde_json::Result<()> {
+        let token = "123456:AAH_test_token_value_123456";
+        let notification: UserNotificationInfo = from_value(json!({
+            "NotifierKey": "telegram", "BotToken": token, "HasBotToken": true
+        }))?;
+        assert_eq!(notification.bot_token.as_deref(), Some(token));
+        assert!(!format!("{notification:?}").contains(token));
+        let wire = to_value(&notification)?;
+        assert!(wire.get("BotToken").is_none());
+        assert_eq!(wire["HasBotToken"], true);
+
+        let mut record = json!({
+            "Timestamp": "2026-12-23T10:00:00Z", "EndpointId": "endpoint", "EndpointName": "Test",
+            "TargetHost": "api.telegram.org", "Event": "library.new", "Success": true,
+            "LatencyMs": 5
+        });
+        assert_wire::<WebhookDeliveryRecord>(record.clone())?;
+        record["NotifierKey"] = json!("telegram");
+        assert_wire::<WebhookDeliveryRecord>(record)
     }
 
     #[test]

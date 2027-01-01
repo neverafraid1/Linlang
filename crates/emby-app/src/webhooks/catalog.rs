@@ -3,10 +3,20 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use super::telegram::config::{
+    DEFAULT_BULK_DIGEST_THRESHOLD, DEFAULT_DEBOUNCE_SECONDS, DEFAULT_EDIT_WINDOW_MINUTES,
+    DEFAULT_MAX_BATCH_SECONDS, DEFAULT_TELEGRAM_API_BASE_URL, TelegramImageMode,
+};
+use crate::{AppError, AppResult};
+
 pub const NOTIFIER_KEY: &str = "webhooks";
 pub const WEBHOOK_PLUGIN_ID: &str = "85a7b1d4-fbda-4e85-a0a2-ac303c9946a4";
 pub const SERVICE_NAME: &str = "Webhooks";
 pub const SETUP_MODULE_URL: &str = "web/configurationpage?name=webhookeditorjs";
+pub const TELEGRAM_NOTIFIER_KEY: &str = "telegram";
+pub const TELEGRAM_PLUGIN_ID: &str = "f4b9e6a2-7c31-4d8e-9a52-1b6e4c8d3f01";
+pub const TELEGRAM_SERVICE_NAME: &str = "Telegram";
+pub const TELEGRAM_SETUP_MODULE_URL: &str = "web/configurationpage?name=telegrameditorjs";
 pub const DEFAULT_SERVER_NAME: &str = "Linlang";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,12 +144,20 @@ pub fn notification_categories() -> Vec<NotificationCategoryInfo> {
 }
 
 pub fn notification_services() -> Vec<NotificationServiceInfo> {
-    vec![NotificationServiceInfo {
-        name: SERVICE_NAME.to_string(),
-        id: NOTIFIER_KEY.to_string(),
-        plugin_id: WEBHOOK_PLUGIN_ID.to_string(),
-        setup_module_url: SETUP_MODULE_URL.to_string(),
-    }]
+    vec![
+        NotificationServiceInfo {
+            name: SERVICE_NAME.to_string(),
+            id: NOTIFIER_KEY.to_string(),
+            plugin_id: WEBHOOK_PLUGIN_ID.to_string(),
+            setup_module_url: SETUP_MODULE_URL.to_string(),
+        },
+        NotificationServiceInfo {
+            name: TELEGRAM_SERVICE_NAME.to_string(),
+            id: TELEGRAM_NOTIFIER_KEY.to_string(),
+            plugin_id: TELEGRAM_PLUGIN_ID.to_string(),
+            setup_module_url: TELEGRAM_SETUP_MODULE_URL.to_string(),
+        },
+    ]
 }
 
 pub fn default_notification_info() -> UserNotificationInfo {
@@ -161,6 +179,8 @@ pub fn default_notification_info() -> UserNotificationInfo {
         is_self_notification: false,
         group_items: true,
         options,
+        bot_token: None,
+        has_bot_token: None,
         custom_headers: None,
         clear_custom_headers: None,
         has_custom_headers: None,
@@ -168,9 +188,135 @@ pub fn default_notification_info() -> UserNotificationInfo {
     }
 }
 
+pub fn default_telegram_notification_info() -> UserNotificationInfo {
+    let options = HashMap::from([
+        ("ApiBaseUrl".into(), DEFAULT_TELEGRAM_API_BASE_URL.into()),
+        (
+            "ImageMode".into(),
+            TelegramImageMode::default().as_str().into(),
+        ),
+        ("DisableNotification".into(), "false".into()),
+        (
+            "DebounceSeconds".into(),
+            DEFAULT_DEBOUNCE_SECONDS.to_string(),
+        ),
+        (
+            "MaxBatchSeconds".into(),
+            DEFAULT_MAX_BATCH_SECONDS.to_string(),
+        ),
+        (
+            "EditWindowMinutes".into(),
+            DEFAULT_EDIT_WINDOW_MINUTES.to_string(),
+        ),
+        (
+            "BulkDigestThreshold".into(),
+            DEFAULT_BULK_DIGEST_THRESHOLD.to_string(),
+        ),
+    ]);
+    UserNotificationInfo {
+        notifier_key: TELEGRAM_NOTIFIER_KEY.into(),
+        setup_module_url: Some(TELEGRAM_SETUP_MODULE_URL.into()),
+        service_name: Some(TELEGRAM_SERVICE_NAME.into()),
+        plugin_id: Some(TELEGRAM_PLUGIN_ID.into()),
+        friendly_name: String::new(),
+        id: None,
+        enabled: true,
+        user_ids: Vec::new(),
+        device_ids: Vec::new(),
+        library_ids: Vec::new(),
+        event_ids: vec![
+            "library.new".into(),
+            "scheduledtasks.failed".into(),
+            "user.authenticationfailed".into(),
+        ],
+        user_id: None,
+        is_self_notification: false,
+        group_items: true,
+        options,
+        bot_token: None,
+        has_bot_token: Some(false),
+        custom_headers: None,
+        clear_custom_headers: None,
+        has_custom_headers: None,
+        custom_header_names: Vec::new(),
+    }
+}
+
+pub fn default_notification_info_for(
+    notifier_key: Option<&str>,
+) -> AppResult<UserNotificationInfo> {
+    let key = notifier_key.unwrap_or_default().trim();
+    if key.is_empty() || key.eq_ignore_ascii_case(NOTIFIER_KEY) {
+        Ok(default_notification_info())
+    } else if key.eq_ignore_ascii_case(TELEGRAM_NOTIFIER_KEY) {
+        Ok(default_telegram_notification_info())
+    } else {
+        Err(AppError::ValidationError(format!(
+            "Unsupported NotifierKey '{key}'"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_services_keep_webhooks_first_and_register_telegram() {
+        let services = notification_services();
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].id, "webhooks");
+        assert_eq!(services[0].plugin_id, WEBHOOK_PLUGIN_ID);
+        assert_eq!(services[1].id, "telegram");
+        assert_eq!(services[1].name, "Telegram");
+        assert_eq!(services[1].plugin_id, TELEGRAM_PLUGIN_ID);
+        assert_eq!(services[1].setup_module_url, TELEGRAM_SETUP_MODULE_URL);
+    }
+
+    #[test]
+    fn default_notification_info_selects_only_supported_services() -> AppResult<()> {
+        for key in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("webhooks"),
+            Some("Webhooks"),
+        ] {
+            let defaults = default_notification_info_for(key)?;
+            assert_eq!(defaults.notifier_key, NOTIFIER_KEY);
+            assert_eq!(defaults.has_bot_token, None);
+            assert_eq!(defaults.options["EnableMultipartFormData"], "true");
+        }
+        for key in ["telegram", "TeleGram", " telegram "] {
+            let defaults = default_notification_info_for(Some(key))?;
+            assert_eq!(defaults.notifier_key, TELEGRAM_NOTIFIER_KEY);
+            assert_eq!(defaults.plugin_id.as_deref(), Some(TELEGRAM_PLUGIN_ID));
+            assert_eq!(defaults.has_bot_token, Some(false));
+            assert_eq!(defaults.bot_token, None);
+            assert!(defaults.group_items && defaults.enabled);
+            assert_eq!(
+                defaults.event_ids,
+                [
+                    "library.new",
+                    "scheduledtasks.failed",
+                    "user.authenticationfailed"
+                ]
+            );
+            assert!(!defaults.options.contains_key("BotToken"));
+            assert_eq!(defaults.options["ApiBaseUrl"], "https://api.telegram.org");
+            assert_eq!(defaults.options["ImageMode"], "backdrop_first");
+            assert_eq!(defaults.options["DisableNotification"], "false");
+            assert_eq!(defaults.options["DebounceSeconds"], "30");
+            assert_eq!(defaults.options["MaxBatchSeconds"], "180");
+            assert_eq!(defaults.options["EditWindowMinutes"], "15");
+            assert_eq!(defaults.options["BulkDigestThreshold"], "5");
+        }
+        assert!(matches!(
+            default_notification_info_for(Some("unknown")),
+            Err(AppError::ValidationError(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn catalog_contains_emby_standard_events_and_plugin_id() {

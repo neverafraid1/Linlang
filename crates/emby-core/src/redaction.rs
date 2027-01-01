@@ -38,7 +38,8 @@ macro_rules! sensitive_query_keys {
     () => {
         concat!(
             r"(?:api(?:[-_]|%5f|%2d)?key|x(?:[-_]|%5f|%2d)(?:emby|mediabrowser)(?:[-_]|%5f|%2d)token|",
-            r"token|(?:access|refresh)(?:[-_]|%5f|%2d)?token|(?:current|new)?(?:[-_]|%5f|%2d)?(?:password|pw)|",
+            r"token|(?:access|refresh)(?:[-_]|%5f|%2d)?token|bot(?:[-_]|%5f|%2d)?token|",
+            r"(?:current|new)?(?:[-_]|%5f|%2d)?(?:password|pw)|",
             r"pin|secret|client(?:[-_]|%5f|%2d)?secret|sig|sign|signature|auth|key|k|cookie|",
             r"x(?:[-_]|%5f|%2d)(?:amz|goog)(?:[-_]|%5f|%2d)(?:signature|credential|security(?:[-_]|%5f|%2d)token))"
         )
@@ -72,6 +73,21 @@ pub fn redact_log_text(input: &str) -> Cow<'_, str> {
     }
 
     mask_secrets(input)
+}
+
+/// Also remove a known token from unstructured Telegram error messages.
+pub fn redact_telegram_token(text: &str, token: &str) -> String {
+    let mut redacted = redact_log_text(text).into_owned();
+    let trimmed = token.trim();
+    if !trimmed.is_empty() {
+        redacted = redacted.replace(trimmed, "[REDACTED]");
+        if trimmed.contains(':') {
+            for separator in ["%3A", "%3a"] {
+                redacted = redacted.replace(&trimmed.replace(':', separator), "[REDACTED]");
+            }
+        }
+    }
+    redacted
 }
 
 fn mask_secrets(input: &str) -> Cow<'_, str> {
@@ -115,6 +131,10 @@ fn mask_secrets(input: &str) -> Cow<'_, str> {
     );
     mask!(r#"(?i)(/Auth/Keys/)[^/\s?&#'"]+"#, "${1}[REDACTED]");
     mask!(
+        r#"(?i)(/bot)[0-9]{5,20}(?::|%3a)[A-Za-z0-9_%-]{10,}"#,
+        "${1}[REDACTED]"
+    );
+    mask!(
         r"(?i)\b((?:Set[-_])?Cookie\s*:\s*)[^\r\n]+",
         "${1}[REDACTED]"
     );
@@ -150,6 +170,7 @@ fn mask_secrets(input: &str) -> Cow<'_, str> {
     mask!(
         concat!(
             r"(?i)((?:^|[\s,({\[;])(?:(?:password|pw|api[-_]?key|access[-_]?token|refresh[-_]?token|",
+            r"bot(?:[-_]|%5f|%2d)?token|",
             r#"secret|tmdb[-_]?api[-_]?key|webhook[-_]?secret|x_emby_token)\s*[:=]|cookie\s*=)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"&})\]]+)"#
         ),
         "${1}[REDACTED]"
@@ -410,6 +431,61 @@ mod tests {
             );
         }
         assert!(!is_sensitive_query_key("display_key"));
+    }
+
+    #[test]
+    fn redacts_telegram_bot_tokens_in_urls_json_and_debug() {
+        for (separator, method) in [
+            (":", "sendPhoto"),
+            ("%3A", "sendMessage"),
+            ("%3a", "sendMessage"),
+        ] {
+            let url = format!(
+                "https://api.telegram.org/bot123456789{separator}AAH_secret_token_value_123456/{method}"
+            );
+            assert_eq!(
+                redact_log_text(&url),
+                format!("https://api.telegram.org/bot[REDACTED]/{method}")
+            );
+        }
+        for input in [
+            r#"{"BotToken":"123456:secret_token_1234567890"}"#,
+            r#"body="{\"BotToken\":\"123456:secret_token_1234567890\"}""#,
+            r#"BotToken: "123456:secret_token_1234567890""#,
+            r#"bot_token: "123456:secret_token_1234567890""#,
+            "bot_token=123456:secret_token_1234567890",
+        ] {
+            let redacted = redact_log_text(input);
+            assert!(!redacted.contains("secret_token_1234567890"));
+            assert!(redacted.contains("[REDACTED]"));
+        }
+        for key in [
+            "BotToken",
+            "bot_token",
+            "bot-token",
+            "bot%5Ftoken",
+            "bot%2Dtoken",
+            "bottoken",
+        ] {
+            assert!(is_sensitive_query_key(key));
+            assert!(is_embedded_sensitive_key(key));
+            let query = format!("?{key}=123456:secret_token_1234567890&limit=1");
+            assert_eq!(
+                redact_log_text(&query),
+                format!("?{key}=[REDACTED]&limit=1")
+            );
+        }
+        assert_eq!(
+            redact_telegram_token("error at /bot123:abc/sendPhoto token=123:abc", "123:abc"),
+            "error at /bot[REDACTED]/sendPhoto token=[REDACTED]"
+        );
+        for path in ["/bot123%3Aabc/sendPhoto", "/bot123%3aabc/sendPhoto"] {
+            assert_eq!(
+                redact_telegram_token(path, " 123:abc "),
+                "/bot[REDACTED]/sendPhoto"
+            );
+        }
+        assert_eq!(redact_telegram_token("plain text", " "), "plain text");
     }
 
     #[test]

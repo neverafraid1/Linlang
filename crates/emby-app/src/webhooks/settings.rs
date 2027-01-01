@@ -100,6 +100,8 @@ fn row_to_notification_info(row: &UserNotificationRow) -> AppResult<UserNotifica
         is_self_notification: row.is_self_notification,
         group_items: row.group_items,
         options,
+        bot_token: None,
+        has_bot_token: None,
         custom_headers: None,
         clear_custom_headers: None,
         has_custom_headers,

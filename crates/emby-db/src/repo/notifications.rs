@@ -77,6 +77,18 @@ pub async fn list_by_user(pool: &PgPool, user_id: Uuid) -> DbResult<Vec<UserNoti
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
+pub async fn list_enabled(pool: &PgPool) -> DbResult<Vec<UserNotificationRow>> {
+    let rows = UserNotifications::find()
+        .filter(Column::NotifierKey.is_in(["webhooks", "telegram"]))
+        .filter(Column::Enabled.eq(true))
+        .order_by_asc(Column::CreatedAt)
+        .order_by_asc(Column::Id)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
+}
+
 pub async fn list_enabled_webhooks(pool: &PgPool) -> DbResult<Vec<UserNotificationRow>> {
     let rows = UserNotifications::find()
         .filter(Column::NotifierKey.eq("webhooks"))

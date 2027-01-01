@@ -1213,6 +1213,7 @@ pub(super) fn delivery_record(
         timestamp: Utc::now(),
         endpoint_id: config.id.to_string(),
         endpoint_name: config.friendly_name.clone(),
+        notifier_key: None,
         target_host,
         event: event.to_owned(),
         status_code,

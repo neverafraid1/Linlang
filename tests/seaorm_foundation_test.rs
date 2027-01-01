@@ -54,7 +54,7 @@ async fn seaorm_entities_cover_all_public_tables() {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(live_tables.len(), 45);
+    assert_eq!(live_tables.len(), 49);
     assert_eq!(live_tables, emby_db::covered_seaorm_table_names());
 }
 

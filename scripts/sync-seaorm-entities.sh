@@ -91,7 +91,7 @@ for migration in migrations/pg19/[0-9]*.sql; do
     "${db[@]}" -1 -f "$migration" >/dev/null
 done
 "${db[@]}" -Atc "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE \"C\"" > "$work/tables"
-[[ $(wc -l < "$work/tables") == 45 ]] || { echo "Expected 45 target tables" >&2; exit 1; }
+[[ $(wc -l < "$work/tables") == 49 ]] || { echo "Expected 49 target tables" >&2; exit 1; }
 # Stage and validate before changing any checked-in entity.
 unset DATABASE_SCHEMA
 sea-orm-cli generate entity --output-dir "$work/entities" \

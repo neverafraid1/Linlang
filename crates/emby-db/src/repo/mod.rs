@@ -214,6 +214,7 @@ pub(crate) fn parent_scope_sql(alias: &str, parent_param: &str, recursive_param:
 
 pub mod activity;
 pub mod api_keys;
+pub mod archive;
 pub mod collections;
 pub mod devices;
 pub mod episode_catalog;

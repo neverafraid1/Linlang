@@ -3,6 +3,10 @@
 pub mod activity_log;
 pub mod activity_log_user_ids;
 pub mod api_keys;
+pub mod archive_jobs;
+pub mod archive_naming_rules;
+pub mod archive_quality_profiles;
+pub mod archive_tasks;
 pub mod collection_items;
 pub mod collections;
 pub mod content_identities;

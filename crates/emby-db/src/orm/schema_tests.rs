@@ -14,6 +14,7 @@ use std::{collections::BTreeSet, str::FromStr};
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+const ARCHIVE: &str = include_str!("../../../../migrations/pg19/011_archive_and_wash.sql");
 
 #[derive(Default, Debug, PartialEq)]
 struct Mapping {
@@ -68,6 +69,10 @@ impl Mapping {
         graph.add(activity_log::Entity);
         graph.add(activity_log_user_ids::Entity);
         graph.add(api_keys::Entity);
+        graph.add(archive_jobs::Entity);
+        graph.add(archive_naming_rules::Entity);
+        graph.add(archive_quality_profiles::Entity);
+        graph.add(archive_tasks::Entity);
         graph.add(collection_items::Entity);
         graph.add(collections::Entity);
         graph.add(content_identities::Entity);
@@ -183,15 +188,79 @@ impl Mapping {
 #[test]
 fn target_mapping_cardinality() {
     let graph = Mapping::entities();
-    assert_eq!(graph.primary.len(), 45);
-    assert_eq!(graph.columns.len(), 444);
-    assert_eq!(graph.foreign.len(), 57);
+    assert_eq!(graph.primary.len(), 49);
+    assert_eq!(graph.columns.len(), 507);
+    assert_eq!(graph.foreign.len(), 63);
     assert!(
         !graph
             .unique_columns
             .contains(&("taxonomy_items".into(), "item_type".into())),
         "taxonomy_items.item_type must not be marked single-column unique"
     );
+}
+
+#[test]
+fn archive_constraints_match_migration() -> TestResult {
+    use sea_orm::{DbBackend, ForeignKeyAction, Schema};
+
+    let schema = Schema::new(DbBackend::Postgres);
+    let compact = |sql: &str| sql.split_whitespace().collect::<String>();
+    let sql = compact(ARCHIVE);
+    for (name, table) in [
+        (
+            "archive_jobs",
+            schema.create_table_from_entity(archive_jobs::Entity),
+        ),
+        (
+            "archive_tasks",
+            schema.create_table_from_entity(archive_tasks::Entity),
+        ),
+        (
+            "archive_naming_rules",
+            schema.create_table_from_entity(archive_naming_rules::Entity),
+        ),
+        (
+            "archive_quality_profiles",
+            schema.create_table_from_entity(archive_quality_profiles::Entity),
+        ),
+    ] {
+        let (_, tail) = sql
+            .split_once(&format!("public.{name}("))
+            .ok_or("missing archive table")?;
+        let (ddl, _) = tail
+            .split_once(");")
+            .ok_or("missing end of archive table")?;
+        let checks = table
+            .get_columns()
+            .iter()
+            .filter_map(|col| col.get_column_spec().extra.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(checks.len(), ddl.matches("CHECK(").count(), "{name}");
+        for check in checks {
+            assert!(ddl.contains(&compact(check)), "{name} missing {check}");
+        }
+    }
+    for rel in archive_tasks::Relation::iter()
+        .map(|r| r.def())
+        .chain(archive_jobs::Relation::iter().map(|r| r.def()))
+        .filter(|rel| !rel.is_owner)
+    {
+        let column = rel
+            .from_col
+            .iter()
+            .next()
+            .ok_or("missing FK column")?
+            .to_string();
+        if column == "task_id" {
+            assert!(matches!(rel.on_delete, Some(ForeignKeyAction::SetNull)));
+        } else {
+            assert!(
+                matches!(rel.on_delete, Some(ForeignKeyAction::Restrict)),
+                "{column}"
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn check_catalog(db: &DatabaseConnection) -> TestResult {
@@ -361,6 +430,198 @@ async fn check_credits(db: &DatabaseConnection, movie: &media_entities::Model) -
     Ok(())
 }
 
+/// Exercise the archive repository in the same isolated database as the
+/// entity/catalog comparison. No worker, real media, or wall-clock wait.
+async fn check_archive(pool: &PgPool) -> TestResult {
+    use crate::repo::archive::*;
+
+    let library = libraries::ActiveModel {
+        name: Set("Archive".into()),
+        r#type: Set("movies".into()),
+        ..Default::default()
+    }
+    .insert(&super::orm_db(pool))
+    .await?;
+    let profile = create_quality_profile(pool, "Quality", json!({})).await?;
+    let rule = create_naming_rule(pool, "Naming", json!({})).await?;
+    let config = ArchiveTaskConfig {
+        name: "Original task".into(),
+        enabled: true,
+        source_path: "/pending".into(),
+        default_library_id: library.id,
+        default_dest_root: "/library".into(),
+        category_library_map: json!({}),
+        naming_rule_id: rule.id,
+        movie_profile_id: Some(profile.id),
+        tv_profile_id: Some(profile.id),
+        fallback_poll_enabled: true,
+        fallback_poll_interval_secs: 300,
+        stability_window_secs: 30,
+        filter_config: json!({}),
+        wash_config: json!({}),
+        disposal_config: json!({}),
+    };
+    let task = create_task(pool, config, Some("fixture-hash".into())).await?;
+    assert!(task.has_webhook_secret);
+    assert_eq!(
+        list_tasks(pool).await?.as_slice(),
+        std::slice::from_ref(&task)
+    );
+    for result in [
+        delete_quality_profile(pool, profile.id).await,
+        delete_naming_rule(pool, rule.id).await,
+    ] {
+        let Err(error) = result else {
+            return Err("deleted an in-use archive configuration".into());
+        };
+        assert_eq!(error.sqlstate_code().as_deref(), Some("23503"));
+    }
+    check_archive_claim(pool, task.id).await?;
+    let mut config = task.config;
+    config.name = "Renamed task".into();
+    update_task(pool, task.id, config, WebhookSecretUpdate::Keep)
+        .await?
+        .ok_or("task missing")?;
+    assert_eq!(
+        get_webhook_secret_hash(pool, task.id).await?.as_deref(),
+        Some("fixture-hash")
+    );
+    assert!(delete_task(pool, task.id).await?);
+    let history = list_jobs_paginated(pool, None, Some("skipped"), 0, 1).await?;
+    assert_eq!(history.total_count, 1);
+    assert_eq!(history.items[0].task_id, None);
+    assert_eq!(history.items[0].task_name_snapshot, "Original task");
+    assert_eq!(clear_terminal_jobs(pool, false).await?, 1);
+    assert!(delete_quality_profile(pool, profile.id).await?);
+    assert!(delete_naming_rule(pool, rule.id).await?);
+    Ok(())
+}
+
+async fn check_archive_claim(pool: &PgPool, task_id: Uuid) -> TestResult {
+    use crate::repo::archive::*;
+
+    let source = ObservedSource {
+        source_path: "/pending/movie.mkv".into(),
+        source_size: 42,
+        source_mtime: None,
+        source_remote_id: Some("remote".into()),
+        source_fingerprint: "first".into(),
+    };
+    let observe = |source| upsert_observed_job(pool, task_id, source);
+    let (a, b) = tokio::try_join!(observe(source.clone()), observe(source.clone()))?;
+    let job = a.ok_or("missing new observation")?;
+    assert_eq!(b.as_ref(), Some(&job));
+    assert!(matches!(
+        delete_task(pool, task_id).await,
+        Err(crate::DbError::Conflict(_))
+    ));
+
+    // Advance the persisted business deadline without waiting on real time.
+    sqlx::query("UPDATE archive_jobs SET observe_after_at = now() WHERE id = $1")
+        .bind(job.id)
+        .execute(pool)
+        .await?;
+    let due = list_due_observations(pool, 1)
+        .await?
+        .pop()
+        .ok_or("missing due job")?;
+    let mut verified = VerifiedObservation {
+        id: job.id,
+        source_fingerprint: "different".into(),
+        observe_after_at: due.observe_after_at.ok_or("missing deadline")?,
+    };
+    assert_eq!(
+        promote_due_observations(pool, std::slice::from_ref(&verified)).await?,
+        0
+    );
+    verified
+        .source_fingerprint
+        .clone_from(&source.source_fingerprint);
+    assert_eq!(promote_due_observations(pool, &[verified]).await?, 1);
+    let mut gate = pool.begin().await?;
+    sqlx::query("SELECT id FROM archive_jobs WHERE id = $1 FOR UPDATE")
+        .bind(job.id)
+        .fetch_one(&mut *gate)
+        .await?;
+    assert!(claim_next_queued_job(pool).await?.is_none());
+    gate.rollback().await?;
+
+    let claimed = claim_next_queued_job(pool)
+        .await?
+        .ok_or("missing queued job")?;
+    assert_eq!(claimed.status, "evaluating");
+    let owner = claimed.execution_id.ok_or("missing execution ID")?;
+    let skip = |owner, expected| {
+        transition_job_cas(
+            pool,
+            job.id,
+            owner,
+            expected,
+            "skipped",
+            JobPatch::default(),
+        )
+    };
+    assert!(!skip(Uuid::new_v4(), "evaluating").await?);
+    assert!(!skip(owner, "needs_confirmation").await?);
+    assert!(skip(owner, "evaluating").await?);
+    assert!(observe(source.clone()).await?.is_none());
+    let changed = observe(ObservedSource {
+        source_fingerprint: "second".into(),
+        ..source
+    })
+    .await?
+    .ok_or("changed fingerprint suppressed")?;
+    assert_ne!(job.id, changed.id);
+    check_archive_clear(pool, task_id, changed.id).await
+}
+
+async fn check_archive_clear(pool: &PgPool, task_id: Uuid, observed_id: Uuid) -> TestResult {
+    use crate::repo::archive::*;
+
+    let owner = Uuid::new_v4();
+    for status in [
+        "queued",
+        "evaluating",
+        "needs_confirmation",
+        "deferred_in_use",
+        "moving",
+        "disposing_old",
+        "rejecting_source",
+        "completed",
+        "failed_needs_review",
+    ] {
+        sqlx::query(
+            "INSERT INTO archive_jobs (task_id, task_name_snapshot, execution_id,
+            source_path, source_size, source_fingerprint, status)
+            VALUES ($1, 'Original task', $2, $3, 42, 'fixture', $3)",
+        )
+        .bind(task_id)
+        .bind(owner)
+        .bind(status)
+        .execute(pool)
+        .await?;
+    }
+    assert_eq!(clear_terminal_jobs(pool, false).await?, 2);
+    assert_eq!(list_unfinished_jobs_for_recovery(pool).await?.len(), 9);
+    assert_eq!(clear_terminal_jobs(pool, true).await?, 1);
+    let retained = list_unfinished_jobs_for_recovery(pool).await?;
+    assert_eq!(retained.len(), 8);
+    assert!(retained.iter().any(|j| j.status == "needs_confirmation"));
+    assert!(retained.iter().any(|j| j.id == observed_id));
+
+    // Leave just one historical row for the task deletion and snapshot checks.
+    sqlx::query("UPDATE archive_jobs SET status = 'completed' WHERE id <> $1")
+        .bind(observed_id)
+        .execute(pool)
+        .await?;
+    assert_eq!(clear_terminal_jobs(pool, false).await?, 7);
+    sqlx::query("UPDATE archive_jobs SET status = 'skipped' WHERE id = $1")
+        .bind(observed_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     const MIGRATION: &str =
         include_str!("../../../../migrations/pg19/002_catalog_query_indexes.sql");
@@ -388,10 +649,12 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
                             'media_entities_tv_parents_idx', 'media_entities_library_id_idx',
                             'media_versions_library_path_pattern_idx',
                             'media_presentations_library_source_group_pattern_idx',
-                            'images_path_pattern_idx')
+                            'images_path_pattern_idx', 'idx_archive_jobs_active_source',
+                            'idx_archive_jobs_terminal_fp', 'idx_archive_jobs_dispatch',
+                            'idx_archive_jobs_task_status_updated')
         ORDER BY c.relname";
     let installed: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
-    assert_eq!(installed.len(), 16);
+    assert_eq!(installed.len(), 20);
     for (name, _, definition) in &installed {
         if name == "media_entities_scrape_issues_idx" {
             assert!(definition.contains("needs_confirmation"), "{definition}");
@@ -421,6 +684,7 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     sqlx::raw_sql(PATTERN_OPS).execute(pool).await?;
     sqlx::raw_sql(REPLACE_IMAGE_PATHS).execute(pool).await?;
     sqlx::raw_sql(ENRICHED_LANGUAGE).execute(pool).await?;
+    sqlx::raw_sql(ARCHIVE).execute(pool).await?;
     let reapplied: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
     assert_eq!(installed, reapplied);
     Ok(())
@@ -491,7 +755,8 @@ async fn target_schema_roundtrip() -> TestResult {
                 (7, true),
                 (8, true),
                 (9, true),
-                (10, true)
+                (10, true),
+                (11, true)
             ]
         );
         check_repeatable_catalog_indexes(&pool).await?;
@@ -510,6 +775,7 @@ async fn target_schema_roundtrip() -> TestResult {
                 .collect::<Vec<_>>()
         );
         check_catalog(&super::orm_db(&pool)).await?;
+        check_archive(&pool).await?;
         pool.close().await;
         Ok(())
     })

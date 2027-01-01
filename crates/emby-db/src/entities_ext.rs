@@ -9,6 +9,14 @@ pub fn covered_seaorm_table_names() -> Vec<String> {
             .table_name()
             .to_owned(),
         entities::api_keys::Entity.table_name().to_owned(),
+        entities::archive_jobs::Entity.table_name().to_owned(),
+        entities::archive_naming_rules::Entity
+            .table_name()
+            .to_owned(),
+        entities::archive_quality_profiles::Entity
+            .table_name()
+            .to_owned(),
+        entities::archive_tasks::Entity.table_name().to_owned(),
         entities::collection_items::Entity.table_name().to_owned(),
         entities::collections::Entity.table_name().to_owned(),
         entities::content_identities::Entity.table_name().to_owned(),

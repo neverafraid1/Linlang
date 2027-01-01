@@ -1,0 +1,896 @@
+//! Persistence and atomic ownership changes for archive jobs.
+//! JSON documents cross this boundary intact. The domain layer validates their
+//! versioned contents before use. Only an explicit history clear removes jobs.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use sea_orm::{
+    ActiveValue::{NotSet, Set},
+    ColumnTrait, ConnectionTrait, DeleteMany, EntityTrait, ExprTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, UpdateMany,
+    sea_query::{Expr, LockBehavior, LockType, Order, Query},
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    DbError, DbResult, PgPool, begin_tx,
+    entities::{
+        archive_jobs::{self as jobs, Column as Job, Entity as Jobs},
+        archive_naming_rules as rules, archive_quality_profiles as profiles,
+        archive_tasks::{self as tasks, Column as Task, Entity as Tasks},
+    },
+    orm::orm_db,
+    repo::{PagedResult, locks::lock_id_exists, pagination::saturating_count},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveConfigRow {
+    pub id: Uuid,
+    pub name: String,
+    pub config: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+// Both named JSON documents have the same storage contract and distinct FKs.
+macro_rules! config_crud {
+    ($table:ident, $create:ident, $get:ident, $list:ident, $update:ident, $delete:ident) => {
+        impl From<$table::Model> for ArchiveConfigRow {
+            fn from(row: $table::Model) -> Self {
+                Self {
+                    id: row.id,
+                    name: row.name,
+                    config: row.config,
+                    created_at: row.created_at.into(),
+                    updated_at: row.updated_at.into(),
+                }
+            }
+        }
+
+        pub async fn $create(
+            pool: &PgPool,
+            name: &str,
+            config: Value,
+        ) -> DbResult<ArchiveConfigRow> {
+            let row = $table::Entity::insert($table::ActiveModel {
+                name: Set(name.to_owned()),
+                config: Set(config),
+                ..Default::default()
+            })
+            .exec_with_returning(&orm_db(pool))
+            .await?;
+            Ok(row.into())
+        }
+
+        pub async fn $get(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveConfigRow>> {
+            Ok($table::Entity::find_by_id(id)
+                .one(&orm_db(pool))
+                .await?
+                .map(Into::into))
+        }
+
+        pub async fn $list(pool: &PgPool) -> DbResult<Vec<ArchiveConfigRow>> {
+            let rows = $table::Entity::find()
+                .order_by_asc($table::Column::Name)
+                .all(&orm_db(pool))
+                .await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        }
+
+        pub async fn $update(
+            pool: &PgPool,
+            id: Uuid,
+            name: &str,
+            config: Value,
+        ) -> DbResult<Option<ArchiveConfigRow>> {
+            let rows = $table::Entity::update_many()
+                .col_expr($table::Column::Name, Expr::val(name))
+                .col_expr($table::Column::Config, Expr::val(config))
+                .col_expr($table::Column::UpdatedAt, Expr::current_timestamp())
+                .filter($table::Column::Id.eq(id))
+                .exec_with_returning(&orm_db(pool))
+                .await?;
+            Ok(rows.into_iter().next().map(Into::into))
+        }
+
+        pub async fn $delete(pool: &PgPool, id: Uuid) -> DbResult<bool> {
+            Ok($table::Entity::delete_by_id(id)
+                .exec(&orm_db(pool))
+                .await?
+                .rows_affected
+                == 1)
+        }
+    };
+}
+
+config_crud!(
+    profiles,
+    create_quality_profile,
+    get_quality_profile,
+    list_quality_profiles,
+    update_quality_profile,
+    delete_quality_profile
+);
+config_crud!(
+    rules,
+    create_naming_rule,
+    get_naming_rule,
+    list_naming_rules,
+    update_naming_rule,
+    delete_naming_rule
+);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveTaskConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub source_path: String,
+    pub default_library_id: i64,
+    pub default_dest_root: String,
+    pub category_library_map: Value,
+    pub naming_rule_id: Uuid,
+    pub movie_profile_id: Option<Uuid>,
+    pub tv_profile_id: Option<Uuid>,
+    pub fallback_poll_enabled: bool,
+    pub fallback_poll_interval_secs: i32,
+    pub stability_window_secs: i32,
+    pub filter_config: Value,
+    pub wash_config: Value,
+    pub disposal_config: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveTaskRow {
+    pub id: Uuid,
+    pub config: ArchiveTaskConfig,
+    pub has_webhook_secret: bool,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<tasks::Model> for ArchiveTaskRow {
+    fn from(row: tasks::Model) -> Self {
+        Self {
+            id: row.id,
+            config: ArchiveTaskConfig {
+                name: row.name,
+                enabled: row.enabled,
+                source_path: row.source_path,
+                default_library_id: row.default_library_id,
+                default_dest_root: row.default_dest_root,
+                category_library_map: row.category_library_map,
+                naming_rule_id: row.naming_rule_id,
+                movie_profile_id: row.movie_profile_id,
+                tv_profile_id: row.tv_profile_id,
+                fallback_poll_enabled: row.fallback_poll_enabled,
+                fallback_poll_interval_secs: row.fallback_poll_interval_secs,
+                stability_window_secs: row.stability_window_secs,
+                filter_config: row.filter_config,
+                wash_config: row.wash_config,
+                disposal_config: row.disposal_config,
+            },
+            has_webhook_secret: row.webhook_secret_hash.is_some(),
+            last_run_at: row.last_run_at.map(Into::into),
+            created_at: row.created_at.into(),
+            updated_at: row.updated_at.into(),
+        }
+    }
+}
+
+impl From<ArchiveTaskConfig> for tasks::ActiveModel {
+    fn from(config: ArchiveTaskConfig) -> Self {
+        Self {
+            name: Set(config.name),
+            enabled: Set(config.enabled),
+            source_path: Set(config.source_path),
+            default_library_id: Set(config.default_library_id),
+            default_dest_root: Set(config.default_dest_root),
+            category_library_map: Set(config.category_library_map),
+            naming_rule_id: Set(config.naming_rule_id),
+            movie_profile_id: Set(config.movie_profile_id),
+            tv_profile_id: Set(config.tv_profile_id),
+            fallback_poll_enabled: Set(config.fallback_poll_enabled),
+            fallback_poll_interval_secs: Set(config.fallback_poll_interval_secs),
+            stability_window_secs: Set(config.stability_window_secs),
+            filter_config: Set(config.filter_config),
+            wash_config: Set(config.wash_config),
+            disposal_config: Set(config.disposal_config),
+            ..Default::default()
+        }
+    }
+}
+
+pub async fn create_task(
+    pool: &PgPool,
+    config: ArchiveTaskConfig,
+    webhook_secret_hash: Option<String>,
+) -> DbResult<ArchiveTaskRow> {
+    let mut model = tasks::ActiveModel::from(config);
+    model.webhook_secret_hash = Set(webhook_secret_hash);
+    Ok(Tasks::insert(model)
+        .exec_with_returning(&orm_db(pool))
+        .await?
+        .into())
+}
+
+pub async fn get_task(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveTaskRow>> {
+    Ok(Tasks::find_by_id(id)
+        .one(&orm_db(pool))
+        .await?
+        .map(Into::into))
+}
+
+/// Retrieve the stored hash only on the webhook authentication path.
+pub async fn get_webhook_secret_hash(pool: &PgPool, id: Uuid) -> DbResult<Option<String>> {
+    Tasks::find_by_id(id)
+        .select_only()
+        .column(Task::WebhookSecretHash)
+        .into_tuple::<Option<String>>()
+        .one(&orm_db(pool))
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("archive task {id}")))
+}
+
+pub async fn list_tasks(pool: &PgPool) -> DbResult<Vec<ArchiveTaskRow>> {
+    let rows = Tasks::find()
+        .order_by_asc(Task::Name)
+        .all(&orm_db(pool))
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// A missing write-only field in a task edit must preserve the stored hash.
+pub enum WebhookSecretUpdate {
+    Keep,
+    Replace(String),
+    Clear,
+}
+
+pub async fn update_task(
+    pool: &PgPool,
+    id: Uuid,
+    config: ArchiveTaskConfig,
+    secret: WebhookSecretUpdate,
+) -> DbResult<Option<ArchiveTaskRow>> {
+    let mut model = tasks::ActiveModel::from(config);
+    model.webhook_secret_hash = match secret {
+        WebhookSecretUpdate::Keep => NotSet,
+        WebhookSecretUpdate::Replace(hash) => Set(Some(hash)),
+        WebhookSecretUpdate::Clear => Set(None),
+    };
+    let rows = Tasks::update_many()
+        .set(model)
+        .col_expr(Task::UpdatedAt, Expr::current_timestamp())
+        .filter(Task::Id.eq(id))
+        .exec_with_returning(&orm_db(pool))
+        .await?;
+    Ok(rows.into_iter().next().map(Into::into))
+}
+
+pub async fn mark_task_run(pool: &PgPool, id: Uuid) -> DbResult<bool> {
+    Ok(Tasks::update_many()
+        .col_expr(Task::LastRunAt, Expr::current_timestamp())
+        .filter(Task::Id.eq(id))
+        .exec(&orm_db(pool))
+        .await?
+        .rows_affected
+        == 1)
+}
+
+// Use literal predicates matching the partial indexes even for generic PG plans.
+const UNFINISHED: &str = "task_id IS NOT NULL AND status NOT IN ('completed', 'skipped')";
+const TERMINAL_FP: &str = "task_id IS NOT NULL AND status IN ('skipped', 'failed_needs_review')";
+
+/// FOR UPDATE conflicts with the FK key-share lock of every new job. Take a
+/// fresh READ COMMITTED snapshot for the guard after acquiring that lock.
+pub async fn delete_task(pool: &PgPool, id: Uuid) -> DbResult<bool> {
+    let tx = begin_tx(pool).await?;
+    if !lock_id_exists(tx.conn(), Tasks, Task::Id, id, LockType::Update).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if Jobs::find()
+        .select_only()
+        .column(Job::Id)
+        .filter(Job::TaskId.eq(id))
+        .filter(Expr::cust(UNFINISHED))
+        .into_tuple::<Uuid>()
+        .one(tx.conn())
+        .await?
+        .is_some()
+    {
+        tx.rollback().await?;
+        return Err(DbError::Conflict(format!(
+            "archive task {id} has unfinished jobs"
+        )));
+    }
+    let deleted = Tasks::delete_by_id(id).exec(tx.conn()).await?;
+    tx.commit().await?;
+    Ok(deleted.rows_affected == 1)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveJobRow {
+    pub id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub task_name_snapshot: String,
+    pub execution_id: Option<Uuid>,
+    pub source_path: String,
+    pub source_size: i64,
+    pub source_mtime: Option<DateTime<Utc>>,
+    pub source_remote_id: Option<String>,
+    pub source_fingerprint: String,
+    pub first_seen_at: DateTime<Utc>,
+    pub observe_after_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub decision: Option<String>,
+    pub media_type: Option<String>,
+    pub provider_ids: Option<Value>,
+    pub season_number: Option<i32>,
+    pub episode_start: Option<i32>,
+    pub episode_end: Option<i32>,
+    pub edition_bucket: Option<String>,
+    pub target_library_id: Option<i64>,
+    pub target_entity_id: Option<i64>,
+    pub target_version_id: Option<i64>,
+    pub committed_content_revision: Option<i64>,
+    pub target_path: Option<String>,
+    pub recycle_paths: Vec<String>,
+    pub operation_plan: Option<Value>,
+    pub probed_facts: Option<Value>,
+    pub score_report: Option<Value>,
+    pub candidate_matches: Option<Value>,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl From<jobs::Model> for ArchiveJobRow {
+    fn from(row: jobs::Model) -> Self {
+        Self {
+            id: row.id,
+            task_id: row.task_id,
+            task_name_snapshot: row.task_name_snapshot,
+            execution_id: row.execution_id,
+            source_path: row.source_path,
+            source_size: row.source_size,
+            source_mtime: row.source_mtime.map(Into::into),
+            source_remote_id: row.source_remote_id,
+            source_fingerprint: row.source_fingerprint,
+            first_seen_at: row.first_seen_at.into(),
+            observe_after_at: row.observe_after_at.map(Into::into),
+            status: row.status,
+            decision: row.decision,
+            media_type: row.media_type,
+            provider_ids: row.provider_ids,
+            season_number: row.season_number,
+            episode_start: row.episode_start,
+            episode_end: row.episode_end,
+            edition_bucket: row.edition_bucket,
+            target_library_id: row.target_library_id,
+            target_entity_id: row.target_entity_id,
+            target_version_id: row.target_version_id,
+            committed_content_revision: row.committed_content_revision,
+            target_path: row.target_path,
+            recycle_paths: row.recycle_paths,
+            operation_plan: row.operation_plan,
+            probed_facts: row.probed_facts,
+            score_report: row.score_report,
+            candidate_matches: row.candidate_matches,
+            error_message: row.error_message,
+            created_at: row.created_at.into(),
+            updated_at: row.updated_at.into(),
+            completed_at: row.completed_at.map(Into::into),
+        }
+    }
+}
+
+pub async fn get_job(pool: &PgPool, id: Uuid) -> DbResult<Option<ArchiveJobRow>> {
+    Ok(Jobs::find_by_id(id)
+        .one(&orm_db(pool))
+        .await?
+        .map(Into::into))
+}
+
+#[derive(Clone, Debug)]
+pub struct ObservedSource {
+    pub source_path: String,
+    pub source_size: i64,
+    pub source_mtime: Option<DateTime<Utc>>,
+    pub source_remote_id: Option<String>,
+    pub source_fingerprint: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ObservationAction {
+    Insert,
+    Reset,
+    Unchanged,
+    Ignore,
+}
+
+fn observation_action(
+    active: Option<(&str, &str)>,
+    terminal_match: bool,
+    fingerprint: &str,
+) -> DbResult<ObservationAction> {
+    use ObservationAction::*;
+    if terminal_match {
+        return Ok(Ignore);
+    }
+    match active {
+        None => Ok(Insert),
+        Some(("observing", old)) if old == fingerprint => Ok(Unchanged),
+        Some(("observing", _)) => Ok(Reset),
+        Some(("failed_needs_review", old)) if old != fingerprint => Err(DbError::Conflict(
+            "changed archive source still has an unresolved failure".into(),
+        )),
+        Some(_) => Ok(Ignore),
+    }
+}
+
+/// Only a new fingerprint starts a fresh stability window. A repeated event
+/// for an observing source returns the original deadline. None means that a
+/// matching terminal record or another execution already owns this source.
+pub async fn upsert_observed_job(
+    pool: &PgPool,
+    task_id: Uuid,
+    source: ObservedSource,
+) -> DbResult<Option<ArchiveJobRow>> {
+    let tx = begin_tx(pool).await?;
+    // Serialize discoveries within this task even when neither partial index
+    // has a row to lock yet. No file or network observation runs inside the tx.
+    // Use the same database clock for the deadline and the dispatch query.
+    let (task_name, window, observed_at) = Tasks::find_by_id(task_id)
+        .select_only()
+        .columns([Task::Name, Task::StabilityWindowSecs])
+        .expr(Expr::cust("clock_timestamp()"))
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<(String, i32, DateTime<Utc>)>()
+        .one(tx.conn())
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("archive task {task_id}")))?;
+    let by_path = Jobs::find()
+        .filter(Job::TaskId.eq(task_id))
+        .filter(Job::SourcePath.eq(&source.source_path));
+    let active = by_path
+        .clone()
+        .filter(Expr::cust(UNFINISHED))
+        .lock_exclusive()
+        .one(tx.conn())
+        .await?;
+    let terminal_match = by_path
+        .select_only()
+        .column(Job::Id)
+        .filter(Expr::cust(TERMINAL_FP))
+        .filter(Job::SourceFingerprint.eq(&source.source_fingerprint))
+        .into_tuple::<Uuid>()
+        .one(tx.conn())
+        .await?
+        .is_some();
+    let action = observation_action(
+        active
+            .as_ref()
+            .map(|row| (row.status.as_str(), row.source_fingerprint.as_str())),
+        terminal_match,
+        &source.source_fingerprint,
+    )?;
+    let row = match action {
+        ObservationAction::Ignore => None,
+        ObservationAction::Unchanged => active,
+        ObservationAction::Reset | ObservationAction::Insert => {
+            let now = observed_at.fixed_offset();
+            let mut values = jobs::ActiveModel {
+                source_size: Set(source.source_size),
+                source_mtime: Set(source.source_mtime.map(Into::into)),
+                source_remote_id: Set(source.source_remote_id),
+                source_fingerprint: Set(source.source_fingerprint),
+                observe_after_at: Set(Some(now + TimeDelta::seconds(i64::from(window)))),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            if let Some(current) = active {
+                values.probed_facts = Set(None);
+                Jobs::update_many()
+                    .set(values)
+                    .filter(Job::Id.eq(current.id))
+                    .filter(Job::Status.eq("observing"))
+                    .exec_with_returning(tx.conn())
+                    .await?
+                    .into_iter()
+                    .next()
+            } else {
+                values.task_id = Set(Some(task_id));
+                values.task_name_snapshot = Set(task_name);
+                values.source_path = Set(source.source_path);
+                values.first_seen_at = Set(now);
+                values.status = Set("observing".into());
+                Some(Jobs::insert(values).exec_with_returning(tx.conn()).await?)
+            }
+        }
+    };
+    tx.commit().await?;
+    Ok(row.map(Into::into))
+}
+
+pub async fn list_due_observations(pool: &PgPool, limit: u64) -> DbResult<Vec<ArchiveJobRow>> {
+    let rows = Jobs::find()
+        .filter(Expr::cust("status = 'observing'"))
+        .filter(Expr::col(Job::ObserveAfterAt).lte(Expr::current_timestamp()))
+        .order_by_asc(Job::ObserveAfterAt)
+        .order_by_asc(Job::CreatedAt)
+        .order_by_asc(Job::Id)
+        .limit(limit)
+        .all(&orm_db(pool))
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// The caller must re-stat the source after its persisted deadline. Pass the
+/// newly observed fingerprint together with the original deadline so even
+/// an A -> B -> A change cannot promote a stale recheck.
+#[derive(Clone, Debug)]
+pub struct VerifiedObservation {
+    pub id: Uuid,
+    pub source_fingerprint: String,
+    pub observe_after_at: DateTime<Utc>,
+}
+
+pub async fn promote_due_observations(
+    pool: &PgPool,
+    verified: &[VerifiedObservation],
+) -> DbResult<u64> {
+    if verified.is_empty() {
+        return Ok(0);
+    }
+    let mut matched = sea_orm::Condition::any();
+    for source in verified {
+        matched = matched.add(
+            Job::Id
+                .eq(source.id)
+                .and(Job::SourceFingerprint.eq(&source.source_fingerprint))
+                .and(Job::ObserveAfterAt.eq(source.observe_after_at)),
+        );
+    }
+    let result = Jobs::update_many()
+        .col_expr(Job::Status, Expr::val("queued"))
+        .col_expr(Job::ObserveAfterAt, Expr::val(None::<DateTime<Utc>>))
+        .col_expr(Job::UpdatedAt, Expr::current_timestamp())
+        .filter(Expr::cust("status = 'observing'"))
+        .filter(Expr::col(Job::ObserveAfterAt).lte(Expr::current_timestamp()))
+        .filter(matched)
+        .exec(&orm_db(pool))
+        .await?;
+    Ok(result.rows_affected)
+}
+
+fn claim_update(execution_id: Uuid) -> UpdateMany<Jobs> {
+    let next = Query::select()
+        .column(Job::Id)
+        .from(Jobs)
+        .and_where(Expr::cust("status = 'queued'"))
+        .order_by(Job::CreatedAt, Order::Asc)
+        .order_by(Job::Id, Order::Asc)
+        .limit(1)
+        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+        .take();
+    Jobs::update_many()
+        .col_expr(Job::Status, Expr::val("evaluating"))
+        .col_expr(Job::ExecutionId, Expr::val(execution_id))
+        .col_expr(Job::UpdatedAt, Expr::current_timestamp())
+        .filter(Expr::col(Job::Id).eq(Expr::SubQuery(None, Box::new(next.into()))))
+}
+
+/// The subselect and UPDATE RETURNING run in one statement. Every claim,
+/// including recovery after a rollback, receives a fresh random owner.
+pub async fn claim_next_queued_job(pool: &PgPool) -> DbResult<Option<ArchiveJobRow>> {
+    let rows = claim_update(Uuid::new_v4())
+        .exec_with_returning(&orm_db(pool))
+        .await?;
+    Ok(rows.into_iter().next().map(Into::into))
+}
+
+/// Only supplied fields are written. Checkpoints can append facts, the
+/// authorized operation plan and per-file progress without clearing earlier
+/// evidence. State, owner, source identity and timestamps are never patchable.
+#[derive(Clone, Debug, Default)]
+pub struct JobPatch {
+    pub decision: Option<String>,
+    pub media_type: Option<String>,
+    pub provider_ids: Option<Value>,
+    pub season_number: Option<i32>,
+    pub episode_start: Option<i32>,
+    pub episode_end: Option<i32>,
+    pub edition_bucket: Option<String>,
+    pub target_library_id: Option<i64>,
+    pub target_entity_id: Option<i64>,
+    pub target_version_id: Option<i64>,
+    pub committed_content_revision: Option<i64>,
+    pub target_path: Option<String>,
+    pub recycle_paths: Option<Vec<String>>,
+    pub operation_plan: Option<Value>,
+    pub probed_facts: Option<Value>,
+    pub score_report: Option<Value>,
+    pub candidate_matches: Option<Value>,
+    pub error_message: Option<String>,
+}
+
+fn transition_update(
+    id: Uuid,
+    execution_id: Uuid,
+    expected: &str,
+    next: &str,
+    patch: JobPatch,
+) -> DbResult<UpdateMany<Jobs>> {
+    if matches!(expected, "completed" | "skipped" | "observing" | "queued")
+        || matches!(next, "observing" | "evaluating") && next != expected
+    {
+        return Err(DbError::ValidationError(
+            "invalid archive owner transition".into(),
+        ));
+    }
+    if matches!(next, "moving" | "rejecting_source")
+        && next != expected
+        && !patch.operation_plan.as_ref().is_some_and(Value::is_object)
+    {
+        return Err(DbError::ValidationError(
+            "missing archive operation plan".into(),
+        ));
+    }
+    let fields = jobs::ActiveModel {
+        decision: patch.decision.map_or(NotSet, |v| Set(Some(v))),
+        media_type: patch.media_type.map_or(NotSet, |v| Set(Some(v))),
+        provider_ids: patch.provider_ids.map_or(NotSet, |v| Set(Some(v))),
+        season_number: patch.season_number.map_or(NotSet, |v| Set(Some(v))),
+        episode_start: patch.episode_start.map_or(NotSet, |v| Set(Some(v))),
+        episode_end: patch.episode_end.map_or(NotSet, |v| Set(Some(v))),
+        edition_bucket: patch.edition_bucket.map_or(NotSet, |v| Set(Some(v))),
+        target_library_id: patch.target_library_id.map_or(NotSet, |v| Set(Some(v))),
+        target_entity_id: patch.target_entity_id.map_or(NotSet, |v| Set(Some(v))),
+        target_version_id: patch.target_version_id.map_or(NotSet, |v| Set(Some(v))),
+        committed_content_revision: patch
+            .committed_content_revision
+            .map_or(NotSet, |v| Set(Some(v))),
+        target_path: patch.target_path.map_or(NotSet, |v| Set(Some(v))),
+        recycle_paths: patch.recycle_paths.map_or(NotSet, Set),
+        operation_plan: patch.operation_plan.map_or(NotSet, |v| Set(Some(v))),
+        probed_facts: patch.probed_facts.map_or(NotSet, |v| Set(Some(v))),
+        score_report: patch.score_report.map_or(NotSet, |v| Set(Some(v))),
+        candidate_matches: patch.candidate_matches.map_or(NotSet, |v| Set(Some(v))),
+        error_message: patch.error_message.map_or(NotSet, |v| Set(Some(v))),
+        ..Default::default()
+    };
+    let mut update = Jobs::update_many()
+        .set(fields)
+        .col_expr(Job::Status, Expr::val(next))
+        .col_expr(Job::UpdatedAt, Expr::current_timestamp())
+        .filter(Job::Id.eq(id))
+        .filter(Job::ExecutionId.eq(execution_id))
+        .filter(Job::Status.eq(expected));
+    if next == "queued" {
+        update = update.col_expr(Job::ExecutionId, Expr::val(None::<Uuid>));
+    }
+    if matches!(next, "completed" | "skipped") {
+        update = update.col_expr(Job::CompletedAt, Expr::current_timestamp());
+    }
+    Ok(update)
+}
+
+/// False means the execution lost ownership or the expected state changed.
+/// An unsuccessful CAS must never authorize file operations.
+pub async fn transition_job_cas(
+    pool: &PgPool,
+    id: Uuid,
+    execution_id: Uuid,
+    expected: &str,
+    next: &str,
+    patch: JobPatch,
+) -> DbResult<bool> {
+    transition_job_cas_on(&orm_db(pool), id, execution_id, expected, next, patch).await
+}
+
+/// Catalog commits can use their own transaction and roll back on a lost CAS.
+pub(crate) async fn transition_job_cas_on(
+    conn: &impl ConnectionTrait,
+    id: Uuid,
+    execution_id: Uuid,
+    expected: &str,
+    next: &str,
+    patch: JobPatch,
+) -> DbResult<bool> {
+    let result = transition_update(id, execution_id, expected, next, patch)?
+        .exec(conn)
+        .await?;
+    Ok(result.rows_affected == 1)
+}
+
+pub async fn list_unfinished_jobs_for_recovery(pool: &PgPool) -> DbResult<Vec<ArchiveJobRow>> {
+    let rows = Jobs::find()
+        .filter(Expr::cust(UNFINISHED))
+        .order_by_asc(Job::CreatedAt)
+        .order_by_asc(Job::Id)
+        .all(&orm_db(pool))
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+pub async fn list_jobs_paginated(
+    pool: &PgPool,
+    task_id: Option<Uuid>,
+    status: Option<&str>,
+    offset: u64,
+    limit: u64,
+) -> DbResult<PagedResult<ArchiveJobRow>> {
+    let mut query = Jobs::find();
+    if let Some(task_id) = task_id {
+        query = query.filter(Job::TaskId.eq(task_id));
+    }
+    if let Some(status) = status {
+        query = query.filter(Job::Status.eq(status));
+    }
+    let tx = crate::DbTransaction::begin_repeatable_read_read_only(pool).await?;
+    let total_count = saturating_count(query.clone().count(tx.conn()).await?);
+    let rows = query
+        .order_by_desc(Job::UpdatedAt)
+        .order_by_desc(Job::Id)
+        .offset(offset)
+        .limit(limit)
+        .all(tx.conn())
+        .await?;
+    tx.commit().await?;
+    Ok(PagedResult {
+        items: rows.into_iter().map(Into::into).collect(),
+        total_count,
+    })
+}
+
+fn terminal_delete(include_failed: bool) -> DeleteMany<Jobs> {
+    let mut statuses = vec!["completed", "skipped"];
+    if include_failed {
+        statuses.push("failed_needs_review");
+    }
+    Jobs::delete_many().filter(Job::Status.is_in(statuses))
+}
+
+/// Explicit administrator action only. Keep an allowlist so that even a new
+/// job state added in a future migration is retained by default.
+pub async fn clear_terminal_jobs(pool: &PgPool, include_failed: bool) -> DbResult<u64> {
+    Ok(terminal_delete(include_failed)
+        .exec(&orm_db(pool))
+        .await?
+        .rows_affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DbBackend, QueryTrait};
+    use serde_json::json;
+
+    #[test]
+    fn clear_terminal_jobs_only_deletes_explicitly_allowed_states() {
+        for (include_failed, allowed) in [
+            (false, "'completed', 'skipped'"),
+            (true, "'completed', 'skipped', 'failed_needs_review'"),
+        ] {
+            let sql = terminal_delete(include_failed)
+                .build(DbBackend::Postgres)
+                .to_string();
+            assert_eq!(
+                sql,
+                format!(
+                    r#"DELETE FROM "archive_jobs" WHERE "archive_jobs"."status" IN ({allowed})"#
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn claim_locks_only_one_queued_job_and_sets_its_owner() {
+        let token = Uuid::new_v4();
+        let sql = claim_update(token).build(DbBackend::Postgres).to_string();
+        assert!(sql.contains("status = 'queued'"), "{sql}");
+        assert!(sql.contains("LIMIT 1 FOR UPDATE SKIP LOCKED"), "{sql}");
+        assert!(
+            sql.contains(&format!(r#""execution_id" = '{token}'"#)),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn upsert_observed_job_preserves_deadlines_and_claims() -> DbResult<()> {
+        use ObservationAction::*;
+        assert_eq!(observation_action(None, false, "v1")?, Insert);
+        assert_eq!(
+            observation_action(Some(("observing", "v1")), false, "v1")?,
+            Unchanged
+        );
+        assert_eq!(
+            observation_action(Some(("observing", "v1")), false, "v2")?,
+            Reset
+        );
+        for state in [
+            "queued",
+            "evaluating",
+            "moving",
+            "disposing_old",
+            "rejecting_source",
+            "deferred_in_use",
+            "needs_confirmation",
+        ] {
+            assert_eq!(
+                observation_action(Some((state, "v1")), false, "v2")?,
+                Ignore
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_observed_job_suppresses_terminal_fingerprints() -> DbResult<()> {
+        use ObservationAction::*;
+        assert_eq!(observation_action(None, true, "skipped-fp")?, Ignore);
+        assert_eq!(observation_action(None, false, "new-fp")?, Insert);
+        let failed = Some(("failed_needs_review", "v1"));
+        assert_eq!(observation_action(failed, true, "v1")?, Ignore);
+        assert!(matches!(
+            observation_action(failed, false, "v2"),
+            Err(DbError::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn transition_job_cas_matches_job_owner_and_state_in_one_write() -> DbResult<()> {
+        let id = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        let update = transition_update(
+            id,
+            token,
+            "evaluating",
+            "moving",
+            JobPatch {
+                operation_plan: Some(json!({"files": []})),
+                ..Default::default()
+            },
+        )?;
+        let sql = update.build(DbBackend::Postgres).to_string();
+        let (set, predicate) = sql
+            .split_once(" WHERE ")
+            .ok_or_else(|| DbError::InternalError(sql.clone()))?;
+        assert!(
+            set.contains("\"operation_plan\"") && set.contains("'moving'"),
+            "{sql}"
+        );
+        assert_eq!(
+            predicate,
+            format!(
+                r#""archive_jobs"."id" = '{id}' AND "archive_jobs"."execution_id" = '{token}' AND "archive_jobs"."status" = 'evaluating'"#
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transition_job_cas_rejects_unplanned_moves_and_reopening_history() {
+        for (from, to) in [
+            ("evaluating", "moving"),
+            ("needs_confirmation", "rejecting_source"),
+            ("completed", "queued"),
+            ("skipped", "queued"),
+        ] {
+            assert!(
+                transition_update(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    from,
+                    to,
+                    JobPatch::default()
+                )
+                .is_err()
+            );
+        }
+    }
+}

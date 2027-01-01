@@ -4,7 +4,7 @@ SET LOCAL search_path = public, pg_catalog;
 DO $$
 BEGIN
     IF current_database() !~ '_test$' OR EXISTS (SELECT FROM libraries)
-       OR (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename <> '_sqlx_migrations') <> 45
+       OR (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename <> '_sqlx_migrations') <> 49
        OR EXISTS (SELECT FROM pg_constraint WHERE connamespace='public'::regnamespace AND NOT convalidated)
     THEN RAISE EXCEPTION 'Unexpected database or unvalidated schema'; END IF;
 END $$;

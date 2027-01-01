@@ -46,6 +46,7 @@ fn apply_ffprobe_video_range(ms: &mut Track, obj: &Map<String, Value>) {
         .map(Vec::as_slice)
         .unwrap_or_default();
     let dovi = entries.iter().find_map(|entry| {
+        let entry = entry.as_object()?;
         let field = |key: &str| u8::try_from(entry.get(key)?.as_u64()?).ok();
         let conf = DoviConfInfo {
             dv_profile: field("dv_profile")?,
@@ -59,11 +60,9 @@ fn apply_ffprobe_video_range(ms: &mut Track, obj: &Map<String, Value>) {
         entries.iter().any(is_hdr10_plus),
     );
 
-    // Legacy sidecars with just a profile tag used a profile-specific label.
-    // Keep that wire format for untyped, profile-only imports.
+    // Only a bare dv_profile tag uses the legacy profile-specific label.
     if let Some((conf, entry)) = dovi
-        && entry.get("side_data_type").is_none()
-        && entry.get("dv_bl_signal_compatibility_id").is_none()
+        && entry.len() == 1
     {
         ms.video_range_type = Some(format!("DoviProfile{}", conf.dv_profile));
     }
@@ -314,11 +313,25 @@ mod tests {
     }
 
     #[test]
+    fn untyped_dovi_with_level_is_not_a_legacy_profile_only_record() -> Result<(), String> {
+        let facts = parse_ffprobe(&json!({"streams": [
+            {"codec_type":"video", "side_data_list":[{"dv_profile":8, "dv_level":4}]}
+        ]}))?;
+        let track = &facts.tracks[0];
+        assert_eq!(track.video_range_type.as_deref(), Some("DOVI"));
+        assert_eq!(track.dv_profile, Some(8));
+        assert_eq!(track.dv_bl_signal_compatibility_id, None);
+        Ok(())
+    }
+
+    #[test]
     fn imports_ffmpeg_atmos_and_joc_profiles_and_preserves_plain_audio() -> Result<(), String> {
         let facts = parse_ffprobe(&json!({"streams": [
             {"codec_type":"audio", "codec_name":"truehd", "profile":"Dolby TrueHD + Dolby Atmos"},
             {"codec_type":"audio", "codec_name":"eac3", "profile":"Dolby Digital Plus + Dolby Atmos"},
             {"codec_type":"audio", "codec_name":"eac3", "profile":"E-AC-3 JOC"},
+            {"codec_type":"audio", "codec_name":"truehd", "profile":"TrueHD (non-Atmos)"},
+            {"codec_type":"audio", "codec_name":"eac3", "profile":"E-AC-3 without JOC"},
             {"codec_type":"audio", "codec_name":"eac3"},
             {"codec_type":"audio", "codec_name":"aac", "profile":"LC"}
         ]}))?;
@@ -333,6 +346,8 @@ mod tests {
                 (Some("TrueHD Atmos"), true),
                 (Some("DDP Atmos"), true),
                 (Some("DDP Atmos"), true),
+                (Some("TrueHD (non-Atmos)"), false),
+                (Some("E-AC-3 without JOC"), false),
                 (None, false),
                 (Some("LC"), false),
             ]

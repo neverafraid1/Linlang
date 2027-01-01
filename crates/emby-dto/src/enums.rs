@@ -48,8 +48,6 @@ pub enum ExtendedVideoTypes {
     Hdr10Plus,
     HyperLogGamma,
     DolbyVision,
-    DolbyVisionWithHdr10,
-    DolbyVisionWithHlg,
 }
 
 /// Emby enum: `LocationType`
@@ -233,4 +231,26 @@ pub enum Video3DFormat {
     FullTopAndBottom,
     HalfTopAndBottom,
     MVC,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExtendedVideoTypes;
+
+    #[test]
+    fn extended_video_types_match_emby_4_10() -> serde_json::Result<()> {
+        for (kind, name) in [
+            (ExtendedVideoTypes::None, "None"),
+            (ExtendedVideoTypes::Hdr10, "Hdr10"),
+            (ExtendedVideoTypes::Hdr10Plus, "Hdr10Plus"),
+            (ExtendedVideoTypes::HyperLogGamma, "HyperLogGamma"),
+            (ExtendedVideoTypes::DolbyVision, "DolbyVision"),
+        ] {
+            assert_eq!(serde_json::to_value(kind)?, name);
+        }
+        for name in ["DolbyVisionWithHdr10", "DolbyVisionWithHlg"] {
+            assert!(serde_json::from_value::<ExtendedVideoTypes>(name.into()).is_err());
+        }
+        Ok(())
+    }
 }

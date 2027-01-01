@@ -188,9 +188,9 @@ fn project_track(track: Track) -> MediaStream {
     });
     use emby_dto::enums::ExtendedVideoTypes;
     let extended_video_type = dynamic_range.map(|range| match range {
-        DynamicRange::DolbyVision => ExtendedVideoTypes::DolbyVision,
-        DynamicRange::DolbyVisionWithHdr10 => ExtendedVideoTypes::DolbyVisionWithHdr10,
-        DynamicRange::DolbyVisionWithHlg => ExtendedVideoTypes::DolbyVisionWithHlg,
+        DynamicRange::DolbyVision
+        | DynamicRange::DolbyVisionWithHdr10
+        | DynamicRange::DolbyVisionWithHlg => ExtendedVideoTypes::DolbyVision,
         DynamicRange::Hdr10 => ExtendedVideoTypes::Hdr10,
         DynamicRange::Hdr10Plus => ExtendedVideoTypes::Hdr10Plus,
         DynamicRange::HyperLogGamma => ExtendedVideoTypes::HyperLogGamma,
@@ -238,26 +238,50 @@ mod tests {
     use emby_dto::enums::ExtendedVideoTypes;
 
     #[test]
-    fn project_track_preserves_dovi_hdr10_plus_and_atmos() -> Result<(), String> {
+    fn dovi_streams_serialize_as_dolby_vision_and_preserve_base_layer_details() -> Result<(), String>
+    {
+        for (profile, id, range, label) in [
+            (8, 1, DynamicRange::DolbyVisionWithHdr10, "DOVIWithHDR10"),
+            (7, 6, DynamicRange::DolbyVisionWithHdr10, "DOVIWithHDR10"),
+            (8, 4, DynamicRange::DolbyVisionWithHlg, "DOVIWithHLG"),
+            (5, 0, DynamicRange::DolbyVision, "DOVI"),
+        ] {
+            let facts = emby_media::probe::parse_ffprobe(&serde_json::json!({"streams":[
+                {"codec_type":"video", "profile":"Main 10", "side_data_list":[
+                    {"dv_profile":profile, "dv_bl_signal_compatibility_id":id}
+                ]}
+            ]}))?;
+            assert_eq!(facts.tracks[0].dynamic_range, Some(range));
+            let result = project(facts, "movie.mkv");
+            let dv = &result.source_info.media_streams[0];
+            assert_eq!(
+                dv.extended_video_type,
+                Some(ExtendedVideoTypes::DolbyVision)
+            );
+            assert_eq!(dv.profile.as_deref(), Some("Main 10"));
+            assert_eq!(dv.video_range_type.as_deref(), Some(label));
+            assert_eq!(dv.dv_profile, Some(profile));
+            assert_eq!(dv.dv_bl_signal_compatibility_id, Some(id));
+
+            let wire = serde_json::to_value(dv).map_err(|error| error.to_string())?;
+            assert_eq!(wire["ExtendedVideoType"], "DolbyVision");
+            assert_eq!(wire["VideoRangeType"], label);
+            assert_eq!(wire["DvProfile"], profile);
+            assert_eq!(wire["DvBlSignalCompatibilityId"], id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn project_track_preserves_hdr10_plus_and_atmos() -> Result<(), String> {
         let facts = emby_media::probe::parse_ffprobe(&serde_json::json!({"streams":[
-            {"codec_type":"video", "profile":"Main 10", "side_data_list":[
-                {"dv_profile":8, "dv_bl_signal_compatibility_id":1}
-            ]},
             {"codec_type":"video", "side_data_list":[{"side_data_type":"HDR10+ Dynamic Metadata (SMPTE 2094-40)"}]},
             {"codec_type":"audio", "codec_name":"eac3", "profile":"E-AC-3 JOC"}
         ]}))?;
         let streams: Vec<_> = facts.tracks.into_iter().map(project_track).collect();
-        let [dv, plus, audio] = streams.as_slice() else {
-            return Err("expected two videos and one audio track".into());
+        let [plus, audio] = streams.as_slice() else {
+            return Err("expected one video and one audio track".into());
         };
-        assert_eq!(dv.video_range_type.as_deref(), Some("DOVIWithHDR10"));
-        assert_eq!(
-            dv.extended_video_type,
-            Some(ExtendedVideoTypes::DolbyVisionWithHdr10)
-        );
-        assert_eq!(dv.profile.as_deref(), Some("Main 10"));
-        assert_eq!(dv.dv_profile, Some(8));
-        assert_eq!(dv.dv_bl_signal_compatibility_id, Some(1));
         assert_eq!(plus.video_range_type.as_deref(), Some("HDR10Plus"));
         assert_eq!(
             plus.extended_video_type,

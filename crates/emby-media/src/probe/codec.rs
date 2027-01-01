@@ -96,14 +96,24 @@ pub(super) const TRUEHD_ATMOS: &str = "TrueHD Atmos";
 pub(super) const DDP_ATMOS: &str = "DDP Atmos";
 
 pub(super) fn atmos_profile(codec: &str, profile: &str) -> Option<&'static str> {
-    let has = |token: &str| {
-        profile
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word.eq_ignore_ascii_case(token))
-    };
-    match codec.to_ascii_lowercase().as_str() {
-        "truehd" if has("atmos") => Some(TRUEHD_ATMOS),
-        "eac3" | "e-ac-3" | "ddp" if has("atmos") || has("joc") => Some(DDP_ATMOS),
+    let codec = codec.to_ascii_lowercase();
+    let profile = profile.trim().to_ascii_lowercase();
+    match (codec.as_str(), profile.as_str()) {
+        ("truehd", "atmos" | "dolby atmos" | "truehd atmos" | "dolby truehd + dolby atmos") => {
+            Some(TRUEHD_ATMOS)
+        }
+        (
+            "eac3" | "e-ac-3" | "ddp",
+            "atmos"
+            | "dolby atmos"
+            | "ddp atmos"
+            | "eac3 atmos"
+            | "e-ac-3 atmos"
+            | "dolby digital plus + dolby atmos"
+            | "joc"
+            | "eac3 joc"
+            | "e-ac-3 joc",
+        ) => Some(DDP_ATMOS),
         _ => None,
     }
 }
@@ -144,15 +154,34 @@ mod tests {
 
     #[test]
     fn atmos_requires_the_matching_codec_and_profile() {
-        assert_eq!(
-            atmos_profile("truehd", "Dolby TrueHD + Dolby Atmos"),
-            Some("TrueHD Atmos")
-        );
-        assert_eq!(atmos_profile("eac3", "E-AC-3 JOC"), Some("DDP Atmos"));
-        assert_eq!(atmos_profile("eac3", "DDP Atmos"), Some("DDP Atmos"));
-        assert_eq!(atmos_profile("truehd", "TrueHD"), None);
-        assert_eq!(atmos_profile("truehd", "JOC"), None);
-        assert_eq!(atmos_profile("eac3", "Dolby Digital Plus"), None);
-        assert_eq!(atmos_profile("aac", "Atmos"), None);
+        for profile in ["TrueHD Atmos", "Dolby TrueHD + Dolby Atmos"] {
+            assert_eq!(atmos_profile("truehd", profile), Some("TrueHD Atmos"));
+        }
+        for profile in [
+            "DDP Atmos",
+            "Dolby Digital Plus + Dolby Atmos",
+            "E-AC-3 JOC",
+            "EAC3 JOC",
+        ] {
+            assert_eq!(atmos_profile("eac3", profile), Some("DDP Atmos"));
+        }
+        assert_eq!(atmos_profile("E-AC-3", " joc "), Some("DDP Atmos"));
+    }
+
+    #[test]
+    fn atmos_rejects_negated_and_mismatched_profiles() {
+        for (codec, profile) in [
+            ("truehd", "TrueHD (non-Atmos)"),
+            ("eac3", "E-AC-3 without JOC"),
+            ("eac3", "DDP Atmos disabled"),
+            ("truehd", "TrueHD"),
+            ("truehd", "JOC"),
+            ("truehd", "DDP Atmos"),
+            ("eac3", "TrueHD Atmos"),
+            ("eac3", "Dolby Digital Plus"),
+            ("aac", "Atmos"),
+        ] {
+            assert_eq!(atmos_profile(codec, profile), None, "{codec}: {profile}");
+        }
     }
 }

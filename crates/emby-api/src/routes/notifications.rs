@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::webhooks::{
-    UserNotificationInfo, WebhookService, default_notification_info, notification_categories,
+    UserNotificationInfo, WebhookService, default_notification_info_for, notification_categories,
     notification_services,
 };
 
@@ -69,10 +69,20 @@ async fn get_notification_services(
     Json(notification_services())
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct NotifierKeyQuery {
+    #[serde(alias = "notifierKey", alias = "notifier_key")]
+    notifier_key: Option<String>,
+}
+
 async fn get_notification_defaults(
     Extension(_auth): Extension<AuthenticatedUser>,
-) -> impl IntoResponse {
-    Json(default_notification_info())
+    Query(query): Query<NotifierKeyQuery>,
+) -> ApiResult<impl IntoResponse> {
+    Ok(Json(default_notification_info_for(
+        query.notifier_key.as_deref(),
+    )?))
 }
 
 #[derive(Debug, Default, Deserialize)]

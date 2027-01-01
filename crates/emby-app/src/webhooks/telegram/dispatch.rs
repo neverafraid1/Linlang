@@ -1,0 +1,1064 @@
+//! Prepare Telegram messages from current catalog data. Only confirmed sends
+//! return series state to the dispatcher, which owns ordering and retries.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use emby_core::{
+    concurrency::lock_unpoisoned,
+    outbound::{OutboundPolicy, is_allowed_outbound_ip},
+    redaction::redact_telegram_token,
+    webhook::WebhookEvent,
+};
+use emby_db::{
+    DbResult, PgPool,
+    models::MediaItemRow,
+    repo::{items, libraries, sessions, users},
+};
+use tokio::{sync::RwLock, time::Instant as Deadline};
+
+use super::batching::{
+    BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, RecentSeriesMessage,
+};
+use super::config::{TelegramImageMode, TelegramTarget, normalize_telegram_api_base_url};
+use super::format::{
+    BulkDigestEntry, DEFAULT_MAX_EPISODE_SEGMENTS, EpisodeSpan, GenericEventContext,
+    MediaSpecSummary, RenderedTelegramMessage, SeriesBatchCardInput, TELEGRAM_CAPTION_UTF16_LIMIT,
+    TELEGRAM_TEXT_UTF16_LIMIT, compress_episode_spans, format_episode_spans, render_bulk_digest,
+    render_generic_event, render_movie_card, render_series_batch_card, render_single_episode_card,
+    render_test_message,
+};
+use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg};
+use super::rate_limit::ChatThrottle;
+use super::transport::{
+    TELEGRAM_JSON_API_TIMEOUT, TelegramApiAction, TelegramSendOutcome, execute_telegram_action,
+};
+use crate::{
+    artwork::{assets::Artwork, remote::RemoteImages},
+    http_client::ProxyHttpClientCache,
+    runtime::RuntimeConfigStore,
+    webhooks::{
+        NotificationEndpoint, WebhookDeliveryRecord, WebhookTestResult,
+        dispatcher::{ConfigSnapshot, delivery_record, test_result},
+        queue::{Attempt, TelegramDeliveryJob},
+    },
+};
+
+pub(crate) enum SeriesCacheUpdate {
+    None,
+    Record(EditCacheKey, RecentSeriesMessage),
+    Evict(EditCacheKey),
+}
+
+pub(crate) struct TelegramWorkerFeedback {
+    pub chat_key: (String, String),
+    pub is_group: bool,
+    pub attempted_send: bool,
+    pub retry_after: Option<Duration>,
+    pub series_update: SeriesCacheUpdate,
+}
+
+impl TelegramWorkerFeedback {
+    pub(in crate::webhooks) fn update_throttle(&self, throttle: &mut ChatThrottle, now: Deadline) {
+        if self.attempted_send {
+            throttle.record_send(self.chat_key.clone(), self.is_group, now);
+        }
+        if let Some(delay) = self.retry_after {
+            throttle.record_retry_after(self.chat_key.clone(), delay, now);
+        }
+    }
+}
+
+pub(in crate::webhooks) struct TelegramDispatchDeps<'a> {
+    pub db: &'a PgPool,
+    pub artwork: &'a Artwork,
+    pub remote_images: &'a RemoteImages,
+    pub runtime_config: &'a RuntimeConfigStore,
+    pub telegram_http_client: &'a ProxyHttpClientCache,
+    pub telegram_policy: OutboundPolicy,
+    pub configs: &'a RwLock<ConfigSnapshot>,
+}
+
+type ClientFailure = (String, bool);
+
+fn telegram_builder(builder: reqwest::ClientBuilder, has_proxy: bool) -> reqwest::ClientBuilder {
+    let builder = builder
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    if has_proxy {
+        builder
+    } else {
+        builder.no_proxy()
+    }
+}
+
+fn test_loopback(host: &str, ip: Option<IpAddr>, policy: OutboundPolicy) -> bool {
+    let host = host.trim_end_matches('.');
+    policy == OutboundPolicy::AllowLoopbackForTests
+        && (host == "localhost"
+            || host.ends_with(".localhost")
+            || ip.is_some_and(|ip| ip.to_canonical().is_loopback()))
+}
+
+async fn resolve_addresses(
+    host: &str,
+    ip: Option<IpAddr>,
+) -> Result<Vec<SocketAddr>, ClientFailure> {
+    if let Some(ip) = ip {
+        return Ok(vec![SocketAddr::new(ip, 0)]);
+    }
+    let lookup = tokio::net::lookup_host((host, 0));
+    let addresses = tokio::time::timeout(TELEGRAM_JSON_API_TIMEOUT, lookup)
+        .await
+        .map_err(|_| ("Telegram DNS lookup timed out".to_owned(), true))?
+        .map_err(|error| {
+            use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+            let transient = matches!(error.kind(), Interrupted | TimedOut | WouldBlock);
+            ("Telegram DNS lookup failed".to_owned(), transient)
+        })?;
+    Ok(addresses.collect())
+}
+
+fn check_addresses(addresses: &[SocketAddr], policy: OutboundPolicy) -> Result<(), ClientFailure> {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|addr| !is_allowed_outbound_ip(addr.ip().to_canonical(), policy))
+    {
+        return Err(("Telegram target IP address is not allowed".into(), false));
+    }
+    Ok(())
+}
+
+pub(in crate::webhooks) async fn build_telegram_http_client(
+    cache: &ProxyHttpClientCache,
+    runtime_config: &RuntimeConfigStore,
+    target: &TelegramTarget,
+    policy: OutboundPolicy,
+) -> Result<reqwest::Client, ClientFailure> {
+    let invalid = || ("Invalid Telegram ApiBaseUrl".to_owned(), false);
+    let base = normalize_telegram_api_base_url(Some(&target.api_base_url), policy)
+        .map_err(|_| invalid())?;
+    if base != target.api_base_url {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(&base).map_err(|_| invalid())?;
+    let host = url.host_str().ok_or_else(invalid)?;
+    let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+    let snapshot = cache
+        .get_or_build_snapshot(runtime_config, telegram_builder)
+        .await
+        .map_err(|_| ("Cannot configure Telegram client".to_owned(), false))?;
+    // Only an explicitly configured proxy may resolve the final destination.
+    if snapshot.has_proxy && !test_loopback(host, ip, policy) {
+        return Ok(snapshot.client);
+    }
+    let addresses = resolve_addresses(host, ip).await?;
+    check_addresses(&addresses, policy)?;
+    if ip.is_some() && !snapshot.has_proxy {
+        return Ok(snapshot.client);
+    }
+    telegram_builder(reqwest::Client::builder(), false)
+        .resolve_to_addrs(host, &addresses)
+        .build()
+        .map_err(|_| ("Cannot configure direct Telegram client".into(), false))
+}
+
+impl TelegramDispatchDeps<'_> {
+    async fn client(&self, target: &TelegramTarget) -> Result<reqwest::Client, ClientFailure> {
+        build_telegram_http_client(
+            self.telegram_http_client,
+            self.runtime_config,
+            target,
+            self.telegram_policy,
+        )
+        .await
+    }
+
+    async fn live(&self, endpoint: &NotificationEndpoint) -> bool {
+        self.configs
+            .read()
+            .await
+            .live(endpoint.id, endpoint.updated_at)
+            .is_some_and(|current| current.as_ref() == endpoint)
+    }
+
+    async fn photo(&self, target: TelegramPhotoTarget, mode: TelegramImageMode) -> Option<Vec<u8>> {
+        if mode == TelegramImageMode::TextOnly {
+            return None;
+        }
+        load_telegram_photo_jpeg(self.artwork, self.remote_images, self.db, target, mode).await
+    }
+}
+
+fn outcome_record(
+    endpoint: &NotificationEndpoint,
+    event: &str,
+    outcome: &TelegramSendOutcome,
+) -> WebhookDeliveryRecord {
+    delivery_record(
+        endpoint,
+        event,
+        endpoint.target_host(),
+        outcome.status_code,
+        outcome.delivered,
+        outcome.duration_ms,
+        outcome.error_message.clone(),
+    )
+}
+
+fn unsent_record(
+    endpoint: &NotificationEndpoint,
+    event: &str,
+    status: Option<u16>,
+    message: String,
+) -> WebhookDeliveryRecord {
+    delivery_record(
+        endpoint,
+        event,
+        endpoint.target_host(),
+        status,
+        false,
+        0,
+        Some(message),
+    )
+}
+
+pub(in crate::webhooks) async fn send_telegram_test(
+    deps: &TelegramDispatchDeps<'_>,
+    throttle: &Mutex<ChatThrottle>,
+    endpoint: &NotificationEndpoint,
+    target: &TelegramTarget,
+    server_name: &str,
+) -> (WebhookTestResult, Option<WebhookDeliveryRecord>) {
+    const EVENT: &str = "system.webhooktest";
+    let chat_key = target.canonical_chat_key();
+    let limited = lock_unpoisoned(throttle).is_rate_limited(&chat_key, Deadline::now());
+    let record = if let Some(remaining) = limited {
+        let message = format!(
+            "Telegram chat is rate-limited; retry after {}s",
+            remaining.as_secs().max(1)
+        );
+        unsent_record(endpoint, EVENT, Some(429), message)
+    } else {
+        match deps.client(target).await {
+            Err((error, _)) => unsent_record(endpoint, EVENT, None, error),
+            Ok(client) => {
+                let action = TelegramApiAction::SendMessage {
+                    text_html: render_test_message(server_name),
+                };
+                let outcome = execute_telegram_action(&client, target, &action).await;
+                TelegramWorkerFeedback {
+                    chat_key,
+                    is_group: target.is_group_or_channel(),
+                    attempted_send: true,
+                    retry_after: outcome.retry_after,
+                    series_update: SeriesCacheUpdate::None,
+                }
+                .update_throttle(&mut lock_unpoisoned(throttle), Deadline::now());
+                outcome_record(endpoint, EVENT, &outcome)
+            }
+        }
+    };
+    (test_result(&record), Some(record))
+}
+
+struct Prepared {
+    action: TelegramApiAction,
+    series: Option<RecentSeriesMessage>,
+}
+
+impl Prepared {
+    fn new(action: TelegramApiAction) -> Self {
+        Self {
+            action,
+            series: None,
+        }
+    }
+
+    fn text(rendered: RenderedTelegramMessage) -> Self {
+        Self::new(TelegramApiAction::SendMessage {
+            text_html: rendered.text,
+        })
+    }
+
+    fn card(jpeg: Option<Vec<u8>>, render: impl Fn(usize) -> RenderedTelegramMessage) -> Self {
+        let text = render(TELEGRAM_TEXT_UTF16_LIMIT);
+        match jpeg {
+            Some(jpeg_bytes) => Self::new(TelegramApiAction::SendPhoto {
+                caption_html: render(TELEGRAM_CAPTION_UTF16_LIMIT).text,
+                fallback_text_html: text.text,
+                jpeg_bytes,
+            }),
+            None => Self::text(text),
+        }
+    }
+}
+
+fn unsent_attempt(
+    endpoint: &NotificationEndpoint,
+    target: &TelegramTarget,
+    event: &str,
+    (message, retryable): ClientFailure,
+) -> Attempt {
+    let error = redact_telegram_token(&message, &target.bot_token);
+    Attempt {
+        record: Some(unsent_record(endpoint, event, None, error)),
+        retryable,
+        cooldown: None,
+        telegram: Some(TelegramWorkerFeedback {
+            chat_key: target.canonical_chat_key(),
+            is_group: target.is_group_or_channel(),
+            attempted_send: false,
+            retry_after: None,
+            series_update: SeriesCacheUpdate::None,
+        }),
+    }
+}
+
+pub(in crate::webhooks) async fn execute_telegram_job(
+    deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
+    target: &TelegramTarget,
+    job: &TelegramDeliveryJob,
+    recent: Option<RecentSeriesMessage>,
+    server_name: &str,
+) -> Attempt {
+    let failed = |failure| unsent_attempt(endpoint, target, job.event_id(), failure);
+    let prepared = match prepare(deps, endpoint, target, job, recent, server_name).await {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return Attempt::skipped(),
+        Err(error) => {
+            return failed((
+                "Telegram notification data lookup failed".into(),
+                error.is_retryable_db_error(),
+            ));
+        }
+    };
+    let retired = || failed(("Telegram notification was changed or removed".into(), false));
+    if !deps.live(endpoint).await {
+        return retired();
+    }
+    let client = match deps.client(target).await {
+        Ok(client) => client,
+        Err(error) => return failed(error),
+    };
+    // Publication can withdraw an endpoint while the resolver is running.
+    if !deps.live(endpoint).await {
+        return retired();
+    }
+    let outcome = execute_telegram_action(&client, target, &prepared.action).await;
+    let series_update = match (job.edit_key(endpoint), prepared.series) {
+        (Some(key), Some(message)) => {
+            confirmed_series_update(key, message, &outcome, Deadline::now())
+        }
+        _ => SeriesCacheUpdate::None,
+    };
+    Attempt {
+        record: Some(outcome_record(endpoint, job.event_id(), &outcome)),
+        retryable: outcome.retryable,
+        cooldown: outcome.retry_after,
+        telegram: Some(TelegramWorkerFeedback {
+            chat_key: target.canonical_chat_key(),
+            is_group: target.is_group_or_channel(),
+            attempted_send: true,
+            retry_after: outcome.retry_after,
+            series_update,
+        }),
+    }
+}
+
+fn confirmed_series_update(
+    key: EditCacheKey,
+    mut message: RecentSeriesMessage,
+    outcome: &TelegramSendOutcome,
+    now: Deadline,
+) -> SeriesCacheUpdate {
+    let unconfirmed = || {
+        if outcome.evicted_edit_key {
+            SeriesCacheUpdate::Evict(key)
+        } else {
+            SeriesCacheUpdate::None
+        }
+    };
+    if !outcome.delivered {
+        return unconfirmed();
+    }
+    // Fresh batches have no confirmed ID yet. A stale edit may also have
+    // fallen back to a new text message even when the old one was a photo.
+    if message.message_id == 0 || outcome.evicted_edit_key {
+        let Some(id) = outcome.message_id.filter(|id| *id > 0) else {
+            return unconfirmed();
+        };
+        message.message_id = id;
+        message.has_photo = outcome.sent_with_photo;
+        message.sent_at = now;
+    }
+    message.last_updated_at = now;
+    SeriesCacheUpdate::Record(key, message)
+}
+
+async fn prepare(
+    deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
+    target: &TelegramTarget,
+    job: &TelegramDeliveryJob,
+    recent: Option<RecentSeriesMessage>,
+    server_name: &str,
+) -> DbResult<Option<Prepared>> {
+    let mode = target.image_mode;
+    match job {
+        TelegramDeliveryJob::Movie {
+            library_id,
+            entity_id,
+            version_id,
+        } => movie(deps, mode, *library_id, *entity_id, *version_id).await,
+        TelegramDeliveryJob::SingleEpisode {
+            library_id,
+            entity_id,
+            version_id,
+            series_entity_id,
+        } => {
+            single_episode(
+                deps,
+                mode,
+                *library_id,
+                *entity_id,
+                *version_id,
+                *series_entity_id,
+            )
+            .await
+        }
+        TelegramDeliveryJob::SeriesBatch {
+            library_id,
+            series_entity_id,
+            version_ids,
+            overflow_count,
+        } => {
+            series_batch(
+                deps,
+                mode,
+                *library_id,
+                *series_entity_id,
+                version_ids,
+                *overflow_count,
+                recent,
+            )
+            .await
+        }
+        TelegramDeliveryJob::BulkDigest {
+            units,
+            overflow_count,
+            distinct_units,
+        } => {
+            debug_assert_eq!(*distinct_units, units.len().saturating_add(*overflow_count));
+            digest(deps.db, units, *overflow_count).await
+        }
+        TelegramDeliveryJob::GenericEvent { event } => {
+            generic_event(deps.db, endpoint, event, server_name).await
+        }
+    }
+}
+
+async fn library_name(db: &PgPool, id: i64) -> DbResult<Option<String>> {
+    Ok(libraries::get_by_id(db, id).await?.map(|row| row.name))
+}
+
+fn matches_movie(row: &MediaItemRow, library: i64, entity: i64) -> bool {
+    row.library_id == library && row.entity_id == entity && row.r#type == "Movie"
+}
+
+fn matches_episode(row: &MediaItemRow, library: i64, series: Option<i64>) -> bool {
+    row.library_id == library && row.r#type == "Episode" && row.series_entity_id == series
+}
+
+fn matches_series(series: &MediaItemRow, episode: &MediaItemRow) -> bool {
+    series.library_id == episode.library_id
+        && Some(series.entity_id) == episode.series_entity_id
+        && series.r#type == "Series"
+}
+
+async fn movie(
+    deps: &TelegramDispatchDeps<'_>,
+    mode: TelegramImageMode,
+    library_id: i64,
+    entity_id: i64,
+    version_id: i64,
+) -> DbResult<Option<Prepared>> {
+    let Some(row) = items::get_by_id(deps.db, version_id)
+        .await?
+        .filter(|row| matches_movie(row, library_id, entity_id))
+    else {
+        return Ok(None);
+    };
+    let name = library_name(deps.db, library_id).await?;
+    let jpeg = deps
+        .photo(TelegramPhotoTarget::Movie { entity_id }, mode)
+        .await;
+    Ok(Some(Prepared::card(jpeg, |limit| {
+        render_movie_card(&row, name.as_deref(), limit)
+    })))
+}
+
+async fn parent_series(db: &PgPool, episode: &MediaItemRow) -> DbResult<Option<MediaItemRow>> {
+    let Some(id) = episode.series_id else {
+        return Ok(None);
+    };
+    Ok(items::get_by_id(db, id)
+        .await?
+        .filter(|series| matches_series(series, episode)))
+}
+
+fn episode_photo(episode: &MediaItemRow) -> TelegramPhotoTarget {
+    TelegramPhotoTarget::SingleEpisode {
+        episode_entity_id: episode.entity_id,
+        series_entity_id: episode.series_entity_id,
+    }
+}
+
+async fn single_episode(
+    deps: &TelegramDispatchDeps<'_>,
+    mode: TelegramImageMode,
+    library_id: i64,
+    entity_id: i64,
+    version_id: i64,
+    series_entity_id: Option<i64>,
+) -> DbResult<Option<Prepared>> {
+    let Some(row) = items::get_by_id(deps.db, version_id).await?.filter(|row| {
+        row.entity_id == entity_id && matches_episode(row, library_id, series_entity_id)
+    }) else {
+        return Ok(None);
+    };
+    let series = parent_series(deps.db, &row).await?;
+    if row.series_id.is_some() && series.is_none() {
+        return Ok(None);
+    }
+    let name = library_name(deps.db, library_id).await?;
+    let jpeg = deps.photo(episode_photo(&row), mode).await;
+    Ok(Some(Prepared::card(jpeg, |limit| {
+        render_single_episode_card(&row, series.as_ref(), name.as_deref(), limit)
+    })))
+}
+
+type MediaRows = HashMap<i64, MediaItemRow>;
+
+async fn load_rows(db: &PgPool, ids: &[i64]) -> DbResult<MediaRows> {
+    Ok(items::get_by_ids(db, ids)
+        .await?
+        .into_iter()
+        .map(|row| (row.id, row))
+        .collect())
+}
+
+// Database order is unspecified. The first surviving version of each entity
+// supplies its size and the first episode supplies the representative spec.
+fn surviving_episodes<'a>(
+    rows: &'a MediaRows,
+    version_ids: &[i64],
+    library_id: i64,
+    series_entity_id: i64,
+) -> Vec<&'a MediaItemRow> {
+    let mut seen = HashSet::new();
+    version_ids
+        .iter()
+        .filter_map(|id| rows.get(id))
+        .filter(|row| matches_episode(row, library_id, Some(series_entity_id)))
+        .filter(|row| seen.insert(row.entity_id))
+        .collect()
+}
+
+fn episode_spans(episodes: &[&MediaItemRow]) -> Vec<EpisodeSpan> {
+    let coords: Vec<_> = episodes
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.parent_index_number.unwrap_or(1),
+                row.index_number?,
+                row.index_number_end,
+            ))
+        })
+        .collect();
+    compress_episode_spans(&coords)
+}
+
+fn episode_bytes<'a>(episodes: impl Iterator<Item = &'a MediaItemRow>) -> u64 {
+    episodes
+        .map(|row| MediaSpecSummary::from_item(row).size_bytes.unwrap_or(0))
+        .fold(0, u64::saturating_add)
+}
+
+fn merge_series(
+    episodes: &[&MediaItemRow],
+    overflow: usize,
+    recent: Option<RecentSeriesMessage>,
+) -> RecentSeriesMessage {
+    let spans = episode_spans(episodes);
+    let ids: Vec<_> = episodes.iter().map(|row| row.entity_id).collect();
+    let now = Deadline::now();
+    if let Some(mut prev) = recent {
+        let added = episodes
+            .iter()
+            .copied()
+            .filter(|row| !prev.merged_entity_ids.contains(&row.entity_id));
+        let bytes = episode_bytes(added);
+        prev.merge_batch(&spans, &ids, overflow, bytes, now);
+        return prev;
+    }
+    RecentSeriesMessage {
+        message_id: 0,
+        has_photo: false,
+        sent_at: now,
+        last_updated_at: now,
+        merged_spans: spans,
+        merged_entity_ids: ids.into_iter().take(MAX_RECENT_MERGED_ENTITY_IDS).collect(),
+        total_count: episodes.len().saturating_add(overflow),
+        total_bytes: episode_bytes(episodes.iter().copied()),
+    }
+}
+
+fn edit_series(
+    message: &RecentSeriesMessage,
+    input: &SeriesBatchCardInput<'_>,
+) -> TelegramApiAction {
+    let text_html = render_series_batch_card(input, TELEGRAM_TEXT_UTF16_LIMIT).text;
+    if message.has_photo {
+        TelegramApiAction::EditMessageCaption {
+            message_id: message.message_id,
+            caption_html: render_series_batch_card(input, TELEGRAM_CAPTION_UTF16_LIMIT).text,
+            fallback_fresh_photo: None,
+            fallback_fresh_text_html: text_html,
+        }
+    } else {
+        TelegramApiAction::EditMessageText {
+            message_id: message.message_id,
+            text_html,
+        }
+    }
+}
+
+async fn series_batch(
+    deps: &TelegramDispatchDeps<'_>,
+    mode: TelegramImageMode,
+    library_id: i64,
+    series_entity_id: i64,
+    version_ids: &[i64],
+    overflow: usize,
+    recent: Option<RecentSeriesMessage>,
+) -> DbResult<Option<Prepared>> {
+    let rows = load_rows(deps.db, version_ids).await?;
+    let episodes = surviving_episodes(&rows, version_ids, library_id, series_entity_id);
+    let Some(&first) = episodes.first() else {
+        return Ok(None);
+    };
+    let Some(series) = parent_series(deps.db, first).await? else {
+        return Ok(None);
+    };
+    let name = library_name(deps.db, library_id).await?;
+    let message = merge_series(&episodes, overflow, recent);
+    let spec = MediaSpecSummary::from_item(first);
+    let input = SeriesBatchCardInput {
+        series: &series,
+        spans: &message.merged_spans,
+        total_count: message.total_count,
+        representative_spec: Some(&spec),
+        total_bytes: message.total_bytes,
+        library_name: name.as_deref(),
+    };
+    let mut prepared = if message.message_id > 0 {
+        Prepared::new(edit_series(&message, &input))
+    } else if episodes.len() == 1 && overflow == 0 {
+        let jpeg = deps.photo(episode_photo(first), mode).await;
+        Prepared::card(jpeg, |limit| {
+            render_single_episode_card(first, Some(&series), name.as_deref(), limit)
+        })
+    } else {
+        let photo = TelegramPhotoTarget::SeriesBatch { series_entity_id };
+        let jpeg = deps.photo(photo, mode).await;
+        Prepared::card(jpeg, |limit| render_series_batch_card(&input, limit))
+    };
+    prepared.series = Some(message);
+    Ok(Some(prepared))
+}
+
+fn digest_versions(unit: &BulkDigestUnit) -> &[i64] {
+    match unit {
+        BulkDigestUnit::Movie { version_id, .. }
+        | BulkDigestUnit::SingleEpisode { version_id, .. } => std::slice::from_ref(version_id),
+        BulkDigestUnit::SeriesBatch { version_ids, .. } => version_ids,
+    }
+}
+
+struct DigestWork<'a> {
+    first: &'a MediaItemRow,
+    episodes: Vec<&'a MediaItemRow>,
+    overflow: usize,
+}
+
+fn digest_work<'a>(unit: &BulkDigestUnit, rows: &'a MediaRows) -> Option<DigestWork<'a>> {
+    let (first, episodes, overflow) = match unit {
+        BulkDigestUnit::Movie {
+            library_id,
+            entity_id,
+            version_id,
+        } => {
+            let row = rows
+                .get(version_id)
+                .filter(|row| matches_movie(row, *library_id, *entity_id))?;
+            (row, Vec::new(), 0)
+        }
+        BulkDigestUnit::SingleEpisode {
+            library_id,
+            entity_id,
+            version_id,
+            series_entity_id,
+        } => {
+            let row = rows.get(version_id).filter(|row| {
+                row.entity_id == *entity_id && matches_episode(row, *library_id, *series_entity_id)
+            })?;
+            (row, vec![row], 0)
+        }
+        BulkDigestUnit::SeriesBatch {
+            library_id,
+            series_entity_id,
+            version_ids,
+            overflow_count,
+        } => {
+            let episodes = surviving_episodes(rows, version_ids, *library_id, *series_entity_id);
+            let first = *episodes.first()?;
+            first.series_id?;
+            (first, episodes, *overflow_count)
+        }
+    };
+    Some(DigestWork {
+        first,
+        episodes,
+        overflow,
+    })
+}
+
+impl DigestWork<'_> {
+    fn entry(&self, series: &MediaRows) -> Option<BulkDigestEntry> {
+        if self.episodes.is_empty() {
+            return Some(BulkDigestEntry {
+                title: self.first.name.clone(),
+                year: self.first.production_year,
+                is_series: false,
+                episode_summary: None,
+                size_bytes: MediaSpecSummary::from_item(self.first).size_bytes,
+            });
+        }
+        let (title, year) = match self.first.series_id {
+            Some(id) => {
+                let show = series
+                    .get(&id)
+                    .filter(|row| matches_series(row, self.first))?;
+                (show.name.clone(), show.production_year)
+            }
+            None => (
+                self.first
+                    .series_name
+                    .as_ref()
+                    .unwrap_or(&self.first.name)
+                    .clone(),
+                self.first.production_year,
+            ),
+        };
+        let mut summary =
+            format_episode_spans(&episode_spans(&self.episodes), DEFAULT_MAX_EPISODE_SEGMENTS);
+        if self.overflow > 0 && !summary.is_empty() && !summary.ends_with(" 等") {
+            summary.push_str(" 等");
+        }
+        Some(BulkDigestEntry {
+            title,
+            year,
+            is_series: true,
+            episode_summary: (!summary.is_empty()).then_some(summary),
+            size_bytes: Some(episode_bytes(self.episodes.iter().copied())),
+        })
+    }
+}
+
+async fn digest(
+    db: &PgPool,
+    units: &[BulkDigestUnit],
+    overflow: usize,
+) -> DbResult<Option<Prepared>> {
+    let ids: Vec<_> = units.iter().flat_map(digest_versions).copied().collect();
+    let rows = load_rows(db, &ids).await?;
+    let works: Vec<_> = units
+        .iter()
+        .filter_map(|unit| digest_work(unit, &rows))
+        .collect();
+    let parents: HashSet<_> = works
+        .iter()
+        .flat_map(|work| &work.episodes)
+        .filter_map(|episode| episode.series_id)
+        .collect();
+    let parent_ids: Vec<_> = parents.into_iter().collect();
+    let series = load_rows(db, &parent_ids).await?;
+    let mut libraries = HashSet::new();
+    let mut total_bytes = 0_u64;
+    let mut entries = Vec::with_capacity(works.len());
+    for work in works {
+        if let Some(entry) = work.entry(&series) {
+            total_bytes = total_bytes.saturating_add(entry.size_bytes.unwrap_or(0));
+            libraries.insert(work.first.library_id);
+            entries.push(entry);
+        }
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut libraries = libraries.into_iter();
+    let name = match (libraries.next(), libraries.next()) {
+        (Some(id), None) => library_name(db, id).await?,
+        _ => None,
+    };
+    Ok(Some(Prepared::text(render_bulk_digest(
+        name.as_deref(),
+        &entries,
+        entries.len().saturating_add(overflow),
+        total_bytes,
+        TELEGRAM_TEXT_UTF16_LIMIT,
+    ))))
+}
+
+#[derive(Default)]
+struct EventNames {
+    library: Option<String>,
+    title: Option<String>,
+    user: Option<String>,
+    session: Option<sessions::SessionClient>,
+}
+
+async fn item_event_names(
+    db: &PgPool,
+    endpoint: &NotificationEndpoint,
+    item_id: i64,
+    library_id: Option<i64>,
+    user_id: Option<uuid::Uuid>,
+    session_id: Option<&str>,
+) -> DbResult<Option<EventNames>> {
+    let Some(row) = items::get_by_id(db, item_id).await? else {
+        return Ok(None);
+    };
+    if library_id.is_some_and(|id| id != row.library_id)
+        || !endpoint.matches_library(row.library_id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(EventNames {
+        library: library_name(db, row.library_id).await?,
+        title: Some(row.name),
+        user: match user_id {
+            Some(id) => users::get_name_by_id(db, id).await?,
+            None => None,
+        },
+        session: match session_id {
+            Some(id) => sessions::client_by_id(db, id).await?,
+            None => None,
+        },
+    }))
+}
+
+async fn event_names(
+    db: &PgPool,
+    endpoint: &NotificationEndpoint,
+    event: &WebhookEvent,
+) -> DbResult<Option<EventNames>> {
+    match event {
+        WebhookEvent::LibraryNew { .. } => Ok(None),
+        WebhookEvent::LibraryDeleted { library_id, items } => {
+            if items.is_empty() || !endpoint.matches_library(*library_id) {
+                return Ok(None);
+            }
+            Ok(Some(EventNames {
+                library: library_name(db, *library_id).await?,
+                ..EventNames::default()
+            }))
+        }
+        WebhookEvent::Playback {
+            user_id,
+            item_id,
+            library_id,
+            session_id,
+            ..
+        } => {
+            item_event_names(
+                db,
+                endpoint,
+                *item_id,
+                *library_id,
+                *user_id,
+                Some(session_id),
+            )
+            .await
+        }
+        WebhookEvent::ItemUserData {
+            user_id,
+            item_id,
+            library_id,
+            ..
+        } => item_event_names(db, endpoint, *item_id, *library_id, Some(*user_id), None).await,
+        WebhookEvent::User { .. }
+        | WebhookEvent::ScheduledTask { .. }
+        | WebhookEvent::AdminNotification { .. }
+        | WebhookEvent::SystemStartup => Ok(Some(EventNames::default())),
+    }
+}
+
+async fn generic_event(
+    db: &PgPool,
+    endpoint: &NotificationEndpoint,
+    event: &WebhookEvent,
+    server_name: &str,
+) -> DbResult<Option<Prepared>> {
+    let Some(names) = event_names(db, endpoint, event).await? else {
+        return Ok(None);
+    };
+    let session = names.session.as_ref();
+    let ctx = GenericEventContext {
+        server_name,
+        library_name: names.library.as_deref(),
+        item_title: names.title.as_deref(),
+        user_name: names.user.as_deref(),
+        device_name: session.and_then(|s| s.device_name.as_deref()),
+        client_name: session.and_then(|s| s.client_name.as_deref()),
+    };
+    Ok(Some(Prepared::text(render_generic_event(event, &ctx))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn telegram_direct_dns_rejects_empty_and_mixed_answers() -> anyhow::Result<()> {
+        let public = "8.8.8.8:0".parse()?;
+        let local = "[::ffff:127.0.0.1]:0".parse()?;
+        let private = "10.0.0.1:0".parse()?;
+        let policy = OutboundPolicy::PublicOnly;
+        assert!(check_addresses(&[public], policy).is_ok());
+        assert!(check_addresses(&[], policy).is_err());
+        assert!(check_addresses(&[public, local], policy).is_err());
+        assert!(check_addresses(&[public, private], policy).is_err());
+        let policy = OutboundPolicy::AllowLoopbackForTests;
+        assert!(check_addresses(&[local], policy).is_ok());
+        assert!(check_addresses(&[local, private], policy).is_err());
+        Ok(())
+    }
+
+    fn episode(id: i64, entity_id: i64, size: i64) -> MediaItemRow {
+        MediaItemRow {
+            id,
+            entity_id,
+            r#type: "Episode".into(),
+            series_id: Some(9),
+            series_entity_id: Some(90),
+            size: Some(size),
+            ..emby_db::sample_media_row(false, json!([]), json!({}))
+        }
+    }
+
+    #[test]
+    fn series_reverification_uses_first_surviving_version_and_counts_new_bytes_once() {
+        let mut moved = episode(4, 40, 400);
+        moved.library_id = 2;
+        let mut reassigned = episode(5, 50, 500);
+        reassigned.series_entity_id = Some(91);
+        let rows = MediaRows::from([
+            (1, episode(1, 10, 100)),
+            (2, episode(2, 10, 200)),
+            (3, episode(3, 30, 300)),
+            (4, moved),
+            (5, reassigned),
+        ]);
+        let current = surviving_episodes(&rows, &[6, 4, 5, 2, 1, 3], 1, 90);
+        assert_eq!(current.iter().map(|row| row.id).collect::<Vec<_>>(), [2, 3]);
+        let previous = merge_series(&[&rows[&1]], 0, None);
+        let merged = merge_series(&current, 2, Some(previous));
+        assert_eq!(merged.total_count, 4);
+        assert_eq!(merged.total_bytes, 400);
+        assert_eq!(merged.merged_entity_ids, HashSet::from([10, 30]));
+    }
+
+    fn edit_key() -> EditCacheKey {
+        EditCacheKey {
+            endpoint_id: Uuid::new_v4(),
+            updated_at: Utc::now(),
+            library_id: 1,
+            series_entity_id: 90,
+        }
+    }
+
+    fn success() -> TelegramSendOutcome {
+        TelegramSendOutcome {
+            delivered: true,
+            message_id: Some(88),
+            sent_with_photo: false,
+            evicted_edit_key: false,
+            retryable: false,
+            retry_after: None,
+            status_code: Some(200),
+            error_message: None,
+            duration_ms: 1,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmed_edit_preserves_original_window_until_a_fresh_send() {
+        let key = edit_key();
+        let mut message = merge_series(&[&episode(1, 10, 100)], 0, None);
+        message.message_id = 77;
+        message.has_photo = true;
+        let sent = message.sent_at;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let now = Deadline::now();
+        let mut outcome = success();
+        let SeriesCacheUpdate::Record(_, edited) =
+            confirmed_series_update(key, message, &outcome, now)
+        else {
+            panic!("successful edit lost its cache entry");
+        };
+        assert_eq!(edited.message_id, 77);
+        assert!(edited.has_photo);
+        assert_eq!(edited.sent_at, sent);
+        assert_eq!(edited.last_updated_at, now);
+        outcome.evicted_edit_key = true;
+        let SeriesCacheUpdate::Record(_, replaced) =
+            confirmed_series_update(key, edited, &outcome, now)
+        else {
+            panic!("the replacement was not recorded");
+        };
+        assert_eq!(replaced.message_id, 88);
+        assert!(!replaced.has_photo);
+        assert_eq!(replaced.sent_at, now);
+    }
+
+    #[test]
+    fn stale_edit_evicts_only_if_no_replacement_is_confirmed() {
+        let key = edit_key();
+        let mut message = merge_series(&[&episode(1, 10, 100)], 0, None);
+        let mut outcome = success();
+        outcome.message_id = None;
+        let now = Deadline::now();
+        assert!(matches!(
+            confirmed_series_update(key, message.clone(), &outcome, now),
+            SeriesCacheUpdate::None
+        ));
+        message.message_id = 42;
+        outcome.evicted_edit_key = true;
+        for delivered in [true, false] {
+            outcome.delivered = delivered;
+            assert!(matches!(
+                confirmed_series_update(key, message.clone(), &outcome, now),
+                SeriesCacheUpdate::Evict(evicted) if evicted == key
+            ));
+        }
+    }
+}

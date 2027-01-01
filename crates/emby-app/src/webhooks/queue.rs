@@ -1,7 +1,14 @@
 //! Bounded per-destination FIFO delivery, grouped episode budgets and retries.
-use super::dispatcher::{ConfigSnapshot, WebhookConfig, WebhookDeliveryRecord};
+use super::NotificationEndpoint;
+use super::dispatcher::{ConfigSnapshot, WebhookDeliveryRecord};
 use super::payload::WebhookPayload;
+use super::telegram::batching::{
+    BulkDigestUnit, EditCacheKey, MAX_SERIES_BATCH_VERSION_IDS, ReadyTelegramJob, TelegramCoalescer,
+};
+use super::telegram::dispatch::TelegramWorkerFeedback;
+use super::telegram::rate_limit::ChatThrottle;
 use chrono::{DateTime, Utc};
+use emby_core::webhook::WebhookEvent;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +24,7 @@ const GLOBAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GROUPS: usize = 1024;
 const MAX_GROUP_AGE: Duration = Duration::from_secs(30);
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
+const TELEGRAM_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 const GROUP_ITEMS_DEBOUNCE: Duration = Duration::from_secs(5);
 
 // A later edit must never attach pending episode IDs to a new destination.
@@ -69,16 +77,145 @@ impl std::io::Write for LimitedJson {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum DeliveryJob {
+    Webhook(Arc<EncodedPayload>),
+    Telegram(TelegramDeliveryJob),
+}
+
+impl DeliveryJob {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Webhook(body) => body.json.capacity(),
+            Self::Telegram(_) => 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum TelegramDeliveryJob {
+    Movie {
+        library_id: i64,
+        entity_id: i64,
+        version_id: i64,
+    },
+    SingleEpisode {
+        library_id: i64,
+        entity_id: i64,
+        version_id: i64,
+        series_entity_id: Option<i64>,
+    },
+    SeriesBatch {
+        library_id: i64,
+        series_entity_id: i64,
+        version_ids: Vec<i64>,
+        overflow_count: usize,
+    },
+    BulkDigest {
+        units: Vec<BulkDigestUnit>,
+        overflow_count: usize,
+        distinct_units: usize,
+    },
+    GenericEvent {
+        event: Arc<WebhookEvent>,
+    },
+}
+
+impl From<ReadyTelegramJob> for TelegramDeliveryJob {
+    fn from(job: ReadyTelegramJob) -> Self {
+        match job {
+            ReadyTelegramJob::Movie {
+                library_id,
+                entity_id,
+                version_id,
+            } => Self::Movie {
+                library_id,
+                entity_id,
+                version_id,
+            },
+            ReadyTelegramJob::SingleEpisode {
+                library_id,
+                entity_id,
+                version_id,
+                series_entity_id,
+            } => Self::SingleEpisode {
+                library_id,
+                entity_id,
+                version_id,
+                series_entity_id,
+            },
+            ReadyTelegramJob::SeriesBatch {
+                library_id,
+                series_entity_id,
+                version_ids,
+                overflow_count,
+            } => Self::SeriesBatch {
+                library_id,
+                series_entity_id,
+                version_ids,
+                overflow_count,
+            },
+            ReadyTelegramJob::BulkDigest {
+                units,
+                overflow_count,
+                distinct_units,
+            } => Self::BulkDigest {
+                units,
+                overflow_count,
+                distinct_units,
+            },
+        }
+    }
+}
+
+impl TelegramDeliveryJob {
+    pub(super) fn event_id(&self) -> &'static str {
+        match self {
+            Self::GenericEvent { event } => event.event_id(),
+            _ => "library.new",
+        }
+    }
+
+    pub(super) fn edit_key(&self, endpoint: &NotificationEndpoint) -> Option<EditCacheKey> {
+        let Self::SeriesBatch {
+            library_id,
+            series_entity_id,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(EditCacheKey {
+            endpoint_id: endpoint.id,
+            updated_at: endpoint.updated_at,
+            library_id: *library_id,
+            series_entity_id: *series_entity_id,
+        })
+    }
+}
+
 struct Delivery {
     updated_at: DateTime<Utc>,
-    body: Arc<EncodedPayload>,
+    job: DeliveryJob,
     attempts: usize,
 }
 
 pub(super) struct Attempt {
-    pub(super) record: WebhookDeliveryRecord,
+    pub(super) record: Option<WebhookDeliveryRecord>,
     pub(super) retryable: bool,
     pub(super) cooldown: Option<Duration>,
+    pub(super) telegram: Option<TelegramWorkerFeedback>,
+}
+
+impl Attempt {
+    pub(super) fn skipped() -> Self {
+        Self {
+            record: None,
+            retryable: false,
+            cooldown: None,
+            telegram: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -100,20 +237,36 @@ pub(super) struct Deliveries {
 }
 
 impl Deliveries {
-    pub(super) fn next(
+    pub(super) fn next_ready(
         &mut self,
         snapshot: &ConfigSnapshot,
-    ) -> Option<(Arc<WebhookConfig>, Arc<EncodedPayload>)> {
+        chat_throttle: &ChatThrottle,
+        now: Deadline,
+    ) -> Option<(Arc<NotificationEndpoint>, DeliveryJob)> {
         while let Some(id) = self.ready.pop_front() {
-            let Some(head) = self.endpoints.get(&id).and_then(|q| q.items.front()) else {
+            let Some(q) = self.endpoints.get_mut(&id) else {
                 continue;
             };
-            if let Some(config) = snapshot.live(id, head.updated_at) {
-                return Some((Arc::clone(config), Arc::clone(&head.body)));
+            let Some(head) = q.items.front() else {
+                continue;
+            };
+            let Some(endpoint) = snapshot.live(id, head.updated_at) else {
+                self.advance(id);
+                continue;
+            };
+            if let Some(target) = endpoint.target.as_telegram()
+                && let Some(until) = chat_throttle.check_ready(&target.canonical_chat_key(), now)
+            {
+                q.parked = Some((head.updated_at, Some(until)));
+                continue;
             }
-            self.advance(id);
+            return Some((Arc::clone(endpoint), head.job.clone()));
         }
         None
+    }
+
+    fn is_in_flight(&self, id: Uuid) -> bool {
+        self.owners.values().any(|&owner| owner == id)
     }
 
     pub(super) fn started(&mut self, task: tokio::task::Id, id: Uuid) {
@@ -128,7 +281,11 @@ impl Deliveries {
         let (task, attempt) = match joined {
             Ok(done) => done,
             Err(error) => {
-                warn!(%error, "Webhook delivery worker failed");
+                warn!(
+                    task = ?error.id(),
+                    panicked = error.is_panic(),
+                    "Notification delivery worker failed"
+                );
                 if let Some(id) = self.owners.remove(&error.id()) {
                     self.advance(id);
                 }
@@ -140,7 +297,7 @@ impl Deliveries {
             return None;
         }
         self.advance(id);
-        Some(attempt.record)
+        attempt.record
     }
 
     pub(super) fn invalidate(
@@ -165,8 +322,8 @@ impl Deliveries {
                     return true;
                 }
                 self.count -= 1;
-                self.bytes -= item.body.json.capacity();
-                q.bytes -= item.body.json.capacity();
+                self.bytes -= item.job.byte_len();
+                q.bytes -= item.job.byte_len();
                 false
             });
             q.grouped != 0 || !q.items.is_empty() || q.parked.is_some()
@@ -175,41 +332,104 @@ impl Deliveries {
             .retain(|id| self.endpoints.get(id).is_some_and(|q| !q.items.is_empty()));
     }
 
-    fn room(&self, id: Uuid, bytes: usize) -> bool {
-        self.count < MAX_GLOBAL_QUEUE
-            && self.bytes + bytes <= GLOBAL_BYTES
-            && self
-                .endpoints
-                .get(&id)
-                .map_or(self.endpoints.len() < MAX_GLOBAL_QUEUE, |q| {
-                    q.items.len() + q.grouped < MAX_PER_ENDPOINT_QUEUE
-                        && q.bytes + bytes <= ENDPOINT_BYTES
-                })
-    }
-
-    pub(super) fn full_for_all(&self, configs: &[Arc<WebhookConfig>]) -> bool {
-        let full = !configs.iter().any(|cfg| self.room(cfg.id, 1));
-        if full {
-            warn!("Webhook queue at capacity, dropping remaining event items");
+    fn room_with_external(&self, id: Uuid, bytes: usize, ext_ep: usize, ext_global: usize) -> bool {
+        if self.count + ext_global >= MAX_GLOBAL_QUEUE || self.bytes + bytes > GLOBAL_BYTES {
+            return false;
         }
-        full
+        match self.endpoints.get(&id) {
+            Some(q) => {
+                q.items.len() + q.grouped + ext_ep < MAX_PER_ENDPOINT_QUEUE
+                    && q.bytes + bytes <= ENDPOINT_BYTES
+            }
+            None => self.endpoints.len() < MAX_GLOBAL_QUEUE && ext_ep < MAX_PER_ENDPOINT_QUEUE,
+        }
     }
 
-    pub(super) fn broadcast(&mut self, configs: &[Arc<WebhookConfig>], payload: &WebhookPayload) {
+    pub(super) fn has_room_for_coalescer(
+        &self,
+        id: Uuid,
+        ext_ep: usize,
+        ext_global: usize,
+    ) -> bool {
+        self.room_with_external(id, 0, ext_ep, ext_global)
+    }
+
+    fn room(&self, id: Uuid, bytes: usize, pending: &TelegramCoalescer) -> bool {
+        self.room_with_external(
+            id,
+            bytes,
+            pending.endpoint_pending_units(id),
+            pending.pending_units(),
+        )
+    }
+
+    pub(super) fn full_for_all(
+        &self,
+        configs: &[Arc<NotificationEndpoint>],
+        pending: &TelegramCoalescer,
+    ) -> bool {
+        !configs.iter().any(|cfg| self.room(cfg.id, 1, pending))
+    }
+
+    pub(super) fn broadcast(
+        &mut self,
+        configs: &[Arc<NotificationEndpoint>],
+        payload: &WebhookPayload,
+        pending: &TelegramCoalescer,
+    ) {
         let Some(body) = EncodedPayload::new(payload).map(Arc::new) else {
             return;
         };
         for cfg in configs {
-            self.push(cfg.id, cfg.updated_at, Arc::clone(&body));
+            self.push(cfg.id, cfg.updated_at, Arc::clone(&body), pending);
         }
     }
 
-    pub(super) fn push(&mut self, id: Uuid, updated_at: DateTime<Utc>, body: Arc<EncodedPayload>) {
-        // Keep the active head charged and immutable until its final result.
-        let bytes = body.json.capacity();
-        if !self.room(id, bytes) {
-            warn!(%id, "Webhook queue at capacity, dropping new payload");
-            return;
+    pub(super) fn push(
+        &mut self,
+        id: Uuid,
+        updated_at: DateTime<Utc>,
+        body: Arc<EncodedPayload>,
+        pending: &TelegramCoalescer,
+    ) {
+        self.push_job(
+            id,
+            updated_at,
+            DeliveryJob::Webhook(body),
+            pending.endpoint_pending_units(id),
+            pending.pending_units(),
+        );
+    }
+
+    pub(super) fn push_telegram(
+        &mut self,
+        id: Uuid,
+        updated_at: DateTime<Utc>,
+        job: TelegramDeliveryJob,
+        ext_ep: usize,
+        ext_global: usize,
+    ) -> bool {
+        self.push_job(
+            id,
+            updated_at,
+            DeliveryJob::Telegram(job),
+            ext_ep,
+            ext_global,
+        )
+    }
+
+    fn push_job(
+        &mut self,
+        id: Uuid,
+        updated_at: DateTime<Utc>,
+        job: DeliveryJob,
+        ext_ep: usize,
+        ext_global: usize,
+    ) -> bool {
+        let bytes = job.byte_len();
+        if !self.room_with_external(id, bytes, ext_ep, ext_global) {
+            warn!(%id, "Notification queue at capacity, dropping new delivery");
+            return false;
         }
         let q = self.endpoints.entry(id).or_default();
         if q.items.is_empty() && q.parked.is_none() {
@@ -217,12 +437,56 @@ impl Deliveries {
         }
         q.items.push_back(Delivery {
             updated_at,
-            body,
+            job,
             attempts: 0,
         });
         q.bytes += bytes;
         self.bytes += bytes;
         self.count += 1;
+        true
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Series identity, batch and shared queue budgets"
+    )]
+    pub(super) fn push_or_merge_telegram_series(
+        &mut self,
+        id: Uuid,
+        updated_at: DateTime<Utc>,
+        library_id: i64,
+        series_entity_id: i64,
+        version_ids: Vec<i64>,
+        overflow_count: usize,
+        ext_ep: usize,
+        ext_global: usize,
+    ) -> bool {
+        // An active head is the retry source for a worker's immutable batch.
+        let skip = usize::from(self.is_in_flight(id));
+        if let Some(q) = self.endpoints.get_mut(&id) {
+            for delivery in q.items.iter_mut().skip(skip) {
+                if delivery.updated_at == updated_at
+                    && let DeliveryJob::Telegram(TelegramDeliveryJob::SeriesBatch {
+                        library_id: lib,
+                        series_entity_id: sid,
+                        version_ids: existing,
+                        overflow_count: overflow,
+                    }) = &mut delivery.job
+                    && *lib == library_id
+                    && *sid == series_entity_id
+                {
+                    merge_versions(existing, overflow, version_ids, overflow_count);
+                    return true;
+                }
+            }
+        }
+        let job = TelegramDeliveryJob::SeriesBatch {
+            library_id,
+            series_entity_id,
+            version_ids,
+            overflow_count,
+        };
+        self.push_telegram(id, updated_at, job, ext_ep, ext_global)
     }
 
     pub(super) fn group(
@@ -230,8 +494,9 @@ impl Deliveries {
         groups: &mut HashMap<SeriesGroupKey, PendingSeriesGroup>,
         key: SeriesGroupKey,
         item: i64,
+        pending: &TelegramCoalescer,
     ) {
-        if !self.room(key.endpoint_id, 0)
+        if !self.room(key.endpoint_id, 0, pending)
             || (groups.len() >= MAX_GROUPS && !groups.contains_key(&key))
         {
             warn!("Webhook episode group budget exhausted");
@@ -267,8 +532,8 @@ impl Deliveries {
         };
         if let Some(item) = q.items.pop_front() {
             self.count -= 1;
-            self.bytes -= item.body.json.capacity();
-            q.bytes -= item.body.json.capacity();
+            self.bytes -= item.job.byte_len();
+            q.bytes -= item.job.byte_len();
         }
         if q.parked.is_none() {
             if !q.items.is_empty() {
@@ -292,12 +557,41 @@ impl Deliveries {
         if snapshot.live(id, head.updated_at).is_none() {
             return false;
         }
-        let retry = RETRY_DELAYS.get(head.attempts).copied();
-        if let Some(delay) = retry.max(attempt.cooldown) {
+        let (retry, delay) = match head.job {
+            DeliveryJob::Webhook(_) => {
+                let retry = RETRY_DELAYS.get(head.attempts).copied();
+                (retry, retry.max(attempt.cooldown))
+            }
+            DeliveryJob::Telegram(_) => {
+                let retry = TELEGRAM_RETRY_DELAYS.get(head.attempts).copied();
+                (retry, retry.map(|delay| attempt.cooldown.unwrap_or(delay)))
+            }
+        };
+        if let Some(delay) = delay {
             q.parked = Some((head.updated_at, Deadline::now().checked_add(delay)));
         }
         head.attempts += 1;
         retry.is_some()
+    }
+
+    pub(super) fn drop_pending_telegram_on_shutdown(&mut self) {
+        self.endpoints.retain(|&id, q| {
+            let mut active = self.owners.values().any(|&owner| owner == id);
+            let before = q.items.len();
+            q.items.retain(|delivery| {
+                std::mem::take(&mut active) || matches!(delivery.job, DeliveryJob::Webhook(_))
+            });
+            self.count -= before - q.items.len();
+            if q.items
+                .front()
+                .is_none_or(|head| matches!(head.job, DeliveryJob::Telegram(_)))
+            {
+                q.parked = None;
+            }
+            q.grouped != 0 || !q.items.is_empty()
+        });
+        self.ready
+            .retain(|id| self.endpoints.get(id).is_some_and(|q| !q.items.is_empty()));
     }
 
     pub(super) fn next_wakeup(&self) -> Option<Deadline> {
@@ -327,6 +621,23 @@ impl Deliveries {
     }
 }
 
+fn merge_versions(
+    existing: &mut Vec<i64>,
+    overflow: &mut usize,
+    incoming: Vec<i64>,
+    incoming_overflow: usize,
+) {
+    let mut seen: HashSet<_> = existing.iter().copied().collect();
+    *overflow = overflow.saturating_add(incoming_overflow);
+    for id in incoming.into_iter().filter(|id| seen.insert(*id)) {
+        if existing.len() < MAX_SERIES_BATCH_VERSION_IDS {
+            existing.push(id);
+        } else {
+            *overflow = overflow.saturating_add(1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -340,6 +651,7 @@ mod tests {
     fn batch_queue_preserves_thousand_deletes_and_prior_playback_order() {
         let ep = Uuid::new_v4();
         let mut queues = Deliveries::default();
+        let pending = TelegramCoalescer::new();
         let updated_at = Utc::now();
         for idx in 0..=1000 {
             let mut payload = build_test_payload("Linlang", "srv");
@@ -353,12 +665,14 @@ mod tests {
             let Some(body) = EncodedPayload::new(&payload) else {
                 panic!("fixture exceeds limit")
             };
-            queues.push(ep, updated_at, Arc::new(body));
+            queues.push(ep, updated_at, Arc::new(body), &pending);
         }
         assert_eq!(queues.count, 1001);
         for idx in 0..=1000 {
             assert_eq!(queues.ready.pop_front(), Some(ep));
-            let head = &queues.endpoints[&ep].items[0].body;
+            let DeliveryJob::Webhook(head) = &queues.endpoints[&ep].items[0].job else {
+                panic!("expected a webhook payload");
+            };
             assert_eq!(
                 head.event,
                 if idx == 0 {
@@ -390,7 +704,10 @@ mod tests {
         assert!(snapshot.live(key.endpoint_id, key.updated_at).is_some());
 
         cfg.updated_at += chrono::Duration::microseconds(1);
-        cfg.url = "https://example.invalid/new".into();
+        let super::super::EndpointTarget::Webhook(target) = &mut cfg.target else {
+            panic!("expected a webhook destination");
+        };
+        target.url = "https://example.invalid/new".into();
         let edited = SeriesGroupKey {
             updated_at: cfg.updated_at,
             ..key
@@ -424,6 +741,7 @@ mod tests {
                         event: "x".into(),
                         json: "{}".into(),
                     }),
+                    &TelegramCoalescer::new(),
                 );
             }
         }
@@ -445,14 +763,23 @@ mod tests {
             event: "x".into(),
             json: "{}".into(),
         });
-        queues.push(id, cfg.updated_at, body.clone());
+        queues.push(id, cfg.updated_at, body.clone(), &TelegramCoalescer::new());
         let other = Uuid::new_v4();
-        queues.push(other, cfg.updated_at, body);
+        queues.push(other, cfg.updated_at, body, &TelegramCoalescer::new());
         assert_eq!(queues.ready.pop_front(), Some(id));
         let mut headers = HeaderMap::new();
         headers.insert(reqwest::header::RETRY_AFTER, "120".parse()?);
         let attempt = Attempt {
-            record: delivery_record(&cfg, "x", String::new(), Some(429), false, 1, None),
+            record: Some(delivery_record(
+                &cfg,
+                "x",
+                String::new(),
+                Some(429),
+                false,
+                1,
+                None,
+            )),
+            telegram: None,
             retryable: true,
             cooldown: retry_after(&headers),
         };
@@ -477,6 +804,7 @@ mod tests {
     async fn group_debounce_has_absolute_deadline_and_shared_capacity() {
         let mut queues = Deliveries::default();
         let mut groups = HashMap::new();
+        let pending = TelegramCoalescer::new();
         let key = SeriesGroupKey {
             endpoint_id: Uuid::new_v4(),
             updated_at: Utc::now(),
@@ -485,13 +813,99 @@ mod tests {
         };
         let now = Deadline::now();
         for item in 0..8 {
-            queues.group(&mut groups, key, item);
+            queues.group(&mut groups, key, item, &pending);
             tokio::time::advance(Duration::from_secs(4)).await;
         }
         assert_eq!(groups[&key].flush_at, now + MAX_GROUP_AGE);
         for item in 0..=MAX_PER_ENDPOINT_QUEUE {
-            queues.group(&mut groups, key, item as i64);
+            queues.group(&mut groups, key, item as i64, &pending);
         }
         assert_eq!(queues.count, MAX_PER_ENDPOINT_QUEUE);
+    }
+
+    fn series_at(queues: &Deliveries, id: Uuid, index: usize) -> (&[i64], usize) {
+        let DeliveryJob::Telegram(TelegramDeliveryJob::SeriesBatch {
+            version_ids,
+            overflow_count,
+            ..
+        }) = &queues.endpoints[&id].items[index].job
+        else {
+            panic!("expected a series batch");
+        };
+        (version_ids, *overflow_count)
+    }
+
+    #[tokio::test]
+    async fn telegram_queue_merges_pending_series_batch_in_place() -> anyhow::Result<()> {
+        let mut queues = Deliveries::default();
+        let id = Uuid::new_v4();
+        let rev = Utc::now();
+        let push = |q: &mut Deliveries, ids, overflow| {
+            q.push_or_merge_telegram_series(id, rev, 1, 2, ids, overflow, 0, 0)
+        };
+        assert!(push(&mut queues, vec![3, 4], 1));
+        assert!(push(&mut queues, vec![4, 5, 5], 2));
+        assert_eq!(series_at(&queues, id, 0), (&[3, 4, 5][..], 3));
+        assert_eq!((queues.count, queues.bytes), (1, 0));
+        assert_eq!(queues.ready.pop_front(), Some(id));
+
+        let worker = tokio::spawn(std::future::ready(()));
+        queues.started(worker.id(), id);
+        assert!(push(&mut queues, vec![6, 7], 0));
+        assert!(push(&mut queues, (7..=506).collect(), 2));
+        assert_eq!(queues.count, 2);
+        assert!(queues.ready.is_empty());
+        assert_eq!(series_at(&queues, id, 0), (&[3, 4, 5][..], 3));
+        let (versions, overflow) = series_at(&queues, id, 1);
+        assert_eq!(versions.len(), MAX_SERIES_BATCH_VERSION_IDS);
+        assert_eq!(versions.last(), Some(&505));
+        assert_eq!(overflow, 3);
+        queues.drop_pending_telegram_on_shutdown();
+        assert_eq!(queues.count, 1);
+        assert_eq!(series_at(&queues, id, 0), (&[3, 4, 5][..], 3));
+        worker.await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn telegram_retry_uses_exact_cooldown_and_stops_after_two_retries() {
+        let cfg = sample_config();
+        let (id, rev) = (cfg.id, cfg.updated_at);
+        let mut snapshot = ConfigSnapshot::default();
+        snapshot.endpoints.insert(id, Arc::new(cfg));
+        let mut queues = Deliveries::default();
+        assert!(queues.push_or_merge_telegram_series(id, rev, 1, 2, vec![3], 0, 0, 0));
+        let mut attempt = Attempt {
+            retryable: true,
+            ..Attempt::skipped()
+        };
+        for cooldown in [None, Some(Duration::from_secs(2))] {
+            assert_eq!(queues.ready.pop_front(), Some(id));
+            attempt.cooldown = cooldown;
+            assert!(queues.park(id, &snapshot, &attempt));
+            let delay = cooldown.unwrap_or(Duration::from_secs(1));
+            assert_eq!(queues.next_wakeup(), Some(Deadline::now() + delay));
+            tokio::time::advance(delay).await;
+            queues.wake_due(Deadline::now());
+        }
+        assert_eq!(queues.ready.pop_front(), Some(id));
+        assert!(!queues.park(id, &snapshot, &attempt));
+        assert!(queues.next_wakeup().is_none());
+    }
+
+    #[test]
+    fn coalescer_and_queues_share_endpoint_and_global_limits() {
+        let mut queues = Deliveries::default();
+        let id = Uuid::new_v4();
+        let rev = Utc::now();
+        assert!(!queues.has_room_for_coalescer(id, MAX_PER_ENDPOINT_QUEUE, MAX_PER_ENDPOINT_QUEUE));
+        assert!(!queues.has_room_for_coalescer(id, 0, MAX_GLOBAL_QUEUE));
+        assert!(queues.push_or_merge_telegram_series(id, rev, 1, 2, vec![3], 0, 0, 0));
+        assert!(!queues.has_room_for_coalescer(id, MAX_PER_ENDPOINT_QUEUE - 1, 0));
+        assert!(!queues.has_room_for_coalescer(Uuid::new_v4(), 0, MAX_GLOBAL_QUEUE - 1));
+        queues.drop_pending_telegram_on_shutdown();
+        assert!(queues.ready.is_empty());
+        assert!(queues.endpoints.is_empty());
+        assert_eq!(queues.count, 0);
     }
 }

@@ -30,11 +30,14 @@ pub struct ServiceWiring<'a> {
     pub playback: Arc<emby_playback::PlaybackRuntime>,
     pub session_updates: Arc<SessionUpdates>,
     remote: crate::artwork::remote::RemoteImages,
+    artwork: crate::artwork::assets::Artwork,
     pub browse: crate::browse::Browse,
     password_verification_gate: Arc<DynamicGate>,
 }
 impl<'a> ServiceWiring<'a> {
     pub fn new(app: &'a ServiceFactory, transcode_manager: Arc<TranscodeManager>) -> Self {
+        let remote = app.remote_images();
+        let artwork = app.artwork(remote.clone());
         Self {
             app,
             transcode_manager,
@@ -45,7 +48,7 @@ impl<'a> ServiceWiring<'a> {
                 .unwrap_or_else(|| CloudDriveService::new(CloudDriveConfig::default())),
             direct_link: Arc::new(emby_playback::direct_link::DirectLinkService::new()),
             posterizarr: Arc::default(),
-            webhooks: Arc::new(app.webhooks()),
+            webhooks: Arc::new(app.webhooks_with_artwork(artwork.clone(), remote.clone())),
             scrobble: Arc::new(crate::scrobble::ScrobbleState::new()),
             playback_reporting: Arc::default(),
             tasks: None,
@@ -53,7 +56,8 @@ impl<'a> ServiceWiring<'a> {
             logging: LogControl::default(),
             playback: Arc::default(),
             session_updates: Arc::new(SessionUpdates::default()),
-            remote: app.remote_images(),
+            remote,
+            artwork,
             browse: app.browse(),
             password_verification_gate: Arc::new(DynamicGate::new(
                 default_password_verification_concurrency(),
@@ -147,7 +151,7 @@ impl<'a> ServiceWiring<'a> {
             auth_keys: app.auth_keys(updates.clone(), tm.clone()),
             libraries: app.library_admin(),
             deletion: app.content_deletion(),
-            artwork: app.artwork(self.remote.clone()),
+            artwork: self.artwork,
             metadata: app.metadata(self.remote),
             previews: app.preview_assets(),
             subtitles: app.subtitles(delivery.clone()),

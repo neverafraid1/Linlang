@@ -65,6 +65,30 @@ fn contains_sensitive_assignment(value: &str) -> bool {
     })
 }
 
+fn is_telegram_bot_segment(segment: &str) -> bool {
+    let Some((prefix, rest)) = segment.split_at_checked(3) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("bot") {
+        return false;
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if !(5..=20).contains(&digits) {
+        return false;
+    }
+    let suffix = &rest[digits..];
+    let token = suffix
+        .strip_prefix(':')
+        .or_else(|| suffix.strip_prefix("%3A"))
+        .or_else(|| suffix.strip_prefix("%3a"));
+    token.is_some_and(|value| {
+        value.len() >= 10
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'%' | b'-'))
+    })
+}
+
 fn redact_path(path: &str) -> String {
     let mut segments: Vec<&str> = path.split('/').collect();
     for index in 0..segments.len().saturating_sub(2) {
@@ -73,6 +97,11 @@ fn redact_path(path: &str) -> String {
             && !segments[index + 2].is_empty()
         {
             segments[index + 2] = "***";
+        }
+    }
+    for segment in &mut segments {
+        if is_telegram_bot_segment(segment) {
+            *segment = "bot***";
         }
     }
     segments.join("/")
@@ -501,6 +530,27 @@ mod tests {
         ] {
             let query = format!("options={}&limit=5", urlencoding::encode(payload));
             assert_eq!(redact_query(&query), "options=***&limit=5");
+        }
+    }
+
+    #[test]
+    fn telegram_bot_token_path_redaction_masks_raw_and_encoded_tokens() {
+        assert_eq!(
+            redact_path("/bot123456789:AAH_secret_token_123456/sendPhoto"),
+            "/bot***/sendPhoto"
+        );
+        assert_eq!(
+            redact_path("/bot123456789%3AAAH_secret_token_123456/sendMessage"),
+            "/bot***/sendMessage"
+        );
+        assert_eq!(redact_path("/proxy/BoT12345%3aabc%2D-def"), "/proxy/bot***");
+        for path in [
+            "/bot/status",
+            "/Items/123",
+            "/bot1234:abcdefghij",
+            "/bot12345:abcdefghi",
+        ] {
+            assert_eq!(redact_path(path), path);
         }
     }
 

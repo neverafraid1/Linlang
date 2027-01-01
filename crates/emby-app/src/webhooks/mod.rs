@@ -1,4 +1,4 @@
-//! Emby 4.10-compatible Webhook & Notifications engine.
+//! Emby-compatible notifications with Webhook and Telegram delivery.
 
 pub mod catalog;
 pub mod channel;

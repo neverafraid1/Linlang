@@ -9,7 +9,7 @@ pub(crate) enum LocalProbeExecution {
     IsolatedWorker,
 }
 
-fn unescape_mountinfo_field(raw: &str) -> String {
+pub(crate) fn unescape_mountinfo_field(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

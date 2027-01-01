@@ -50,6 +50,8 @@ impl ArchiveRuntime {
 pub struct ArchiveService {
     #[cfg(feature = "test-support")]
     fixture: Option<Arc<db::ArchiveWebhookTask>>,
+    #[cfg(feature = "test-support")]
+    pub(super) test_tmdb: Option<Arc<dyn emby_metadata::provider::WorkProvider>>,
     pub(super) db: PgPool,
     pub(super) runtime: Arc<ArchiveRuntime>,
     pub(super) playback: Arc<emby_playback::PlaybackRuntime>,
@@ -66,6 +68,8 @@ impl ServiceFactory {
         ArchiveService {
             #[cfg(feature = "test-support")]
             fixture: None,
+            #[cfg(feature = "test-support")]
+            test_tmdb: None,
             db: self.db.clone(),
             runtime: self.archive.clone(),
             playback: self.playback.clone(),
@@ -343,6 +347,15 @@ impl ArchiveService {
 
     pub(super) fn storage(&self) -> Storage {
         Storage::new(&self.index.indexing)
+    }
+    /// Use an offline provider with the normal ID verification and archive writer.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_tmdb(
+        mut self,
+        provider: impl emby_metadata::provider::WorkProvider + 'static,
+    ) -> Self {
+        self.test_tmdb = Some(Arc::new(provider));
+        self
     }
     pub(super) async fn task(&self, id: Uuid) -> AppResult<Task> {
         Task::decode(id, found(db::get_task(&self.db, id).await?, id)?.config)

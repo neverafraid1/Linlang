@@ -1,11 +1,11 @@
 //! PG19 archive contracts. Each case owns its database, staging tree and workers.
-//! Positive provider results are represented at the public catalog boundary:
-//! the production TMDB/TVDB clients have fixed upstream endpoints. Discovery,
+//! Offline provider fixtures keep identification deterministic. Discovery,
 //! validation, transactions, recovery, scanning and delivery use real services.
 
 use crate::common::{self, TestApp};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, Router, body::Bytes, http::StatusCode, routing::post};
+use emby_api::routes::archive::ArchiveJobPage;
 use emby_app::{
     archive::{ArchiveJobRow, ArchiveTaskConfig, ArchiveTaskRow, ResolveAction, ResolveRequest},
     indexing::{self, source::media_info_requires_background_probe},
@@ -35,6 +35,13 @@ use emby_db::{
             archive::{self as catalog, ArchiveWashCommitInput, IncumbentLookupQuery},
         },
         libraries, playstate,
+    },
+};
+use emby_metadata::{
+    MetadataError, ProviderResult,
+    provider::{
+        MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
+        RemoteImageResult, WorkProvider,
     },
 };
 use serde_json::{Value, json};
@@ -228,8 +235,11 @@ impl Case {
     }
 
     async fn observe(&self, name: &str, bytes: &[u8]) -> Result<ArchiveJobRow> {
-        let path = self.staging.join(name);
-        fs::write(&path, bytes).await?;
+        fs::write(self.staging.join(name), bytes).await?;
+        self.observe_existing(name).await
+    }
+
+    async fn observe_existing(&self, name: &str) -> Result<ArchiveJobRow> {
         let n = self
             .app
             .state
@@ -240,7 +250,7 @@ impl Case {
         let id = sqlx::query_scalar(
             "SELECT id FROM archive_jobs WHERE source_path=$1 AND status='observing'",
         )
-        .bind(text(&path)?)
+        .bind(text(&self.staging.join(name))?)
         .fetch_one(&self.db)
         .await?;
         self.job(id).await
@@ -292,7 +302,13 @@ impl Case {
             ensure!(
                 matches!(
                     row.status.as_str(),
-                    "observing" | "queued" | "evaluating" | "deferred_in_use" | "rejecting_source"
+                    "observing"
+                        | "queued"
+                        | "evaluating"
+                        | "deferred_in_use"
+                        | "rejecting_source"
+                        | "moving"
+                        | "disposing_old"
                 ) && tokio::time::Instant::now() < deadline,
                 "expected {expected}, got {row:?}"
             );
@@ -591,6 +607,109 @@ impl Case {
         assert_eq!(self.job(input.job_id).await?, committed);
         Ok(())
     }
+}
+
+async fn check_jobs_page(
+    c: &Case,
+    token: &str,
+    id: Uuid,
+    status: &str,
+    count: usize,
+) -> Result<()> {
+    let response = c
+        .app
+        .get_auth("/Linlang/Archive/Jobs", token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{status}");
+    let page: ArchiveJobPage = response.json().await?;
+    assert_eq!(page.total_record_count, i64::try_from(page.items.len())?);
+    let job = page
+        .items
+        .iter()
+        .find(|j| j.id == id)
+        .context("job omitted from history")?;
+    assert_eq!(json!(job.status), status);
+    assert_eq!(job.operations.len(), count);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PG19"]
+async fn archive_jobs_decode_retry_resolution_and_operation_journals() {
+    isolated(|c| async move {
+        let (_, token, _) = c.app.create_and_login_user(&c.db, "admin", true).await;
+        let service = c.app.state.archive();
+        let retry = c.observe("Unstable.mkv", ORIGINAL).await?;
+        for attempt in 1..=4 {
+            let check = jobs::VerifiedObservation {
+                id: retry.id,
+                source_fingerprint: retry.source_fingerprint.clone(),
+                observe_after_at: c.due(retry.id).await?,
+            };
+            let failure = if attempt == 4 {
+                jobs::ObservationFailure::Review
+            } else {
+                jobs::ObservationFailure::Retry {
+                    attempt,
+                    delay_secs: 5,
+                }
+            };
+            jobs::record_observation_failure(&c.db, &check, failure, "timed out").await?;
+            if attempt == 1 {
+                assert_eq!(
+                    c.job(retry.id).await?.operation_plan,
+                    Some(json!({"observation_retries":1}))
+                );
+                check_jobs_page(&c, &token, retry.id, "observing", 0).await?;
+            }
+        }
+        let journal = Some(json!({"observation_retries":3}));
+        assert_eq!(c.job(retry.id).await?.operation_plan, journal);
+        check_jobs_page(&c, &token, retry.id, "failed_needs_review", 0).await?;
+        service
+            .resolve_job(
+                retry.id,
+                serde_json::from_value(json!({"action":"abandon"}))?,
+            )
+            .await?;
+        assert_eq!(c.job(retry.id).await?.operation_plan, journal);
+        check_jobs_page(&c, &token, retry.id, "skipped", 0).await?;
+
+        let old = c.original().await?;
+        let wash = c.staged(&old).await?;
+        check_jobs_page(&c, &token, wash.job_id, "moving", 2).await?;
+        c.commit(&wash).await?;
+        check_jobs_page(&c, &token, wash.job_id, "disposing_old", 2).await?;
+        c.recover(&wash).await?;
+        check_jobs_page(&c, &token, wash.job_id, "completed", 2).await?;
+
+        let manual = c.claim("Manual.mkv", UPGRADE).await?;
+        c.transition(&manual, "needs_confirmation", JobPatch::default())
+            .await?;
+        let request: ResolveRequest = serde_json::from_value(json!({
+            "action":"wash_replace","target_version_id":old.id
+        }))?;
+        service.resolve_job(manual.id, request.clone()).await?;
+        check_jobs_page(&c, &token, manual.id, "queued", 0).await?;
+        let claimed = jobs::claim_next_queued_job(&c.db)
+            .await?
+            .context("manual job")?;
+        assert_eq!(claimed.operation_plan, Some(json!(request)));
+        c.transition(
+            &claimed,
+            "deferred_in_use",
+            JobPatch {
+                target_version_id: Some(old.id),
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(c.job(manual.id).await?.operation_plan, Some(json!(request)));
+        check_jobs_page(&c, &token, manual.id, "deferred_in_use", 0).await?;
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -946,6 +1065,243 @@ async fn archive_episode_partial_overlap_routes_to_review_and_exact_span_washes(
         assert_eq!(new.height, Some(2160));
         assert_eq!(c.job(job.id).await?.status, "needs_confirmation");
         assert_eq!(fs::read(job.source_path).await?, UPGRADE);
+        Ok(())
+    })
+    .await;
+}
+
+// Explicit provider IDs go through the real verifier. Only the remote lookup
+// is replaced, so no credentials or Internet access are required.
+struct OfflineTmdb;
+
+impl WorkProvider for OfflineTmdb {}
+
+#[async_trait::async_trait]
+impl MetadataProvider for OfflineTmdb {
+    fn name(&self) -> &str {
+        "TheMovieDb"
+    }
+    fn priority(&self) -> u32 {
+        2
+    }
+    fn supports(&self, kind: MediaType) -> bool {
+        matches!(kind, MediaType::Movie | MediaType::Series)
+    }
+    async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
+        unreachable!("explicit IDs require no title search")
+    }
+    async fn get_metadata(
+        &self,
+        id: &str,
+        kind: MediaType,
+        _: Option<&str>,
+    ) -> ProviderResult<MetadataResult> {
+        let title = match (kind, id) {
+            (MediaType::Movie, "421") | (MediaType::Series, "422") => "Orbit",
+            (MediaType::Series, "423") => "Beacon",
+            _ => return Err(MetadataError::NotFound(id.into())),
+        };
+        Ok(MetadataResult {
+            title: Some(title.into()),
+            provider_ids: [("Tmdb".into(), id.into())].into(),
+            ..Default::default()
+        })
+    }
+    async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
+        Ok(vec![])
+    }
+}
+
+// One 1920x1080 I420 frame in Matroska, probed by the live archive worker.
+fn archive_video() -> Vec<u8> {
+    let mut bytes = b"\x1a\x45\xdf\xa3\xa3\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\
+        \x42\xf3\x81\x08\x42\x82\x88matroska\x42\x87\x81\x02\x42\x85\x81\x02\
+        \x18\x53\x80\x67\xff\x15\x49\xa9\x66\x9c\x2a\xd7\xb1\x83\x0f\x42\x40\
+        \x4d\x80\x84test\x57\x41\x84test\x44\x89\x84\x44\x7a\x00\x00\
+        \x16\x54\xae\x6b\xb9\xae\xb7\xd7\x81\x01\x73\xc5\x81\x01\x83\x81\x01\
+        \x9c\x81\x00\x23\xe3\x83\x84\x3b\x9a\xca\x00\x86\x8eV_UNCOMPRESSED\
+        \xe0\x90\xb0\x82\x07\x80\xba\x82\x04\x38\x2e\xb5\x24\x84I420\
+        \x1f\x43\xb6\x75"
+        .to_vec();
+    let frame_size = 1920 * 1080 * 3 / 2;
+    // Four-byte EBML sizes for Cluster and SimpleBlock.
+    bytes.extend((0x1000_0000u32 + frame_size + 12).to_be_bytes());
+    bytes.extend(b"\xe7\x81\x00\xa3");
+    bytes.extend((0x1000_0000u32 + frame_size + 4).to_be_bytes());
+    bytes.extend(b"\x81\x00\x00\x80");
+    bytes.resize(bytes.len() + frame_size as usize, 128);
+    bytes
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PG19"]
+async fn archive_flat_tv_template_keeps_shared_category_unclaimed() {
+    isolated(|c| async move {
+        let service = c.app.state.archive().with_test_tmdb(OfflineTmdb);
+        let mut rule = ArchiveNamingRuleConfig {
+            tv_template: TemplateSet {
+                directory: "{{category}}".into(),
+                filename: "{{title}}.{{season_episode}}.{{ext}}".into(),
+            },
+            ..Default::default()
+        };
+        rule.categories.tv.last_mut().context("TV fallback")?.name = "Shows".into();
+        service
+            .update_naming_rule(c.task.config.naming_rule_id, "Flat TV", rule)
+            .await?;
+        let video = archive_video();
+        let mut expected = Vec::new();
+        for (show, id) in [("Orbit", 422), ("Beacon", 423)] {
+            for season in [1, 2] {
+                let name = format!("{show} {{tmdb-{id}}}.S{season:02}E01.mkv");
+                let job = c.observe(&name, &video).await?;
+                c.due(job.id).await?;
+                expected.push((job.id, show, id, season));
+            }
+        }
+        let worker = service.start_background_workers()?;
+        let mut series = std::collections::HashMap::new();
+        let mut seasons = std::collections::HashSet::new();
+        for (id, show, tmdb, season) in expected {
+            let job = c.wait_status(id, "completed").await?;
+            assert_eq!(job.decision.as_deref(), Some("new_arrival"));
+            let target = c.library.join(format!("Shows/{show}.S{season:02}E01.mkv"));
+            assert_eq!(job.target_path, Some(text(&target)?));
+            assert!(fs::read(&target).await? == video);
+            let episode = c
+                .item(job.target_version_id.context("episode version")?)
+                .await?;
+            let parent = c.item(episode.series_id.context("series version")?).await?;
+            let folder = c.item(episode.season_id.context("season version")?).await?;
+            assert_eq!(parent.r#type, "Series");
+            assert_eq!(parent.provider_ids["Tmdb"], tmdb.to_string());
+            assert_eq!(folder.r#type, "Season");
+            assert_eq!(folder.index_number, Some(season));
+            assert!(parent.path.is_none() && folder.path.is_none());
+            assert_eq!(*series.entry(show).or_insert(parent.id), parent.id);
+            assert!(seasons.insert(folder.id));
+        }
+        c.stop(worker).await?;
+        assert_ne!(series["Orbit"], series["Beacon"]);
+        let synthetic: (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(path) FROM media_versions WHERE library_id=$1 AND is_synthetic",
+        )
+        .bind(c.library_id())
+        .fetch_one(&c.db)
+        .await?;
+        assert_eq!(synthetic, (6, 0));
+        Ok(())
+    })
+    .await;
+}
+
+async fn archive_snapshot(c: &Case) -> Result<Value> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'tasks', (SELECT jsonb_agg(t ORDER BY id) FROM archive_tasks t),
+            'jobs', (SELECT jsonb_agg(j ORDER BY id) FROM archive_jobs j),
+            'entities', (SELECT jsonb_agg(e ORDER BY id) FROM media_entities e),
+            'versions', (SELECT jsonb_agg(v ORDER BY id) FROM media_versions v))",
+    )
+    .fetch_one(&c.db)
+    .await?)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PG19"]
+async fn archive_automatic_wash_scores_companions_before_moving_and_dry_run_is_read_only() {
+    isolated(|mut c| async move {
+        let service = c.app.state.archive().with_test_tmdb(OfflineTmdb);
+        let old = c.original().await?;
+        let old_path = old.path.as_deref().context("incumbent path")?;
+        // Both videos are 1080p. Only the matching Chinese subtitle can
+        // move this comparison from the tie band above the upgrade margin.
+        let mut weights = profile();
+        let subtitles = weights
+            .dimensions
+            .iter_mut()
+            .find(|d| d.name == "subtitle")
+            .context("subtitle dimension")?;
+        subtitles.weight = 0.35;
+        let profile_id = c.task.config.movie_profile_id.context("movie profile")?;
+        service
+            .update_quality_profile(profile_id, "Movies", weights)
+            .await?;
+        let name = "Orbit {tmdb-421}.1080p.WEB-DL.mkv";
+        let source = c.staging.join(name);
+        let sub = source.with_extension("zh.srt");
+        let video = archive_video();
+        fs::write(&source, &video).await?;
+        let original_video = fingerprint(&source).await?;
+        let before = archive_snapshot(&c).await?;
+        let preview = service.dry_run_task(c.task.id, &[name.into()], 1).await?;
+        assert_eq!(preview[0]["score_report"]["reason"], "tie_band");
+        let subtitle = b"1\n00:00:00,000 --> 00:00:01,000\nOrbit\n";
+        fs::write(&sub, subtitle).await?;
+        let original_sub = fingerprint(&sub).await?;
+        let preview = service.dry_run_task(c.task.id, &[name.into()], 1).await?;
+        let [item] = preview.as_slice() else {
+            anyhow::bail!("missing preview")
+        };
+        assert_eq!(item["decision"], "wash_upgrade");
+        let report = &item["score_report"];
+        assert_eq!(report["version_id"], old.id);
+        let dimension = report["report"]["incoming"]["dimensions"]
+            .as_array()
+            .context("scores")?
+            .iter()
+            .find(|d| d["name"] == "subtitle")
+            .context("subtitle score")?;
+        assert_eq!(dimension["evidence"], json!({"known":"zh"}));
+        assert_eq!(dimension["points"], 1.4);
+        let target = Path::new(item["target_path"].as_str().context("target")?);
+        assert_eq!(archive_snapshot(&c).await?, before);
+        assert_eq!(fingerprint(&source).await?, original_video);
+        assert_eq!(fingerprint(&sub).await?, original_sub);
+        assert_eq!(fs::read(old_path).await?, ORIGINAL);
+        assert!(!fs::try_exists(target).await?);
+        assert!(!fs::try_exists(target.with_extension("zh.srt")).await?);
+        assert!(
+            fs::read_dir(&c.recycle)
+                .await?
+                .next_entry()
+                .await?
+                .is_none()
+        );
+        assert!(c.events.is_empty());
+
+        let job = c.observe_existing(name).await?;
+        c.due(job.id).await?;
+        let worker = service.start_background_workers()?;
+        let completed = c.wait_status(job.id, "completed").await?;
+        c.stop(worker).await?;
+        assert_eq!(completed.decision.as_deref(), Some("wash_upgrade"));
+        assert_eq!(completed.score_report.as_ref(), Some(report));
+        assert_eq!(completed.target_version_id, Some(old.id));
+        assert_eq!(completed.target_path.as_deref(), target.to_str());
+        assert_eq!(
+            completed.committed_content_revision,
+            Some(old.content_revision + 1)
+        );
+        assert_eq!(fingerprint(target).await?, original_video);
+        let target_sub = target.with_extension("zh.srt");
+        assert_eq!(fingerprint(&target_sub).await?, original_sub);
+        assert!(!fs::try_exists(&source).await? && !fs::try_exists(&sub).await?);
+        assert!(!fs::try_exists(old_path).await?);
+        assert_eq!(fs::read(&completed.recycle_paths[0]).await?, ORIGINAL);
+        let saved = c.item(old.id).await?;
+        assert_eq!(saved.entity_id, old.entity_id);
+        let streams = saved.media_streams.as_array().context("saved streams")?;
+        assert!(streams.iter().any(|s| {
+            s["Type"] == "Subtitle"
+                && s["Language"] == "zh"
+                && s["IsExternal"] == true
+                && s["Path"] == json!(target_sub)
+        }));
+        assert!(matches!(
+            c.events.try_recv()?,
+            WebhookEvent::ArchiveWashed { item_id, .. } if item_id == old.id
+        ));
         Ok(())
     })
     .await;

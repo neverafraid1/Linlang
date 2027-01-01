@@ -1,7 +1,7 @@
 //! Codec and container facts shared by native probing and ffprobe import.
 mod codec;
 use codec::*;
-pub use codec::{atmos_profile, dovi_base_layer};
+pub use codec::{atmos_profile, dovi_base_layer, profile_rules_out_atmos};
 mod ffprobe;
 pub use ffprobe::parse_ffprobe;
 #[cfg(feature = "native-probe")]
@@ -134,9 +134,10 @@ pub struct Track {
     pub dv_profile: Option<u8>,
     /// Raw Dolby Vision base-layer ID, absent when the record was truncated.
     pub dv_bl_signal_compatibility_id: Option<u8>,
-    /// A positive profile match. A missing profile cannot rule out Atmos.
+    /// Native probes check the codec parameters directly. Imported metadata
+    /// may lack enough evidence to distinguish plain Dolby audio from Atmos.
     #[serde(default)]
-    pub is_atmos: bool,
+    pub is_atmos: Option<bool>,
     pub index: i32,
     pub codec: Option<String>,
     pub is_default: bool,

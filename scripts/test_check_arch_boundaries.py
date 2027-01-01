@@ -3007,7 +3007,7 @@ path = "external.rs"
         # CI runs the full API suite on a separate database. Track new
         # regressions without duplicating its historical test inventory.
         regressions = ledger["integration_regressions"]
-        self.assertEqual(len(regressions), 37)
+        self.assertEqual(len(regressions), 40)
         self.assertEqual(regressions, sorted(set(regressions)))
         integration = self.guard.collect_ignored_pg_tests(root, "emby-integration-tests")
         self.assertLessEqual(set(regressions), integration)

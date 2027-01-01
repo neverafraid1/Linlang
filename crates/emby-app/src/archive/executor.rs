@@ -534,6 +534,18 @@ impl Candidate<'_> {
         let mut query = PreIdentifyQuery::new(kind, &parsed.title);
         query.year = parsed.year;
         query.explicit_provider_ids = parsed.provider_ids.clone();
+        #[cfg(feature = "test-support")]
+        if let Some(tmdb) = self.service.test_tmdb.as_deref() {
+            return pre_identify_media(
+                &ProviderRegistry {
+                    tmdb: Some(tmdb),
+                    tvdb: None,
+                },
+                &query,
+            )
+            .await
+            .map_err(internal);
+        }
         let settings = self
             .service
             .settings

@@ -17,6 +17,12 @@ pub use service::{ArchiveService, CategoryTarget, JobFilter, ResolveAction, Reso
 use crate::{AppError, AppResult};
 use serde_json::Value;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationRetryJournal {
+    pub observation_retries: u8,
+}
+
 fn invalid(e: impl std::fmt::Display) -> AppError {
     AppError::ValidationError(e.to_string())
 }

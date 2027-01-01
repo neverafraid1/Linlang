@@ -57,17 +57,11 @@ fn audio_label(s: &MediaStream) -> Option<String> {
     };
     let atmos = match s.is_atmos {
         Some(value) => value,
-        None if matches!(normalized, "TrueHD" | "DDP") => {
-            let profile = s.profile.as_deref()?;
-            if let Some(label) = emby_media::probe::atmos_profile(codec, profile) {
-                return Some(label.into());
-            }
-            match profile.trim().to_ascii_lowercase().as_str() {
-                "truehd (non-atmos)" | "e-ac-3 without joc" => false,
-                _ => return None,
-            }
+        None if emby_media::probe::profile_rules_out_atmos(codec, s.profile.as_deref()) => false,
+        None => {
+            return emby_media::probe::atmos_profile(codec, s.profile.as_deref()?)
+                .map(str::to_owned);
         }
-        None => false,
     };
     Some(format!("{normalized}{}", if atmos { " Atmos" } else { "" }))
 }
@@ -398,6 +392,105 @@ mod tests {
             spec.audio_codec.known().map(String::as_str),
             Some("TrueHD Atmos")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_live_dolby_audio_survives_projection_and_drives_wash() -> AppResult<()> {
+        use emby_archive::{
+            config::ArchiveDisposalConfig,
+            scoring::{ArchiveDecision, ConfirmationReason, evaluate_decision},
+        };
+        use emby_media::probe::{MediaFacts, Track, TrackKind};
+
+        let projected = |height, codec: &str, atmos, profile: Option<&str>| {
+            let facts = MediaFacts {
+                container: Some("mkv".into()),
+                size: Some(4096),
+                run_time_ticks: None,
+                bitrate: None,
+                tracks: vec![
+                    Track {
+                        kind: TrackKind::Video,
+                        height: Some(height),
+                        codec: Some("hevc".into()),
+                        video_range: Some("SDR".into()),
+                        bit_depth: Some(10),
+                        average_frame_rate: Some(24.0),
+                        ..Default::default()
+                    },
+                    Track {
+                        index: 1,
+                        kind: TrackKind::Audio,
+                        codec: Some(codec.into()),
+                        channels: Some(6),
+                        channel_layout: Some("5.1".into()),
+                        is_atmos: Some(atmos),
+                        profile: profile.map(str::to_owned),
+                        ..Default::default()
+                    },
+                ],
+            };
+            let fields = crate::media_probe::project(facts, "Film.WEB-DL.mkv")
+                .to_db_fields()
+                .map_err(internal)?;
+            assert_eq!(fields.media_streams[1]["IsAtmos"], atmos);
+            Ok::<_, AppError>(fields.media_streams)
+        };
+        let parsed = parse_media_name("Film.WEB-DL.mkv", &[], &[]).map_err(invalid)?;
+        let spec = |raw: &Value| {
+            spec_for(
+                &parsed,
+                Path::new("Film.WEB-DL.mkv"),
+                4096,
+                &streams(raw)?,
+                None,
+            )
+        };
+        let compare = |new: &CanonicalMediaSpec, old| {
+            evaluate_decision(
+                new,
+                &[IncumbentCandidate {
+                    version_id: 42,
+                    spec: old,
+                }],
+                &Default::default(),
+                &ArchiveDisposalConfig::recycle_dir("/recycle"),
+                &Default::default(),
+            )
+        };
+        for (codec, atmos, profile, label) in [
+            ("eac3", false, None, "DDP"),
+            ("truehd", false, None, "TrueHD"),
+            ("eac3", true, Some("DDP Atmos"), "DDP Atmos"),
+        ] {
+            let mut old = projected(1080, codec, atmos, profile)?;
+            let mut new = projected(2160, codec, atmos, profile)?;
+            let incoming = spec(&new)?;
+            assert_eq!(incoming.audio_codec, TriState::Known(label.into()));
+            assert_eq!(incoming.resource_type, TriState::Known("WEB-DL".into()));
+            assert!(matches!(
+                compare(&incoming, spec(&old)?),
+                ArchiveDecision::WashUpgrade { version_id: 42, .. }
+            ));
+
+            if profile.is_none() {
+                for row in [&mut old, &mut new] {
+                    row[1]
+                        .as_object_mut()
+                        .ok_or_else(|| invalid("missing audio"))?
+                        .remove("IsAtmos");
+                    assert_eq!(spec(row)?.audio_codec, TriState::Unknown);
+                }
+                assert!(matches!(
+                    compare(&spec(&new)?, spec(&old)?),
+                    ArchiveDecision::NeedsConfirmation {
+                        reason: ConfirmationReason::IncompleteEvidence,
+                        ..
+                    }
+                ));
+            }
+        }
         Ok(())
     }
 

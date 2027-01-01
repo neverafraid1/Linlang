@@ -300,6 +300,7 @@ fn native_atmos_profiles_are_codec_specific() {
     ] {
         let mut params = OwnedCodecParameters::new();
         let mut track = Track::default();
+        assert_eq!(track.is_atmos, None);
         // SAFETY: This test owns the allocated parameters for the entire call.
         unsafe {
             (*params.as_mut_ptr()).codec_id = codec;
@@ -309,7 +310,7 @@ fn native_atmos_profiles_are_codec_specific() {
         assert_eq!(track.profile.as_deref(), label);
         assert_eq!(
             track.is_atmos,
-            matches!(label, Some("TrueHD Atmos" | "DDP Atmos"))
+            Some(matches!(label, Some("TrueHD Atmos" | "DDP Atmos")))
         );
     }
 }

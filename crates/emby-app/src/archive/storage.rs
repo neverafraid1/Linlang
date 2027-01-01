@@ -66,9 +66,80 @@ pub(super) enum Backend {
     Cloud(String),
 }
 
+// Mount IDs are local to a live mount namespace. Keep them out of persisted
+// Backend values, which must survive a restart or a container remount.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct MountLocation {
+    device: (u32, u32),
+    mount_id: u64,
+    superblock_path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_mountinfo(input: &str) -> AppResult<Vec<(PathBuf, MountLocation)>> {
+    use crate::media_probe::unescape_mountinfo_field;
+    let malformed = || invalid("Invalid Linux mountinfo record");
+    input
+        .lines()
+        .map(|line| {
+            // Propagation fields between the mount options and separator are optional.
+            let (left, _) = line.split_once(" - ").ok_or_else(malformed)?;
+            let mut fields = left.split_ascii_whitespace();
+            let mut next = || fields.next().ok_or_else(malformed);
+            let mount_id = next()?.parse().map_err(invalid)?;
+            let _parent = next()?;
+            let (major, minor) = next()?.split_once(':').ok_or_else(malformed)?;
+            let superblock_path = PathBuf::from(unescape_mountinfo_field(next()?));
+            let mount_point = PathBuf::from(unescape_mountinfo_field(next()?));
+            let _options = next()?;
+            if !mount_point.is_absolute() {
+                return Err(malformed());
+            }
+            Ok((
+                mount_point,
+                MountLocation {
+                    device: (
+                        major.parse().map_err(invalid)?,
+                        minor.parse().map_err(invalid)?,
+                    ),
+                    mount_id,
+                    superblock_path,
+                },
+            ))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_mountinfo_location(
+    mounts: &[(PathBuf, MountLocation)],
+    path: &Path,
+) -> AppResult<MountLocation> {
+    let (point, mount) = mounts
+        .iter()
+        .filter(|(point, _)| path.starts_with(point))
+        .max_by_key(|(point, _)| point.as_os_str().len())
+        .ok_or_else(|| invalid("No Linux mount for archive path"))?;
+    // Unrelated nsfs mounts have roots like net:[4026531833]. Only require
+    // a filesystem path for the mount that actually covers this location.
+    if !mount.superblock_path.is_absolute() {
+        return Err(invalid("Archive mount has no filesystem root"));
+    }
+    Ok(MountLocation {
+        device: mount.device,
+        mount_id: mount.mount_id,
+        superblock_path: mount
+            .superblock_path
+            .join(path.strip_prefix(point).map_err(invalid)?),
+    })
+}
+
 #[derive(Debug)]
 pub(super) struct Location {
     pub backend: Backend,
+    #[cfg(target_os = "linux")]
+    mount: Option<MountLocation>,
     // Keep the server namespace too. A local watcher above a cloud mount
     // also sees its children, even if the remote paths have different names.
     server_path: PathBuf,
@@ -79,6 +150,14 @@ pub(super) struct Location {
 }
 impl Location {
     pub fn overlaps(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let (Some(a), Some(b)) = (&self.mount, &other.mount)
+            && a.device == b.device
+            && (a.superblock_path.starts_with(&b.superblock_path)
+                || b.superblock_path.starts_with(&a.superblock_path))
+        {
+            return true;
+        }
         self.server_path.starts_with(&other.server_path)
             || other.server_path.starts_with(&self.server_path)
             || (self.backend == other.backend
@@ -93,6 +172,11 @@ impl Location {
     pub fn same_backend(&self, other: &Self) -> AppResult<()> {
         if self.backend != other.backend {
             return Err(invalid("Cross-device or cross-drive archive operation"));
+        }
+        // renameat2 returns EXDEV even between bind mounts of the same device.
+        #[cfg(target_os = "linux")]
+        if self.mount.as_ref().map(|m| m.mount_id) != other.mount.as_ref().map(|m| m.mount_id) {
+            return Err(invalid("Cross-mount archive operation"));
         }
         Ok(())
     }
@@ -139,6 +223,11 @@ fn local_location(p: &Path) -> AppResult<Location> {
     }
     Ok(Location {
         backend: Backend::Local(meta.dev()),
+        #[cfg(target_os = "linux")]
+        mount: Some(resolve_mountinfo_location(
+            &parse_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo")?)?,
+            p,
+        )?),
         server_path: p.into(),
         path: p.into(),
         directories,
@@ -369,6 +458,8 @@ fn cloud_location(p: &Path, route: StorageRoute, access: Access) -> AppResult<Op
         } if drive_key != "/" && (!read_only || access == Access::LibraryRoot) => {
             Ok(Some(Location {
                 backend: Backend::Cloud(drive_key),
+                #[cfg(target_os = "linux")]
+                mount: None,
                 server_path: p.into(),
                 path: cloud_path.into(),
                 directories: vec![],
@@ -659,6 +750,8 @@ mod tests {
         assert!(
             a.same_backend(&Location {
                 backend: Backend::Local(u64::MAX),
+                #[cfg(target_os = "linux")]
+                mount: None,
                 server_path: "/other".into(),
                 path: "/other".into(),
                 directories: vec![]
@@ -667,6 +760,8 @@ mod tests {
         );
         let remote = Location {
             backend: Backend::Cloud("A".into()),
+            #[cfg(target_os = "linux")]
+            mount: None,
             server_path: source.join("mount"),
             path: "/A/out".into(),
             directories: vec![],
@@ -675,6 +770,8 @@ mod tests {
         assert!(a.overlaps(&remote));
         assert!(remote.overlaps(&Location {
             backend: Backend::Cloud("A".into()),
+            #[cfg(target_os = "linux")]
+            mount: None,
             server_path: "/alias".into(),
             path: "/A/out/sub".into(),
             directories: vec![]
@@ -699,6 +796,53 @@ mod tests {
         let dest = local_location(&tmp.path().join("missing"))?;
         assert!(dest.overlaps(&alias("missing/sub")?));
         assert!(!dest.overlaps(&alias("missing-other")?));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_linux_bind_mounts_compare_superblock_paths_and_mount_ids() -> AppResult<()> {
+        let mounts = parse_mountinfo(
+            r"10 1 8:2 /media /data rw shared:7 master:2 - ext4 /dev/sda2 rw
+11 1 8:2 /media/downloads /downloads rw - ext4 /dev/sda2 rw
+12 1 8:2 /media-old /backup rw - ext4 /dev/sda2 rw
+13 10 8:3 /media /data/other rw - ext4 /dev/sda3 rw
+15 1 0:4 net:[4026531833] /run/netns/default rw - nsfs nsfs rw
+14 1 8:2 /media/a\040b\011c\012d\134040 /spaced\040mount rw - ext4 /dev/sda2 rw
+1 0 0:1 / / rw - overlay overlay rw",
+        )?;
+        let locate = |path: &str| -> AppResult<Location> {
+            let mount = resolve_mountinfo_location(&mounts, Path::new(path))?;
+            Ok(Location {
+                backend: Backend::Local(rustix::fs::makedev(mount.device.0, mount.device.1)),
+                mount: Some(mount),
+                server_path: path.into(),
+                path: path.into(),
+                directories: vec![],
+            })
+        };
+        let data = locate("/data")?;
+        let downloads = locate("/downloads")?;
+        assert!(data.overlaps(&downloads) && downloads.overlaps(&data));
+        assert!(data.same_backend(&downloads).is_err());
+        assert!(downloads.overlaps(&locate("/data/downloads/missing/sub")?));
+        assert!(!downloads.overlaps(&locate("/data/downloads-old")?));
+        assert!(!downloads.overlaps(&locate("/data/other/downloads")?));
+        let backup = locate("/backup")?;
+        assert!(!data.overlaps(&backup));
+        assert!(data.same_backend(&backup).is_err());
+        let movies = locate("/data/movies")?;
+        movies.same_backend(&locate("/data/shows")?)?;
+        assert!(!movies.overlaps(&locate("/data/shows")?));
+        let escaped = resolve_mountinfo_location(&mounts, Path::new("/spaced mount/new"))?;
+        assert_eq!(escaped.mount_id, 14);
+        assert_eq!(
+            escaped.superblock_path,
+            Path::new("/media/a b\tc\nd\\040/new")
+        );
+        assert!(parse_mountinfo("10 1 bad / /data rw - ext4 /dev/sda2 rw").is_err());
+        assert!(locate("/run/netns/default").is_err());
+        assert!(resolve_mountinfo_location(&[], Path::new("/data")).is_err());
         Ok(())
     }
 

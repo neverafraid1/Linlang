@@ -160,7 +160,13 @@ pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
                     .as_deref()
                     .zip(profile)
                     .and_then(|(codec, profile)| atmos_profile(codec, profile));
-                ms.is_atmos = atmos.is_some();
+                ms.is_atmos = if atmos.is_some() {
+                    Some(true)
+                } else {
+                    ms.codec
+                        .as_deref()
+                        .and_then(|codec| profile_rules_out_atmos(codec, profile).then_some(false))
+                };
                 ms.profile = atmos.or(profile).map(str::to_string);
                 ms.bit_rate = stream_bit_rate(obj);
             }
@@ -333,6 +339,9 @@ mod tests {
             {"codec_type":"audio", "codec_name":"truehd", "profile":"TrueHD (non-Atmos)"},
             {"codec_type":"audio", "codec_name":"eac3", "profile":"E-AC-3 without JOC"},
             {"codec_type":"audio", "codec_name":"eac3"},
+            {"codec_type":"audio", "codec_name":"TrueHD"},
+            {"codec_type":"audio", "codec_name":"E-AC-3", "profile":"unknown"},
+            {"codec_type":"audio", "codec_name":"aac"},
             {"codec_type":"audio", "codec_name":"aac", "profile":"LC"}
         ]}))?;
         let profiles: Vec<_> = facts
@@ -343,13 +352,16 @@ mod tests {
         assert_eq!(
             profiles,
             [
-                (Some("TrueHD Atmos"), true),
-                (Some("DDP Atmos"), true),
-                (Some("DDP Atmos"), true),
-                (Some("TrueHD (non-Atmos)"), false),
-                (Some("E-AC-3 without JOC"), false),
-                (None, false),
-                (Some("LC"), false),
+                (Some("TrueHD Atmos"), Some(true)),
+                (Some("DDP Atmos"), Some(true)),
+                (Some("DDP Atmos"), Some(true)),
+                (Some("TrueHD (non-Atmos)"), Some(false)),
+                (Some("E-AC-3 without JOC"), Some(false)),
+                (None, None),
+                (None, None),
+                (Some("unknown"), None),
+                (None, Some(false)),
+                (Some("LC"), Some(false)),
             ]
         );
         Ok(())

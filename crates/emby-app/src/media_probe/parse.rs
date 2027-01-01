@@ -123,7 +123,7 @@ pub(super) fn finalize_source(mut source_info: MediaSourceInfo, target: &str) ->
     }
 }
 
-pub(super) fn project(facts: MediaFacts, target: &str) -> ProbeResult {
+pub(crate) fn project(facts: MediaFacts, target: &str) -> ProbeResult {
     let MediaFacts {
         container,
         size,
@@ -201,7 +201,7 @@ fn project_track(track: Track) -> MediaStream {
         extended_video_type,
         dv_profile,
         dv_bl_signal_compatibility_id,
-        is_atmos: (kind == TrackKind::Audio && (is_atmos || profile.is_some())).then_some(is_atmos),
+        is_atmos: (kind == TrackKind::Audio).then_some(is_atmos).flatten(),
         index,
         codec,
         is_default,

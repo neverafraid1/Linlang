@@ -12,6 +12,7 @@ use axum::{
     routing::{get, post},
 };
 use emby_app::archive::{ArchiveService, JobFilter, import_sy::SymediaImportInput};
+pub use emby_dto::archive::ArchiveJobPage;
 use emby_dto::archive::*;
 use mapping::{convert, decode, job_view, naming_rule, quality_profile, task_config, task_view};
 use serde::{Serialize, de::DeserializeOwned};
@@ -796,6 +797,54 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "{query}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_jobs_project_only_valid_operation_journals() -> TestResult {
+        use super::mapping::operations;
+        assert!(operations(None)?.is_empty());
+        for journal in [
+            json!({"observation_retries":1}),
+            json!({"observation_retries":3}),
+            json!({"action":"retry"}),
+            json!({"action":"wash_replace","target_version_id":42}),
+        ] {
+            assert!(operations(Some(journal))?.is_empty());
+        }
+        for done in [false, true] {
+            let files = operations(Some(json!({"execution_id":Uuid::new_v4(),"files":[{
+                "role":"primary","src_path":"/in/a.mkv","dst_path":"/out/a.mkv",
+                "expected_size":100,"expected_fingerprint":"private","done":done
+            }]})))?;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].done, done);
+            assert!(
+                serde_json::to_value(files)?[0]
+                    .get("expected_fingerprint")
+                    .is_none()
+            );
+        }
+        for bad in [
+            Value::Null,
+            json!({}),
+            json!([1]),
+            json!(["retry"]),
+            json!({"observation_retries":-1}),
+            json!({"observation_retries":256}),
+            json!({"observation_retries":"1"}),
+            json!({"observation_retries":null}),
+            json!({"observation_retries":1,"extra":0}),
+            json!({"observation_retries":1,"files":[]}),
+            json!({"action":"retry","observation_retries":1}),
+            json!({"action":"retry","extra":0}),
+            json!({"action":"bad"}),
+            json!({"action":"retry","target_version_id":"bad"}),
+            json!({"files":null}),
+            json!({"files":[{}]}),
+        ] {
+            assert!(operations(Some(bad.clone())).is_err(), "{bad}");
         }
         Ok(())
     }

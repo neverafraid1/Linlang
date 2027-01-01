@@ -2,7 +2,7 @@
 use crate::{ApiError, ApiResult};
 use emby_app::archive::{
     ArchiveConfigRow, ArchiveJobRow, ArchiveTaskConfig, ArchiveTaskRow, EpisodeMatch,
-    ResolveRequest, template::TemplateContext,
+    ObservationRetryJournal, ResolveRequest, template::TemplateContext,
 };
 use emby_core::episode_range::{EpisodeSpan, is_valid_episode_span};
 use emby_dto::archive::*;
@@ -148,16 +148,23 @@ pub(super) fn resolution(input: ArchiveResolveRequest) -> ApiResult<ResolveReque
     })
 }
 
-fn operations(plan: Option<Value>) -> ApiResult<Vec<ArchiveFileOperation>> {
+pub(super) fn operations(plan: Option<Value>) -> ApiResult<Vec<ArchiveFileOperation>> {
     let Some(mut plan) = plan else {
         return Ok(vec![]);
     };
-    if let Some(files) = plan.get_mut("files") {
+    // Retry and resolution journals can survive later status transitions.
+    // Require their exact object shapes, even if a stray "files" key is present.
+    if plan.get("observation_retries").is_some() {
+        decode::<ObservationRetryJournal>(plan)?;
+    } else if plan.get("action").is_some() {
+        decode::<ResolveRequest>(plan)?;
+    } else if let Some(files) = plan.get_mut("files") {
         return decode(files.take());
+    } else {
+        return Err(ApiError::InternalError(
+            "Invalid archive operation journal".into(),
+        ));
     }
-    // While queued after manual resolution the journal contains the decision
-    // only. Reject an unexpected document instead of silently hiding operations.
-    decode::<ResolveRequest>(plan)?;
     Ok(vec![])
 }
 

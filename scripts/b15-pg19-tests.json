@@ -553,10 +553,13 @@
   ],
   "integration_regressions": [
     "access_policy_test::stream_limit_keeps_remote_playback_behind_server_urls",
+    "archive_test::archive_automatic_wash_scores_companions_before_moving_and_dry_run_is_read_only",
     "archive_test::archive_bdmv_package_and_shared_companion_subtitle_safety",
     "archive_test::archive_edition_buckets_coexist_and_active_playback_defers_wash",
     "archive_test::archive_episode_partial_overlap_routes_to_review_and_exact_span_washes",
     "archive_test::archive_fk_restrict_webhook_trigger_auth_manual_clear_and_telegram_wash_card_delivery",
+    "archive_test::archive_flat_tv_template_keeps_shared_category_unclaimed",
+    "archive_test::archive_jobs_decode_retry_resolution_and_operation_journals",
     "archive_test::archive_one_shot_event_stability_timer_identify_before_probe_and_crash_recovery",
     "archive_test::archive_path_protection_blocks_concurrent_scan_and_late_cd2_event_reconciles_once",
     "archive_test::archive_same_name_disambiguation_and_tx_rollback_never_disposes_incumbent",

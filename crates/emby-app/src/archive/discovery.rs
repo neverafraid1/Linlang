@@ -304,15 +304,10 @@ fn observation_failure(
     if !transient {
         return Ok(ObservationFailure::Review);
     }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Retry {
-        observation_retries: u8,
-    }
     let attempts = match plan {
         None => 0,
         Some(raw) => {
-            serde_json::from_value::<Retry>(raw.clone())
+            serde_json::from_value::<ObservationRetryJournal>(raw.clone())
                 .map_err(invalid)?
                 .observation_retries
         }

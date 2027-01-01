@@ -105,6 +105,18 @@ pub(super) fn apply_video_range_classification(
 pub(super) const TRUEHD_ATMOS: &str = "TrueHD Atmos";
 pub(super) const DDP_ATMOS: &str = "DDP Atmos";
 
+/// Sidecars and legacy streams can omit the profile even for Atmos tracks.
+pub fn profile_rules_out_atmos(codec: &str, profile: Option<&str>) -> bool {
+    let profile = profile.map(str::trim);
+    match codec.to_ascii_lowercase().as_str() {
+        "truehd" => profile.is_some_and(|p| p.eq_ignore_ascii_case("TrueHD (non-Atmos)")),
+        "eac3" | "e-ac-3" | "ddp" => {
+            profile.is_some_and(|p| p.eq_ignore_ascii_case("E-AC-3 without JOC"))
+        }
+        _ => true,
+    }
+}
+
 pub fn atmos_profile(codec: &str, profile: &str) -> Option<&'static str> {
     let codec = codec.to_ascii_lowercase();
     let profile = profile.trim().to_ascii_lowercase();

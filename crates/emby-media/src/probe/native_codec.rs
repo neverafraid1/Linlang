@@ -265,7 +265,7 @@ pub(super) unsafe fn populate_audio_stream_params(
         ms.sample_rate = (sample_rate > 0).then_some(sample_rate);
         ms.channel_layout = channel_layout_label(ms.channels);
         let name = audio_profile_name_raw(codec_id, profile);
-        ms.is_atmos = matches!(name, Some(TRUEHD_ATMOS | DDP_ATMOS));
+        ms.is_atmos = Some(matches!(name, Some(TRUEHD_ATMOS | DDP_ATMOS)));
         ms.profile = name.map(str::to_string);
         ms.bit_rate = positive_bitrate_i32(bit_rate);
         ms.bit_depth = audio_bit_depth_raw(codec_id, profile)

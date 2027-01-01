@@ -72,7 +72,8 @@ impl Patterns {
             bare_provider: Regex::new(
                 r"(?i)(?:(?:tmdb|tvdb)(?:id)?[-=:][0-9]+|imdb(?:id)?[-=:]tt[0-9]+)",
             )?,
-            provider_tag: Regex::new(r"\[[^\]]*\]|\{[^}]*\}")?,
+            // Match only innermost pairs so a wrapper cannot hide multiple IDs.
+            provider_tag: Regex::new(r"\[[^\[\]{}]+\]|\{[^\[\]{}]+\}")?,
             episode: Regex::new(
                 r"(?i)(?:^|[^a-z0-9])((?:s(?:eason)?[ ._-]*([0-9]{1,4})[ ._-]*)?e(?:p(?:isode)?)?[ ._-]*([0-9]{1,4}))",
             )?,
@@ -107,7 +108,15 @@ impl Patterns {
         let mut tagged = String::new();
         let mut start = 0;
         for m in self.bare_provider.find_iter(text) {
-            if !delimited(text, m.range()) || text[..m.start()].trim_end().ends_with(['[', '{']) {
+            if !delimited(text, m.range()) {
+                continue;
+            }
+            // A token can also be the first of several inside one wrapper.
+            let before = text[..m.start()].trim_end();
+            let after = text[m.end()..].trim_start();
+            if (before.ends_with('[') && after.starts_with(']'))
+                || (before.ends_with('{') && after.starts_with('}'))
+            {
                 continue;
             }
             tagged.push_str(&text[start..m.start()]);
@@ -129,6 +138,21 @@ impl Patterns {
         self.provider_tag
             .find_iter(tagged)
             .flat_map(|tag| extract_provider_ids_from_text(tag.as_str()))
+    }
+
+    // A retarget must remove every observed ID, even inside a release label.
+    // Keep that separate from title parsing, which consumes whole labels.
+    fn strip_ids_for_retarget(&self, tagged: &str) -> String {
+        let stripped = self
+            .provider_tag
+            .replace_all(tagged, |tag: &regex::Captures<'_>| {
+                strip_provider_id_tags(&tag[0])
+            });
+        if stripped.len() == tagged.len() {
+            return stripped.into_owned();
+        }
+        // Match core's whitespace normalization when at least one ID was removed.
+        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     fn folder_season(&self, directory: &str) -> Option<i32> {
@@ -379,21 +403,26 @@ impl ProviderEvidence {
         self.retargeted = true;
     }
 
-    fn inherit(&mut self, patterns: &Patterns, folder: &str) {
+    // A rejected folder also separates the current work from its ancestors.
+    fn inherit(&mut self, patterns: &Patterns, folder: &str) -> bool {
         let mut level = Self::default();
         for (key, id) in patterns.provider_ids(&patterns.provider_tags(folder)) {
             if let Some(nearer) = self.ids.get(&key) {
                 if *nearer != id {
                     // This folder describes a different work. Do not borrow
                     // its other IDs or treat the override as ambiguity.
-                    return;
+                    return false;
                 }
             } else {
                 level.record(key, id);
             }
         }
-        self.conflicting |= level.conflicting;
+        if level.conflicting {
+            self.conflicting = true;
+            return false;
+        }
         self.ids.extend(level.ids);
+        true
     }
 }
 
@@ -482,7 +511,7 @@ impl Parser<'_> {
                     stem.replace_range(range, &marker);
                     if let Some(id) = target_provider_id {
                         let target = format!("{{{id}}}");
-                        *stem = format!("{} {target}", strip_provider_id_tags(stem));
+                        *stem = format!("{} {target}", self.patterns.strip_ids_for_retarget(stem));
                         providers.retarget(&target);
                     }
                 }
@@ -529,9 +558,11 @@ pub fn parse_media_name(
     }
     let tagged = providers.observe_filename(patterns, &stem);
     let (mut parsed, _) = parser.parse(&tagged);
-    if !providers.retargeted {
+    if !providers.retargeted && !providers.conflicting {
         for folder in parts {
-            providers.inherit(patterns, folder);
+            if !providers.inherit(patterns, folder) {
+                break;
+            }
         }
     }
     parsed.conflicting_provider_ids = providers.conflicting;
@@ -612,6 +643,55 @@ mod tests {
         let parsed = parse(r"Outer {tmdb-111}\Show {tmdb-222}\Season 01\E02.mkv");
         assert_eq!(parsed.provider_ids["Tmdb"], "222");
         assert!(!parsed.conflicting_provider_ids);
+    }
+
+    #[test]
+    fn conflicting_folder_stops_provider_inheritance() {
+        let parsed = parse("Show {tmdb-123}/Season 01 {tmdb-123} [tvdbid=72]/E02.[tvdbid=99].mkv");
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(
+            parsed.provider_ids,
+            HashMap::from([("Tvdb".into(), "99".into())])
+        );
+    }
+
+    #[test]
+    fn nested_provider_tags_detect_each_conflicting_id() {
+        for name in [
+            "Film.[IDs {tmdb-123} {tmdb-456}].mkv",
+            "Film.{IDs [TVDBID = 72] [tvdb-99]}.mkv",
+            "Film.[imdb-tt001 imdbid:TT002].mkv",
+            "Show [IDs [tmdb-123] [tmdb-456]]/Season 01/E02.mkv",
+        ] {
+            let parsed = parse(name);
+            assert!(parsed.conflicting_provider_ids, "{name}");
+            assert!(parsed.provider_ids.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn nested_provider_tags_keep_compatible_ids() {
+        let parsed = parse("Film.[IDs {tmdb-123} [TVDBID = 72] imdb:TT0042 {IMDB-tt0042}].mkv");
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(parsed.provider_ids["Tmdb"], "123");
+        assert_eq!(parsed.provider_ids["Tvdb"], "72");
+        assert_eq!(parsed.provider_ids["Imdb"], "tt0042");
+        assert_eq!(parse("Film.[IDs {tmdb-123} {tvdb-72}].mkv").title, "Film");
+    }
+
+    #[test]
+    fn nested_provider_tags_are_replaced_when_retargeting() {
+        let parsed = parse_media_name(
+            "Show.S02E01.[IDs {tmdb-222} {tvdb-72}].mkv",
+            &[offset("Show", 2, 52)],
+            &[],
+        )
+        .unwrap();
+        assert!(!parsed.conflicting_provider_ids);
+        assert_eq!(
+            parsed.provider_ids,
+            HashMap::from([("Tmdb".into(), "123".into())])
+        );
     }
 
     #[test]

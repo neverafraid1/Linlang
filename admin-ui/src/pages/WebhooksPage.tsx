@@ -1,8 +1,11 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { StringListInput } from '../components/StringListInput'
+import { TelegramEditorFields } from './TelegramEditorFields'
 import {
-  buildNotificationPayload, compactUserId, emptyEditor, fromNotificationInfo, toggleWebhookUser,
-  webhookScope, type EditorFormState,
+  buildNotificationPayload, compactUserId, DEFAULT_TELEGRAM_API_BASE_URL, emptyEditor, emptyTelegramEditor,
+  fromNotificationInfo, isTelegramNotifier, normalizeTelegramApiBaseUrl, normalizeTelegramImageMode,
+  switchEditorChannel, TELEGRAM_IMAGE_MODE_LABELS, TELEGRAM_RECOMMENDED_EVENTS, toggleWebhookUser,
+  webhookScope, type EditorFormState, type NotificationChannel,
 } from './webhookLogic'
 import { usePendingIds } from '../lib/usePendingIds'
 import {
@@ -97,6 +100,69 @@ const PLAYBACK_EVENTS = [
   'playback.stop',
 ]
 
+const CHANNELS: NotificationChannel[] = ['webhooks', 'telegram']
+
+function channelName(notifierKey?: string) {
+  return isTelegramNotifier(notifierKey) ? 'Telegram' : 'Webhook'
+}
+
+function ChannelBadge({ notifierKey }: { notifierKey?: string }) {
+  return (
+    <Badge tone={isTelegramNotifier(notifierKey) ? 'accent' : 'neutral'}>
+      {channelName(notifierKey)}
+    </Badge>
+  )
+}
+
+function EndpointSummary({ entry }: { entry: UserNotificationInfo }) {
+  const telegram = isTelegramNotifier(entry.NotifierKey)
+  const options = entry.Options
+  const apiBaseUrl = telegram ? normalizeTelegramApiBaseUrl(options?.ApiBaseUrl) : undefined
+  const isMultipart = (options?.EnableMultipartFormData ?? 'true').toLowerCase() !== 'false'
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="truncate text-[14px] font-semibold text-ink">
+          {entry.FriendlyName || `未命名 ${channelName(entry.NotifierKey)}`}
+        </span>
+        <ChannelBadge notifierKey={entry.NotifierKey} />
+        <Badge tone={entry.Enabled ? 'success' : 'neutral'}>
+          {entry.Enabled ? '已启用' : '已停用'}
+        </Badge>
+        {telegram ? (
+          <>
+            <Badge>{TELEGRAM_IMAGE_MODE_LABELS[normalizeTelegramImageMode(options?.ImageMode)]}</Badge>
+            {options?.MessageThreadId && <Badge>Topic #{options.MessageThreadId}</Badge>}
+            {options?.DisableNotification === 'true' && <Badge>静音推送</Badge>}
+          </>
+        ) : (
+          <Badge tone="accent">{isMultipart ? 'multipart/form-data' : 'application/json'}</Badge>
+        )}
+        <Badge>{entry.GroupItems ? '同剧合并入库' : '逐集发送'}</Badge>
+        {!telegram && entry.HasCustomHeaders && (
+          <Badge tone="warning">自定义头 ({entry.CustomHeaderNames?.length ?? 0})</Badge>
+        )}
+      </div>
+      <div className="truncate font-mono text-xs text-ink-muted">
+        {telegram ? (
+          <>
+            Chat ID: {options?.ChatId || '—'}
+            {apiBaseUrl && apiBaseUrl !== DEFAULT_TELEGRAM_API_BASE_URL && ` · ${apiBaseUrl}`}
+          </>
+        ) : options?.Url || '—'}
+      </div>
+    </>
+  )
+}
+
+function savedNotificationPayload(entry: UserNotificationInfo): UserNotificationInfo {
+  if (!isTelegramNotifier(entry.NotifierKey)) return entry
+  // Reuse the editor's allowlist and write-only token handling for list actions.
+  const { payload, error } = buildNotificationPayload(fromNotificationInfo(entry))
+  if (!payload) throw new Error(error || 'Telegram 配置无效')
+  return payload
+}
+
 export default function WebhooksPage() {
   const { toast, confirm } = useFeedback()
   const [loading, setLoading] = useState(true)
@@ -150,7 +216,7 @@ export default function WebhooksPage() {
       setEntries(configured)
       setDeliveries(deliveryList)
     } catch (err) {
-      if (request === listRequest.current) setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
+      if (request === listRequest.current) setError(err instanceof Error ? err.message : '无法加载通知配置')
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
@@ -189,10 +255,12 @@ export default function WebhooksPage() {
 
   const scope = webhookScope(form, userNameMap)
   const missingLibraryIds = form.libraryIds.filter(id => !libraryNameMap.has(id))
+  const isTelegram = isTelegramNotifier(form.notifierKey)
+  const editorBusy = saving || testingDraft
 
-  function openEditor(entry?: UserNotificationInfo) {
-    openedForm.current = entry ? fromNotificationInfo(entry) : emptyEditor()
-    setForm(openedForm.current)
+  function openEditor(initialForm: EditorFormState = emptyEditor()) {
+    openedForm.current = initialForm
+    setForm(initialForm)
     setFormError('')
     setEditorOpen(true)
   }
@@ -202,6 +270,7 @@ export default function WebhooksPage() {
     setSaving(false)
     setTestingDraft(false)
     setEditorOpen(false)
+    setForm(emptyEditor())
   }
 
   function toggleListValue(list: string[], value: string): string[] {
@@ -219,6 +288,16 @@ export default function WebhooksPage() {
     toast.info('已应用 MoviePilot 推荐配置（multipart/form-data + 逐集发送）')
   }
 
+  function applyTelegramPreset() {
+    setForm(prev => ({
+      ...prev,
+      friendlyName: prev.friendlyName.trim() ? prev.friendlyName : 'Telegram',
+      groupItems: true,
+      eventIds: [...TELEGRAM_RECOMMENDED_EVENTS],
+    }))
+    toast.info('已选中新增媒体入库、计划任务失败和用户登录失败，并开启同剧合并')
+  }
+
   async function handleSave(event: FormEvent) {
     event.preventDefault()
     if (saving || testingDraft || missingLibraryIds.length) return
@@ -234,10 +313,10 @@ export default function WebhooksPage() {
     try {
       await api.saveConfiguredNotification(built.payload)
       if (editor === openedForm.current) closeEditor()
-      toast.success(form.id ? 'Webhook 已更新' : 'Webhook 已添加')
+      toast.success(`${channelName(form.notifierKey)} ${form.id ? '已更新' : '已添加'}`)
       await loadList()
     } catch (err) {
-      if (editor === openedForm.current) setFormError(err instanceof Error ? err.message : '保存失败')
+      if (editor === openedForm.current) setFormError(err instanceof Error ? err.message : `保存 ${channelName(form.notifierKey)} 失败`)
     } finally {
       if (form.id) finish(form.id)
       if (editor === openedForm.current) setSaving(false)
@@ -246,8 +325,9 @@ export default function WebhooksPage() {
 
   async function handleDelete(entry: UserNotificationInfo) {
     if (!entry.Id) return
+    const channel = channelName(entry.NotifierKey)
     const ok = await confirm({
-      title: '删除 Webhook',
+      title: `删除 ${channel}`,
       description: `确定要删除「${entry.FriendlyName || entry.Id}」吗？删除后将立即停止投递。`,
       confirmLabel: '删除',
       danger: true,
@@ -256,10 +336,10 @@ export default function WebhooksPage() {
     try {
       await api.deleteConfiguredNotification(entry.Id)
       setEntries(current => current.filter(row => row.Id !== entry.Id))
-      toast.success('已删除 Webhook')
+      toast.success(`已删除 ${channel}`)
       await loadList()
     } catch (err) {
-      toast.exception(err, '删除失败')
+      toast.exception(err, `删除 ${channel} 失败`)
     } finally {
       finish(entry.Id)
     }
@@ -267,15 +347,16 @@ export default function WebhooksPage() {
 
   async function handleToggleEnabled(entry: UserNotificationInfo) {
     if (!entry.Id || !begin(entry.Id)) return
+    const channel = channelName(entry.NotifierKey)
     try {
       await api.saveConfiguredNotification({
-        ...entry,
+        ...savedNotificationPayload(entry),
         Enabled: !entry.Enabled,
       })
-      toast.success(entry.Enabled ? '已停用 Webhook' : '已启用 Webhook')
+      toast.success(`${entry.Enabled ? '已停用' : '已启用'} ${channel}`)
       await loadList()
     } catch (err) {
-      toast.exception(err, '切换状态失败')
+      toast.exception(err, `切换 ${channel} 状态失败`)
     } finally {
       finish(entry.Id)
     }
@@ -285,7 +366,7 @@ export default function WebhooksPage() {
     const key = entry.Id || entry.FriendlyName
     if (!begin(key)) return
     try {
-      const res = await api.testWebhook(entry)
+      const res = await api.testWebhook(savedNotificationPayload(entry))
       if (res.Ok) {
         toast.success(`测试发送成功（HTTP ${res.StatusCode ?? 200}，${res.LatencyMs}ms）`)
       } else {
@@ -372,7 +453,7 @@ export default function WebhooksPage() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="Webhooks"
+        title="Webhooks 与通知"
         count={entries.length}
         actions={
           <>
@@ -381,9 +462,9 @@ export default function WebhooksPage() {
               <Code2 className="h-3.5 w-3.5" />
               示例 Payload
             </Button>
-            <Button size="sm" onClick={() => openEditor()}>
+            <Button variant="primary" size="sm" onClick={() => openEditor()}>
               <Plus className="h-3.5 w-3.5" />
-              新增 Webhook
+              新增通知
             </Button>
           </>
         }
@@ -403,29 +484,34 @@ export default function WebhooksPage() {
       )}
 
       <SectionCard
-        title="已配置的 Webhook 端点"
+        title="已配置的通知端点"
         icon={<Webhook className="h-4 w-4" />}
       >
         <p className="mb-4 text-xs text-ink-muted leading-relaxed">
-          完全兼容 Emby 4.10 Webhook 协议，开箱对接 MoviePilot、Home Assistant 及 Emby 通知机器人。
-          新建端点默认使用 <code className="font-mono text-ink">multipart/form-data</code>（单字段 <code className="font-mono text-ink">data</code> 承载 JSON）。
+          通过 Emby 4.10 Webhook 对接 MoviePilot、Home Assistant 等服务，或使用原生 Telegram Bot 向私聊、群组和频道推送通知。
+          新建 Webhook 默认使用 <code className="font-mono text-ink">multipart/form-data</code>（单字段 <code className="font-mono text-ink">data</code> 承载 JSON）。
         </p>
 
         {entries.length === 0 ? (
           <EmptyState
             icon={<Webhook className="h-8 w-8" />}
-            title="暂未配置任何 Webhook"
+            title="暂未配置通知端点"
             action={
-              <Button size="sm" onClick={() => openEditor()}>
-                <Plus className="h-3.5 w-3.5" />
-                新增 Webhook
-              </Button>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button size="sm" onClick={() => openEditor()}>
+                  <Plus className="h-3.5 w-3.5" />
+                  新增 Webhook
+                </Button>
+                <Button size="sm" onClick={() => openEditor(emptyTelegramEditor())}>
+                  <Plus className="h-3.5 w-3.5" />
+                  新增 Telegram
+                </Button>
+              </div>
             }
           />
         ) : (
           <div className="space-y-3">
             {entries.map(entry => {
-              const isMultipart = (entry.Options?.EnableMultipartFormData ?? 'true').toLowerCase() !== 'false'
               const rowKey = entry.Id || entry.FriendlyName
               const busy = pendingIds.has(rowKey)
               return (
@@ -434,28 +520,7 @@ export default function WebhooksPage() {
                   className="flex flex-col gap-3 rounded-xl border border-line bg-canvas/40 p-4 md:flex-row md:items-center md:justify-between"
                 >
                   <div className="min-w-0 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-[14px] text-ink truncate">
-                        {entry.FriendlyName || '未命名 Webhook'}
-                      </span>
-                      <Badge tone={entry.Enabled ? 'success' : 'neutral'}>
-                        {entry.Enabled ? '已启用' : '已停用'}
-                      </Badge>
-                      <Badge tone="accent">
-                        {isMultipart ? 'multipart/form-data' : 'application/json'}
-                      </Badge>
-                      <Badge tone="neutral">
-                        {entry.GroupItems ? '同剧合并入库' : '逐集发送'}
-                      </Badge>
-                      {entry.HasCustomHeaders && (
-                        <Badge tone="warning">
-                          自定义头 ({entry.CustomHeaderNames?.length ?? 0})
-                        </Badge>
-                      )}
-                    </div>
-                    <div className="font-mono text-xs text-ink-muted truncate">
-                      {entry.Options?.Url || '—'}
-                    </div>
+                    <EndpointSummary entry={entry} />
                     <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-ink-faint">
                       <span>订阅事件：{entry.EventIds.length} 项</span>
                       {entry.UserIds.length > 0 && (
@@ -495,7 +560,7 @@ export default function WebhooksPage() {
                       variant="secondary"
                       size="sm"
                       disabled={busy}
-                      onClick={() => openEditor(entry)}
+                      onClick={() => openEditor(fromNotificationInfo(entry))}
                     >
                       <Pencil className="h-3.5 w-3.5" />
                       编辑
@@ -539,6 +604,7 @@ export default function WebhooksPage() {
               <thead>
                 <tr className="border-b border-line text-ink-faint">
                   <th className="py-2 pr-3 font-medium">时间</th>
+                  <th className="py-2 pr-3 font-medium">渠道</th>
                   <th className="py-2 pr-3 font-medium">端点</th>
                   <th className="py-2 pr-3 font-medium">目标主机</th>
                   <th className="py-2 pr-3 font-medium">事件</th>
@@ -552,6 +618,9 @@ export default function WebhooksPage() {
                   <tr key={`${rec.Timestamp}-${rec.EndpointId}-${idx}`}>
                     <td className="py-2 pr-3 font-mono text-[11px] text-ink-muted whitespace-nowrap">
                       {formatDateTime(rec.Timestamp, { includeSeconds: true, rawOnInvalid: true })}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <ChannelBadge notifierKey={rec.NotifierKey} />
                     </td>
                     <td className="py-2 pr-3 font-medium text-ink whitespace-nowrap">
                       {rec.EndpointName}
@@ -591,61 +660,105 @@ export default function WebhooksPage() {
 
       {/* Add / Edit Dialog */}
       <Dialog open={editorOpen} onOpenChange={open => { if (!open && !saving) closeEditor() }}>
-        <DialogContent className="w-[min(700px,calc(100vw-32px))]">
+        <DialogContent className="w-[min(700px,calc(100vw-32px))]" closeDisabled={saving}>
           <DialogHeader>
-            <DialogTitle>{form.id ? '编辑 Webhook' : '新增 Webhook'}</DialogTitle>
+            <DialogTitle>{form.id ? `编辑 ${channelName(form.notifierKey)}` : '新增通知'}</DialogTitle>
             <DialogDescription>
-              配置 Emby 兼容 Webhook 目标地址、报文格式与订阅事件。对接 MoviePilot 可直接点击下方「MoviePilot 推荐」预设。
+              {isTelegram
+                ? '配置 Telegram Bot 和接收通知的聊天。请先在私聊中启动机器人，或将它加入群组或频道并授予发送权限。'
+                : '配置 Emby 兼容 Webhook 目标地址、报文格式与订阅事件。对接 MoviePilot 可直接点击下方「MoviePilot 推荐」预设。'}
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleSave} className="space-y-4">
-            {formError && <AlertBanner tone="error">{formError}</AlertBanner>}
+            <div className="space-y-1.5">
+              <div role="group" aria-label="通知渠道" className="grid grid-cols-2 gap-1 rounded-lg bg-subtle p-1">
+                {CHANNELS.map(channel => (
+                  <Button
+                    key={channel}
+                    variant={form.notifierKey === channel ? 'primary' : 'ghost'}
+                    size="sm"
+                    aria-pressed={form.notifierKey === channel}
+                    disabled={Boolean(form.id) || editorBusy}
+                    onClick={() => {
+                      setForm(prev => switchEditorChannel(prev, channel))
+                      setFormError('')
+                    }}
+                  >
+                    {channelName(channel)}
+                  </Button>
+                ))}
+              </div>
+              {form.id && <p className="text-xs text-ink-faint">编辑已有通知时不可切换渠道</p>}
+            </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className={cn('grid grid-cols-1 gap-4', !isTelegram && 'sm:grid-cols-2')}>
               <Field label="名称">
                 <Input
+                  aria-label="名称"
+                  disabled={editorBusy}
                   value={form.friendlyName}
                   onChange={e => setForm(prev => ({ ...prev, friendlyName: e.target.value }))}
-                  placeholder="例如：MoviePilot / Home Assistant"
+                  placeholder={isTelegram ? '例如：家庭影视群 / 个人私聊' : '例如：MoviePilot / Home Assistant'}
                 />
               </Field>
 
-              <Field label="请求格式" hint="Emby 默认及 MoviePilot 均使用 multipart/form-data">
-                <select
-                  value={form.enableMultipart ? 'multipart' : 'json'}
-                  onChange={e => setForm(prev => ({ ...prev, enableMultipart: e.target.value === 'multipart' }))}
-                  className="h-9 w-full rounded-lg border border-line-strong bg-surface dark:bg-subtle px-3 text-[13.5px] text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
-                >
-                  <option value="multipart">multipart/form-data（Emby 默认 / MoviePilot）</option>
-                  <option value="json">application/json（原始 JSON）</option>
-                </select>
-              </Field>
+              {!isTelegram && (
+                <Field label="请求格式" hint="Emby 默认及 MoviePilot 均使用 multipart/form-data">
+                  <select
+                    aria-label="请求格式"
+                    disabled={editorBusy}
+                    value={form.enableMultipart ? 'multipart' : 'json'}
+                    onChange={e => setForm(prev => ({ ...prev, enableMultipart: e.target.value === 'multipart' }))}
+                    className="h-9 w-full rounded-lg border border-line-strong bg-surface dark:bg-subtle px-3 text-[13.5px] text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                  >
+                    <option value="multipart">multipart/form-data（Emby 默认 / MoviePilot）</option>
+                    <option value="json">application/json（原始 JSON）</option>
+                  </select>
+                </Field>
+              )}
             </div>
 
-            <Field
-              label="目标 URL"
-              hint="MoviePilot 示例：http://moviepilot:3000/api/v1/webhook/?token=你的令牌&source=Linlang"
-            >
-              <Input
-                value={form.url}
-                onChange={e => setForm(prev => ({ ...prev, url: e.target.value }))}
-                placeholder="http://192.168.1.10:3000/api/v1/webhook/?token=...&source=Linlang"
-                required
+            {isTelegram ? (
+              <TelegramEditorFields
+                form={form}
+                disabled={editorBusy}
+                onChange={updater => {
+                  setForm(updater)
+                  setFormError('')
+                }}
               />
-            </Field>
+            ) : (
+              <Field
+                label="目标 URL"
+                hint="MoviePilot 示例：http://moviepilot:3000/api/v1/webhook/?token=你的令牌&source=Linlang"
+              >
+                <Input
+                  aria-label="目标 URL"
+                  disabled={editorBusy}
+                  value={form.url}
+                  onChange={e => setForm(prev => ({ ...prev, url: e.target.value }))}
+                  placeholder="http://192.168.1.10:3000/api/v1/webhook/?token=...&source=Linlang"
+                  required
+                />
+              </Field>
+            )}
 
             <div className="space-y-2 rounded-xl border border-line bg-canvas/40 p-3.5">
               <SwitchRow
-                label="启用此 Webhook"
+                label={`启用此 ${channelName(form.notifierKey)}`}
                 hint="停用后保留配置但不发送任何事件"
+                disabled={editorBusy}
                 checked={form.enabled}
                 onCheckedChange={checked => setForm(prev => ({ ...prev, enabled: checked }))}
               />
               <div className="border-t border-line pt-2">
                 <SwitchRow
                   label="合并同批入库剧集（GroupItems）"
-                  hint="开启时 5 秒内同一剧集新增多集将汇总为 1 条通知；对接 MoviePilot 建议关闭以保留每集集号与路径"
+                  hint={isTelegram
+                    ? '开启后，同一部剧的新集会合并推送。可在「高级与降噪设置」中调整等待时间和原地编辑窗口。'
+                    : '开启时 5 秒内同一剧集新增多集将汇总为 1 条通知；对接 MoviePilot 建议关闭以保留每集集号与路径'}
+                  disabled={editorBusy}
                   checked={form.groupItems}
                   onCheckedChange={checked => setForm(prev => ({ ...prev, groupItems: checked }))}
                 />
@@ -659,14 +772,21 @@ export default function WebhooksPage() {
                   订阅事件（已选 {form.eventIds.length} 项）
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Button type="button" variant="secondary" size="sm" onClick={applyMoviePilotPreset}>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={editorBusy}
+                    onClick={isTelegram ? applyTelegramPreset : applyMoviePilotPreset}
+                  >
                     <Sparkles className="h-3.5 w-3.5" />
-                    MoviePilot 推荐
+                    {isTelegram ? '常用入库预设' : 'MoviePilot 推荐'}
                   </Button>
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
+                    disabled={editorBusy}
                     onClick={() => setForm(prev => ({ ...prev, eventIds: [...PLAYBACK_EVENTS] }))}
                   >
                     仅播放
@@ -675,6 +795,7 @@ export default function WebhooksPage() {
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={editorBusy}
                     onClick={() => setForm(prev => ({ ...prev, eventIds: [...allEventIds] }))}
                   >
                     全选
@@ -683,6 +804,7 @@ export default function WebhooksPage() {
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={editorBusy}
                     onClick={() => setForm(prev => ({ ...prev, eventIds: [] }))}
                   >
                     清空
@@ -711,6 +833,7 @@ export default function WebhooksPage() {
                           >
                             <input
                               type="checkbox"
+                              disabled={editorBusy}
                               checked={checked}
                               onChange={() =>
                                 setForm(prev => ({
@@ -748,6 +871,7 @@ export default function WebhooksPage() {
                     <button
                       key={id}
                       type="button"
+                      disabled={editorBusy}
                       aria-label={`移除未知用户 ${id}`}
                       onClick={() => setForm(prev => ({ ...prev, userIds: toggleWebhookUser(prev.userIds, id) }))}
                       className="break-all rounded-full border border-danger px-2.5 py-0.5 text-xs text-danger"
@@ -761,6 +885,7 @@ export default function WebhooksPage() {
                       <button
                         key={u.Id}
                         type="button"
+                        disabled={editorBusy}
                         onClick={() =>
                           setForm(prev => ({
                             ...prev,
@@ -790,6 +915,7 @@ export default function WebhooksPage() {
                     <button
                       key={id}
                       type="button"
+                      disabled={editorBusy}
                       aria-label={`移除已删除媒体库 #${id}`}
                       onClick={() => setForm(prev => ({
                         ...prev,
@@ -808,6 +934,7 @@ export default function WebhooksPage() {
                       <button
                         key={libId}
                         type="button"
+                        disabled={editorBusy}
                         onClick={() =>
                           setForm(prev => ({
                             ...prev,
@@ -833,64 +960,71 @@ export default function WebhooksPage() {
               label={`仅通知所有者（${scope.owner}）`}
               hint="开启后，涉及用户的事件只匹配所有者。关闭后按用户范围筛选，未选择用户时允许全部用户。"
               checked={form.isSelfNotification}
-              disabled={saving || testingDraft}
+              disabled={editorBusy}
               onCheckedChange={isSelfNotification => setForm(prev => ({ ...prev, isSelfNotification }))}
             />
             <Field label={`设备范围（${scope.deviceSummary}）`} hint="每行一个设备 ID，移除最后一项后将允许全部设备。">
               <StringListInput
                 label="设备 ID"
                 values={form.deviceIds}
-                disabled={saving || testingDraft}
+                disabled={editorBusy}
                 onChange={deviceIds => setForm(prev => ({ ...prev, deviceIds }))}
               />
             </Field>
 
             {/* Write-only Custom Headers */}
-            <Field
-              label="自定义 HTTP 请求头（可选，写只读）"
-              hint={
-                form.existingHeaderNames.length > 0
-                  ? `已配置头：${form.existingHeaderNames.join('、')}。留空保存将保留现有请求头；输入新内容将整体覆盖。`
-                  : '每行一条，格式为 Header-Name: value（例如 Authorization: Bearer xxx），不会在读取接口中回显密钥。'
-              }
-            >
-              <Textarea
-                value={form.headersText}
-                disabled={form.clearCustomHeaders}
-                onChange={e => setForm(prev => ({ ...prev, headersText: e.target.value }))}
-                placeholder={'Authorization: Bearer your-secret-token\nX-Webhook-Secret: optional'}
-                className="font-mono text-xs min-h-[68px]"
-              />
-              {form.existingHeaderNames.length > 0 && (
-                <label className="mt-1.5 flex items-center gap-2 text-xs text-ink-muted">
-                  <input
-                    type="checkbox"
-                    checked={form.clearCustomHeaders}
-                    onChange={e => setForm(prev => ({ ...prev, clearCustomHeaders: e.target.checked }))}
-                    className="h-3.5 w-3.5 accent-accent"
-                  />
-                  <span>保存时清空全部已配置的自定义请求头</span>
-                </label>
-              )}
-            </Field>
+            {!isTelegram && (
+              <Field
+                label="自定义 HTTP 请求头（可选，写只读）"
+                hint={
+                  form.existingHeaderNames.length > 0
+                    ? `已配置头：${form.existingHeaderNames.join('、')}。留空保存将保留现有请求头；输入新内容将整体覆盖。`
+                    : '每行一条，格式为 Header-Name: value（例如 Authorization: Bearer xxx），不会在读取接口中回显密钥。'
+                }
+              >
+                <Textarea
+                  value={form.headersText}
+                  disabled={editorBusy || form.clearCustomHeaders}
+                  onChange={e => setForm(prev => ({ ...prev, headersText: e.target.value }))}
+                  placeholder={'Authorization: Bearer your-secret-token\nX-Webhook-Secret: optional'}
+                  className="font-mono text-xs min-h-[68px]"
+                />
+                {form.existingHeaderNames.length > 0 && (
+                  <label className="mt-1.5 flex items-center gap-2 text-xs text-ink-muted">
+                    <input
+                      type="checkbox"
+                      disabled={editorBusy}
+                      checked={form.clearCustomHeaders}
+                      onChange={e => setForm(prev => ({ ...prev, clearCustomHeaders: e.target.checked }))}
+                      className="h-3.5 w-3.5 accent-accent"
+                    />
+                    <span>保存时清空全部已配置的自定义请求头</span>
+                  </label>
+                )}
+              </Field>
+            )}
+
+            {formError && <div role="alert"><AlertBanner tone="error">{formError}</AlertBanner></div>}
 
             <DialogFooter>
               <div className="flex w-full flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
+                  {!isTelegram && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void openSamplePreview(form.enableMultipart)}
+                    >
+                      <Code2 className="h-3.5 w-3.5" />
+                      示例 Payload
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
-                    onClick={() => void openSamplePreview(form.enableMultipart)}
-                  >
-                    <Code2 className="h-3.5 w-3.5" />
-                    示例 Payload
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={testingDraft || saving}
+                    disabled={editorBusy}
                     onClick={() => void handleTestDraft()}
                   >
                     <Send className="h-3.5 w-3.5" />
@@ -901,7 +1035,7 @@ export default function WebhooksPage() {
                   <Button type="button" variant="ghost" disabled={saving} onClick={closeEditor}>
                     取消
                   </Button>
-                  <Button type="submit" disabled={saving || testingDraft || missingLibraryIds.length > 0}>
+                  <Button type="submit" variant="primary" disabled={editorBusy || missingLibraryIds.length > 0}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
                 </div>

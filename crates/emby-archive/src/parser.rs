@@ -251,11 +251,12 @@ impl Patterns {
         let mut title = stripped.trim();
         if let Some(group) = group {
             let bracket = format!("[{group}]");
-            title = title
+            let unbracketed = title
                 .trim_start_matches(&bracket)
-                .trim_end_matches(&bracket)
-                .trim();
-            if let Some(start) = title.len().checked_sub(group.len())
+                .trim_end_matches(&bracket);
+            if unbracketed != title {
+                title = unbracketed.trim();
+            } else if let Some(start) = title.len().checked_sub(group.len())
                 && title
                     .get(start..)
                     .is_some_and(|suffix| suffix.eq_ignore_ascii_case(group))
@@ -930,6 +931,13 @@ mod tests {
                 .provider_ids
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn bracketed_group_does_not_also_strip_a_title_word() {
+        let parsed = parse("This Is Us [US] S02E01.mkv");
+        assert_eq!(parsed.title, "This Is Us");
+        assert_eq!(parsed.release_group.as_deref(), Some("US"));
     }
 
     #[test]

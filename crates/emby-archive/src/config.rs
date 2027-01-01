@@ -5,7 +5,8 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -22,6 +23,28 @@ pub enum ArchiveConfigError {
 }
 
 use ArchiveConfigError::Invalid;
+
+/// Require a JSON object even when Serde would accept a struct's fields
+/// positionally. Used for records decoded outside the persisted config API.
+pub(crate) struct Object<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
 
 pub(crate) fn compile_pattern(pat: &str) -> Result<Regex, ArchiveConfigError> {
     if pat.trim().is_empty() {
@@ -44,7 +67,7 @@ fn validate_list(values: &[String], field: &'static str) -> Result<(), ArchiveCo
 // missing Option fields with None. An omitted episode range would widen a rule.
 fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T, ArchiveConfigError> {
     let config: T = serde_json::from_str(raw)?;
-    validate_number_tokens(raw)?;
+    validate_number_tokens(raw, false)?;
     let original: Value = serde_json::from_str(raw)?;
     if !lossless(&original, &serde_json::to_value(&config)?) {
         return Err(Invalid("incomplete or noncanonical persisted object"));
@@ -55,21 +78,24 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T, Ar
 // Both Value and a typed f64 can already have rounded the same input. Serde
 // has checked the syntax, so skip complete strings (including escapes) and
 // check the original number tokens before comparing the decoded objects.
-fn validate_number_tokens(raw: &str) -> Result<(), ArchiveConfigError> {
+pub(crate) fn validate_number_tokens(
+    raw: &str,
+    scores_only: bool,
+) -> Result<(), ArchiveConfigError> {
     static TOKENS: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         Regex::new(r#""(?:[^"\\]|\\.)*"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"#)
     });
     let tokens = TOKENS.as_ref().map_err(Clone::clone)?;
     for token in tokens.captures_iter(raw).filter_map(|c| c.get(1)) {
-        if !lossless_number(token.as_str())? {
+        if !lossless_number(token.as_str(), scores_only)? {
             return Err(Invalid("persisted number would lose precision"));
         }
     }
     Ok(())
 }
 
-fn lossless_number(token: &str) -> Result<bool, ArchiveConfigError> {
-    if !token.contains(['.', 'e', 'E']) {
+fn lossless_number(token: &str, scores_only: bool) -> Result<bool, ArchiveConfigError> {
+    if !scores_only && !token.contains(['.', 'e', 'E']) {
         // The object comparison below also checks integer-to-f64 conversion.
         return Ok(token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok());
     }
@@ -822,7 +848,7 @@ pub struct ArchiveNamingRuleConfig {
 impl Default for ArchiveNamingRuleConfig {
     fn default() -> Self {
         let directory = "{{category}}/{{first_letter}}/{{title}} ({{year}}) {tmdb-{{tmdb_id}}}";
-        let specs = "{{edition}}.{{video_format}}.{{resource_type}}.{{dynamic_range}}.{{video_codec}}.{{audio_codec}}-{{releaseGroup}}.{{ext}}";
+        let specs = "{{edition}}.{{video_format}}.{{resource_type}}.{{dolby_vision}}.{{dynamic_range}}.{{video_codec}}.{{audio_codec}}-{{releaseGroup}}.{{ext}}";
         Self {
             rewrite_rules: Vec::new(),
             custom_release_groups: Vec::new(),

@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use emby_core::{
@@ -32,8 +32,8 @@ use super::format::{
     render_generic_event, render_movie_card, render_series_batch_card, render_single_episode_card,
     render_test_message,
 };
-use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg};
-use super::rate_limit::ChatThrottle;
+use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg_with_abort};
+use super::rate_limit::{ChatThrottle, reserve_chat_for_test};
 use super::transport::{
     TELEGRAM_JSON_API_TIMEOUT, TelegramApiAction, TelegramSendOutcome, execute_telegram_action,
     execute_telegram_action_with_guard,
@@ -193,11 +193,24 @@ impl TelegramDispatchDeps<'_> {
                 .is_some_and(|current| current.as_ref() == endpoint)
     }
 
-    async fn photo(&self, target: TelegramPhotoTarget, mode: TelegramImageMode) -> Option<Vec<u8>> {
+    async fn photo(
+        &self,
+        endpoint: &NotificationEndpoint,
+        target: TelegramPhotoTarget,
+        mode: TelegramImageMode,
+    ) -> Option<Vec<u8>> {
         if mode == TelegramImageMode::TextOnly {
             return None;
         }
-        load_telegram_photo_jpeg(self.artwork, self.remote_images, self.db, target, mode).await
+        load_telegram_photo_jpeg_with_abort(
+            self.artwork,
+            self.remote_images,
+            self.db,
+            target,
+            mode,
+            || async { self.is_shutting_down() || !self.live(endpoint).await },
+        )
+        .await
     }
 }
 
@@ -236,22 +249,28 @@ fn unsent_record(
 
 pub(in crate::webhooks) async fn send_telegram_test(
     deps: &TelegramDispatchDeps<'_>,
-    throttle: &Mutex<ChatThrottle>,
+    throttle: &Arc<Mutex<ChatThrottle>>,
     endpoint: &NotificationEndpoint,
     target: &TelegramTarget,
     server_name: &str,
 ) -> (WebhookTestResult, Option<WebhookDeliveryRecord>) {
     const EVENT: &str = "system.webhooktest";
     let chat_key = target.canonical_chat_key();
-    let limited = lock_unpoisoned(throttle).is_rate_limited(&chat_key, Deadline::now());
-    let record = if let Some(remaining) = limited {
-        let message = format!(
-            "Telegram chat is rate-limited; retry after {}s",
-            remaining.as_secs().max(1)
-        );
-        unsent_record(endpoint, EVENT, Some(429), message)
-    } else {
-        match deps.client(target).await {
+    let record = match reserve_chat_for_test(throttle, chat_key.clone(), Deadline::now()) {
+        Err(Some(remaining)) => {
+            let message = format!(
+                "Telegram chat is rate-limited; retry after {}s",
+                remaining.as_secs().max(1)
+            );
+            unsent_record(endpoint, EVENT, Some(429), message)
+        }
+        Err(None) => unsent_record(
+            endpoint,
+            EVENT,
+            Some(429),
+            "Telegram chat already has a delivery in progress; retry shortly".into(),
+        ),
+        Ok(_reservation) => match deps.client(target).await {
             Err((error, _)) => unsent_record(endpoint, EVENT, None, error),
             Ok(client) => {
                 let action = TelegramApiAction::SendMessage {
@@ -268,7 +287,7 @@ pub(in crate::webhooks) async fn send_telegram_test(
                 .update_throttle(&mut lock_unpoisoned(throttle), Deadline::now());
                 outcome_record(endpoint, EVENT, &outcome)
             }
-        }
+        },
     };
     (test_result(&record), Some(record))
 }
@@ -462,7 +481,7 @@ async fn prepare(
             library_id,
             entity_id,
             version_id,
-        } => movie(deps, mode, *library_id, *entity_id, *version_id).await,
+        } => movie(deps, endpoint, mode, *library_id, *entity_id, *version_id).await,
         TelegramDeliveryJob::SingleEpisode {
             library_id,
             entity_id,
@@ -471,6 +490,7 @@ async fn prepare(
         } => {
             single_episode(
                 deps,
+                endpoint,
                 mode,
                 *library_id,
                 *entity_id,
@@ -487,11 +507,14 @@ async fn prepare(
         } => {
             series_batch(
                 deps,
+                endpoint,
                 mode,
-                *library_id,
-                *series_entity_id,
-                version_ids,
-                *overflow_count,
+                SeriesBatchWork {
+                    library_id: *library_id,
+                    series_entity_id: *series_entity_id,
+                    version_ids,
+                    overflow: *overflow_count,
+                },
                 recent,
             )
             .await
@@ -530,6 +553,7 @@ fn matches_series(series: &MediaItemRow, episode: &MediaItemRow) -> bool {
 
 async fn movie(
     deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
     mode: TelegramImageMode,
     library_id: i64,
     entity_id: i64,
@@ -543,7 +567,7 @@ async fn movie(
     };
     let name = library_name(deps.db, library_id).await?;
     let jpeg = deps
-        .photo(TelegramPhotoTarget::Movie { entity_id }, mode)
+        .photo(endpoint, TelegramPhotoTarget::Movie { entity_id }, mode)
         .await;
     Ok(Some(Prepared::card(jpeg, |limit| {
         render_movie_card(&row, name.as_deref(), limit)
@@ -568,6 +592,7 @@ fn episode_photo(episode: &MediaItemRow) -> TelegramPhotoTarget {
 
 async fn single_episode(
     deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
     mode: TelegramImageMode,
     library_id: i64,
     entity_id: i64,
@@ -584,7 +609,7 @@ async fn single_episode(
         return Ok(None);
     }
     let name = library_name(deps.db, library_id).await?;
-    let jpeg = deps.photo(episode_photo(&row), mode).await;
+    let jpeg = deps.photo(endpoint, episode_photo(&row), mode).await;
     Ok(Some(Prepared::card(jpeg, |limit| {
         render_single_episode_card(&row, series.as_ref(), name.as_deref(), limit)
     })))
@@ -700,25 +725,35 @@ fn edit_series(
     }
 }
 
-async fn series_batch(
-    deps: &TelegramDispatchDeps<'_>,
-    mode: TelegramImageMode,
+struct SeriesBatchWork<'a> {
     library_id: i64,
     series_entity_id: i64,
-    version_ids: &[i64],
+    version_ids: &'a [i64],
     overflow: usize,
+}
+
+async fn series_batch(
+    deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
+    mode: TelegramImageMode,
+    work: SeriesBatchWork<'_>,
     recent: Option<RecentSeriesMessage>,
 ) -> DbResult<Option<Prepared>> {
-    let rows = load_rows(deps.db, version_ids).await?;
-    let episodes = surviving_episodes(&rows, version_ids, library_id, series_entity_id);
+    let rows = load_rows(deps.db, work.version_ids).await?;
+    let episodes = surviving_episodes(
+        &rows,
+        work.version_ids,
+        work.library_id,
+        work.series_entity_id,
+    );
     let Some(&first) = episodes.first() else {
         return Ok(None);
     };
     let Some(series) = parent_series(deps.db, first).await? else {
         return Ok(None);
     };
-    let name = library_name(deps.db, library_id).await?;
-    let message = merge_series(&episodes, overflow, recent);
+    let name = library_name(deps.db, work.library_id).await?;
+    let message = merge_series(&episodes, work.overflow, recent);
     let spec = MediaSpecSummary::from_item(first);
     let input = SeriesBatchCardInput {
         series: &series,
@@ -730,14 +765,16 @@ async fn series_batch(
     };
     let mut prepared = if message.message_id > 0 {
         Prepared::new(edit_series(&message, &input))
-    } else if episodes.len() == 1 && overflow == 0 {
-        let jpeg = deps.photo(episode_photo(first), mode).await;
+    } else if episodes.len() == 1 && work.overflow == 0 {
+        let jpeg = deps.photo(endpoint, episode_photo(first), mode).await;
         Prepared::card(jpeg, |limit| {
             render_single_episode_card(first, Some(&series), name.as_deref(), limit)
         })
     } else {
-        let photo = TelegramPhotoTarget::SeriesBatch { series_entity_id };
-        let jpeg = deps.photo(photo, mode).await;
+        let photo = TelegramPhotoTarget::SeriesBatch {
+            series_entity_id: work.series_entity_id,
+        };
+        let jpeg = deps.photo(endpoint, photo, mode).await;
         Prepared::card(jpeg, |limit| render_series_batch_card(&input, limit))
     };
     prepared.series = Some(message);

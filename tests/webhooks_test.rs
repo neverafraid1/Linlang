@@ -2159,7 +2159,7 @@ async fn check_telegram_photo_retry(
                 "ok": false,
                 "error_code": 429,
                 "description": "Too Many Requests",
-                "parameters": {"retry_after": 1}
+                "parameters": {"retry_after": 2}
             }),
         ),
         telegram_success(101),
@@ -2171,7 +2171,7 @@ async fn check_telegram_photo_retry(
     ensure!(first.photo_caption()? == caption);
     let elapsed = second.received_at.duration_since(first.received_at);
     ensure!(
-        elapsed >= Duration::from_millis(900),
+        elapsed >= Duration::from_millis(1800),
         "retried after {elapsed:?}"
     );
     for expected in [

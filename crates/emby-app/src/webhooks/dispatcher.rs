@@ -800,6 +800,12 @@ impl WebhookService {
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
+            let mirror_service = Arc::clone(&self);
+            let mut mirror_shutdown = shutdown_rx.clone();
+            let shutdown_mirror = tokio::spawn(async move {
+                wait_for_shutdown(&mut mirror_shutdown).await;
+                mirror_service.shutting_down.store(true, Ordering::Release);
+            });
             self.initialize(&mut shutdown_rx).await;
             let mut state = DispatchState::default();
             let mut workers = JoinSet::new();
@@ -825,6 +831,7 @@ impl WebhookService {
                 self.wait_for_work(&mut state, &mut workers, &mut rx, &mut shutdown_rx)
                     .await;
             }
+            shutdown_mirror.abort();
             info!(
                 remaining = state.queues.count,
                 "Notification dispatcher stopped"

@@ -728,12 +728,64 @@ fn looks_like_unix_path_token(word: &str) -> bool {
             .is_some_and(|rest| rest.contains('/'))
 }
 
+fn has_windows_drive_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(3).enumerate().any(|(i, window)| {
+        window[0].is_ascii_alphabetic()
+            && window[1] == b':'
+            && window[2] == b'/'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+    })
+}
+
+fn is_path_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"'
+                    | '`'
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '“'
+                    | '‘'
+                    | '（'
+                    | '【'
+                    | '《'
+            )
+    })
+}
+
+fn has_spaced_unix_path(text: &str) -> bool {
+    let mut prev = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == '/' && is_path_prefix_boundary(prev) {
+            let rest = &text[idx + 1..];
+            let starts_segment = rest.chars().next().is_some_and(|next| {
+                !next.is_whitespace() && !matches!(next, '/' | '\'' | '"' | ')' | ']' | '}')
+            });
+            if starts_segment && rest.contains('/') {
+                return true;
+            }
+        }
+        prev = Some(ch);
+    }
+    false
+}
+
 // Omit the whole field if a title or task error contains a private path.
 fn display_text(raw: &str) -> Option<&str> {
     let text = raw.trim();
     if text.is_empty()
         || text.contains('\\')
         || is_remote_url_path(text)
+        || has_windows_drive_path(text)
+        || has_spaced_unix_path(text)
         || text.split_whitespace().any(looks_like_unix_path_token)
     {
         return None;
@@ -1321,6 +1373,9 @@ mod tests {
             "/etc/passwd",
             "~/movies/secret.mkv",
             r"C:\Media\movie.mkv",
+            "C:/Media/Film.mkv",
+            "/Media Library/Movies/Film.mkv",
+            "Failed to open /Media Library/Movies/Film.mkv",
             "https://cdn.example/secret",
             "读取失败 【“/nas/电影/秘密.mkv”】，",
             "Failed to open (`~/movies/secret.mkv`);",

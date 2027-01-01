@@ -193,6 +193,27 @@ pub fn reserve_chat(
     })
 }
 
+/// Reserve a chat slot for a synchronous test send, rejecting active 429 cooldowns
+/// or concurrent in-flight deliveries targeting the same chat without blocking.
+pub fn reserve_chat_for_test(
+    throttle: &Arc<Mutex<ChatThrottle>>,
+    key: (String, String),
+    now: Instant,
+) -> Result<ChatReservationGuard, Option<Duration>> {
+    let mut guard = lock_unpoisoned(throttle);
+    if let Some(remaining) = guard.is_rate_limited(&key, now) {
+        return Err(Some(remaining));
+    }
+    if guard.is_in_flight(&key) {
+        return Err(None);
+    }
+    guard.in_flight.insert(key.clone());
+    Ok(ChatReservationGuard {
+        throttle: Arc::clone(throttle),
+        key,
+    })
+}
+
 impl ChatReservationGuard {
     pub fn chat_key(&self) -> &(String, String) {
         &self.key

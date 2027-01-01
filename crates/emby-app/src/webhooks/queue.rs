@@ -688,8 +688,11 @@ impl Deliveries {
             return false;
         };
         let room = (ENDPOINT_BYTES - q.bytes).min(GLOBAL_BYTES - self.bytes);
-        for delivery in q.items.iter_mut().skip(skip) {
-            if delivery.updated_at != updated_at || !delivery.job.is_series_batch() {
+        for delivery in q.items.iter_mut().skip(skip).rev() {
+            if delivery.attempts > 0
+                || delivery.updated_at != updated_at
+                || !delivery.job.is_series_batch()
+            {
                 continue;
             }
             let before = delivery.job.byte_len();
@@ -1378,5 +1381,46 @@ mod tests {
         assert!(queues.ready.is_empty());
         assert!(queues.endpoints.is_empty());
         assert_eq!(queues.count, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn merge_skips_parked_retry_head_and_merges_into_tail_batch() {
+        let cfg = sample_config();
+        let (id, rev) = (cfg.id, cfg.updated_at);
+        let mut snapshot = ConfigSnapshot::default();
+        snapshot.endpoints.insert(id, Arc::new(cfg));
+        let mut queues = Deliveries::default();
+        assert!(queues.push_or_merge_telegram_series(series_key(id, rev), vec![1], 0, 0, 0));
+        let owner_id = tokio::task::JoinSet::<()>::new().spawn(async {}).id();
+        assert_eq!(queues.ready.pop_front(), Some(id));
+        queues.started(owner_id, id, None);
+        assert!(queues.push_or_merge_telegram_series(series_key(id, rev), vec![2], 0, 0, 0));
+        queues.finish_owner(owner_id);
+        let retry = Attempt {
+            retryable: true,
+            cooldown: Some(Duration::from_secs(5)),
+            photo_permanently_rejected: true,
+            ..Attempt::skipped()
+        };
+        assert!(queues.park(id, &snapshot, &retry));
+        assert!(queues.try_merge_pending_telegram_series(id, rev, 1, 2, &[3], 0));
+        let Some(q) = queues.endpoints.get(&id) else {
+            panic!("missing endpoint queue");
+        };
+        assert_eq!(q.items.len(), 2);
+        assert!(matches!(
+            &q.items[0].job,
+            DeliveryJob::Telegram {
+                job: TelegramDeliveryJob::SeriesBatch { version_ids, .. },
+                force_text_only: true,
+            } if version_ids == &[1]
+        ));
+        assert!(matches!(
+            &q.items[1].job,
+            DeliveryJob::Telegram {
+                job: TelegramDeliveryJob::SeriesBatch { version_ids, .. },
+                force_text_only: false,
+            } if version_ids == &[2, 3]
+        ));
     }
 }

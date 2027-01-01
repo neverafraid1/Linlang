@@ -204,13 +204,37 @@ pub async fn load_telegram_photo_jpeg(
     target: TelegramPhotoTarget,
     mode: TelegramImageMode,
 ) -> Option<Vec<u8>> {
+    load_telegram_photo_jpeg_with_abort(artwork, remote, db, target, mode, || async { false }).await
+}
+
+pub async fn load_telegram_photo_jpeg_with_abort<F, Fut>(
+    artwork: &Artwork,
+    remote: &RemoteImages,
+    db: &emby_db::PgPool,
+    target: TelegramPhotoTarget,
+    mode: TelegramImageMode,
+    mut should_abort: F,
+) -> Option<Vec<u8>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     for (entity_id, image_type) in candidate_image_specs(&target, mode) {
+        if should_abort().await {
+            return None;
+        }
         let Some((path, roots)) = resolve_local_artwork(artwork, db, entity_id, image_type).await
         else {
             continue;
         };
+        if should_abort().await {
+            return None;
+        }
         // Every candidate shares the same scheduler, so saturation ends the search.
         let permit = acquire_render_permit(remote).await?;
+        if should_abort().await {
+            return None;
+        }
         match render_candidate(permit, path, roots).await {
             Ok(jpeg) => return Some(jpeg),
             Err(error) => {

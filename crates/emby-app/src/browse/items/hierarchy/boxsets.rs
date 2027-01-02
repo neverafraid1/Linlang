@@ -5,7 +5,8 @@ use super::*;
 pub(in crate::browse::items) async fn visible_collection_count(
     state: &Browse,
     viewer_user_id: Uuid,
-    is_admin: bool,
+    actor_is_admin: bool,
+    bypass_user_scope: bool,
     is_favorite: Option<bool>,
     collection_ids: &[i64],
 ) -> AppResult<i32> {
@@ -15,8 +16,8 @@ pub(in crate::browse::items) async fn visible_collection_count(
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id,
-            actor_is_admin: is_admin,
-            bypass_user_scope: is_admin,
+            actor_is_admin,
+            bypass_user_scope,
             include_user_data: false,
             is_favorite,
             start_index: 0,
@@ -38,20 +39,91 @@ pub(in crate::browse::items) async fn visible_collection_count(
     Ok(total)
 }
 
+/// Decide whether a single-collection SQL lookup may skip the non-empty
+/// visible-member filter without ever bypassing `Col::UserId` ownership
+/// isolation on user-scoped routes.
+///
+/// - Unscoped global admin routes (`bypass_user_scope == true`) preserve global
+///   admin visibility.
+/// - User-scoped routes (`bypass_user_scope == false`) strictly deny private
+///   collections owned by another user (`Some(owner)` where `owner != viewer_user_id`),
+///   returning `None`.
+/// - Once ownership is verified (`None` or `Some(viewer_user_id)`), an actual
+///   administrator viewer (`viewer_is_admin == true`) may still inspect or
+///   favorite an empty collection (`ChildCount == 0`), while non-admin viewers
+///   retain `Some(false)` so library/policy/visible-member checks apply.
+pub(in crate::browse::items) fn single_collection_sql_bypass(
+    viewer_is_admin: bool,
+    bypass_user_scope: bool,
+    owner_user_id: Option<Uuid>,
+    viewer_user_id: Uuid,
+) -> Option<bool> {
+    if bypass_user_scope {
+        return Some(true);
+    }
+    if owner_user_id.is_some_and(|owner| owner != viewer_user_id) {
+        return None;
+    }
+    Some(viewer_is_admin)
+}
+
+async fn resolve_single_collection_sql_bypass(
+    state: &Browse,
+    viewer_user_id: Uuid,
+    actor_is_admin: bool,
+    bypass_user_scope: bool,
+    collection_id: i64,
+) -> AppResult<Option<bool>> {
+    if bypass_user_scope {
+        return Ok(Some(true));
+    }
+    if !actor_is_admin {
+        return Ok(Some(false));
+    }
+    let viewer_is_admin = UserAccessContext::load(state.catalog_access(), viewer_user_id)
+        .await?
+        .is_admin;
+    if !viewer_is_admin {
+        return Ok(Some(false));
+    }
+    let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, collection_id).await?
+    else {
+        return Ok(None);
+    };
+    Ok(single_collection_sql_bypass(
+        true,
+        false,
+        collection.user_id,
+        viewer_user_id,
+    ))
+}
+
 pub(in crate::browse::items) async fn collection_detail_item(
     state: &Browse,
     viewer_user_id: Uuid,
-    is_admin: bool,
+    actor_is_admin: bool,
+    bypass_user_scope: bool,
     collection_id: i64,
 ) -> AppResult<Option<Value>> {
+    let Some(effective_bypass) = resolve_single_collection_sql_bypass(
+        state,
+        viewer_user_id,
+        actor_is_admin,
+        bypass_user_scope,
+        collection_id,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     let (collections, _) = crate::cover_generator::browse_collections(
         state.catalog_access(),
         &state.server_id,
         state.search_sort_flags().await,
         emby_catalog::collections::CollectionQuery {
             viewer_user_id,
-            actor_is_admin: is_admin,
-            bypass_user_scope: is_admin,
+            actor_is_admin,
+            bypass_user_scope: effective_bypass,
             include_user_data: true,
             is_favorite: None,
             start_index: 0,
@@ -71,6 +143,35 @@ pub(in crate::browse::items) async fn collection_detail_item(
     )
     .await?;
     Ok(collections.into_iter().next())
+}
+
+pub(in crate::browse::items) async fn is_collection_visible_to_user(
+    state: &Browse,
+    viewer_user_id: Uuid,
+    viewer_is_admin: bool,
+    collection_id: i64,
+) -> AppResult<bool> {
+    let Some(effective_bypass) = resolve_single_collection_sql_bypass(
+        state,
+        viewer_user_id,
+        viewer_is_admin,
+        false,
+        collection_id,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    Ok(visible_collection_count(
+        state,
+        viewer_user_id,
+        viewer_is_admin,
+        effective_bypass,
+        None,
+        &[collection_id],
+    )
+    .await?
+        > 0)
 }
 
 pub(in crate::browse::items) async fn library_detail_item(

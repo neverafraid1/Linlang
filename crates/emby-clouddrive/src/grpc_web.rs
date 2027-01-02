@@ -1,5 +1,6 @@
 //! gRPC-Web (`application/grpc-web+proto`) unary and streaming transport.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -14,9 +15,12 @@ pub const TRAILER_FRAME_FLAG: u8 = 0x80;
 pub const MAX_GRPC_WEB_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Cap total response body bytes consumed by a single finite server-streaming RPC.
 pub const MAX_FINITE_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// Cap error response body bytes drained on non-2xx HTTP status responses.
+const MAX_ERROR_BODY_PREVIEW_BYTES: usize = 256;
 pub const UNARY_TIMEOUT: Duration = Duration::from_secs(30);
 pub const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 const GRPC_WEB_CONTENT_TYPE: &str = "application/grpc-web+proto";
 
@@ -487,6 +491,90 @@ impl<T: ProtoDecode> GrpcWebStream<T> {
     }
 }
 
+fn filter_resolved_metadata_addrs(
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let mut allowed = Vec::new();
+    for addr in addrs {
+        if crate::config::is_blocked_metadata_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS resolution targeted a blocked cloud metadata IP address",
+            ));
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    Ok(allowed)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MetadataBlockingDnsResolver;
+
+impl reqwest::dns::Resolve for MetadataBlockingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let lower_host = host
+                .trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if crate::config::is_blocked_metadata_host(&lower_host) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "DNS resolution targeted a blocked cloud metadata host",
+                )
+                .into());
+            }
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let allowed = filter_resolved_metadata_addrs(resolved)?;
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+async fn read_error_body_preview(response: &mut reqwest::Response, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(limit.min(MAX_ERROR_BODY_PREVIEW_BYTES));
+    while buf.len() < limit {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit - buf.len();
+                buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn non_success_http_status_error(
+    service: &str,
+    method: &str,
+    status: reqwest::StatusCode,
+    preview_bytes: usize,
+) -> GrpcWebError {
+    tracing::debug!(
+        service,
+        method,
+        status = status.as_u16(),
+        preview_bytes,
+        "CloudDrive2 gRPC-Web request returned non-2xx HTTP status"
+    );
+    GrpcWebError::HttpStatus {
+        status: status.as_u16(),
+        body: status
+            .canonical_reason()
+            .unwrap_or("unexpected HTTP status")
+            .to_string(),
+    }
+}
+
 /// Shared pooled gRPC-Web channel backed by two `reqwest::Client`s:
 /// - `unary_client`: bounded request timeout (`UNARY_TIMEOUT`).
 /// - `stream_client`: `connect_timeout(STREAM_CONNECT_TIMEOUT)` with no total
@@ -502,16 +590,21 @@ impl GrpcWebChannel {
     pub fn new(base_url: impl Into<String>) -> Result<Self, GrpcWebError> {
         let base_url = crate::config::CloudDriveConfig::normalize_endpoint(&base_url.into())
             .map_err(GrpcWebError::InvalidUrl)?;
+        let resolver: Arc<dyn reqwest::dns::Resolve> = Arc::new(MetadataBlockingDnsResolver);
         let unary_client = Client::builder()
             .no_proxy()
+            .dns_resolver(Arc::clone(&resolver))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
+            .tcp_keepalive(TCP_KEEPALIVE)
             .timeout(UNARY_TIMEOUT)
             .build()?;
         let stream_client = Client::builder()
             .no_proxy()
+            .dns_resolver(resolver)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
+            .tcp_keepalive(TCP_KEEPALIVE)
             .build()?;
 
         Ok(Self {
@@ -605,12 +698,14 @@ impl GrpcWebChannel {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.bytes().await.unwrap_or_default();
-            let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
-            return Err(GrpcWebError::HttpStatus {
-                status: status.as_u16(),
-                body: preview,
-            });
+            let preview =
+                read_error_body_preview(&mut response, MAX_ERROR_BODY_PREVIEW_BYTES).await;
+            return Err(non_success_http_status_error(
+                service,
+                method,
+                status,
+                preview.len(),
+            ));
         }
 
         // A nonzero status in headers is a trailers-only response. A body
@@ -676,7 +771,7 @@ impl GrpcWebChannel {
         Rep: ProtoDecode,
     {
         let payload = request.encode();
-        let response = tokio::time::timeout(
+        let mut response = tokio::time::timeout(
             header_timeout,
             self.build_request(&self.stream_client, service, method, &payload, bearer_token)
                 .send(),
@@ -692,15 +787,18 @@ impl GrpcWebChannel {
 
         let status = response.status();
         if !status.is_success() {
-            let body = tokio::time::timeout(header_timeout, response.text())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            return Err(GrpcWebError::HttpStatus {
-                status: status.as_u16(),
-                body: body.chars().take(256).collect(),
-            });
+            let preview = tokio::time::timeout(
+                header_timeout,
+                read_error_body_preview(&mut response, MAX_ERROR_BODY_PREVIEW_BYTES),
+            )
+            .await
+            .unwrap_or_default();
+            return Err(non_success_http_status_error(
+                service,
+                method,
+                status,
+                preview.len(),
+            ));
         }
 
         Ok(GrpcWebStream {
@@ -1232,5 +1330,123 @@ mod tests {
             sys.is_ok(),
             "GrpcWebChannel must ignore HTTP_PROXY env vars: {sys:?}"
         );
+    }
+
+    #[test]
+    fn dns_resolver_blocks_cloud_metadata_ips_and_allows_local_and_public() {
+        use std::net::{IpAddr, SocketAddr};
+
+        for blocked in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.169.253",
+            "169.254.169.123",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "fe80::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let addr = SocketAddr::new(blocked.parse::<IpAddr>().unwrap(), 19798);
+            let err = filter_resolved_metadata_addrs([addr]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{blocked}"
+            );
+        }
+
+        // Mixed list containing both safe and metadata IPs must fail closed.
+        let mixed = [
+            SocketAddr::new("127.0.0.1".parse().unwrap(), 19798),
+            SocketAddr::new("169.254.169.254".parse().unwrap(), 19798),
+        ];
+        assert_eq!(
+            filter_resolved_metadata_addrs(mixed).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            filter_resolved_metadata_addrs(std::iter::empty())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrNotAvailable
+        );
+
+        let allowed = [
+            SocketAddr::new("127.0.0.1".parse().unwrap(), 19798),
+            SocketAddr::new("::1".parse().unwrap(), 19798),
+            SocketAddr::new("192.168.1.50".parse().unwrap(), 19798),
+            SocketAddr::new("1.1.1.1".parse().unwrap(), 443),
+        ];
+        assert_eq!(filter_resolved_metadata_addrs(allowed).unwrap(), allowed);
+    }
+
+    #[tokio::test]
+    async fn non_2xx_error_reads_bounded_body_without_echoing_sensitive_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let secret_body = format!("upstream-secret-token:{}", "x".repeat(512));
+                    let resp = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{secret_body}\r\n",
+                        secret_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    // Intentionally withhold the terminating chunk until the client closes.
+                    let _ = socket.read(&mut [0u8; 1]).await;
+                });
+            }
+        });
+
+        let channel = GrpcWebChannel::new(format!("http://{addr}")).unwrap();
+        let unary_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            channel.unary::<crate::proto::EmptyRequest, crate::proto::CloudDriveSystemInfo>(
+                "clouddrive.CloudDriveFileSrv",
+                "GetSystemInfo",
+                &crate::proto::EmptyRequest,
+                None,
+            ),
+        )
+        .await
+        .expect("unary non-2xx error must stop reading after 256 bytes instead of stalling")
+        .unwrap_err();
+        assert!(matches!(
+            unary_err,
+            GrpcWebError::HttpStatus { status: 502, .. }
+        ));
+        assert!(!unary_err.to_string().contains("upstream-secret-token"));
+
+        let stream_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            channel.open_stream::<crate::proto::EmptyRequest, crate::proto::CloudDrivePushMessage>(
+                "clouddrive.CloudDriveFileSrv",
+                "PushMessage",
+                &crate::proto::EmptyRequest,
+                None,
+            ),
+        )
+        .await
+        .expect("stream non-2xx error must stop reading after 256 bytes instead of stalling")
+        .err()
+        .expect("expected HTTP 502 error");
+        assert!(matches!(
+            stream_err,
+            GrpcWebError::HttpStatus { status: 502, .. }
+        ));
+        assert!(!stream_err.to_string().contains("upstream-secret-token"));
+
+        server.abort();
     }
 }

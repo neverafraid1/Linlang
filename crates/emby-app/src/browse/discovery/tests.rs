@@ -494,4 +494,99 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
             "cache key must vary when {label} changes"
         );
     }
+
+    // Omitted and oversized limits converge to MAX_HTTP_ITEMS_LIMIT, and negative
+    // limits converge to 0 so the episodes cache key matches the effective SQL bound.
+    for equivalent_limit in [
+        Some(crate::browse::params::MAX_HTTP_ITEMS_LIMIT),
+        Some(999_999),
+    ] {
+        let mut q = base_query.clone();
+        q.limit = equivalent_limit;
+        assert_eq!(
+            show_episodes_cache_key(user_a, 67257, &q, false, &base_access).unwrap(),
+            base_key,
+            "limit={equivalent_limit:?} must share the MAX_HTTP_ITEMS_LIMIT cache key"
+        );
+    }
+    let mut zero_q = base_query.clone();
+    zero_q.limit = Some(0);
+    let mut neg_q = base_query.clone();
+    neg_q.limit = Some(-5);
+    let zero_key = show_episodes_cache_key(user_a, 67257, &zero_q, false, &base_access).unwrap();
+    let neg_key = show_episodes_cache_key(user_a, 67257, &neg_q, false, &base_access).unwrap();
+    assert_eq!(zero_key, neg_key);
+    assert_ne!(zero_key, base_key);
+}
+
+#[tokio::test]
+async fn item_ancestors_honors_query_user_id_and_enforces_user_scope() {
+    let state = crate::runtime::tests::test_state().browse();
+    let caller_id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+    let regular_auth = AuthenticatedUser {
+        user_id: caller_id,
+        user_name: None,
+        is_admin: false,
+        is_api_key: false,
+        device_id: String::new(),
+        client_name: None,
+        token: String::new(),
+        session_id: String::new(),
+    };
+    let admin_auth = AuthenticatedUser {
+        is_admin: true,
+        ..regular_auth.clone()
+    };
+
+    // Non-admin querying another user via ?UserId= must be rejected before DB access.
+    let err = get_item_ancestors(
+        state.clone(),
+        regular_auth.clone(),
+        "42".into(),
+        BrowseQuery {
+            user_id: Some(other_id.to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppError::Forbidden(_)), "got {err:?}");
+
+    // Malformed ?UserId= must return Emby's InvalidMediaId rather than being ignored.
+    let malformed = get_item_ancestors(
+        state.clone(),
+        admin_auth.clone(),
+        "42".into(),
+        BrowseQuery {
+            user_id: Some("not-a-uuid".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(malformed, AppError::InvalidMediaId),
+        "got {malformed:?}"
+    );
+
+    // Empty ?UserId= falls back to auth.user_id, and admin querying another valid user
+    // passes user-scope validation and proceeds to item ID parsing.
+    for (auth, requested_user) in [
+        (regular_auth, Some(String::new())),
+        (admin_auth, Some(other_id.to_string())),
+    ] {
+        let err = get_item_ancestors(
+            state.clone(),
+            auth,
+            "not-a-media-id".into(),
+            BrowseQuery {
+                user_id: requested_user,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::ValidationError(_)), "got {err:?}");
+    }
 }

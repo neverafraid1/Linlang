@@ -18,7 +18,7 @@ Linlang 是一个 Rust 2024 工作区，实现兼容 Emby 的视频媒体服务�
 负责 PostgreSQL 持久化原语，`emby-app` 负责领域服务与编排，`emby-api` 提供 Axum 路由，
 `emby-cover-render` 与 `emby-clouddrive` 为独立零工作区依赖模块；扫描、元数据、媒体和
 薄装配入口 `linlang-server`（`crates/emby-server`）各自位于对应 crate。`tests/` 是唯一的
-`emby-integration-tests` 包。数据库变更放在 `migrations/`，使用递增编号和描述性名称，
+`emby-integration-tests` 包。数据库变更放在 `migrations/pg19/`，使用递增编号和描述性名称，
 例如 `027_descriptive_change.sql`。
 
 React/Vite 管理端源码在 `admin-ui/src/`，构建产物为 `admin-ui/dist/`，不应提交。Docker

@@ -216,6 +216,73 @@ pub fn validate_source_stream_indices(
     )
 }
 
+fn probe_is_stale(row: &crate::delivery::DeliverySource, logical_path: Option<&str>) -> bool {
+    row.media_sources.as_array().is_some_and(|sources| {
+        matches!(sources.as_slice(), [source] if
+            source["Path"].as_str().is_some_and(|path| Some(path) != logical_path)
+            || source.get("MediaStreams").is_some_and(|streams| streams != &row.media_streams))
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SourceVideoFacts {
+    codec: Option<String>,
+    bit_depth: Option<i32>,
+    profile: Option<String>,
+}
+
+fn selected_source_video_facts(
+    row: &crate::delivery::DeliverySource,
+    logical_path: Option<&str>,
+    video_stream_index: Option<i32>,
+) -> SourceVideoFacts {
+    if probe_is_stale(row, logical_path) {
+        return SourceVideoFacts::default();
+    }
+    let selected_stream = row.media_streams.as_array().and_then(|streams| {
+        streams.iter().find(|stream| {
+            stream["Type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Video"))
+                && video_stream_index.is_none_or(|i| stream["Index"].as_i64() == Some(i64::from(i)))
+        })
+    });
+    let codec = selected_stream
+        .and_then(|stream| stream["Codec"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            video_stream_index
+                .is_none()
+                .then_some(row.video_codec.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let bit_depth = selected_stream
+        .and_then(|stream| {
+            stream["BitDepth"].as_i64().or_else(|| {
+                stream["BitDepth"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse().ok())
+            })
+        })
+        .and_then(|depth| i32::try_from(depth).ok())
+        .filter(|&depth| depth > 0);
+    let profile = selected_stream
+        .and_then(|stream| stream["Profile"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    SourceVideoFacts {
+        codec,
+        bit_depth,
+        profile,
+    }
+}
+
 impl StreamQuery {
     pub fn progressive_codecs(
         &self,
@@ -231,11 +298,7 @@ impl StreamQuery {
         );
         // A stale STRM probe can describe a different file at this wrapper.
         // Treat its codecs as unknown even if a summary column is populated.
-        let stale = row.media_sources.as_array().is_some_and(|sources| {
-            matches!(sources.as_slice(), [source] if
-                source["Path"].as_str().is_some_and(|path| Some(path) != row.play_path())
-                || source.get("MediaStreams").is_some_and(|streams| streams != &row.media_streams))
-        });
+        let stale = probe_is_stale(row, row.play_path());
         let codec = |kind: &str, index: Option<i32>| {
             row.media_streams.as_array()?.iter().find(|stream| {
                 stream["Type"]
@@ -571,10 +634,17 @@ pub async fn build_transcode_params(
         params.hw_accel = None;
         params.hw_gpu_scale = None;
     }
+    let logical_for_probe = (!logical_input.is_empty())
+        .then_some(logical_input.as_str())
+        .or_else(|| row.play_path());
+    let source_video =
+        selected_source_video_facts(row, logical_for_probe, params.video_stream_index);
     params.logical_input = logical_input;
     params.input = execution_input;
     params.content_revision = row.content_revision;
-    params.source_video_codec = row.video_codec.clone();
+    params.source_video_codec = source_video.codec;
+    params.source_video_bit_depth = source_video.bit_depth;
+    params.source_video_profile = source_video.profile;
     Ok(params)
 }
 
@@ -652,5 +722,208 @@ impl StreamState {
             .retry_hardware(candidate_params.hw_accel.is_some())
             .await;
         Ok(Some(ReusableHlsSession { handle, retry_hw }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delivery::DeliverySource;
+    use emby_media::hardware::HardwareAcceleration;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn build_transcode_params_extracts_bit_depth_profile_and_skips_hi10p_hw_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "/bin/true".into(),
+            ffprobe_path: "/bin/true".into(),
+            transcode_dir: dir.path().join("transcodes"),
+            cache_dir: dir.path().join("cache"),
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            server_id: "m4-9-test".into(),
+            web_dir: None,
+        };
+        let app = crate::runtime::ServiceFactory::isolated(config).unwrap();
+        app.db.close().await;
+        let services = app.isolated_wiring().finish();
+        services
+            .encoders
+            .seed_defaults("V-E-libx264", app.authorization.global_cache_epoch())
+            .unwrap();
+
+        let logical = "/media/anime/episode.mkv";
+        let streams = json!([
+            {"Index": 0, "Type": "Video", "Codec": "h264", "BitDepth": 8, "Profile": "High"},
+            {"Index": 1, "Type": "Audio", "Codec": "aac"},
+            {"Index": 2, "Type": "Video", "Codec": "h264", "BitDepth": 10, "Profile": "High 10"}
+        ]);
+        let row = DeliverySource {
+            path: Some(logical.into()),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            media_streams: streams.clone(),
+            media_sources: json!([{"Path": logical, "Size": 4096, "MediaStreams": streams}]),
+            ..Default::default()
+        };
+
+        // 1. Default video stream (index 0: 8-bit H.264 High) permits hardware decode.
+        let mut p0 = build_transcode_params(
+            &services.streams,
+            &row,
+            logical.into(),
+            logical.into(),
+            &StreamQuery::default(),
+            "h264".into(),
+            "aac".into(),
+            "mp4".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p0.source_video_codec.as_deref(), Some("h264"));
+        assert_eq!(p0.source_video_bit_depth, Some(8));
+        assert_eq!(p0.source_video_profile.as_deref(), Some("High"));
+        p0.hw_accel = Some(HardwareAcceleration::Nvenc);
+        let args0 = emby_media::command::build_stream_args(&p0);
+        assert!(args0.iter().any(|arg| arg == "-hwaccel"));
+
+        // 2. Explicitly selecting stream 2 (10-bit H.264 High 10 / Hi10P) propagates
+        //    bit depth + profile so Wave 1 skips `-hwaccel`.
+        let mut p2 = build_transcode_params(
+            &services.streams,
+            &row,
+            logical.into(),
+            logical.into(),
+            &StreamQuery {
+                video_stream_index: Some(2),
+                ..Default::default()
+            },
+            "h264".into(),
+            "aac".into(),
+            "mp4".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p2.source_video_codec.as_deref(), Some("h264"));
+        assert_eq!(p2.source_video_bit_depth, Some(10));
+        assert_eq!(p2.source_video_profile.as_deref(), Some("High 10"));
+        p2.hw_accel = Some(HardwareAcceleration::Nvenc);
+        let args2 = emby_media::command::build_stream_args(&p2);
+        assert!(
+            !args2.iter().any(|arg| arg == "-hwaccel"),
+            "10-bit H.264 Hi10P must skip GPU hardware decode: {args2:?}"
+        );
+
+        // 3. Stale STRM probe (media_sources Path differs from current target) clears
+        //    source video metadata even when summary `video_codec` is populated.
+        let stale_row = DeliverySource {
+            path: Some("/media/strm/ep.strm".into()),
+            target: Some("https://cdn.example.com/new-hi10p.mkv".into()),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            media_streams: streams.clone(),
+            media_sources: json!([{
+                "Path": "https://cdn.example.com/old-8bit.mkv",
+                "Size": 4096,
+                "MediaStreams": streams
+            }]),
+            ..Default::default()
+        };
+        let mut p_stale = build_transcode_params(
+            &services.streams,
+            &stale_row,
+            "https://cdn.example.com/new-hi10p.mkv".into(),
+            "https://cdn.example.com/new-hi10p.mkv".into(),
+            &StreamQuery::default(),
+            "h264".into(),
+            "aac".into(),
+            "mp4".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(p_stale.source_video_codec, None);
+        assert_eq!(p_stale.source_video_bit_depth, None);
+        assert_eq!(p_stale.source_video_profile, None);
+        p_stale.hw_accel = Some(HardwareAcceleration::Nvenc);
+        let args_stale = emby_media::command::build_stream_args(&p_stale);
+        assert!(
+            !args_stale.iter().any(|arg| arg == "-hwaccel"),
+            "stale STRM probe must not force GPU hardware decode: {args_stale:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_hls_subtitle_blocks_symlinked_library_pointing_to_302_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let cd2_dir = dir.path().join("cd2_mount");
+        tokio::fs::create_dir_all(&cd2_dir).await.unwrap();
+        let cd2_file = cd2_dir.join("movie.mkv");
+        tokio::fs::write(&cd2_file, b"cloud-mkv").await.unwrap();
+        let lib_link = dir.path().join("lib_link");
+        std::os::unix::fs::symlink(&cd2_dir, &lib_link).unwrap();
+
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "/bin/true".into(),
+            ffprobe_path: "/bin/true".into(),
+            transcode_dir: dir.path().join("transcodes"),
+            cache_dir: dir.path().join("cache"),
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            server_id: "m4-2-hls-test".into(),
+            web_dir: None,
+        };
+        let app = crate::runtime::ServiceFactory::isolated(config).unwrap();
+        app.db.close().await;
+        let wiring = app.isolated_wiring();
+        let dl = wiring.direct_link.clone();
+        let services = wiring.finish();
+        services
+            .runtime_config
+            .write()
+            .await
+            .enable_subtitle_extraction = true;
+        dl.apply_config(emby_playback::direct_link::DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![1],
+            path_prefixes: vec![cd2_dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+
+        let row = DeliverySource {
+            id: 10,
+            library_id: 1,
+            path: Some(lib_link.join("movie.mkv").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let embedded_stream = json!({
+            "Index": 2,
+            "Type": "Subtitle",
+            "Codec": "subrip",
+            "IsExternal": false
+        });
+        assert!(matches!(
+            services
+                .streams
+                .validate_hls_subtitle(&row, &embedded_stream)
+                .await,
+            Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        ));
     }
 }

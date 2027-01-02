@@ -365,6 +365,7 @@ async fn execute_import_job(
     if is_cancelled(cancel_rx) {
         return;
     }
+    import_cache.release_people();
     let mut resolver =
         ResolverContext::new(context, &prepared.source_library_targets, &mut import_cache);
     let resolved_users = import_users_stage(

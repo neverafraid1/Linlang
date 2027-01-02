@@ -392,6 +392,7 @@ pub struct WebhookService {
     artwork: Artwork,
     remote_images: RemoteImages,
     telegram_http_client: Arc<ProxyHttpClientCache>,
+    telegram_loopback_http_client: Arc<ProxyHttpClientCache>,
     allow_loopback_telegram: AtomicBool,
     shutting_down: AtomicBool,
     chat_throttle: Arc<StdMutex<ChatThrottle>>,
@@ -415,6 +416,7 @@ impl crate::runtime::ServiceFactory {
             artwork,
             remote_images,
             telegram_http_client: Arc::new(ProxyHttpClientCache::new()),
+            telegram_loopback_http_client: Arc::new(ProxyHttpClientCache::new()),
             allow_loopback_telegram: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             chat_throttle: Arc::new(StdMutex::new(ChatThrottle::new())),
@@ -694,38 +696,37 @@ impl WebhookService {
             .await
             .map_err(|_| ("Cannot configure webhook client", false))?;
         let host = url.host_str().ok_or(("Missing webhook host", false))?;
-        // Resolve the destination once. Only direct connectors get a DNS
-        // policy. A trusted explicit proxy must enforce its own final DNS.
-        let addresses = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, 0)]
+        let literal_ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+        if !snapshot.has_proxy {
+            if let Some(ip) = literal_ip {
+                local_route(&[SocketAddr::new(ip, 0)]).map_err(|error| (error, false))?;
+            }
+            return Ok(snapshot.client);
+        }
+        // Probe local DNS when an explicit proxy is configured so LAN targets
+        // stay direct, while public domains still route via the proxy even when
+        // the container has no local public DNS.
+        let lookup = if let Some(ip) = literal_ip {
+            Ok(vec![SocketAddr::new(ip, 0)])
         } else {
-            tokio::time::timeout(HTTP_TIMEOUT, tokio::net::lookup_host((host, 0)))
-                .await
-                .map_err(|_| ("Webhook DNS lookup timed out", true))?
-                .map_err(|err| {
-                    (
-                        "Webhook DNS lookup failed",
-                        matches!(
-                            err.kind(),
-                            std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::WouldBlock
-                        ),
-                    )
-                })?
-                .collect()
+            lookup_webhook_host(host).await
         };
-        route_client(snapshot, host, &addresses).map_err(|error| (error, false))
+        route_webhook_lookup(snapshot, host, lookup)
     }
 
     pub(super) fn telegram_deps(&self) -> TelegramDispatchDeps<'_> {
+        let telegram_policy = self.telegram_policy();
+        let telegram_http_client = match telegram_policy {
+            OutboundPolicy::PublicOnly => &self.telegram_http_client,
+            OutboundPolicy::AllowLoopbackForTests => &self.telegram_loopback_http_client,
+        };
         TelegramDispatchDeps {
             db: &self.db,
             artwork: &self.artwork,
             remote_images: &self.remote_images,
             runtime_config: &self.runtime_config,
-            telegram_http_client: &self.telegram_http_client,
-            telegram_policy: self.telegram_policy(),
+            telegram_http_client,
+            telegram_policy,
             configs: &self.configs,
             shutting_down: &self.shutting_down,
         }
@@ -1680,6 +1681,25 @@ pub(super) fn delivery_record(
     }
 }
 
+struct WebhookDirectDns;
+
+impl WebhookDirectDns {
+    fn validate(addresses: Vec<SocketAddr>) -> std::io::Result<reqwest::dns::Addrs> {
+        local_route(&addresses).map_err(std::io::Error::other)?;
+        Ok(Box::new(addresses.into_iter()))
+    }
+}
+
+impl reqwest::dns::Resolve for WebhookDirectDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            Self::validate(addresses).map_err(Into::into)
+        })
+    }
+}
+
 fn delivery_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     builder
         .timeout(HTTP_TIMEOUT)
@@ -1688,9 +1708,56 @@ fn delivery_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 }
 
 fn direct_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    builder
-        .no_proxy()
-        .dns_resolver(emby_media::strm::metadata_blocking_dns_resolver())
+    builder.no_proxy().dns_resolver(Arc::new(WebhookDirectDns))
+}
+
+fn is_obvious_local_host(host: &str) -> bool {
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "local"
+        || lower.ends_with(".local")
+        || lower == "internal"
+        || lower.ends_with(".internal")
+        || lower == "localdomain"
+        || lower.ends_with(".localdomain")
+        || lower == "lan"
+        || lower.ends_with(".lan")
+        || !lower.contains('.')
+}
+
+async fn lookup_webhook_host(host: &str) -> Result<Vec<SocketAddr>, (&'static str, bool)> {
+    let addrs = tokio::time::timeout(HTTP_TIMEOUT, tokio::net::lookup_host((host, 0)))
+        .await
+        .map_err(|_| ("Webhook DNS lookup timed out", true))?
+        .map_err(|err| {
+            (
+                "Webhook DNS lookup failed",
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ),
+            )
+        })?;
+    Ok(addrs.collect())
+}
+
+fn route_webhook_lookup(
+    snapshot: HttpClientSnapshot,
+    host: &str,
+    lookup: Result<Vec<SocketAddr>, (&'static str, bool)>,
+) -> Result<reqwest::Client, (&'static str, bool)> {
+    match lookup {
+        Ok(addresses) => route_client(snapshot, host, &addresses).map_err(|error| (error, false)),
+        Err(_) if snapshot.has_proxy && !is_obvious_local_host(host) => Ok(snapshot.client),
+        Err(error) => Err(error),
+    }
 }
 
 fn local_route(addresses: &[SocketAddr]) -> Result<bool, &'static str> {
@@ -1730,9 +1797,7 @@ fn route_client(
     addresses: &[SocketAddr],
 ) -> Result<reqwest::Client, &'static str> {
     let local = local_route(addresses)?;
-    if (snapshot.has_proxy && !local)
-        || (!snapshot.has_proxy && host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
-    {
+    if !snapshot.has_proxy || !local {
         return Ok(snapshot.client);
     }
     // Pin the validated set without changing the HTTP authority or TLS name.
@@ -3125,6 +3190,227 @@ mod tests {
         headers.insert("X-Token".into(), "sensitive".into());
         let headers = build_header_map(&headers).map_err(anyhow::Error::msg)?;
         assert!(headers["x-token"].is_sensitive());
+        Ok(())
+    }
+
+    async fn accept_proxy_post(
+        proxy: &tokio::net::TcpListener,
+        expected_url: &str,
+    ) -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (socket, _) = proxy.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            anyhow::ensure!(reader.read_line(&mut request).await? > 0);
+        }
+        assert!(request.starts_with(&format!("POST {expected_url} HTTP/1.1")));
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await?;
+        Ok(())
+    }
+
+    fn spawn_keep_alive_server(
+        listener: tokio::net::TcpListener,
+        accepts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    loop {
+                        let mut request = String::new();
+                        while !request.ends_with("\r\n\r\n") {
+                            match reader.read_line(&mut request).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        }
+                        if reader
+                            .get_mut()
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn proxy_routes_public_domains_through_proxy_when_local_dns_fails() -> anyhow::Result<()>
+    {
+        use tokio::net::TcpListener;
+
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_url = format!("http://{}", proxy.local_addr()?);
+        let snapshot = HttpClientSnapshot {
+            client: delivery_builder(
+                reqwest::Client::builder().proxy(reqwest::Proxy::all(&proxy_url)?),
+            )
+            .build()?,
+            has_proxy: true,
+            proxy_url: Some(proxy_url.clone()),
+        };
+
+        // Obvious local/internal hostnames must never be handed off to the proxy on DNS failure.
+        for local_host in [
+            "localhost",
+            "app.localhost",
+            "nas.local",
+            "host.docker.internal",
+            "router.lan",
+            "box.localdomain",
+            "moviepilot",
+        ] {
+            assert!(
+                route_webhook_lookup(
+                    snapshot.clone(),
+                    local_host,
+                    Err(("Webhook DNS lookup failed", false)),
+                )
+                .is_err(),
+                "{local_host} must fail closed on local DNS failure"
+            );
+        }
+
+        // Local DNS answers containing cloud metadata or mixed routes stay fail-closed.
+        assert!(
+            route_webhook_lookup(
+                snapshot.clone(),
+                "hooks.example.com",
+                Ok(vec!["169.254.169.254:0".parse()?]),
+            )
+            .is_err()
+        );
+        assert!(
+            route_webhook_lookup(
+                snapshot.clone(),
+                "hooks.example.com",
+                Ok(vec!["192.168.1.2:0".parse()?, "8.8.8.8:0".parse()?]),
+            )
+            .is_err()
+        );
+
+        // Public domains with failing/timed-out local DNS fall through to the explicit proxy.
+        let url = "http://hooks.example.invalid:8080/hook";
+        for dns_failure in [
+            ("Webhook DNS lookup failed", false),
+            ("Webhook DNS lookup timed out", true),
+        ] {
+            let client =
+                route_webhook_lookup(snapshot.clone(), "hooks.example.invalid", Err(dns_failure))
+                    .map_err(|(msg, _)| anyhow::Error::msg(msg))?;
+            let send = async {
+                assert_eq!(client.post(url).send().await?.status(), 204);
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(accept_proxy_post(&proxy, url), send)?;
+        }
+
+        // End-to-end through WebhookService::http_client with an unresolvable `.invalid` host.
+        let service = crate::runtime::tests::test_state().webhooks();
+        service.runtime_config.write().await.http_proxy = Some(proxy_url);
+        let parsed = reqwest::Url::parse(url)?;
+        let client = service
+            .http_client(&parsed)
+            .await
+            .map_err(|(msg, _)| anyhow::Error::msg(msg))?;
+        let send = async {
+            assert_eq!(client.post(parsed).send().await?.status(), 204);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(accept_proxy_post(&proxy, url), send)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_webhook_client_reuses_cached_pool_and_enforces_dns_policy() -> anyhow::Result<()>
+    {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        struct FixedWebhookDns(Vec<SocketAddr>);
+        impl reqwest::dns::Resolve for FixedWebhookDns {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let addresses = self.0.clone();
+                Box::pin(async move { WebhookDirectDns::validate(addresses).map_err(Into::into) })
+            }
+        }
+
+        // Custom resolver blocks cloud metadata, mixed local+public, and empty DNS answers
+        // as permanent (non-retryable) failures.
+        for blocked in [
+            vec![],
+            vec!["169.254.169.254:0".parse()?],
+            vec!["[::ffff:169.254.169.254]:0".parse()?],
+            vec!["192.168.1.2:0".parse()?, "8.8.8.8:0".parse()?],
+        ] {
+            let err = WebhookDirectDns::validate(blocked.clone())
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected DNS validation failure"))?;
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            let client = delivery_builder(reqwest::Client::builder())
+                .no_proxy()
+                .dns_resolver(Arc::new(FixedWebhookDns(blocked)))
+                .build()?;
+            let send_err = client
+                .get("http://blocked.invalid/hook")
+                .send()
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected blocked request to fail"))?;
+            assert!(!transient_http_transport(&send_err));
+        }
+
+        // Direct mode validates literal IPs fail-closed and returns the cached client for
+        // domains without per-request lookup or client rebuild.
+        let service = crate::runtime::tests::test_state().webhooks();
+        assert!(
+            service
+                .http_client(&reqwest::Url::parse("http://169.254.169.254/hook")?)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .http_client(&reqwest::Url::parse("http://0.0.0.0/hook")?)
+                .await
+                .is_err()
+        );
+        let domain = reqwest::Url::parse("https://hooks.example.invalid/hook")?;
+        for _ in 0..2 {
+            service
+                .http_client(&domain)
+                .await
+                .map_err(|(msg, _)| anyhow::Error::msg(msg))?;
+        }
+
+        // Two calls to `http_client` share one pooled HTTP/1.1 Keep-Alive connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = reqwest::Url::parse(&format!("http://{}/hook", listener.local_addr()?))?;
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server = spawn_keep_alive_server(listener, Arc::clone(&accepts));
+        for _ in 0..2 {
+            let client = service
+                .http_client(&url)
+                .await
+                .map_err(|(msg, _)| anyhow::Error::msg(msg))?;
+            let resp = client.get(url.clone()).send().await?;
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.text().await?, "ok");
+        }
+        server.abort();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

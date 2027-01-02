@@ -389,7 +389,7 @@ pub async fn get_seasons(
         enable_chinese_search,
         enable_pinyin_sort,
         start_index: q.start_index.unwrap_or(0),
-        limit: q.limit,
+        limit: Some(normalize_http_items_limit(q.limit)),
         skip_total_count: q.enable_total_record_count == Some(false),
         collapse_media_versions: true,
         ..Default::default()
@@ -466,13 +466,15 @@ pub(super) fn show_episodes_cache_key(
         return None;
     }
     let scope = catalog_cache_key_fragment(access, Some(path_item_id), false, None);
+    let mut normalized_q = q.clone();
+    normalized_q.limit = Some(normalize_http_items_limit(q.limit));
     let key_payload = serde_json::to_vec(&(
         scope,
         access.can_download,
         access.can_delete,
         access.stream_limited,
         enable_pinyin_sort,
-        q,
+        &normalized_q,
     ))
     .ok()?;
     Some(format!(
@@ -569,7 +571,7 @@ async fn compute_show_episodes(
         enable_chinese_search: sort_flags.enable_chinese_search,
         enable_pinyin_sort: sort_flags.enable_pinyin_sort,
         start_index: q.start_index.unwrap_or(0),
-        limit: q.limit,
+        limit: Some(normalize_http_items_limit(q.limit)),
         skip_total_count: q.enable_total_record_count == Some(false),
         collapse_media_versions: true,
         ..Default::default()

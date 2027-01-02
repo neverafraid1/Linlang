@@ -1825,9 +1825,28 @@ async fn clear_history(
     active: Uuid,
     review: Uuid,
 ) -> Result<JoinHandle<()>> {
+    let blocked = libraries::insert(
+        &c.db,
+        "BlockedByFailed",
+        "movies",
+        &json!([c.library.with_file_name("blocked")]),
+        &json!({}),
+    )
+    .await?;
     let failed = c.claim("Failed.mkv", ORIGINAL).await?;
-    c.transition(&failed, "failed_needs_review", JobPatch::default())
-        .await?;
+    c.transition(
+        &failed,
+        "failed_needs_review",
+        JobPatch {
+            target_library_id: Some(blocked),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(matches!(
+        libraries::delete(&c.db, blocked).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
     let skipped = c.claim("Skipped.mkv", ORIGINAL).await?;
     let alternate = libraries::insert(
         &c.db,
@@ -1846,7 +1865,9 @@ async fn clear_history(
         },
     )
     .await?;
-    restrict_library(&c.db, alternate, "archive_jobs_target_library_id_fkey").await?;
+    // Terminal archive history must not block deleting a library; FK sets target_library_id NULL.
+    libraries::delete(&c.db, alternate).await?;
+    assert_eq!(c.job(skipped.id).await?.target_library_id, None);
     let pending = c.claim("Evaluating.mkv", ORIGINAL).await?;
     c.due(review).await?;
     let worker = c.app.state.archive().start_background_workers()?;

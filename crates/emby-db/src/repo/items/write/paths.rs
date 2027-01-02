@@ -9,8 +9,8 @@ use emby_core::library_options::{
 
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
-    DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
-    Statement, TransactionTrait,
+    DeleteMany, DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, Statement, TransactionTrait,
     sea_query::{Expr, LikeExpr, LockType, Query},
 };
 
@@ -23,6 +23,7 @@ use crate::{
         media_presentations::{Column as PresCol, Entity as MediaPresentations},
         media_versions::{Column as VerCol, Entity as MediaVersions},
         metadata_scrape_queue::{Column as QueueCol, Entity as MetadataScrapeQueue},
+        user_track_selections::{Column as TrackCol, Entity as UserTrackSelections},
     },
     orm::{col_eq_any, col_in_scope, col_ne_all, orm_db, orm_err},
     repo::{directory_like_pattern, items::version_locks, lock_ordered_texts, locks},
@@ -623,6 +624,70 @@ fn prepare_renamed_media_payload(
     }
 }
 
+fn build_renamed_versions_stmt(
+    source_type_switched: bool,
+    changes: Vec<JsonValue>,
+    extension: Option<String>,
+) -> Statement {
+    if source_type_switched {
+        // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset resets technical media state atomically on STRM/local source switch)
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"UPDATE media_versions AS v
+                SET path = COALESCE(r.path, v.path),
+                    media_sources = COALESCE(r.media_sources, '[]'::jsonb),
+                    media_streams = COALESCE(r.media_streams, v.media_streams),
+                    strm_target = NULL,
+                    container = $2::text,
+                    chapters = '[]'::jsonb,
+                    intro_start_ticks = NULL,
+                    intro_end_ticks = NULL,
+                    credits_start_ticks = NULL,
+                    video_codec = NULL,
+                    audio_codec = NULL,
+                    width = NULL,
+                    height = NULL,
+                    average_frame_rate = NULL,
+                    size = NULL,
+                    run_time_ticks = NULL,
+                    extra_data = (COALESCE(v.extra_data, '{}'::jsonb)
+                        - 'ChaptersProbedEmpty'::text
+                        - 'archive_spec'::text
+                        - 'CreditsEndTicks'::text
+                        - 'credits_end_ticks'::text)
+                        || '{"SourceTypeSwitched":true}'::jsonb,
+                    content_revision = v.content_revision + 1,
+                    date_modified = CURRENT_TIMESTAMP
+               FROM jsonb_to_recordset($1::jsonb) AS r(
+                   id bigint, path text, media_sources jsonb, media_streams jsonb
+               )
+              WHERE v.id = r.id"#,
+            [JsonValue::Array(changes).into(), extension.into()],
+        )
+    } else {
+        // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset applies one chunk of locked version rewrites)
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE media_versions AS v
+                SET path = COALESCE(r.path, v.path),
+                    media_sources = COALESCE(r.media_sources, v.media_sources),
+                    media_streams = COALESCE(r.media_streams, v.media_streams),
+                    container = CASE WHEN v.strm_target IS NULL THEN COALESCE($2::text, v.container)
+                                     ELSE v.container END,
+                    date_modified = CURRENT_TIMESTAMP
+               FROM jsonb_to_recordset($1::jsonb) AS r(
+                   id bigint, path text, media_sources jsonb, media_streams jsonb
+               )
+              WHERE v.id = r.id",
+            [JsonValue::Array(changes).into(), extension.into()],
+        )
+    }
+}
+
+fn stale_track_selections_delete(version_ids: Vec<i64>) -> DeleteMany<UserTrackSelections> {
+    UserTrackSelections::delete_many().filter(TrackCol::VersionId.is_in(version_ids))
+}
+
 async fn update_renamed_versions(
     tx: &DatabaseTransaction,
     versions: &[VersionPathQueryRow],
@@ -663,56 +728,15 @@ async fn update_renamed_versions(
             .map(str::to_ascii_lowercase),
         Rename::Directory { .. } => None,
     };
-    let stmt = if source_type_switched {
-        // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset resets technical media state atomically on STRM/local source switch)
-        Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            r#"UPDATE media_versions AS v
-                SET path = COALESCE(r.path, v.path),
-                    media_sources = COALESCE(r.media_sources, '[]'::jsonb),
-                    media_streams = COALESCE(r.media_streams, v.media_streams),
-                    strm_target = NULL,
-                    container = $2::text,
-                    chapters = '[]'::jsonb,
-                    intro_start_ticks = NULL,
-                    intro_end_ticks = NULL,
-                    credits_start_ticks = NULL,
-                    video_codec = NULL,
-                    audio_codec = NULL,
-                    width = NULL,
-                    height = NULL,
-                    average_frame_rate = NULL,
-                    size = NULL,
-                    run_time_ticks = NULL,
-                    extra_data = (COALESCE(v.extra_data, '{}'::jsonb) - 'ChaptersProbedEmpty'::text)
-                        || '{"SourceTypeSwitched":true}'::jsonb,
-                    content_revision = v.content_revision + 1,
-                    date_modified = CURRENT_TIMESTAMP
-               FROM jsonb_to_recordset($1::jsonb) AS r(
-                   id bigint, path text, media_sources jsonb, media_streams jsonb
-               )
-              WHERE v.id = r.id"#,
-            [JsonValue::Array(changes).into(), extension.into()],
-        )
-    } else {
-        // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset applies one chunk of locked version rewrites)
-        Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE media_versions AS v
-                SET path = COALESCE(r.path, v.path),
-                    media_sources = COALESCE(r.media_sources, v.media_sources),
-                    media_streams = COALESCE(r.media_streams, v.media_streams),
-                    container = CASE WHEN v.strm_target IS NULL THEN COALESCE($2::text, v.container)
-                                     ELSE v.container END,
-                    date_modified = CURRENT_TIMESTAMP
-               FROM jsonb_to_recordset($1::jsonb) AS r(
-                   id bigint, path text, media_sources jsonb, media_streams jsonb
-               )
-              WHERE v.id = r.id",
-            [JsonValue::Array(changes).into(), extension.into()],
-        )
-    };
+    let stmt = build_renamed_versions_stmt(source_type_switched, changes, extension);
     tx.execute_raw(stmt).await.map_err(orm_err)?;
+    if source_type_switched && !versions.is_empty() {
+        let switched_ids: Vec<i64> = versions.iter().map(|version| version.id).collect();
+        stale_track_selections_delete(switched_ids)
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
     Ok(())
 }
 
@@ -1180,6 +1204,31 @@ mod tests {
         assert_eq!(
             kept_streams,
             json!([{"Index": 0, "Type": "Video", "Codec": "hevc"}])
+        );
+
+        let reset_stmt = build_renamed_versions_stmt(
+            true,
+            vec![json!({"id": 11, "path": "/lib/Movie.mkv"})],
+            Some("mkv".into()),
+        );
+        for key in [
+            "- 'ChaptersProbedEmpty'::text",
+            "- 'archive_spec'::text",
+            "- 'CreditsEndTicks'::text",
+            "- 'credits_end_ticks'::text",
+        ] {
+            assert!(
+                reset_stmt.sql.contains(key),
+                "missing {key} in {}",
+                reset_stmt.sql
+            );
+        }
+        let track_delete_sql = stale_track_selections_delete(vec![11, 22])
+            .build(DbBackend::Postgres)
+            .to_string();
+        assert_eq!(
+            track_delete_sql,
+            r#"DELETE FROM "user_track_selections" WHERE "user_track_selections"."version_id" IN (11, 22)"#
         );
     }
 }

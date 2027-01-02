@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashSet};
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
 use crate::browse::access::parse_emby_query_user_id;
-use crate::browse::params::{csv_tokens, empty_items_value, favorite_filter};
+use crate::browse::params::{
+    csv_tokens, empty_items_value, favorite_filter, normalize_http_items_limit,
+};
 use crate::resource_ids::{parse_media_id, parse_optional_parent_id};
 use emby_catalog::taxonomy::{
     ResolvedTaxonomyScope, VIDEO_ITEM_TYPES, genre_base_item, genre_detail_item,
@@ -806,7 +808,7 @@ pub async fn list_tag_dictionary(
     q: TaxonomyQuery,
     kind: DictionaryKind,
 ) -> AppResult<Value> {
-    let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
+    let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let resolved = resolve_taxonomy_scope(&state, user_id, &q).await?;
     let values = resolved
         .scope()
@@ -852,14 +854,14 @@ pub async fn find_trailers(
     use emby_dto::base_item::BaseItemDto;
     use emby_dto::query::QueryResult;
 
-    let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
+    let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let access =
         emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
     let start_index = q.start_index.unwrap_or(0).max(0);
     let mut query = ItemQuery {
         item_type: Some("Trailer".into()),
         start_index,
-        limit: q.limit,
+        limit: Some(normalize_http_items_limit(q.limit)),
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
@@ -875,21 +877,6 @@ pub async fn find_trailers(
         total_record_count: total,
         start_index: start_index.min(i64::from(i32::MAX)) as i32,
     })
-}
-
-fn requested_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
-    let requested = requested
-        .map(|value| {
-            Uuid::parse_str(value).map_err(|_| AppError::ValidationError("Invalid user ID".into()))
-        })
-        .transpose()?
-        .unwrap_or(auth.user_id);
-    if !auth.is_admin && requested != auth.user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's media".into(),
-        ));
-    }
-    Ok(requested)
 }
 
 #[cfg(test)]
@@ -1051,5 +1038,148 @@ mod tests {
 
         let invalid = serde_urlencoded::from_str::<TaxonomyQuery>("EnableTotalRecordCount=maybe");
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn empty_user_id_falls_back_to_authenticated_user_and_trailers_limit_is_capped() {
+        use super::{TrailersQuery, normalize_http_items_limit, taxonomy_user_id};
+        use crate::authentication::AuthenticatedUser;
+        use crate::browse::params::MAX_HTTP_ITEMS_LIMIT;
+        use crate::error::AppError;
+        use uuid::Uuid;
+
+        let caller_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let regular_auth = AuthenticatedUser {
+            user_id: caller_id,
+            user_name: None,
+            is_admin: false,
+            is_api_key: false,
+            device_id: String::new(),
+            client_name: None,
+            token: String::new(),
+            session_id: String::new(),
+        };
+        let admin_auth = AuthenticatedUser {
+            is_admin: true,
+            ..regular_auth.clone()
+        };
+
+        let tax_empty: TaxonomyQuery = serde_urlencoded::from_str("UserId=").unwrap();
+        assert_eq!(tax_empty.user_id.as_deref(), Some(""));
+        assert_eq!(
+            taxonomy_user_id(&regular_auth, tax_empty.user_id.as_deref()).unwrap(),
+            caller_id
+        );
+
+        let trailers_empty: TrailersQuery = serde_urlencoded::from_str("UserId=").unwrap();
+        assert_eq!(trailers_empty.user_id.as_deref(), Some(""));
+        assert_eq!(
+            taxonomy_user_id(&regular_auth, trailers_empty.user_id.as_deref()).unwrap(),
+            caller_id
+        );
+        assert_eq!(
+            normalize_http_items_limit(trailers_empty.limit),
+            MAX_HTTP_ITEMS_LIMIT
+        );
+
+        let trailers_huge: TrailersQuery = serde_urlencoded::from_str("Limit=999999").unwrap();
+        assert_eq!(
+            normalize_http_items_limit(trailers_huge.limit),
+            MAX_HTTP_ITEMS_LIMIT
+        );
+        assert_eq!(normalize_http_items_limit(Some(0)), 0);
+        assert_eq!(normalize_http_items_limit(Some(-1)), 0);
+
+        assert_eq!(
+            taxonomy_user_id(&admin_auth, Some(&other_id.to_string())).unwrap(),
+            other_id
+        );
+        assert!(matches!(
+            taxonomy_user_id(&regular_auth, Some(&other_id.to_string())),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            taxonomy_user_id(&admin_auth, Some("not-a-uuid")),
+            Err(AppError::InvalidMediaId)
+        ));
+    }
+
+    #[tokio::test]
+    async fn tag_dictionary_and_trailers_use_unified_taxonomy_user_id_parser() {
+        use super::{DictionaryKind, TrailersQuery, find_trailers, list_tag_dictionary};
+        use crate::authentication::AuthenticatedUser;
+        use crate::error::AppError;
+        use uuid::Uuid;
+
+        let state = crate::runtime::tests::test_state().browse();
+        let caller_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let regular_auth = AuthenticatedUser {
+            user_id: caller_id,
+            user_name: None,
+            is_admin: false,
+            is_api_key: false,
+            device_id: String::new(),
+            client_name: None,
+            token: String::new(),
+            session_id: String::new(),
+        };
+        let admin_auth = AuthenticatedUser {
+            is_admin: true,
+            ..regular_auth.clone()
+        };
+
+        for kind in [DictionaryKind::Tags, DictionaryKind::Years] {
+            let err = list_tag_dictionary(
+                state.clone(),
+                regular_auth.clone(),
+                TaxonomyQuery {
+                    user_id: Some(other_id.to_string()),
+                    ..Default::default()
+                },
+                kind,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, AppError::Forbidden(_)));
+
+            let malformed = list_tag_dictionary(
+                state.clone(),
+                admin_auth.clone(),
+                TaxonomyQuery {
+                    user_id: Some("bad-guid".into()),
+                    ..Default::default()
+                },
+                kind,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(malformed, AppError::InvalidMediaId));
+        }
+
+        let forbidden = find_trailers(
+            state.clone(),
+            regular_auth,
+            TrailersQuery {
+                user_id: Some(other_id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(forbidden, AppError::Forbidden(_)));
+
+        let malformed = find_trailers(
+            state,
+            admin_auth,
+            TrailersQuery {
+                user_id: Some("bad-guid".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(malformed, AppError::InvalidMediaId));
     }
 }

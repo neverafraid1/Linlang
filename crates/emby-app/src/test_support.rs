@@ -1,11 +1,6 @@
 //! Local fixtures for exercising HTTP services with an offline catalog and synthetic FFmpeg.
-use crate::{
-    AppError, AppResult, assembly::ServiceWiring, encoder::EncoderService, runtime::ServiceFactory,
-};
-use emby_core::{
-    config::AppConfig,
-    hls::{HlsRequestMetadata, PlaylistOutcome},
-};
+use crate::{AppError, AppResult, encoder::EncoderService, runtime::ServiceFactory};
+use emby_core::hls::{HlsRequestMetadata, PlaylistOutcome};
 use emby_media::{
     command::TranscodeParams,
     transcode::{DirectTranscodeStream, TranscodeManager},
@@ -32,30 +27,6 @@ where
     }
 }
 
-impl ServiceFactory {
-    pub fn isolated(config: AppConfig) -> AppResult<Self> {
-        let pool =
-            emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let state = Self::new(pool, config, tx).0;
-        // The offline fixture has no outbound proxy or discovery overrides.
-        state
-            .runtime_config
-            .try_write()
-            .map_err(|error| AppError::InternalError(error.to_string()))?
-            .load_network_services(&Default::default())?;
-        Ok(state)
-    }
-    pub fn isolated_wiring(&self) -> ServiceWiring<'_> {
-        ServiceWiring::new(
-            self,
-            Arc::new(TranscodeManager::new(
-                &self.config.ffmpeg_path,
-                &self.config.transcode_dir,
-            )),
-        )
-    }
-}
 pub fn unique_violation() -> AppError {
     emby_db::DbError::test_sqlstate("23505").into()
 }

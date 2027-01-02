@@ -152,6 +152,16 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for AdminUser {
     }
 }
 
+/// Route-level middleware that enforces administrator privileges before any
+/// path, query, or body extractor runs on an admin-only router or sub-router.
+pub(crate) async fn require_admin_layer(
+    _admin: AdminUser,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    next.run(request).await
+}
+
 fn parse_ip_header_bytes(
     headers: &HeaderMap,
     header_name: &str,
@@ -741,6 +751,69 @@ mod tests {
         let mut admin_small = Request::post("/upload").body(Body::from(vec![b'x'; 4]))?;
         admin_small.extensions_mut().insert(admin);
         assert_eq!(app.oneshot(admin_small).await?.status(), StatusCode::OK);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_admin_layer_rejects_before_json_parsing_and_body_buffering()
+    -> Result<(), Box<dyn Error>> {
+        use axum::{
+            Json, Router,
+            body::Body,
+            extract::DefaultBodyLimit,
+            http::{Request, header},
+            middleware::from_fn,
+            routing::post,
+        };
+        use tower::ServiceExt;
+
+        async fn mutate(Json(_body): Json<serde_json::Value>) -> StatusCode {
+            StatusCode::NO_CONTENT
+        }
+
+        let app = Router::new()
+            .route("/admin", post(mutate))
+            .route_layer(from_fn(require_admin_layer))
+            .layer(DefaultBodyLimit::max(4));
+
+        let non_admin = AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            user_name: Some("viewer".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "dev".into(),
+            client_name: None,
+            token: "tok".into(),
+            session_id: "sid".into(),
+        };
+        let mut req = Request::post("/admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{"))?;
+        req.extensions_mut().insert(non_admin.clone());
+        assert_eq!(
+            app.clone().oneshot(req).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let unauth = Request::post("/admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{"))?;
+        assert_eq!(
+            app.clone().oneshot(unauth).await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut admin_req = Request::post("/admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))?;
+        admin_req.extensions_mut().insert(AuthenticatedUser {
+            is_admin: true,
+            ..non_admin
+        });
+        assert_eq!(
+            app.oneshot(admin_req).await?.status(),
+            StatusCode::NO_CONTENT
+        );
         Ok(())
     }
 

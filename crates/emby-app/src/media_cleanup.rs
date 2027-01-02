@@ -15,7 +15,10 @@ use emby_db::{
     models::LibraryRow,
     repo::{collections, external_lists, items, playlists, smart_collections},
 };
-use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
+use emby_media::{
+    probe::LocalProbeRootPolicy,
+    strm::{MediaSource, read_strm_file, resolve_strm_target},
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -117,7 +120,10 @@ impl ContentDeletion {
                     }
                 };
                 let paths = media.paths();
-                let _ = prepare_removals(library, &paths).await?;
+                let deep_policy = self
+                    .load_deep_delete_policy_if_needed(library, &paths)
+                    .await?;
+                let _ = prepare_removals(library, &paths, deep_policy.as_ref()).await?;
             }
         }
         if self.authorization.snapshot_epochs() != epochs {
@@ -149,12 +155,13 @@ impl ContentDeletion {
             let Plan::Media(media, _) = plan else {
                 return Err(AppError::DeletionDenied);
             };
+            let preview_paths = self.preview_media_paths(&media).await?;
             if self.authorization.snapshot_epochs() != epochs {
                 return Err(AppError::Conflict(
                     "Media access changed during deletion preview".into(),
                 ));
             }
-            return Ok(Some(media.paths().into_iter().map(str::to_owned).collect()));
+            return Ok(Some(preview_paths));
         }
         let owner = self.clone();
         self.jobs
@@ -271,6 +278,71 @@ impl ContentDeletion {
             return Err(AppError::DeletionDenied);
         }
         Ok(Some(Plan::Media(media, viewer)))
+    }
+
+    async fn load_deep_delete_policy(
+        &self,
+        library: &LibraryRow,
+    ) -> AppResult<LocalProbeRootPolicy> {
+        let mut policy = crate::delivery::load_library_read_policy(
+            &self.db,
+            library.id,
+            true,
+            self.indexing.cloud.as_deref(),
+            None,
+        )
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(_) => AppError::DeletionDenied,
+            other => other,
+        })?;
+        if policy.excluded_roots.is_empty() {
+            append_other_library_excluded_roots(&self.db, library.id, &mut policy.excluded_roots)
+                .await?;
+        }
+        Ok(policy)
+    }
+
+    async fn load_deep_delete_policy_if_needed(
+        &self,
+        library: &LibraryRow,
+        paths: &[&str],
+    ) -> AppResult<Option<LocalProbeRootPolicy>> {
+        if !deep_delete_setting(&library.options)? || !has_local_strm_path(paths) {
+            return Ok(None);
+        }
+        self.load_deep_delete_policy(library).await.map(Some)
+    }
+
+    async fn filter_referenced_deep_targets(
+        &self,
+        versions: &[(i64, Option<String>)],
+        files: &mut PreparedFiles,
+    ) -> AppResult<()> {
+        let db = &self.db;
+        retain_unreferenced_deep_targets(files, versions, |exclude_id, path| async move {
+            Ok(items::archive::is_path_referenced_elsewhere(db, exclude_id, &path).await?)
+        })
+        .await
+    }
+
+    async fn preview_media_paths(&self, media: &MediaRemoval) -> AppResult<Vec<String>> {
+        let paths = media.paths();
+        let mut preview: Vec<String> = paths.iter().map(|&path| path.to_owned()).collect();
+        let library = emby_db::repo::libraries::get_by_id(&self.db, media.library_id)
+            .await?
+            .ok_or(AppError::DeletionDenied)?;
+        let Some(deep_policy) = self
+            .load_deep_delete_policy_if_needed(&library, &paths)
+            .await?
+        else {
+            return Ok(preview);
+        };
+        let mut files = prepare_removals(&library, &paths, Some(&deep_policy)).await?;
+        self.filter_referenced_deep_targets(&media.versions, &mut files)
+            .await?;
+        append_preview_deep_targets(&mut preview, &files.targets);
+        Ok(preview)
     }
 
     async fn commit(&self, plan: Plan, epochs: (u64, u64)) -> AppResult<()> {
@@ -472,9 +544,84 @@ fn is_strm_file_path(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("strm"))
 }
 
-async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<Option<PathBuf>> {
-    let strm_path = PathBuf::from(strm_path);
-    if !strm_path.is_absolute() || !is_strm_file_path(strm_path.to_string_lossy().as_ref()) {
+fn has_local_strm_path(paths: &[&str]) -> bool {
+    paths
+        .iter()
+        .any(|path| !emby_media::strm::is_remote_target(path) && is_strm_file_path(path))
+}
+
+async fn append_other_library_excluded_roots(
+    db: &PgPool,
+    library_id: i64,
+    excluded_roots: &mut Vec<PathBuf>,
+) -> AppResult<()> {
+    for (other_id, paths) in crate::library_helpers::physical_library_paths(db, None).await? {
+        if other_id == library_id {
+            continue;
+        }
+        for raw in paths {
+            let candidate = FsPath::new(&raw);
+            if !candidate.is_absolute() {
+                continue;
+            }
+            match tokio::fs::canonicalize(candidate).await {
+                Ok(canon) => {
+                    if !excluded_roots.contains(&canon) {
+                        excluded_roots.push(canon);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_deep_target_authorized(
+    own_roots: &[PathBuf],
+    policy: &LocalProbeRootPolicy,
+    canonical_target: &FsPath,
+) -> bool {
+    if !policy.allows(canonical_target) {
+        return false;
+    }
+    !policy.excluded_roots.iter().any(|excluded| {
+        canonical_target.starts_with(excluded)
+            && !own_roots.iter().any(|own| own.starts_with(excluded))
+    })
+}
+
+async fn is_target_known_outside_deep_policy(
+    target: &FsPath,
+    own_roots: &[PathBuf],
+    policy: &LocalProbeRootPolicy,
+) -> bool {
+    if let Ok(canon) = tokio::fs::canonicalize(target).await {
+        return !is_deep_target_authorized(own_roots, policy, &canon);
+    }
+    if let Some(parent) = target.parent()
+        && let Ok(canon_parent) = tokio::fs::canonicalize(parent).await
+    {
+        return !is_deep_target_authorized(own_roots, policy, &canon_parent);
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ResolvedDeepTarget {
+    canonical: PathBuf,
+    raw: PathBuf,
+    wrapper: String,
+}
+
+async fn prepare_deep_strm_target_file(
+    strm_path_str: &str,
+    own_roots: &[PathBuf],
+    policy: &LocalProbeRootPolicy,
+) -> AppResult<Option<ResolvedDeepTarget>> {
+    let strm_path = PathBuf::from(strm_path_str);
+    if !strm_path.is_absolute() || !is_strm_file_path(strm_path_str) {
         return Ok(None);
     }
     let metadata = match tokio::fs::symlink_metadata(&strm_path).await {
@@ -499,12 +646,26 @@ async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<Option<Path
         return Ok(None);
     };
     if !target.is_absolute() {
-        tracing::warn!(strm_path = %strm_path.display(), target = %target.display(), "Skipping non-absolute STRM target during deep deletion");
-        return Ok(None);
+        tracing::warn!(strm_path = %strm_path.display(), target = %target.display(), "Refusing non-absolute STRM target during deep deletion");
+        return Err(AppError::DeletionDenied);
     }
     let target_metadata = match tokio::fs::symlink_metadata(&target).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            if is_target_known_outside_deep_policy(&target, own_roots, policy).await {
+                tracing::warn!(
+                    strm_path = %strm_path.display(),
+                    target = %target.display(),
+                    "Refusing deep STRM deletion outside authorized library roots"
+                );
+                return Err(AppError::DeletionDenied);
+            }
+            return Err(AppError::IoError(std::io::Error::new(
+                error.kind(),
+                format!("Cannot inspect STRM target {}: {error}", target.display()),
+            )));
+        }
         Err(error) => {
             return Err(AppError::IoError(std::io::Error::new(
                 error.kind(),
@@ -517,17 +678,33 @@ async fn prepare_deep_strm_target_file(strm_path: &str) -> AppResult<Option<Path
         return Ok(None);
     }
     let parent = tokio::fs::canonicalize(target.parent().ok_or(AppError::DeletionDenied)?).await?;
-    Ok(Some(
-        parent.join(target.file_name().ok_or(AppError::DeletionDenied)?),
-    ))
+    let canonical = parent.join(target.file_name().ok_or(AppError::DeletionDenied)?);
+    if !is_deep_target_authorized(own_roots, policy, &canonical) {
+        tracing::warn!(
+            strm_path = %strm_path.display(),
+            target = %target.display(),
+            resolved = %canonical.display(),
+            "Refusing deep STRM deletion outside authorized library roots"
+        );
+        return Err(AppError::DeletionDenied);
+    }
+    Ok(Some(ResolvedDeepTarget {
+        canonical,
+        raw: target,
+        wrapper: strm_path_str.to_owned(),
+    }))
 }
 
 #[cfg(test)]
-async fn remove_deep_strm_target_file(strm_path: &str) -> AppResult<()> {
-    let Some(target) = prepare_deep_strm_target_file(strm_path).await? else {
+async fn remove_deep_strm_target_file(
+    strm_path: &str,
+    own_roots: &[PathBuf],
+    policy: &LocalProbeRootPolicy,
+) -> AppResult<()> {
+    let Some(target) = prepare_deep_strm_target_file(strm_path, own_roots, policy).await? else {
         return Ok(());
     };
-    remove_prepared_file(&target, "deep STRM target").await
+    remove_prepared_file(&target.canonical, "deep STRM target").await
 }
 
 struct PendingRemoval<'a> {
@@ -650,8 +827,14 @@ async fn commit_removal(
         .await?
         .ok_or(AppError::DeletionDenied)?;
     let paths = plan.paths();
-    let files = prepare_removals(&library, &paths).await?;
+    let deep_policy = state
+        .load_deep_delete_policy_if_needed(&library, &paths)
+        .await?;
+    let mut files = prepare_removals(&library, &paths, deep_policy.as_ref()).await?;
     let _locks = lock_removals(&state.indexing, &files.wrappers, &files.targets).await;
+    state
+        .filter_referenced_deep_targets(&plan.versions, &mut files)
+        .await?;
     let summaries = if state.removals.events.has_deleted_webhook_subscribers()
         && !state.indexing.is_library_import_active(library_id)
     {
@@ -665,7 +848,9 @@ async fn commit_removal(
     let staged =
         items::stage_planned_versions(&state.db, &library, &plan.versions, plan.scope, policy)
             .await?;
-    files.revalidate(&library, &paths).await?;
+    files
+        .revalidate(&library, &paths, deep_policy.as_ref())
+        .await?;
     if state.authorization.snapshot_epochs() != epochs {
         return Err(AppError::Conflict(
             "Media access changed during deletion".into(),
@@ -738,6 +923,7 @@ async fn prune_empty_item_parent_dirs(
 #[derive(PartialEq, Eq)]
 struct PreparedFiles {
     wrappers: Vec<PathBuf>,
+    resolved_targets: Vec<ResolvedDeepTarget>,
     targets: Vec<PathBuf>,
     identities: Vec<FileIdentity>,
 }
@@ -753,15 +939,118 @@ struct FileIdentity {
 }
 
 impl PreparedFiles {
-    async fn revalidate(&self, library: &LibraryRow, paths: &[&str]) -> AppResult<()> {
-        if *self != prepare_removals(library, paths).await? {
+    async fn revalidate(
+        &self,
+        library: &LibraryRow,
+        paths: &[&str],
+        deep_policy: Option<&LocalProbeRootPolicy>,
+    ) -> AppResult<()> {
+        let fresh = prepare_removals(library, paths, deep_policy).await?;
+        if self.wrappers != fresh.wrappers
+            || self.resolved_targets != fresh.resolved_targets
+            || self.identities != fresh.identities
+        {
             return Err(AppError::Conflict("Files changed during deletion".into()));
         }
         Ok(())
     }
 }
 
-async fn prepare_removals(library: &LibraryRow, paths: &[&str]) -> AppResult<PreparedFiles> {
+fn append_preview_deep_targets(preview: &mut Vec<String>, targets: &[PathBuf]) {
+    for target in targets {
+        let text = target.to_string_lossy();
+        if !preview.iter().any(|existing| existing == text.as_ref()) {
+            preview.push(text.into_owned());
+        }
+    }
+}
+
+fn collect_target_reference_candidates(
+    canonical: &FsPath,
+    matching_wrappers: &[&ResolvedDeepTarget],
+) -> Option<Vec<String>> {
+    let canonical_str = canonical.to_str()?;
+    let mut candidates = vec![canonical_str.to_owned()];
+    for item in matching_wrappers {
+        let raw_str = item.raw.to_str()?;
+        if !candidates.iter().any(|existing| existing == raw_str) {
+            candidates.push(raw_str.to_owned());
+        }
+    }
+    Some(candidates)
+}
+
+async fn retain_unreferenced_deep_targets<F, Fut>(
+    files: &mut PreparedFiles,
+    versions: &[(i64, Option<String>)],
+    mut is_referenced: F,
+) -> AppResult<()>
+where
+    F: FnMut(Option<i64>, String) -> Fut,
+    Fut: Future<Output = AppResult<bool>>,
+{
+    if files.targets.is_empty() {
+        return Ok(());
+    }
+    let mut retained = Vec::with_capacity(files.targets.len());
+    for canonical in &files.targets {
+        let matching_wrappers: Vec<&ResolvedDeepTarget> = files
+            .resolved_targets
+            .iter()
+            .filter(|item| &item.canonical == canonical)
+            .collect();
+        let mut referring_ids: Vec<i64> = versions
+            .iter()
+            .filter_map(|(id, path)| {
+                let path = path.as_deref()?;
+                matching_wrappers
+                    .iter()
+                    .any(|item| item.wrapper == path)
+                    .then_some(*id)
+            })
+            .collect();
+        referring_ids.sort_unstable();
+        referring_ids.dedup();
+        let exclude_version_id = match referring_ids.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        };
+
+        let Some(candidate_paths) =
+            collect_target_reference_candidates(canonical, &matching_wrappers)
+        else {
+            tracing::warn!(
+                path = %canonical.display(),
+                "Skipping deep STRM target with non-UTF-8 path"
+            );
+            continue;
+        };
+
+        let mut still_referenced = false;
+        for candidate in candidate_paths {
+            if is_referenced(exclude_version_id, candidate).await? {
+                still_referenced = true;
+                break;
+            }
+        }
+        if !still_referenced {
+            retained.push(canonical.clone());
+        } else {
+            tracing::info!(
+                target = %canonical.display(),
+                "Skipping deep STRM target deletion because another media version still references it"
+            );
+        }
+    }
+    files.targets = retained;
+    Ok(())
+}
+
+async fn prepare_removals(
+    library: &LibraryRow,
+    paths: &[&str],
+    deep_policy: Option<&LocalProbeRootPolicy>,
+) -> AppResult<PreparedFiles> {
     let deep = deep_delete_setting(&library.options)?;
     let mut roots = Vec::new();
     for raw in library.paths.as_array().ok_or(AppError::DeletionDenied)? {
@@ -776,7 +1065,7 @@ async fn prepare_removals(library: &LibraryRow, paths: &[&str]) -> AppResult<Pre
         }
     }
     let mut wrapper_files = Vec::new();
-    let mut deep_targets = Vec::new();
+    let mut resolved_targets = Vec::new();
     for &path in paths {
         if emby_media::strm::is_remote_target(path) {
             continue;
@@ -784,16 +1073,22 @@ async fn prepare_removals(library: &LibraryRow, paths: &[&str]) -> AppResult<Pre
         let Some(wrapper) = prepare_library_item_file_removal(&roots, path).await? else {
             continue;
         };
-        if deep
-            && is_strm_file_path(path)
-            && let Some(target) = prepare_deep_strm_target_file(path).await?
-        {
-            deep_targets.push(target);
+        if deep && is_strm_file_path(path) {
+            let policy = deep_policy.ok_or(AppError::DeletionDenied)?;
+            if let Some(target) = prepare_deep_strm_target_file(path, &roots, policy).await? {
+                resolved_targets.push(target);
+            }
         }
         wrapper_files.push(wrapper);
     }
     wrapper_files.sort_unstable();
     wrapper_files.dedup();
+    resolved_targets.sort_unstable();
+    resolved_targets.dedup();
+    let mut deep_targets: Vec<PathBuf> = resolved_targets
+        .iter()
+        .map(|target| target.canonical.clone())
+        .collect();
     deep_targets.sort_unstable();
     deep_targets.dedup();
 
@@ -813,6 +1108,7 @@ async fn prepare_removals(library: &LibraryRow, paths: &[&str]) -> AppResult<Pre
     }
     Ok(PreparedFiles {
         wrappers: wrapper_files,
+        resolved_targets,
         targets: deep_targets,
         identities,
     })
@@ -909,15 +1205,19 @@ mod tests {
             last_scan_at: None,
         };
         let paths = [wrapper.to_str().unwrap()];
+        let canon_root = tokio::fs::canonicalize(root.path()).await.unwrap();
+        let policy = LocalProbeRootPolicy::direct_only(vec![canon_root]);
         tokio::fs::write(&wrapper, before.to_str().unwrap())
             .await
             .unwrap();
-        let plan = prepare_removals(&library, &paths).await.unwrap();
+        let plan = prepare_removals(&library, &paths, Some(&policy))
+            .await
+            .unwrap();
         tokio::fs::write(&wrapper, after.to_str().unwrap())
             .await
             .unwrap();
         assert!(matches!(
-            plan.revalidate(&library, &paths).await,
+            plan.revalidate(&library, &paths, Some(&policy)).await,
             Err(AppError::Conflict(_))
         ));
         assert!(before.exists() && after.exists() && wrapper.exists());
@@ -975,12 +1275,15 @@ mod tests {
     async fn deep_delete_removes_only_a_regular_local_strm_target() {
         let root = std::env::temp_dir().join(format!("linlang-deep-delete-{}", Uuid::new_v4()));
         tokio::fs::create_dir_all(&root).await.unwrap();
+        let canon_root = tokio::fs::canonicalize(&root).await.unwrap();
+        let own_roots = [canon_root.clone()];
+        let policy = LocalProbeRootPolicy::direct_only(vec![canon_root]);
         let target = root.join("movie.mkv");
         let strm = root.join("movie.strm");
         tokio::fs::write(&target, b"media").await.unwrap();
         tokio::fs::write(&strm, [0xff]).await.unwrap();
         assert!(
-            prepare_deep_strm_target_file(&strm.to_string_lossy())
+            prepare_deep_strm_target_file(&strm.to_string_lossy(), &own_roots, &policy)
                 .await
                 .is_err()
         );
@@ -989,13 +1292,150 @@ mod tests {
             .await
             .unwrap();
 
-        remove_deep_strm_target_file(strm.to_string_lossy().as_ref())
+        remove_deep_strm_target_file(strm.to_string_lossy().as_ref(), &own_roots, &policy)
             .await
             .unwrap();
 
         assert!(!target.exists());
         assert!(strm.exists());
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deep_delete_enforces_root_boundaries_cross_library_exclusion_references_and_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_b_strm = dir.path().join("strm/libB");
+        let shared_cd2 = dir.path().join("mnt/cd2");
+        let unassigned = shared_cd2.join("unassigned");
+        let lib_a_root = shared_cd2.join("libA_private");
+        let outside = dir.path().join("outside");
+        for folder in [&lib_b_strm, &unassigned, &lib_a_root, &outside] {
+            tokio::fs::create_dir_all(folder).await.unwrap();
+        }
+        let canon_lib_b = tokio::fs::canonicalize(&lib_b_strm).await.unwrap();
+        let canon_shared = tokio::fs::canonicalize(&shared_cd2).await.unwrap();
+        let canon_lib_a = tokio::fs::canonicalize(&lib_a_root).await.unwrap();
+
+        let library = LibraryRow {
+            kind: "physical".into(),
+            external_list_id: None,
+            id: 2,
+            name: "libB".into(),
+            r#type: "movies".into(),
+            paths: json!([lib_b_strm]),
+            options: json!({"LinlangDeepDelete": true}),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        let policy = LocalProbeRootPolicy {
+            direct_roots: vec![canon_lib_b.clone()],
+            shared_roots: vec![canon_shared.clone()],
+            excluded_roots: vec![canon_lib_a.clone()],
+        };
+
+        // 1. Out-of-roots target must fail closed with DeletionDenied.
+        let secret = outside.join("secret.mkv");
+        tokio::fs::write(&secret, b"secret").await.unwrap();
+        let strm_outside = lib_b_strm.join("escape.strm");
+        tokio::fs::write(&strm_outside, secret.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepare_removals(&library, &[strm_outside.to_str().unwrap()], Some(&policy)).await,
+            Err(AppError::DeletionDenied)
+        ));
+        assert!(secret.exists());
+
+        // 2. Target inside another library's excluded root must fail closed even
+        //    under shared roots or explicit AllowedLocalStrmRoots in direct_roots.
+        let lib_a_movie = lib_a_root.join("private.mkv");
+        tokio::fs::write(&lib_a_movie, b"lib-a").await.unwrap();
+        let strm_cross = lib_b_strm.join("cross.strm");
+        tokio::fs::write(&strm_cross, lib_a_movie.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepare_removals(&library, &[strm_cross.to_str().unwrap()], Some(&policy)).await,
+            Err(AppError::DeletionDenied)
+        ));
+        let explicit_shared_policy = LocalProbeRootPolicy {
+            direct_roots: vec![canon_lib_b.clone(), canon_shared.clone()],
+            shared_roots: Vec::new(),
+            excluded_roots: vec![canon_lib_a],
+        };
+        assert!(matches!(
+            prepare_removals(
+                &library,
+                &[strm_cross.to_str().unwrap()],
+                Some(&explicit_shared_policy)
+            )
+            .await,
+            Err(AppError::DeletionDenied)
+        ));
+        assert!(lib_a_movie.exists());
+
+        // 3. Legitimate shared-root target passes policy, respects reference check,
+        //    keeps revalidate consistent when skipped, and appears in preview when unreferenced.
+        let allowed_movie = unassigned.join("ok.mkv");
+        let shared_movie = unassigned.join("still_referenced.mkv");
+        tokio::fs::write(&allowed_movie, b"ok").await.unwrap();
+        tokio::fs::write(&shared_movie, b"referenced")
+            .await
+            .unwrap();
+        let canon_allowed = tokio::fs::canonicalize(&allowed_movie).await.unwrap();
+        let canon_shared_movie = tokio::fs::canonicalize(&shared_movie).await.unwrap();
+
+        let strm_ok = lib_b_strm.join("ok.strm");
+        let strm_ref = lib_b_strm.join("ref.strm");
+        tokio::fs::write(&strm_ok, allowed_movie.to_str().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&strm_ref, shared_movie.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let ok_str = strm_ok.to_str().unwrap();
+        let ref_str = strm_ref.to_str().unwrap();
+        let paths = [ok_str, ref_str];
+        let versions = vec![
+            (10_i64, Some(ok_str.to_owned())),
+            (11_i64, Some(ref_str.to_owned())),
+        ];
+        let mut prepared = prepare_removals(&library, &paths, Some(&policy))
+            .await
+            .unwrap();
+        assert_eq!(prepared.targets.len(), 2);
+
+        let referenced_path = canon_shared_movie.to_string_lossy().into_owned();
+        let mut seen_excludes = Vec::new();
+        retain_unreferenced_deep_targets(&mut prepared, &versions, |exclude_id, candidate| {
+            seen_excludes.push((exclude_id, candidate.clone()));
+            let is_ref = candidate == referenced_path;
+            async move { Ok(is_ref) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(prepared.targets, vec![canon_allowed.clone()]);
+        assert!(seen_excludes.contains(&(Some(10), canon_allowed.to_string_lossy().into_owned())));
+        assert!(seen_excludes.contains(&(Some(11), referenced_path)));
+        // Skipping a referenced target must not falsely fail revalidate().
+        prepared
+            .revalidate(&library, &paths, Some(&policy))
+            .await
+            .unwrap();
+
+        // Preview includes wrappers + eligible unreferenced deep targets only.
+        let mut preview: Vec<String> = paths.iter().map(|&p| p.to_owned()).collect();
+        append_preview_deep_targets(&mut preview, &prepared.targets);
+        assert_eq!(
+            preview,
+            vec![
+                ok_str.to_owned(),
+                ref_str.to_owned(),
+                canon_allowed.to_string_lossy().into_owned(),
+            ]
+        );
     }
 
     #[tokio::test]

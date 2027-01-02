@@ -16,6 +16,12 @@ pub struct UserItemDetailQuery {
     pub(in crate::browse::items) fields: Option<String>,
 }
 
+async fn viewer_is_admin(state: &Browse, user_id: Uuid) -> AppResult<bool> {
+    Ok(UserAccessContext::load(state.catalog_access(), user_id)
+        .await?
+        .is_admin)
+}
+
 pub async fn get_user_item(
     state: Browse,
     auth: AuthenticatedUser,
@@ -48,11 +54,12 @@ pub async fn get_user_item(
     let item_id = match kind {
         MediaResourceKind::MediaVersion => resource_id,
         MediaResourceKind::ExternalListItem => {
+            let is_admin = viewer_is_admin(&state, user_id).await?;
             let virtual_item = emby_catalog::charts::virtual_item_detail_json(
                 state.catalog_access(),
                 server_id,
                 user_id,
-                auth.is_admin,
+                is_admin,
                 resource_id,
             )
             .await?
@@ -60,17 +67,19 @@ pub async fn get_user_item(
             return crate::browse::encode(virtual_item);
         }
         MediaResourceKind::Collection => {
-            let collection = collection_detail_item(&state, user_id, auth.is_admin, resource_id)
+            let is_admin = viewer_is_admin(&state, user_id).await?;
+            let collection = collection_detail_item(&state, user_id, is_admin, false, resource_id)
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
             return crate::browse::encode(collection);
         }
         MediaResourceKind::Playlist => {
+            let is_admin = viewer_is_admin(&state, user_id).await?;
             let playlist = emby_catalog::playlists::playlist_detail_item(
                 state.catalog_access(),
                 &state.server_id,
                 user_id,
-                auth.is_admin,
+                is_admin,
                 resource_id,
             )
             .await?

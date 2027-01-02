@@ -110,7 +110,18 @@ fn advertised_tag(item: &Value) -> Option<(i64, &str)> {
     let tag = item
         .get("PrimaryImageTag")
         .and_then(Value::as_str)
-        .or_else(|| item.get("ImageTags")?.get("Primary")?.as_str())?;
+        .or_else(|| {
+            let tags = item.get("ImageTags")?.as_object()?;
+            tags.get("Primary").and_then(Value::as_str).or_else(|| {
+                tags.iter().find_map(|(key, value)| {
+                    if key.eq_ignore_ascii_case("Primary") {
+                        value.as_str()
+                    } else {
+                        None
+                    }
+                })
+            })
+        })?;
     Some((id, tag))
 }
 
@@ -120,7 +131,7 @@ fn strip_primary(item: &mut Value) {
         obj.remove("PrimaryImageItemId");
         obj.remove("PrimaryImageAspectRatio");
         if let Some(tags) = obj.get_mut("ImageTags").and_then(Value::as_object_mut) {
-            tags.remove("Primary");
+            tags.retain(|key, _| !key.eq_ignore_ascii_case("Primary"));
         }
     }
 }
@@ -250,4 +261,69 @@ pub(crate) async fn filter_library_tags(
     items: &mut [Value],
 ) -> AppResult<()> {
     filter_cover_tags(pool, CoverTargetKind::Library, viewer, items).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advertised_tag, strip_primary};
+    use serde_json::json;
+
+    #[test]
+    fn advertised_tag_and_strip_primary_match_primary_keys_case_insensitively() {
+        for key in ["Primary", "primary", "PRIMARY", "PrImArY"] {
+            let mut item = json!({
+                "Id": "42",
+                "Name": "Library",
+                "PrimaryImageAspectRatio": 1.77,
+                "ImageTags": {
+                    key: "gen-tag-1",
+                    "Logo": "logo-tag",
+                },
+            });
+            assert_eq!(advertised_tag(&item), Some((42, "gen-tag-1")));
+
+            strip_primary(&mut item);
+            assert_eq!(advertised_tag(&item), None);
+            assert!(item.get("PrimaryImageAspectRatio").is_none());
+            assert_eq!(item["ImageTags"], json!({ "Logo": "logo-tag" }));
+            assert_eq!(item["Name"], "Library");
+        }
+
+        // Duplicate mixed-case Primary keys and top-level PrimaryImage* fields are all stripped.
+        let mut mixed = json!({
+            "Id": "7",
+            "PrimaryImageTag": "top-tag",
+            "PrimaryImageItemId": "7",
+            "PrimaryImageAspectRatio": 0.66,
+            "ImageTags": {
+                "Primary": "canonical-tag",
+                "primary": "legacy-lower-tag",
+                "Thumb": "thumb-tag",
+            },
+        });
+        assert_eq!(advertised_tag(&mixed), Some((7, "top-tag")));
+        strip_primary(&mut mixed);
+        assert_eq!(advertised_tag(&mixed), None);
+        assert!(mixed.get("PrimaryImageTag").is_none());
+        assert!(mixed.get("PrimaryImageItemId").is_none());
+        assert!(mixed.get("PrimaryImageAspectRatio").is_none());
+        assert_eq!(mixed["ImageTags"], json!({ "Thumb": "thumb-tag" }));
+
+        let mut canonical_preferred = json!({
+            "Id": "9",
+            "ImageTags": {
+                "primary": "legacy-lower",
+                "Primary": "canonical",
+            },
+        });
+        assert_eq!(advertised_tag(&canonical_preferred), Some((9, "canonical")));
+        strip_primary(&mut canonical_preferred);
+        assert_eq!(canonical_preferred["ImageTags"], json!({}));
+
+        let non_primary = json!({
+            "Id": "11",
+            "ImageTags": { "Backdrop": "bg-tag", "Thumb": "thumb-tag" },
+        });
+        assert_eq!(advertised_tag(&non_primary), None);
+    }
 }

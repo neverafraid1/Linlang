@@ -2191,3 +2191,154 @@ async fn streaming_rejects_links_in_ordinary_trees() -> AppResult<()> {
     );
     Ok(())
 }
+
+async fn count_pre_restore_dirs(backups: &Path) -> std::io::Result<usize> {
+    let mut entries = tokio::fs::read_dir(backups).await?;
+    let mut count = 0usize;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".pre-restore-"))
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tokio::test]
+async fn pre_mutation_restore_failures_clean_up_unused_restore_point()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    state.config = Arc::new(test_config(root.path()));
+    let dir = ensure_backup_directory(&state).await?;
+
+    // 1. Failure in `quiesce_for_restore` cleans up the newly created `.pre-restore-*` dir.
+    let worker = state
+        .jobs
+        .maintenance
+        .start_worker(|_| tokio::spawn(async { panic!("injected worker failure") }))?;
+    worker.await?;
+    let mut restart = false;
+    assert!(
+        create_restore_point_and_quiesce(&state, &mut restart)
+            .await
+            .is_err()
+    );
+    assert!(restart);
+    assert_eq!(count_pre_restore_dirs(&dir).await?, 0);
+
+    // 2. Failure during rollback dump creation removes `point.root` and preserves the error.
+    let dump_point = RestorePoint::create(&dir).await?;
+    tokio::fs::write(dump_point.database(), b"partial dump").await?;
+    let dump_err = run_rollback_dump_step(&dump_point, async {
+        Err::<(), _>(AppError::InternalError("pg_dump failed".into()))
+    })
+    .await
+    .unwrap_err();
+    assert!(dump_err.to_string().contains("pg_dump failed"));
+    assert!(!tokio::fs::try_exists(&dump_point.root).await?);
+
+    // 3. Failure in `BeforeMutation` cleans up `point.root` after `window.finish` succeeds.
+    let fresh_state = {
+        let mut s = crate::runtime::tests::test_state().backups(Default::default(), None);
+        s.config = Arc::new(test_config(root.path()));
+        s
+    };
+    let before_point = RestorePoint::create(&dir).await?;
+    let window = begin_restore_or_cleanup(&fresh_state, &before_point, &mut restart).await?;
+    restart = false;
+    let err = settle_restore_window(
+        window,
+        &before_point,
+        &mut restart,
+        true,
+        Err(AppError::ServiceUnavailable("schema busy".into())),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("schema busy"));
+    assert!(restart);
+    check_interrupted_restore(&fresh_state.config).await?;
+    assert!(!tokio::fs::try_exists(&before_point.root).await?);
+
+    // 4. `begin_restore` failure before marker publication cleans up `point.root`.
+    fresh_state
+        .jobs
+        .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+    let unpublished_point = RestorePoint::create(&dir).await?;
+    restart = false;
+    assert!(
+        begin_restore_or_cleanup(&fresh_state, &unpublished_point, &mut restart)
+            .await
+            .is_err()
+    );
+    assert!(restart);
+    check_interrupted_restore(&fresh_state.config).await?;
+    assert!(!tokio::fs::try_exists(&unpublished_point.root).await?);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_marker_or_post_mutation_restore_retains_recovery_point()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn fail_sync(_path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected sync failure"))
+    }
+
+    let root = tempfile::tempdir()?;
+    let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    state.config = Arc::new(test_config(root.path()));
+    let dir = ensure_backup_directory(&state).await?;
+
+    // 1. If `begin_restore` fails after publishing `.restore-in-progress`, keep `point.root`.
+    let published_point = RestorePoint::create(&dir).await?;
+    let mut restart = true;
+    assert!(
+        begin_restore_or_cleanup_with(
+            &state,
+            &published_point,
+            &mut restart,
+            published_point.begin_with(&state, fail_sync),
+        )
+        .await
+        .is_err()
+    );
+    assert!(!restart);
+    assert!(check_interrupted_restore(&state.config).await.is_err());
+    assert!(directory_exists(&published_point.root).await?);
+    tokio::fs::remove_file(dir.join(".restore-in-progress")).await?;
+
+    // 2. If `window.finish` fails on `BeforeMutation`, marker stays and `point.root` is kept.
+    let finish_fail_point = RestorePoint::create(&dir).await?;
+    let window = begin_restore_or_cleanup(&state, &finish_fail_point, &mut restart).await?;
+    restart = false;
+    assert!(
+        settle_restore_window_with(
+            &finish_fail_point,
+            &mut restart,
+            true,
+            Err(AppError::ServiceUnavailable("busy".into())),
+            window.finish_with(fail_sync),
+        )
+        .await
+        .is_err()
+    );
+    assert!(!restart);
+    assert!(check_interrupted_restore(&state.config).await.is_err());
+    assert!(directory_exists(&finish_fail_point.root).await?);
+    tokio::fs::remove_file(dir.join(".restore-in-progress")).await?;
+
+    // 3. Successful or post-mutation restore (`cleanup_unused = false`) retains `point.root`.
+    let retained_point = RestorePoint::create(&dir).await?;
+    let window = begin_restore_or_cleanup(&state, &retained_point, &mut restart).await?;
+    settle_restore_window(window, &retained_point, &mut restart, false, Ok(())).await?;
+    assert!(restart);
+    check_interrupted_restore(&state.config).await?;
+    assert!(directory_exists(&retained_point.root).await?);
+
+    Ok(())
+}

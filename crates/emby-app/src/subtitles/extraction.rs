@@ -160,13 +160,18 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
         .delivery
         .authorize_local_media_path(row, input)
         .await?;
+    let verified_path = verified_input.to_string_lossy().into_owned();
+    state
+        .delivery
+        .check_subtitle_extraction(row.library_id, &verified_path)
+        .await?;
     if !tokio::fs::try_exists(&verified_input).await? {
         return Err(AppError::NotFound(
             "Extraction source file not found".into(),
         ));
     }
     let permit = state.acquire_media_extraction_permit().await?;
-    let input = verified_input.to_string_lossy().into_owned();
+    let input = verified_path;
     // A disconnected client must not release the per-output lock while FFmpeg
     // or the blocking rename is still mutating files.
     state

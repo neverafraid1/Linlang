@@ -247,3 +247,110 @@ async fn wan_public_users_and_login_enforce_global_remote_access_fail_closed()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn malformed_forwarded_header_still_enters_login_and_reset_rate_limiter()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        extract::ConnectInfo,
+        http::{Request, header},
+    };
+    use emby_app::runtime::ClientNetworkConfig;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir()?;
+    let factory = crate::test_state(root.path());
+    factory.db.close().await;
+    factory.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
+        is_behind_proxy: true,
+        ..Default::default()
+    });
+    factory.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+
+    let users = factory.isolated_wiring().finish().users;
+    let app = router().with_state(users);
+    let proxy_peer: SocketAddr = "127.0.0.1:44444".parse()?;
+
+    // Even with a closed DB, 5 attempts on ForgotPassword with `X-Forwarded-For: unknown`
+    // record failures against UNKNOWN_REMOTE_RATE_LIMIT_IP (0.0.0.0) and the 6th hits 429.
+    for _ in 0..5 {
+        let mut req = Request::post("/Users/ForgotPassword")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Forwarded-For", "unknown")
+            .body(Body::from(r#"{"EnteredUsername":""}"#))?;
+        req.extensions_mut().insert(ConnectInfo(proxy_peer));
+        assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::OK);
+    }
+    let mut blocked_reset = Request::post("/Users/ForgotPassword")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Forwarded-For", "unknown")
+        .body(Body::from(r#"{"EnteredUsername":""}"#))?;
+    blocked_reset
+        .extensions_mut()
+        .insert(ConnectInfo(proxy_peer));
+    assert_eq!(
+        app.clone().oneshot(blocked_reset).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Redeem with malformed X-Forwarded-For also shares the sentinel bucket -> 429.
+    let mut blocked_redeem = Request::post("/Users/ForgotPassword/Pin")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Forwarded-For", "unknown")
+        .body(Body::from(r#"{"Pin":"123456"}"#))?;
+    blocked_redeem
+        .extensions_mut()
+        .insert(ConnectInfo(proxy_peer));
+    assert_eq!(
+        app.oneshot(blocked_redeem).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_typed_setting_and_configuration_patch_reject_before_db()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::http::{Request, header};
+    use emby_app::user_helpers::{MAX_TYPED_SETTING_VALUE_BYTES, MAX_USER_CONFIGURATION_BYTES};
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir()?;
+    let factory = crate::test_state(root.path());
+    factory.db.close().await;
+    let users = factory.isolated_wiring().finish().users;
+    let uid = Uuid::new_v4();
+    let auth = AuthenticatedUser {
+        user_id: uid,
+        user_name: Some("viewer".into()),
+        is_admin: false,
+        is_api_key: false,
+        device_id: "dev".into(),
+        client_name: None,
+        token: "tok".into(),
+        session_id: "sid".into(),
+    };
+    let app = router().with_state(users).layer(Extension(auth));
+
+    let big_typed = Request::post(format!("/Users/{uid}/TypedSettings/playback"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!("x".repeat(MAX_TYPED_SETTING_VALUE_BYTES)).to_string(),
+        ))?;
+    assert_eq!(
+        app.clone().oneshot(big_typed).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let big_partial = Request::post(format!("/Users/{uid}/Configuration/Partial"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"blob": "x".repeat(MAX_USER_CONFIGURATION_BYTES)}).to_string(),
+        ))?;
+    assert_eq!(
+        app.oneshot(big_partial).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    Ok(())
+}

@@ -1,6 +1,5 @@
 use super::*;
-use crate::access::require_admin;
-use crate::access::require_server_feature;
+use crate::access::{AdminUser, require_server_feature};
 use axum::extract::ConnectInfo;
 use emby_app::user_helpers::{ConfigurationUpdate, update_configuration};
 use std::net::{IpAddr, SocketAddr};
@@ -114,15 +113,13 @@ pub(super) async fn get_user_prefixes(
     Ok(Json(users::prefixes(state, params.into()).await?))
 }
 
-async fn resolve_password_reset_rate_limit_ip(
+async fn resolve_password_reset_network(
     state: &Users,
     headers: &HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-) -> ApiResult<Option<IpAddr>> {
+) -> ApiResult<(Option<IpAddr>, bool)> {
     let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let (client_ip, is_lan) =
-        crate::access::resolve_client_network_checked(&state.accounts, headers, peer_ip).await?;
-    Ok(client_ip.filter(|_| !is_lan))
+    crate::access::resolve_client_network_checked(&state.accounts, headers, peer_ip).await
 }
 
 pub(super) async fn forgot_password(
@@ -131,10 +128,13 @@ pub(super) async fn forgot_password(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ForgotPasswordBody>,
 ) -> ApiResult<impl IntoResponse> {
-    let rate_limit_ip =
-        resolve_password_reset_rate_limit_ip(&state, &headers, connect_info).await?;
+    let (client_ip, is_lan) =
+        resolve_password_reset_network(&state, &headers, connect_info).await?;
+    if !is_lan && !state.accounts.remote_access_enabled().await? {
+        return Err(ApiError::Forbidden("Remote access is disabled".into()));
+    }
     Ok(Json(
-        users::forgot_password(state, rate_limit_ip, body).await?,
+        users::forgot_password(state, client_ip, is_lan, body).await?,
     ))
 }
 
@@ -144,10 +144,13 @@ pub(super) async fn redeem_forgot_password_pin(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ForgotPasswordPinBody>,
 ) -> ApiResult<impl IntoResponse> {
-    let rate_limit_ip =
-        resolve_password_reset_rate_limit_ip(&state, &headers, connect_info).await?;
+    let (client_ip, is_lan) =
+        resolve_password_reset_network(&state, &headers, connect_info).await?;
+    if !is_lan && !state.accounts.remote_access_enabled().await? {
+        return Err(ApiError::Forbidden("Remote access is disabled".into()));
+    }
     Ok(Json(
-        users::redeem_forgot_password_pin(state, rate_limit_ip, body).await?,
+        users::redeem_forgot_password_pin(state, client_ip, is_lan, body).await?,
     ))
 }
 
@@ -188,10 +191,9 @@ pub(super) async fn update_user(
 
 pub(super) async fn delete_user(
     State(state): State<Users>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    AdminUser(auth): AdminUser,
     Path(user_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     if !auth.user_id.is_nil() && auth.user_id == uid {
         return Err(ApiError::ValidationError(
@@ -204,10 +206,9 @@ pub(super) async fn delete_user(
 
 pub(super) async fn create_user(
     State(state): State<Users>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<CreateUserBody>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(users::create(state, body).await?))
 }
 
@@ -216,10 +217,9 @@ pub(super) async fn create_user(
 /// two-step empty-password creation window in the Linlang Admin UI.
 pub(super) async fn create_linlang_user(
     State(state): State<Users>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<CreateLinlangUserBody>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(users::create_with_password(state, body).await?))
 }
 
@@ -270,11 +270,10 @@ pub(super) async fn get_user_configuration_not_found(
 
 pub(super) async fn update_user_policy(
     State(state): State<Users>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     users::update_policy(state, uid, user_id, body).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -292,11 +291,10 @@ pub(super) async fn update_user_configuration(
 
 pub(super) async fn connect_link_user(
     State(state): State<Users>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(user_id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     users::link(state, uid, body).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -304,10 +302,9 @@ pub(super) async fn connect_link_user(
 
 pub(super) async fn connect_unlink_user(
     State(state): State<Users>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(user_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let uid = parse_user_uuid(&user_id)?;
     users::unlink(state, uid).await?;
     Ok(StatusCode::NO_CONTENT)

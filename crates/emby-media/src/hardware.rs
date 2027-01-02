@@ -89,20 +89,63 @@ impl HardwareAcceleration {
     /// Unknown source codecs deliberately take the hardware-encoder-only path;
     /// that is slower, but never asks FFmpeg to initialise an invalid decoder.
     pub fn can_decode(self, codec: &str) -> bool {
+        self.can_decode_video(codec, None, None)
+    }
+
+    /// Profile- and bit-depth-aware hardware decode check.
+    ///
+    /// Mainstream GPU hardware decoders (NVDEC, QSV, VAAPI, VideoToolbox) only
+    /// decode 8-bit 4:2:0 H.264. 10-bit H.264 (`Hi10P` / `High 10`) and
+    /// 4:2:2/4:4:4 H.264 profiles must take the software-decode + hardware-encode
+    /// path instead of failing `-hwaccel` initialization.
+    pub fn can_decode_video(
+        &self,
+        codec: &str,
+        bit_depth: Option<i32>,
+        profile: Option<&str>,
+    ) -> bool {
+        let normalized = codec.trim().to_ascii_lowercase();
+        let canonical = match normalized.as_str() {
+            "avc" | "avc1" | "x264" => "h264",
+            "h265" | "hvc1" | "hev1" | "x265" => "hevc",
+            "av01" => "av1",
+            other => other,
+        };
+        if canonical == "h264"
+            && (bit_depth.is_some_and(|depth| depth > 8)
+                || profile.is_some_and(is_unsupported_hw_h264_profile))
+        {
+            return false;
+        }
         match self {
             Self::Nvenc => matches!(
-                codec,
+                canonical,
                 "h264" | "hevc" | "mpeg2video" | "vc1" | "vp8" | "vp9" | "av1"
             ),
             Self::Qsv | Self::Vaapi => {
                 matches!(
-                    codec,
+                    canonical,
                     "h264" | "hevc" | "mpeg2video" | "vc1" | "vp8" | "vp9" | "av1"
                 )
             }
-            Self::VideoToolbox => matches!(codec, "h264" | "hevc" | "mpeg2video" | "vp9" | "av1"),
+            Self::VideoToolbox => {
+                matches!(canonical, "h264" | "hevc" | "mpeg2video" | "vp9" | "av1")
+            }
         }
     }
+}
+
+fn is_unsupported_hw_h264_profile(profile: &str) -> bool {
+    let lower = profile.to_ascii_lowercase();
+    lower.contains("high 10")
+        || lower.contains("high10")
+        || lower.contains("hi10")
+        || lower.contains("high 4:2:2")
+        || lower.contains("high422")
+        || lower.contains("high 4:4:4")
+        || lower.contains("high444")
+        || lower.contains("4:2:2")
+        || lower.contains("4:4:4")
 }
 
 /// Probe each supported accelerator once with an actual one-frame encode.
@@ -284,6 +327,43 @@ mod tests {
             Some("av1_nvenc")
         );
         assert_eq!(HardwareAcceleration::Qsv.encoder_for("vp9"), None);
+    }
+
+    #[test]
+    fn can_decode_video_skips_10bit_and_non_420_h264_while_keeping_8bit_h264_and_10bit_hevc() {
+        for backend in [
+            HardwareAcceleration::Nvenc,
+            HardwareAcceleration::Qsv,
+            HardwareAcceleration::Vaapi,
+            HardwareAcceleration::VideoToolbox,
+        ] {
+            assert!(backend.can_decode("h264"));
+            assert!(backend.can_decode_video("h264", Some(8), Some("High")));
+            assert!(backend.can_decode_video("H264", None, Some("Main")));
+            assert!(backend.can_decode_video("avc", Some(8), Some("Constrained Baseline")));
+            assert!(backend.can_decode_video("hevc", Some(10), Some("Main 10")));
+
+            assert!(!backend.can_decode_video("h264", Some(10), None));
+            assert!(!backend.can_decode_video("H264", Some(10), Some("High")));
+            for profile in [
+                "High 10",
+                "High 10 Intra",
+                "Hi10P",
+                "AvcProfileHigh10",
+                "High 4:2:2",
+                "High 4:4:4 Predictive",
+                "CAVLC 4:4:4",
+            ] {
+                assert!(
+                    !backend.can_decode_video("h264", None, Some(profile)),
+                    "{backend:?} must skip hw decode for H.264 profile {profile:?}"
+                );
+                assert!(
+                    !backend.can_decode_video("avc", Some(8), Some(profile)),
+                    "{backend:?} must skip hw decode for AVC profile {profile:?}"
+                );
+            }
+        }
     }
 
     #[test]

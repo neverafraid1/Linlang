@@ -31,6 +31,10 @@ const MAX_RECENT_ENTRY_BYTES: usize = 512;
 pub const MAX_DIRECT_PATH_BYTES: usize = 4096;
 pub const MAX_DIRECT_ENTRIES_PER_SESSION: usize = 64;
 pub const MAX_DIRECT_ENTRIES_GLOBAL: usize = 4096;
+pub const MAX_PLAY_SESSION_ID_BYTES: usize = 128;
+pub const MAX_INSTANCES_PER_SESSION: usize = 64;
+pub const MAX_INSTANCES_GLOBAL: usize = 4096;
+pub const MAX_CONCURRENT_PREFETCH_RPCS: usize = 32;
 const MAX_PREFETCH_ATTEMPTS: u8 = 3;
 const MAX_VIDEO_SIBLINGS_SCAN: usize = 50_000;
 
@@ -214,6 +218,34 @@ impl PlaybackInstanceKey {
                 .to_string(),
         }
     }
+
+    /// Construct a validated key without allocating an oversized `play_session_id`.
+    /// Returns `None` when `auth_session_id` is empty or `play_session_id` exceeds
+    /// [`MAX_PLAY_SESSION_ID_BYTES`]. An omitted/blank `play_session_id` stays valid
+    /// as `""` to preserve legacy Emby clients that do not supply `PlaySessionId`.
+    pub fn try_new(
+        auth_session_id: impl Into<String>,
+        play_session_id: Option<&str>,
+    ) -> Option<Self> {
+        let trimmed_play = match play_session_id.map(str::trim) {
+            None | Some("") => "",
+            Some(id) if id.len() <= MAX_PLAY_SESSION_ID_BYTES => id,
+            Some(_) => return None,
+        };
+        let auth_session_id = auth_session_id.into();
+        if auth_session_id.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            auth_session_id,
+            play_session_id: trimmed_play.to_string(),
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.auth_session_id.trim().is_empty()
+            && self.play_session_id.len() <= MAX_PLAY_SESSION_ID_BYTES
+    }
 }
 
 /// Resolution and next-file hints have independent, finite retry budgets.
@@ -249,6 +281,7 @@ struct ActivePlaybackInstance {
     canon_server_path: String,
     cloud_path: Option<String>,
     last_seen: Instant,
+    last_used_seq: u64,
     resolution: AttemptBudget,
     next_hint: AttemptBudget,
 }
@@ -264,7 +297,7 @@ pub(crate) struct StartedPlaybackToken {
     pub(crate) key: PlaybackInstanceKey,
     pub(crate) canon_path: String,
     pub(crate) generation: u64,
-    pub(crate) released_previous_cloud: Option<String>,
+    pub(crate) released_clouds: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -274,7 +307,7 @@ pub(crate) struct ProgressAction {
     pub(crate) generation: u64,
     pub(crate) cached_cloud_path: Option<String>,
     pub(crate) trigger_next_hint: bool,
-    pub(crate) released_previous_cloud: Option<String>,
+    pub(crate) released_clouds: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -287,6 +320,7 @@ struct DirectEntry {
 struct PrefetchState {
     next_gen: u64,
     direct_seq: u64,
+    instance_seq: u64,
     /// Active server-served playback instances keyed by `(auth_session_id, play_session_id)`.
     instances: HashMap<PlaybackInstanceKey, ActivePlaybackInstance>,
     /// `(auth_session_id, canonical_server_path) -> DirectEntry` session-scoped direct opt-outs.
@@ -308,6 +342,11 @@ impl PrefetchState {
     fn next_direct_seq(&mut self) -> u64 {
         self.direct_seq = self.direct_seq.wrapping_add(1).max(1);
         self.direct_seq
+    }
+
+    fn next_instance_seq(&mut self) -> u64 {
+        self.instance_seq = self.instance_seq.wrapping_add(1).max(1);
+        self.instance_seq
     }
 
     fn is_current_instance(&self, key: &PlaybackInstanceKey, generation: u64) -> bool {
@@ -444,27 +483,127 @@ impl PrefetchState {
         key: &PlaybackInstanceKey,
         canon_path: &str,
         now: Instant,
-    ) -> Option<String> {
+    ) -> Vec<String> {
+        self.touch_instance_bounded(
+            key,
+            canon_path,
+            now,
+            MAX_INSTANCES_PER_SESSION,
+            MAX_INSTANCES_GLOBAL,
+        )
+    }
+
+    fn touch_existing_instance(
+        &mut self,
+        key: &PlaybackInstanceKey,
+        canon_path: &str,
+        now: Instant,
+    ) {
+        let seq = self.next_instance_seq();
         if let Some(instance) = self.instances.get_mut(key)
             && instance.canon_server_path == canon_path
         {
             instance.last_seen = now;
-            return None;
+            instance.last_used_seq = seq;
         }
+    }
+
+    fn touch_instance_bounded(
+        &mut self,
+        key: &PlaybackInstanceKey,
+        canon_path: &str,
+        now: Instant,
+        max_per_session: usize,
+        max_global: usize,
+    ) -> Vec<String> {
+        let seq = self.next_instance_seq();
+        if let Some(instance) = self.instances.get_mut(key)
+            && instance.canon_server_path == canon_path
+        {
+            instance.last_seen = now;
+            instance.last_used_seq = seq;
+            return Vec::new();
+        }
+
+        let mut released_candidates = Vec::new();
+        if !self.instances.contains_key(key) {
+            self.evict_instances_for_insert(
+                &key.auth_session_id,
+                max_per_session,
+                max_global,
+                &mut released_candidates,
+            );
+        }
+
         let generation = self.next_generation();
-        let prev = self.instances.insert(
+        if let Some(old) = self.instances.insert(
             key.clone(),
             ActivePlaybackInstance {
                 generation,
                 canon_server_path: canon_path.to_owned(),
                 cloud_path: None,
                 last_seen: now,
+                last_used_seq: seq,
                 resolution: AttemptBudget::Ready(MAX_PREFETCH_ATTEMPTS),
                 next_hint: AttemptBudget::Ready(MAX_PREFETCH_ATTEMPTS),
             },
-        );
-        prev.and_then(|old| old.cloud_path)
-            .filter(|cp| !self.has_active_cloud_ref(cp))
+        ) && let Some(cloud_path) = old.cloud_path
+        {
+            released_candidates.push(cloud_path);
+        }
+        self.collect_unreferenced(released_candidates)
+    }
+
+    fn evict_instances_for_insert(
+        &mut self,
+        auth_session_id: &str,
+        max_per_session: usize,
+        max_global: usize,
+        released_candidates: &mut Vec<String>,
+    ) {
+        // Enforce per-session LRU capacity first so one abusive session cannot
+        // push out another session's active playback instances.
+        loop {
+            let session_count = self
+                .instances
+                .keys()
+                .filter(|existing| existing.auth_session_id == auth_session_id)
+                .count();
+            if session_count < max_per_session {
+                break;
+            }
+            let Some(victim) = self
+                .instances
+                .iter()
+                .filter(|(existing, _)| existing.auth_session_id == auth_session_id)
+                .min_by_key(|(_, inst)| (inst.last_seen, inst.last_used_seq))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.instances.remove(&victim)
+                && let Some(cloud_path) = evicted.cloud_path
+            {
+                released_candidates.push(cloud_path);
+            }
+        }
+
+        // Enforce global LRU capacity across all sessions.
+        while self.instances.len() >= max_global {
+            let Some(victim) = self
+                .instances
+                .iter()
+                .min_by_key(|(_, inst)| (inst.last_seen, inst.last_used_seq))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.instances.remove(&victim)
+                && let Some(cloud_path) = evicted.cloud_path
+            {
+                released_candidates.push(cloud_path);
+            }
+        }
     }
 
     fn release_keys<'a>(
@@ -562,15 +701,47 @@ impl PrefetchState {
     }
 }
 
-#[derive(Default)]
 pub struct PlaybackPrefetchService {
     state: Mutex<PrefetchState>,
     path_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    rpc_semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for PlaybackPrefetchService {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PlaybackPrefetchService {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_rpc_concurrency(MAX_CONCURRENT_PREFETCH_RPCS)
+    }
+
+    pub(crate) fn with_rpc_concurrency(max_concurrent_rpcs: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            path_locks: Mutex::default(),
+            rpc_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_rpcs)),
+        }
+    }
+
+    pub(crate) fn try_acquire_rpc_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.rpc_semaphore).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn touch_existing_instance(&self, key: &PlaybackInstanceKey, server_path: &str) {
+        if !key.is_valid() || server_path.is_empty() || server_path.len() > MAX_DIRECT_PATH_BYTES {
+            return;
+        }
+        let Some(canon) = PathFormat::canonical(server_path) else {
+            return;
+        };
+        if canon.len() > MAX_DIRECT_PATH_BYTES {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.touch_existing_instance(key, &canon, Instant::now());
     }
 
     fn lock_for_cloud_path(&self, cloud_path: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -654,10 +825,17 @@ impl PlaybackPrefetchService {
         key: PlaybackInstanceKey,
         server_path: &str,
     ) -> Option<StartedPlaybackToken> {
-        if !cfg.enable_playback_prefetch || server_path.is_empty() {
+        if !cfg.enable_playback_prefetch
+            || server_path.is_empty()
+            || server_path.len() > MAX_DIRECT_PATH_BYTES
+            || !key.is_valid()
+        {
             return None;
         }
         let canon = PathFormat::canonical(server_path)?;
+        if canon.len() > MAX_DIRECT_PATH_BYTES {
+            return None;
+        }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -666,7 +844,7 @@ impl PlaybackPrefetchService {
             guard.record(format!("skip start (client-direct) {canon}"));
             return None;
         }
-        let released_previous_cloud = guard.touch_instance(&key, &canon, now);
+        let released_clouds = guard.touch_instance(&key, &canon, now);
         let instance = guard.instances.get_mut(&key)?;
         if !instance.resolution.begin() {
             return None;
@@ -676,7 +854,7 @@ impl PlaybackPrefetchService {
             key,
             canon_path: canon,
             generation,
-            released_previous_cloud,
+            released_clouds,
         })
     }
 
@@ -699,12 +877,14 @@ impl PlaybackPrefetchService {
         }
         let resolved = client.resolve_file(path).await;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = guard.next_instance_seq();
         let inst = guard.current_instance_mut(key, generation)?;
         inst.resolution.finish(resolved.as_ref().err());
         match resolved {
             Ok((cloud_path, size)) => {
                 inst.cloud_path = Some(cloud_path.clone());
                 inst.last_seen = Instant::now();
+                inst.last_used_seq = seq;
                 Some((cloud_path, size))
             }
             Err(error) => {
@@ -722,7 +902,7 @@ impl PlaybackPrefetchService {
         cfg: &CloudDriveConfig,
         token: StartedPlaybackToken,
     ) {
-        if let Some(prev_cloud) = token.released_previous_cloud {
+        for prev_cloud in token.released_clouds {
             self.cancel_and_close_if_unused(client, &prev_cloud, None)
                 .await;
         }
@@ -794,10 +974,17 @@ impl PlaybackPrefetchService {
         position_ticks: i64,
         run_time_ticks: Option<i64>,
     ) -> Option<ProgressAction> {
-        if !cfg.enable_playback_prefetch || server_path.is_empty() {
+        if !cfg.enable_playback_prefetch
+            || server_path.is_empty()
+            || server_path.len() > MAX_DIRECT_PATH_BYTES
+            || !key.is_valid()
+        {
             return None;
         }
         let canon = PathFormat::canonical(server_path)?;
+        if canon.len() > MAX_DIRECT_PATH_BYTES {
+            return None;
+        }
 
         let past_threshold = run_time_ticks.is_some_and(|rt| {
             rt > 0
@@ -815,7 +1002,7 @@ impl PlaybackPrefetchService {
             return None;
         }
 
-        let released_previous_cloud = guard.touch_instance(&key, &canon, now);
+        let released_clouds = guard.touch_instance(&key, &canon, now);
         let inst = guard.instances.get_mut(&key)?;
         let resolve = inst.cloud_path.is_none();
         if resolve && !inst.resolution.begin() {
@@ -835,7 +1022,7 @@ impl PlaybackPrefetchService {
             generation,
             cached_cloud_path: inst.cloud_path.clone(),
             trigger_next_hint,
-            released_previous_cloud,
+            released_clouds,
         })
     }
 
@@ -845,7 +1032,7 @@ impl PlaybackPrefetchService {
         cfg: &CloudDriveConfig,
         action: ProgressAction,
     ) {
-        if let Some(prev_cloud) = action.released_previous_cloud {
+        for prev_cloud in action.released_clouds {
             self.cancel_and_close_if_unused(client, &prev_cloud, None)
                 .await;
         }
@@ -1812,5 +1999,131 @@ mod tests {
         let entry = state.recent.back().unwrap();
         assert!(entry.len() <= MAX_RECENT_ENTRY_BYTES + 16);
         assert!(entry.ends_with("..."));
+    }
+
+    #[test]
+    fn play_session_id_length_limit_and_instance_lru_eviction_release_only_unreferenced_readers() {
+        let exact = "a".repeat(MAX_PLAY_SESSION_ID_BYTES);
+        let oversized = "a".repeat(MAX_PLAY_SESSION_ID_BYTES + 1);
+        assert!(PlaybackInstanceKey::try_new("s1", Some(&exact)).is_some());
+        assert!(PlaybackInstanceKey::try_new("s1", Some(&oversized)).is_none());
+        assert!(PlaybackInstanceKey::try_new("", Some("p1")).is_none());
+        assert!(PlaybackInstanceKey::try_new("s1", None).is_some());
+
+        let svc = PlaybackPrefetchService::new();
+        let cfg = CloudDriveConfig {
+            enable_playback_prefetch: true,
+            ..Default::default()
+        };
+        assert!(
+            svc.begin_start(
+                &cfg,
+                PlaybackInstanceKey::new("s1", Some(&oversized)),
+                "/CloudNAS/movie.mkv"
+            )
+            .is_none()
+        );
+        assert!(
+            svc.begin_progress(
+                &cfg,
+                PlaybackInstanceKey::new("s1", Some(&oversized)),
+                "/CloudNAS/movie.mkv",
+                50,
+                Some(100)
+            )
+            .is_none()
+        );
+        assert!(svc.state.lock().unwrap().instances.is_empty());
+
+        // Per-session and global LRU eviction ordered by oldest `last_seen`.
+        let mut state = PrefetchState::default();
+        let t0 = Instant::now();
+        let k1 = PlaybackInstanceKey::new("s1", Some("p1"));
+        let k2 = PlaybackInstanceKey::new("s1", Some("p2"));
+        let k3 = PlaybackInstanceKey::new("s1", Some("p3"));
+        let k4 = PlaybackInstanceKey::new("s2", Some("p4"));
+        let k5 = PlaybackInstanceKey::new("s3", Some("p5"));
+
+        assert!(state.touch_instance_bounded(&k1, "/a", t0, 2, 3).is_empty());
+        state.instances.get_mut(&k1).unwrap().cloud_path = Some("/cloud/a".into());
+        assert!(
+            state
+                .touch_instance_bounded(&k2, "/b", t0 + Duration::from_secs(1), 2, 3)
+                .is_empty()
+        );
+        state.instances.get_mut(&k2).unwrap().cloud_path = Some("/cloud/b".into());
+        // Refresh k1 so k2 becomes the oldest in session s1.
+        assert!(
+            state
+                .touch_instance_bounded(&k1, "/a", t0 + Duration::from_secs(2), 2, 3)
+                .is_empty()
+        );
+        let evicted = state.touch_instance_bounded(&k3, "/c", t0 + Duration::from_secs(3), 2, 3);
+        assert_eq!(evicted, vec!["/cloud/b".to_string()]);
+        assert_eq!(state.instances.len(), 2);
+        assert!(state.instances.contains_key(&k1) && state.instances.contains_key(&k3));
+        state.instances.get_mut(&k3).unwrap().cloud_path = Some("/cloud/c".into());
+
+        // Session s2 also references `/cloud/a`, filling global capacity (3).
+        assert!(
+            state
+                .touch_instance_bounded(&k4, "/a", t0 + Duration::from_secs(4), 2, 3)
+                .is_empty()
+        );
+        state.instances.get_mut(&k4).unwrap().cloud_path = Some("/cloud/a".into());
+        // Adding s3/p5 evicts globally oldest (s1/p1), but `/cloud/a` is still held by s2/p4.
+        let shared_evict =
+            state.touch_instance_bounded(&k5, "/d", t0 + Duration::from_secs(5), 2, 3);
+        assert!(shared_evict.is_empty());
+        assert!(!state.instances.contains_key(&k1));
+        assert_eq!(state.instances.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn per_session_eviction_closes_evicted_reader_on_clouddrive() {
+        let state = base_state();
+        state.files.lock().unwrap().push(MockCloudFile {
+            name: "New.mkv".into(),
+            full_path: "/115/Movies/New.mkv".into(),
+            size: 50 * 1024 * 1024,
+            is_dir: false,
+            cloud_api: None,
+        });
+        let server = MockServer::start(state.clone()).await;
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
+            ..Default::default()
+        };
+        let client = CloudDriveClient::new(cfg.clone()).unwrap();
+        let svc = PlaybackPrefetchService::new();
+
+        {
+            let mut guard = svc.state.lock().unwrap();
+            let base = Instant::now();
+            for i in 0..MAX_INSTANCES_PER_SESSION {
+                let key = PlaybackInstanceKey::new("s1", Some(&format!("p-{i}")));
+                let path = format!("/CloudNAS/115/Movies/Old-{i}.mkv");
+                let at = base + Duration::from_secs(i as u64);
+                guard.touch_instance(&key, &path, at);
+                guard.instances.get_mut(&key).unwrap().cloud_path =
+                    Some(format!("/115/Movies/Old-{i}.mkv"));
+            }
+            assert_eq!(guard.instances.len(), MAX_INSTANCES_PER_SESSION);
+        }
+
+        let incoming = PlaybackInstanceKey::new("s1", Some("p-new"));
+        svc.on_playback_start(&client, &cfg, incoming, "/CloudNAS/115/Movies/New.mkv")
+            .await;
+
+        assert_eq!(
+            svc.state.lock().unwrap().instances.len(),
+            MAX_INSTANCES_PER_SESSION
+        );
+        assert_eq!(
+            state.closed_readers.lock().unwrap().as_slice(),
+            &["/115/Movies/Old-0.mkv".to_string()]
+        );
     }
 }

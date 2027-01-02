@@ -5,7 +5,9 @@ mod extraction;
 mod management;
 use crate::{AppError, AppResult, delivery::DeliverySource, temp_file::TempFileGuard};
 pub use attachments::*;
-pub use cache::{read_resolved_subtitle, read_subtitle_payload};
+pub use cache::read_resolved_subtitle;
+#[cfg(any(test, feature = "test-support"))]
+pub use cache::read_subtitle_payload;
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::concurrency::lock_unpoisoned;
 use emby_media::subtitle::{

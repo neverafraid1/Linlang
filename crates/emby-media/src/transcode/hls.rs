@@ -157,6 +157,8 @@ impl TranscodeManager {
         normalized.logical_input = existing.params.logical_input.clone();
         normalized.content_revision = existing.params.content_revision;
         normalized.source_video_codec = existing.params.source_video_codec.clone();
+        normalized.source_video_bit_depth = existing.params.source_video_bit_depth;
+        normalized.source_video_profile = existing.params.source_video_profile.clone();
         normalized.tracks = existing.params.tracks;
         if normalized.tracks == crate::playback::plan::TrackInventory::AudioOnly {
             normalized.hw_accel = None;

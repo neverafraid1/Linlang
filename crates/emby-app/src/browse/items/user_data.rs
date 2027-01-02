@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::hierarchy::visible_collection_count;
+use super::hierarchy::is_collection_visible_to_user;
 use super::query::parse_item_resource_id;
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
@@ -63,9 +63,11 @@ pub async fn set_favorite(
                 (default_user_data_with_favorite(is_favorite), changed)
             }
             Some(MediaResourceKind::Collection) => {
-                if visible_collection_count(&state, user_id, auth.is_admin, None, &[item_id])
-                    .await?
-                    == 0
+                let viewer_is_admin =
+                    emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id)
+                        .await?
+                        .is_admin;
+                if !is_collection_visible_to_user(&state, user_id, viewer_is_admin, item_id).await?
                 {
                     return Err(AppError::NotFound(format!("Item {id_str} not found")));
                 }

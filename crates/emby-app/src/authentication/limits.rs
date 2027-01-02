@@ -1,10 +1,27 @@
 use emby_core::concurrency::lock_unpoisoned;
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
+
+/// Shared fallback bucket key for non-LAN callers whose client IP could not be
+/// resolved (for example a malformed `X-Forwarded-For: unknown` header behind a
+/// reverse proxy), ensuring malformed forwarding headers never bypass rate
+/// limiting.
+pub const UNKNOWN_REMOTE_RATE_LIMIT_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+/// Resolve the rate-limiter IP key: LAN callers are exempt (`None`), while
+/// every non-LAN caller enters [`LoginRateLimiter`] (falling back to
+/// [`UNKNOWN_REMOTE_RATE_LIMIT_IP`] when `client_ip` is unresolved).
+pub fn effective_rate_limit_ip(client_ip: Option<IpAddr>, is_lan: bool) -> Option<IpAddr> {
+    if is_lan {
+        None
+    } else {
+        Some(client_ip.unwrap_or(UNKNOWN_REMOTE_RATE_LIMIT_IP))
+    }
+}
 const LOGIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 const LOGIN_ACCOUNT_MAX_FAILURES: u32 = 5;
 const LOGIN_ACCOUNT_LOCKOUT: Duration = Duration::from_secs(5 * 60);
@@ -573,6 +590,26 @@ mod tests {
             .map_err(|_| "bob bind should succeed")?;
         bob.record_success();
         assert!(LoginRateLimiter::try_acquire_at(&limiter, now, ip, "bob").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn effective_rate_limit_ip_never_exempts_unresolved_non_lan_clients()
+    -> Result<(), std::net::AddrParseError> {
+        let lan_ip: IpAddr = "192.168.1.10".parse()?;
+        let wan_ip: IpAddr = "203.0.113.5".parse()?;
+
+        assert_eq!(effective_rate_limit_ip(Some(lan_ip), true), None);
+        assert_eq!(effective_rate_limit_ip(None, true), None);
+        assert_eq!(effective_rate_limit_ip(Some(wan_ip), false), Some(wan_ip));
+        assert_eq!(
+            effective_rate_limit_ip(None, false),
+            Some(UNKNOWN_REMOTE_RATE_LIMIT_IP)
+        );
+        assert_eq!(
+            normalize_rate_limit_ip(UNKNOWN_REMOTE_RATE_LIMIT_IP),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
         Ok(())
     }
 }

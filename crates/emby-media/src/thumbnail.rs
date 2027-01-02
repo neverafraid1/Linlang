@@ -346,119 +346,33 @@ pub(crate) enum SubprocessOutcome {
     Cancelled,
 }
 
-enum WaitResult {
-    Exited(std::process::ExitStatus),
-    TimedOut,
-    Cancelled,
-    IoError(std::io::Error),
-}
-
-const MAX_CAPTURED_STDOUT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
-
-async fn read_pipe_bounded(
-    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-    limit: usize,
-) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let Some(pipe) = pipe else {
-        return Ok(Vec::new());
-    };
-    let mut buf = Vec::new();
-    let mut limited = pipe.take(limit as u64);
-    limited.read_to_end(&mut buf).await?;
-    let mut rest = limited.into_inner();
-    let mut discard = [0_u8; 4096];
-    while rest.read(&mut discard).await? > 0 {}
-    Ok(buf)
-}
-
-async fn wait_child_with_timeout_and_cancel(
-    child: &mut tokio::process::Child,
-    timeout: std::time::Duration,
-    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> WaitResult {
-    let wait_with_timeout = async {
-        match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(status)) => WaitResult::Exited(status),
-            Ok(Err(err)) => WaitResult::IoError(err),
-            Err(_) => WaitResult::TimedOut,
-        }
-    };
-    let Some(rx) = cancel_rx else {
-        return wait_with_timeout.await;
-    };
-    let mut rx = rx.clone();
-    if *rx.borrow() {
-        return WaitResult::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        _ = rx.wait_for(|cancelled| *cancelled) => WaitResult::Cancelled,
-        outcome = wait_with_timeout => outcome,
-    }
-}
-
 /// Shared cancellable subprocess runner for chapter and BIF extraction.
 ///
-/// Drains stdout/stderr concurrently to prevent pipe deadlocks and ALWAYS
-/// kills and reaps the child (`child.kill().await`) before returning on
-/// timeout, cancellation, or wait error so callers can safely clean up
-/// temporary files without racing a still-running FFmpeg process.
+/// Delegates to [`crate::process::run_cancellable_output`] so stdout/stderr
+/// draining, kernel-level child reaping (`start_kill()` + `wait().await`), and
+/// stderr URL redaction are enforced in one place.
 pub(crate) async fn run_cancellable_output(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: std::time::Duration,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> std::io::Result<SubprocessOutcome> {
-    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-        return Ok(SubprocessOutcome::Cancelled);
-    }
-    let mut child = command.spawn()?;
-    let stdout_task = tokio::spawn(read_pipe_bounded(
-        child.stdout.take(),
-        MAX_CAPTURED_STDOUT_BYTES,
-    ));
-    let stderr_task = tokio::spawn(read_pipe_bounded(
-        child.stderr.take(),
-        MAX_CAPTURED_STDERR_BYTES,
-    ));
-
-    match wait_child_with_timeout_and_cancel(&mut child, timeout, cancel_rx).await {
-        WaitResult::Exited(status) => {
-            let stdout = stdout_task
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            let stderr = stderr_task
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+    match crate::process::run_cancellable_output(
+        command,
+        timeout,
+        cancel_rx,
+        crate::process::SubprocessOutputLimits::default(),
+    )
+    .await?
+    {
+        crate::process::SubprocessOutcome::Exited(output) => {
             Ok(SubprocessOutcome::Exited(std::process::Output {
-                status,
-                stdout,
-                stderr,
+                status: output.status,
+                stdout: output.stdout,
+                stderr: output.stderr.into_bytes(),
             }))
         }
-        WaitResult::TimedOut => {
-            let _ = child.kill().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            Ok(SubprocessOutcome::TimedOut)
-        }
-        WaitResult::Cancelled => {
-            let _ = child.kill().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            Ok(SubprocessOutcome::Cancelled)
-        }
-        WaitResult::IoError(err) => {
-            let _ = child.kill().await;
-            stdout_task.abort();
-            stderr_task.abort();
-            Err(err)
-        }
+        crate::process::SubprocessOutcome::TimedOut => Ok(SubprocessOutcome::TimedOut),
+        crate::process::SubprocessOutcome::Cancelled => Ok(SubprocessOutcome::Cancelled),
     }
 }
 

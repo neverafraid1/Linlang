@@ -174,7 +174,7 @@ fn apply_display_preferences_edit(
 ) -> DbResult<()> {
     validate_key_lengths_db(id, client)?;
     let config_obj = config
-        .as_object_mut()
+        .as_object()
         .ok_or_else(|| DbError::InternalError("Invalid user configuration JSON".into()))?;
     let existing_section = match config_obj.get("DisplayPreferences") {
         Some(Value::Object(section)) => Some(section),
@@ -204,7 +204,11 @@ fn apply_display_preferences_edit(
         .ok_or_else(|| DbError::InternalError("Invalid display preferences by client".into()))?;
     clients.insert(key, encoded);
     validate_display_preferences_subtree(&candidate)?;
-    config_obj.insert("DisplayPreferences".into(), Value::Object(candidate));
+    let mut next_config = config_obj.clone();
+    next_config.insert("DisplayPreferences".into(), Value::Object(candidate));
+    let next_value = Value::Object(next_config);
+    crate::user_helpers::validate_total_configuration_bytes(&next_value)?;
+    *config = next_value;
     Ok(())
 }
 

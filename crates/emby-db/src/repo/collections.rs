@@ -2193,13 +2193,11 @@ pub async fn upsert_tmdb_collection(
 ) -> DbResult<(i64, bool)> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     // Tier 1 advisory lock -> Tier 2a/2c version/entity locks -> Tier 3 collection writes.
-    // arch-guard: allow-raw-sql(PostgreSQL transaction advisory lock on the shared TMDB collection namespace)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT pg_advisory_xact_lock(hashtext('linlang:tmdb_collection:' || $1))",
-        [tmdb_collection_id.into()],
-    );
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    super::lock_text_advisory_orm(
+        &tx,
+        &format!("linlang:tmdb_collection:{tmdb_collection_id}"),
+    )
+    .await?;
     let content_ids = resolve_ordered_unique_keys_orm(&tx, item_ids).await?;
     let existing = tmdb_collection(tmdb_collection_id)
         .select_only()

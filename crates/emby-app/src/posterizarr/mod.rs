@@ -2,8 +2,8 @@ mod config;
 pub mod dispatcher;
 pub mod ws_sync;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::error::{AppError, AppResult};
@@ -13,7 +13,7 @@ use emby_dto::admin::{
     PosterizarrConfigView, PosterizarrLogEntry, PosterizarrTestRequest, PosterizarrTestResult,
     PosterizarrWsStatus, UpdatePosterizarrConfigPayload,
 };
-use emby_metadata::posterizarr::http_client;
+use emby_metadata::posterizarr::shared_http_client;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -279,24 +279,6 @@ pub(super) struct PostArrError {
     pub(super) retryable: bool,
 }
 
-const MAX_CACHED_WEBHOOK_CLIENTS: usize = 16;
-static POSTERIZARR_WEBHOOK_CLIENTS: OnceLock<Mutex<HashMap<u64, reqwest::Client>>> =
-    OnceLock::new();
-
-fn cached_webhook_client(timeout_ms: u64) -> Result<reqwest::Client, &'static str> {
-    let clamped = timeout_ms.clamp(1_000, 30_000);
-    let cache = POSTERIZARR_WEBHOOK_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(existing) = lock_unpoisoned(cache).get(&clamped).cloned() {
-        return Ok(existing);
-    }
-    let built = http_client(clamped, "")?;
-    let mut guard = lock_unpoisoned(cache);
-    if guard.len() >= MAX_CACHED_WEBHOOK_CLIENTS && !guard.contains_key(&clamped) {
-        guard.clear();
-    }
-    Ok(guard.entry(clamped).or_insert(built).clone())
-}
-
 fn classify_webhook_status(status: u16) -> Result<(), PostArrError> {
     match status {
         200..=299 => Ok(()),
@@ -327,7 +309,7 @@ async fn post_arr(config: &PosterizarrConfig, body: &Value) -> Result<(), PostAr
         header.set_sensitive(true);
         Some(header)
     };
-    let client = cached_webhook_client(config.timeout_ms).map_err(|message| PostArrError {
+    let client = shared_http_client(config.timeout_ms).map_err(|message| PostArrError {
         message,
         retryable: false,
     })?;
@@ -412,15 +394,10 @@ mod tests {
     }
 
     #[test]
-    fn webhook_client_cache_reuses_timeout_buckets_and_classifies_retryable_statuses() {
-        let c1 = cached_webhook_client(500).expect("clamped to 1000ms");
-        let c2 = cached_webhook_client(1_000).expect("same 1000ms bucket");
-        let _c3 = cached_webhook_client(5_000).expect("5000ms bucket");
-        // Verify cache stores distinct normalized timeout entries without rebuilding duplicates.
-        let cache = POSTERIZARR_WEBHOOK_CLIENTS.get().unwrap();
-        assert!(lock_unpoisoned(cache).contains_key(&1_000));
-        assert!(lock_unpoisoned(cache).contains_key(&5_000));
-        drop((c1, c2));
+    fn webhook_client_uses_shared_timeout_pool_and_classifies_retryable_statuses() {
+        let _c1 = shared_http_client(500).expect("clamped to 1000ms");
+        let _c2 = shared_http_client(1_000).expect("same 1000ms bucket");
+        let _c3 = shared_http_client(5_000).expect("5000ms bucket");
 
         assert_eq!(classify_webhook_status(200), Ok(()));
         for retryable_status in [408, 429, 503] {

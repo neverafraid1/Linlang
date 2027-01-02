@@ -8,11 +8,15 @@
 //! `build.rs` / `NormalizeEmbyPath` automatically handles `/emby` prefix and
 //! case-insensitive matching.
 
-use crate::{ApiResult, access::require_admin, middleware::auth::AuthenticatedUser};
+use crate::{
+    ApiResult,
+    access::{AdminUser, require_admin_layer},
+};
 use axum::{
     Json, Router,
-    extract::{Extension, Path, Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
+    middleware::from_fn,
     response::IntoResponse,
     routing::{delete, get, post},
 };
@@ -34,14 +38,8 @@ pub fn router() -> Router<Reports> {
             "/user_usage_stats/{breakdown_type}/BreakdownReport",
             get(emby_breakdown_report),
         )
-        .route(
-            "/user_usage_stats/MoviesReport",
-            get(|s, a, q| emby_top_media_report(s, a, q, true)),
-        )
-        .route(
-            "/user_usage_stats/TvShowsReport",
-            get(|s, a, q| emby_top_media_report(s, a, q, false)),
-        )
+        .route("/user_usage_stats/MoviesReport", get(emby_movies_report))
+        .route("/user_usage_stats/TvShowsReport", get(emby_tv_shows_report))
         .route("/user_usage_stats/user_activity", get(emby_user_activity))
         .route("/user_usage_stats/UserPlaylist", get(emby_user_playlist))
         .route(
@@ -70,147 +68,137 @@ pub fn router() -> Router<Reports> {
             get(admin_get_settings).post(admin_update_settings),
         )
         .route("/Linlang/PlaybackStats/Cleanup", post(admin_cleanup))
+        .route_layer(from_fn(require_admin_layer))
 }
 
 async fn emby_play_activity(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<EmbyPlayActivityQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_play_activity(&state, q).await?))
 }
 async fn emby_hourly_report(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_hourly_report(&state, q).await?))
 }
 async fn emby_breakdown_report(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(breakdown_type): Path<String>,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(
         reports::emby_breakdown_report(&state, breakdown_type, q).await?,
     ))
 }
-async fn emby_top_media_report(
+async fn emby_movies_report(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
-    is_movies: bool,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
+    Ok(Json(reports::emby_top_media_report(&state, q, true).await?))
+}
+async fn emby_tv_shows_report(
+    State(state): State<Reports>,
+    _admin: AdminUser,
+    Query(q): Query<EmbyFilteredWindowQuery>,
+) -> ApiResult<impl IntoResponse> {
     Ok(Json(
-        reports::emby_top_media_report(&state, q, is_movies).await?,
+        reports::emby_top_media_report(&state, q, false).await?,
     ))
 }
 async fn emby_user_activity(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_user_activity(&state, q).await?))
 }
 async fn emby_user_playlist(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<EmbyUserPlaylistQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_user_playlist(&state, q).await?))
 }
 async fn emby_user_day_items(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path((user_id_raw, date_str)): Path<(String, String)>,
     Query(q): Query<EmbyDayItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(
         reports::emby_user_day_items(&state, (user_id_raw, date_str), q).await?,
     ))
 }
 async fn emby_user_list(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_user_list(&state).await?))
 }
 async fn emby_user_manage(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path((action, id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_user_manage(&state, (action, id)).await?))
 }
 async fn emby_type_filter_list(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_type_filter_list(&state).await?))
 }
 async fn emby_session_list(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     Ok(Json(reports::emby_session_list(&state).await?))
 }
 async fn admin_summary(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<PlaybackStatsSummaryQuery>,
 ) -> ApiResult<Json<PlaybackStatsSummary>> {
-    require_admin(&auth)?;
     Ok(Json(reports::admin_summary(&state, q).await?))
 }
 async fn admin_history(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Query(q): Query<PlaybackHistoryQuery>,
 ) -> ApiResult<Json<PlaybackHistoryPage>> {
-    require_admin(&auth)?;
     Ok(Json(reports::admin_history(&state, q).await?))
 }
 async fn admin_delete_history_item(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     reports::admin_delete_history_item(&state, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn admin_get_settings(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<PlaybackStatsSettings>> {
-    require_admin(&auth)?;
     Ok(Json(reports::admin_get_settings(&state).await?))
 }
 async fn admin_update_settings(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<UpdatePlaybackStatsSettingsPayload>,
 ) -> ApiResult<Json<PlaybackStatsSettings>> {
-    require_admin(&auth)?;
     Ok(Json(reports::admin_update_settings(&state, body).await?))
 }
 async fn admin_cleanup(
     State(state): State<Reports>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<PlaybackStatsCleanupRequest>,
 ) -> ApiResult<Json<PlaybackStatsCleanupResult>> {
-    require_admin(&auth)?;
     Ok(Json(reports::admin_cleanup(&state, body).await?))
 }

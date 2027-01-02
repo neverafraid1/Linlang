@@ -203,7 +203,7 @@ fn has_unix_path(text: &str) -> bool {
     false
 }
 
-// Omit the whole field if a title or task error contains a private path.
+// Omit the whole field if a title or task error contains a private path or credential.
 pub(super) fn display_text(raw: &str) -> Option<&str> {
     let text = raw.trim();
     if text.is_empty()
@@ -212,6 +212,7 @@ pub(super) fn display_text(raw: &str) -> Option<&str> {
         || has_windows_drive_path(text)
         || has_unix_path(text)
         || text.split_whitespace().any(looks_like_unix_path_token)
+        || emby_core::redaction::redact_log_text(text) != text
     {
         return None;
     }
@@ -222,11 +223,7 @@ pub(super) fn display_text(raw: &str) -> Option<&str> {
 /// unsafe fields entirely on both transports, before any HTML encoding.
 pub(super) fn archive_display_text(raw: &str) -> Option<&str> {
     let text = display_text(raw)?;
-    if text.starts_with('/')
-        || text.contains("./")
-        || text.contains("//")
-        || emby_core::redaction::redact_log_text(text) != text
-    {
+    if text.starts_with('/') || text.contains("./") || text.contains("//") {
         return None;
     }
     Some(text)
@@ -786,8 +783,13 @@ pub(super) fn build_task_payload(
         TaskWebhookKind::Failed => (format!("{task_name} failed"), "Error"),
         TaskWebhookKind::Cancelled => (format!("{task_name} cancelled"), "Warning"),
     };
+    let description = error_message
+        .as_deref()
+        .and_then(archive_display_text)
+        .map(str::to_owned)
+        .or_else(|| Some(format!("Task key: {task_key}")));
     WebhookPayload {
-        description: error_message.or_else(|| Some(format!("Task key: {task_key}"))),
+        description,
         severity: severity.to_string(),
         ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
     }
@@ -1110,5 +1112,78 @@ mod tests {
         assert_eq!(raw.content_type, "application/json; charset=utf-8");
         assert_eq!(raw.parts.len(), 1);
         assert!(raw.parts[0].name.is_none());
+    }
+
+    #[test]
+    fn display_text_and_task_payload_hide_private_paths_urls_and_credentials() {
+        for unsafe_text in [
+            "无法打开 /nas/private/film.mkv",
+            r"Failed to read C:\private\film.mkv",
+            "Failed to read ./private/config.json",
+            "Upstream https://user:pass@internal.lan/api failed",
+            "Upstream rejected Authorization: Bearer super-secret",
+            "Upstream error: api_key=super-secret",
+            "token=super-secret",
+            "password=super-secret",
+        ] {
+            if !unsafe_text.contains("./") {
+                assert!(
+                    display_text(unsafe_text).is_none(),
+                    "display_text must reject {unsafe_text}"
+                );
+            }
+            let payload = build_task_payload(
+                TaskWebhookKind::Failed,
+                "Metadata Refresh".into(),
+                "RefreshMetadata".into(),
+                Some(unsafe_text.into()),
+                "Linlang",
+                "srv-1",
+            );
+            assert_eq!(
+                payload.description.as_deref(),
+                Some("Task key: RefreshMetadata"),
+                "unsafe task error must fall back to safe task key summary: {unsafe_text}"
+            );
+            assert!(
+                !payload
+                    .description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("secret")
+                    && !payload
+                        .description
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("private"),
+                "{unsafe_text}"
+            );
+        }
+
+        let safe = build_task_payload(
+            TaskWebhookKind::Failed,
+            "Metadata Refresh".into(),
+            "RefreshMetadata".into(),
+            Some("  TMDB service unavailable (HTTP 503)  ".into()),
+            "Linlang",
+            "srv-1",
+        );
+        assert_eq!(
+            safe.description.as_deref(),
+            Some("TMDB service unavailable (HTTP 503)")
+        );
+
+        let completed = build_task_payload(
+            TaskWebhookKind::Completed,
+            "Library Scan".into(),
+            "RefreshLibrary".into(),
+            None,
+            "Linlang",
+            "srv-1",
+        );
+        assert_eq!(
+            completed.description.as_deref(),
+            Some("Task key: RefreshLibrary")
+        );
     }
 }

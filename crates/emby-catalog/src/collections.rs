@@ -3,14 +3,14 @@ use crate::{
     SearchSortFlags,
     access::{AccessService, UserAccessContext, require_items_access},
     lists::{ListAccessError, ListActor},
-    presentation::{emby_date, stable_tag},
+    presentation::{emby_date, normalize_provider_ids, stable_tag},
     projection::{ItemProjection, item_projector, requested_fields},
     user_data::default_user_data_with_favorite,
 };
 use emby_db::{DbError, DbResult, PgPool, repo::collections};
 use emby_dto::{base_item::BaseItemDto, media_source::ExternalUrl};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use uuid::Uuid;
 
 pub struct OwnedCollection<'a> {
@@ -217,7 +217,7 @@ pub async fn browse(
                 image_tags.remove(&collection.id).unwrap_or_default();
             let collection_name = collection.name.clone();
             let collection_etag = collection_etag(&collection);
-            let provider_ids = normalize_collection_provider_ids(&collection.provider_ids);
+            let provider_ids = normalize_provider_ids(&collection.provider_ids);
             let external_urls = collection_external_urls_from_providers(&provider_ids);
             let overview = collection
                 .overview
@@ -280,22 +280,77 @@ pub async fn browse(
 }
 
 type CollectionImages = (HashMap<String, String>, Vec<String>);
+
+fn canonical_collection_image_type(image_type: &str) -> String {
+    let trimmed = image_type.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "primary" => "Primary".to_owned(),
+        "backdrop" => "Backdrop".to_owned(),
+        "logo" => "Logo".to_owned(),
+        "thumb" => "Thumb".to_owned(),
+        "banner" => "Banner".to_owned(),
+        "art" => "Art".to_owned(),
+        "disc" => "Disc".to_owned(),
+        "box" => "Box".to_owned(),
+        "boxrear" => "BoxRear".to_owned(),
+        "menu" => "Menu".to_owned(),
+        "screenshot" => "Screenshot".to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
+
+#[derive(Default)]
+struct StagedCollectionImages {
+    image_tags: HashMap<String, (bool, String)>,
+    backdrop_tags: Vec<String>,
+}
+
+fn collect_collection_image_tags(
+    rows: Vec<(i64, String, String)>,
+) -> HashMap<i64, CollectionImages> {
+    let mut staged: HashMap<i64, StagedCollectionImages> = HashMap::new();
+    for (collection_id, image_type, tag) in rows {
+        let trimmed = image_type.trim();
+        let canonical = canonical_collection_image_type(trimmed);
+        if canonical.is_empty() {
+            continue;
+        }
+        let is_exact = canonical == trimmed;
+        let entry = staged.entry(collection_id).or_default();
+        if canonical == "Backdrop" {
+            entry.backdrop_tags.push(tag);
+        } else {
+            match entry.image_tags.entry(canonical) {
+                Entry::Vacant(slot) => {
+                    slot.insert((is_exact, tag));
+                }
+                Entry::Occupied(mut slot) if is_exact && !slot.get().0 => {
+                    slot.insert((true, tag));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+    }
+    staged
+        .into_iter()
+        .map(|(id, bucket)| {
+            let flattened = bucket
+                .image_tags
+                .into_iter()
+                .map(|(key, (_, tag))| (key, tag))
+                .collect();
+            (id, (flattened, bucket.backdrop_tags))
+        })
+        .collect()
+}
+
 async fn collection_image_tags_for_ids(
     pool: &PgPool,
     collection_ids: &[i64],
 ) -> DbResult<HashMap<i64, CollectionImages>> {
     let rows =
         emby_db::repo::images::list_owner_image_tags(pool, "Collection", collection_ids).await?;
-    let mut tags: HashMap<i64, CollectionImages> = HashMap::new();
-    for (collection_id, image_type, tag) in rows {
-        let (image_tags, backdrop_tags) = tags.entry(collection_id).or_default();
-        if image_type.eq_ignore_ascii_case("Backdrop") {
-            backdrop_tags.push(tag);
-        } else {
-            image_tags.entry(image_type).or_insert(tag);
-        }
-    }
-    Ok(tags)
+    Ok(collect_collection_image_tags(rows))
 }
 
 fn collection_etag(collection: &emby_db::models::CollectionRow) -> String {
@@ -303,42 +358,6 @@ fn collection_etag(collection: &emby_db::models::CollectionRow) -> String {
         "{}:{}:{}:{}",
         collection.id, collection.date_modified, collection.name, collection.provider_ids
     ))
-}
-
-fn normalize_collection_provider_ids(raw: &Value) -> HashMap<String, String> {
-    let Some(obj) = raw.as_object() else {
-        return HashMap::new();
-    };
-    let mut out = HashMap::with_capacity(obj.len());
-    for (key, value) in obj {
-        let trimmed_key = key.trim();
-        if trimmed_key.is_empty() {
-            continue;
-        }
-        let val = match value {
-            Value::String(s) => {
-                let trimmed = s.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_owned())
-            }
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        };
-        if let Some(val) = val {
-            let canonical_key = if trimmed_key.eq_ignore_ascii_case("tmdb") {
-                "Tmdb".to_owned()
-            } else if trimmed_key.eq_ignore_ascii_case("imdb") {
-                "Imdb".to_owned()
-            } else if trimmed_key.eq_ignore_ascii_case("tvdb") {
-                "Tvdb".to_owned()
-            } else {
-                trimmed_key.to_owned()
-            };
-            if canonical_key == trimmed_key || !out.contains_key(&canonical_key) {
-                out.insert(canonical_key, val);
-            }
-        }
-    }
-    out
 }
 
 fn collection_external_urls_from_providers(
@@ -453,7 +472,7 @@ mod boxset_projection_tests {
 
     #[test]
     fn box_set_browse_projects_provider_ids_and_overview_when_requested() {
-        let providers = normalize_collection_provider_ids(&json!({
+        let providers = normalize_provider_ids(&json!({
             "tmdb": 10,
             "Imdb": "  ",
             "NullKey": null,
@@ -541,6 +560,85 @@ mod boxset_projection_tests {
         assert!(
             !browse.is_admin,
             "user-scoped admin query must keep SQL bypass disabled"
+        );
+    }
+
+    #[test]
+    fn collection_image_tags_normalize_known_types_to_pascal_case_and_fill_aspect_ratio() {
+        let collected = collect_collection_image_tags(vec![
+            (1, "primary".into(), "tag-primary".into()),
+            (1, "BACKDROP".into(), "tag-bg-0".into()),
+            (1, "backdrop".into(), "tag-bg-1".into()),
+            (1, "logo".into(), "tag-logo".into()),
+            (1, "THUMB".into(), "tag-thumb".into()),
+            (1, "banner".into(), "tag-banner".into()),
+            (1, "ART".into(), "tag-art".into()),
+            (1, "disc".into(), "tag-disc".into()),
+            (1, "BOX".into(), "tag-box".into()),
+            (1, "boxrear".into(), "tag-boxrear".into()),
+            (1, "MENU".into(), "tag-menu".into()),
+            (1, "screenshot".into(), "tag-shot".into()),
+            (1, "CustomKind".into(), "tag-custom".into()),
+            (1, "   ".into(), "tag-ignored".into()),
+            // Exact canonical PascalCase beats legacy uppercase while preserving index-0 order.
+            (2, "PRIMARY".into(), "legacy-upper".into()),
+            (2, "Primary".into(), "canonical-idx0".into()),
+            (2, "Primary".into(), "canonical-idx1".into()),
+            (2, "primary".into(), "legacy-lower".into()),
+        ]);
+
+        let (image_tags, backdrop_tags) = collected.get(&1).expect("collection 1 tags");
+        assert_eq!(*backdrop_tags, ["tag-bg-0", "tag-bg-1"]);
+        for (expected_key, expected_tag) in [
+            ("Primary", "tag-primary"),
+            ("Logo", "tag-logo"),
+            ("Thumb", "tag-thumb"),
+            ("Banner", "tag-banner"),
+            ("Art", "tag-art"),
+            ("Disc", "tag-disc"),
+            ("Box", "tag-box"),
+            ("BoxRear", "tag-boxrear"),
+            ("Menu", "tag-menu"),
+            ("Screenshot", "tag-shot"),
+            ("CustomKind", "tag-custom"),
+        ] {
+            assert_eq!(
+                image_tags.get(expected_key).map(String::as_str),
+                Some(expected_tag),
+                "expected canonical key {expected_key}"
+            );
+        }
+        assert!(!image_tags.contains_key("primary"));
+        assert!(!image_tags.contains_key("Backdrop"));
+
+        let has_primary_image = image_tags.contains_key("Primary");
+        assert!(has_primary_image);
+        let dto = BaseItemDto {
+            id: Some("1".into()),
+            name: Some("Sci-Fi".into()),
+            server_id: Some("srv".into()),
+            image_tags: image_tags.clone(),
+            backdrop_image_tags: backdrop_tags.clone(),
+            primary_image_aspect_ratio: has_primary_image.then_some(2.0 / 3.0),
+            item_type: Some("BoxSet".into()),
+            is_folder: Some(true),
+            ..Default::default()
+        };
+        let projected = crate::projection::project_item_dto_with_image_options(
+            dto,
+            ItemProjection::Browse,
+            Some("PrimaryImageAspectRatio"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(projected["ImageTags"]["Primary"], "tag-primary");
+        assert_eq!(projected["PrimaryImageAspectRatio"], json!(2.0 / 3.0));
+
+        let (c2_tags, _) = collected.get(&2).expect("collection 2 tags");
+        assert_eq!(
+            c2_tags.get("Primary").map(String::as_str),
+            Some("canonical-idx0")
         );
     }
 }

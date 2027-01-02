@@ -415,7 +415,7 @@ impl std::fmt::Debug for UserNotificationRow {
 // user_scrobble_accounts (Trakt & DuckLog)
 // ============================================================
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UserScrobbleAccountRow {
     pub user_id: Uuid,
     pub provider: String,
@@ -439,6 +439,35 @@ pub struct UserScrobbleAccountRow {
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for UserScrobbleAccountRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserScrobbleAccountRow")
+            .field("user_id", &self.user_id)
+            .field("provider", &self.provider)
+            .field("enabled", &self.enabled)
+            .field("remote_username", &self.remote_username)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("token_expires_at", &self.token_expires_at)
+            .field("scrobble_enabled", &self.scrobble_enabled)
+            .field("sync_manual_playstate", &self.sync_manual_playstate)
+            .field("sync_favorites", &self.sync_favorites)
+            .field("sync_collection", &self.sync_collection)
+            .field("import_watched_enabled", &self.import_watched_enabled)
+            .field("import_playback_progress", &self.import_playback_progress)
+            .field("skip_unwatched_import", &self.skip_unwatched_import)
+            .field("excluded_library_ids", &self.excluded_library_ids)
+            .field("binding_version", &self.binding_version)
+            .field("last_activities", &self.last_activities)
+            .field("last_etags", &self.last_etags)
+            .field("last_sync_at", &self.last_sync_at)
+            .field("last_error", &self.last_error)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -609,5 +638,46 @@ pub(crate) mod notification_tests {
     #[test]
     fn user_notification_row_debug_redacts_options_and_headers() {
         assert_redacted(&sample_row(), &["created_at: ", "updated_at: "]);
+    }
+
+    #[test]
+    fn user_scrobble_account_row_debug_redacts_tokens() {
+        let row = UserScrobbleAccountRow {
+            user_id: Uuid::from_u128(7),
+            provider: "trakt".into(),
+            enabled: true,
+            remote_username: Some("ada".into()),
+            access_token: "trakt-access-secret".into(),
+            refresh_token: "trakt-refresh-secret".into(),
+            token_expires_at: DateTime::UNIX_EPOCH,
+            scrobble_enabled: true,
+            sync_manual_playstate: false,
+            sync_favorites: false,
+            sync_collection: false,
+            import_watched_enabled: false,
+            import_playback_progress: false,
+            skip_unwatched_import: false,
+            excluded_library_ids: vec![10],
+            binding_version: 3,
+            last_activities: json!({}),
+            last_etags: json!({}),
+            last_sync_at: None,
+            last_error: None,
+            created_at: DateTime::UNIX_EPOCH,
+            updated_at: DateTime::UNIX_EPOCH,
+        };
+        for rendered in [format!("{row:?}"), format!("{row:#?}")] {
+            assert!(rendered.contains(r#"provider: "trakt""#), "{rendered}");
+            assert!(
+                rendered.contains(r#"access_token: "[REDACTED]""#),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(r#"refresh_token: "[REDACTED]""#),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("trakt-access-secret"), "{rendered}");
+            assert!(!rendered.contains("trakt-refresh-secret"), "{rendered}");
+        }
     }
 }

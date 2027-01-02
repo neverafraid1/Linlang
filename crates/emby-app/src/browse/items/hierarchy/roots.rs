@@ -376,8 +376,9 @@ pub(in crate::browse::items) async fn library_root_child_counts(
         result.extend(emby_db::repo::items::count_rule_libraries(&state.db, queries).await?);
     }
     if !boxsets_libraries.is_empty() {
-        let count =
-            i64::from(visible_collection_count(state, visibility_user_id, false, None, &[]).await?);
+        let count = i64::from(
+            visible_collection_count(state, visibility_user_id, false, false, None, &[]).await?,
+        );
         for library in boxsets_libraries {
             result.insert(library.id, count);
         }

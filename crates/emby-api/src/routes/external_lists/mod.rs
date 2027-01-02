@@ -1,9 +1,13 @@
 //! Admin CRUD, sync and presets for external lists.
-use crate::{access::require_admin, error::ApiResult, middleware::auth::AuthenticatedUser};
+use crate::{
+    access::{AdminUser, require_admin_layer},
+    error::ApiResult,
+};
 use axum::{
     Json, Router,
-    extract::{Extension, Path, Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
+    middleware::from_fn,
     response::IntoResponse,
     routing::{get, post, put},
 };
@@ -34,57 +38,52 @@ pub fn router() -> Router<LibraryAdmin> {
             "/Linlang/ExternalLists/{id}/Sync",
             post(sync_external_list_handler),
         )
+        .route_layer(from_fn(require_admin_layer))
 }
 async fn list_external_lists(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<ExternalListListResponse>> {
-    require_admin(&auth)?;
     Ok(Json(admin::list_external_lists(&state).await?))
 }
 async fn create_external_list(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<CreateExternalListRequest>,
 ) -> ApiResult<Json<ExternalListDto>> {
-    require_admin(&auth)?;
     Ok(Json(admin::create_external_list(&state, body).await?))
 }
 async fn update_external_list(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id_str): Path<String>,
     Json(body): Json<UpdateExternalListRequest>,
 ) -> ApiResult<Json<ExternalListDto>> {
-    require_admin(&auth)?;
     Ok(Json(
         admin::update_external_list(&state, id_str, body).await?,
     ))
 }
 async fn delete_external_list(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id_str): Path<String>,
     Query(q): Query<DeleteExternalListQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     admin::delete_external_list(&state, id_str, q.delete_target.unwrap_or(true)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn sync_external_list_handler(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id_str): Path<String>,
 ) -> ApiResult<Json<ExternalListSyncResponse>> {
-    require_admin(&auth)?;
     Ok(Json(
         admin::sync_external_list_handler(&state, id_str).await?,
     ))
 }
 async fn get_external_list_presets(
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<ExternalListPresetsResponse>> {
-    require_admin(&auth)?;
     Ok(Json(admin::get_external_list_presets()?))
 }
 

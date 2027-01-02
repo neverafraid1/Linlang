@@ -1182,3 +1182,104 @@ fn manual_directory_refresh_preserves_deleted_and_collapses_created_in_both_orde
         ));
     }
 }
+
+#[tokio::test]
+async fn suppresses_self_written_mediainfo_sidecars_without_hiding_external_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let roots = std::slice::from_ref(&root);
+    let temp_path = root.join(".linlang-0123456789abcdef0123456789abcdef.tmp");
+    let dash_sidecar = root.join("Movie-mediainfo.json");
+    let dot_sidecar = root.join("Movie.mediainfo.json");
+    let plain_json = root.join("notes.json");
+
+    let payload = br#"{"streams":[{"codec":"hevc"}]}"#;
+    for path in [&dash_sidecar, &dot_sidecar, &plain_json] {
+        crate::atomic_write_bytes(path, payload, "mediainfo.json")
+            .await
+            .unwrap();
+    }
+
+    // Ordinary JSON files are not mediainfo sidecars and never trigger self-write verification.
+    let plain_event =
+        NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(plain_json.clone());
+    let plain_mapped = map_notify_event(10, roots, plain_event);
+    assert_eq!(plain_mapped.len(), 1);
+    assert!(!plain_mapped[0].verify_self_write);
+
+    // Both `<stem>-mediainfo.json` and `<stem>.mediainfo.json` are flagged as self-write
+    // candidates on rename/modify and suppressed asynchronously in the debounce loop.
+    let (_raw_tx, raw_rx) = mpsc::channel(4);
+    let (watcher_tx, watcher_rx) = mpsc::channel(8);
+    let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
+    for sidecar in [&dash_sidecar, &dot_sidecar] {
+        let rename_both = NotifyEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(temp_path.clone())
+            .add_path(sidecar.clone());
+        let mapped_both = map_notify_event(10, roots, rename_both);
+        assert_eq!(mapped_both.len(), 1);
+        assert!(mapped_both[0].verify_self_write, "{}", sidecar.display());
+
+        let modify = NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(sidecar.clone());
+        let mapped_modify = map_notify_event(10, roots, modify);
+        assert_eq!(mapped_modify.len(), 1);
+        assert!(mapped_modify[0].verify_self_write, "{}", sidecar.display());
+
+        for ev in mapped_both.into_iter().chain(mapped_modify) {
+            watcher_tx.send(ev).await.unwrap();
+        }
+    }
+    drop(watcher_tx);
+    drop(_raw_tx);
+    run_debounce_loop_until(
+        raw_rx,
+        watcher_rx,
+        debounced_tx,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        2,
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        debounced_rx.recv().await.is_none(),
+        "self-written mediainfo sidecar echoes must be suppressed"
+    );
+
+    // External modification with identical byte length must NOT be suppressed.
+    let external_payload = br#"{"streams":[{"codec":"h264"}]}"#;
+    assert_eq!(external_payload.len(), payload.len());
+    tokio::fs::write(&dash_sidecar, external_payload)
+        .await
+        .unwrap();
+    let external_event =
+        NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(dash_sidecar.clone());
+    let mapped = map_notify_event(10, roots, external_event);
+    assert_eq!(mapped.len(), 1);
+    assert!(mapped[0].verify_self_write);
+
+    let (_raw_tx, raw_rx) = mpsc::channel(4);
+    let (watcher_tx, watcher_rx) = mpsc::channel(4);
+    let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
+    for ev in mapped {
+        watcher_tx.send(ev).await.unwrap();
+    }
+    drop(watcher_tx);
+    drop(_raw_tx);
+    run_debounce_loop_until(
+        raw_rx,
+        watcher_rx,
+        debounced_tx,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        4,
+        std::future::pending(),
+    )
+    .await;
+    let delivered = debounced_rx
+        .recv()
+        .await
+        .expect("external edit to mediainfo sidecar must not be suppressed");
+    assert_eq!(delivered.path, dash_sidecar);
+    assert!(matches!(delivered.kind, FsEventKind::Modified));
+}

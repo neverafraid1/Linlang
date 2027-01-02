@@ -2,9 +2,13 @@
 //! insertion needs KEY SHARE on this row, so no new reference can slip
 //! between the check and the cascading delete.
 use super::*;
-use crate::{DbError, entities::external_lists};
+use crate::{
+    DbError,
+    entities::{archive_jobs, archive_tasks, external_lists},
+};
 use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
-use sea_orm::DatabaseTransaction;
+use sea_orm::{DatabaseTransaction, Select};
+use uuid::Uuid;
 
 const MANAGED: &str = "外部榜单驱动的虚拟媒体库请通过 /Linlang/ExternalLists 接口管理";
 const SYSTEM: &str = "系统合集媒体库不支持手动删除";
@@ -78,6 +82,59 @@ fn valid_virtual_target(row: &LibraryRow) -> bool {
         && VirtualLibraryConfig::is_valid_collection_type(&row.r#type)
 }
 
+fn archive_task_reference_query(library_id: i64) -> Select<archive_tasks::Entity> {
+    use archive_tasks::{Column as Task, Entity as Tasks};
+
+    Tasks::find()
+        .select_only()
+        .column(Task::Id)
+        .filter(
+            Condition::any()
+                .add(Task::DefaultLibraryId.eq(library_id))
+                .add(Expr::cust_with_values(
+                    "EXISTS (SELECT 1 FROM jsonb_each(archive_tasks.category_library_map) AS entry(category, target) \
+                     WHERE CASE WHEN jsonb_typeof(entry.target) = 'object' \
+                                 AND pg_input_is_valid(entry.target->>'library_id', 'bigint') \
+                                THEN (entry.target->>'library_id')::bigint END = $1)",
+                    [library_id],
+                )),
+        )
+}
+
+fn active_archive_job_reference_query(library_id: i64) -> Select<archive_jobs::Entity> {
+    use archive_jobs::{Column as Job, Entity as Jobs};
+
+    Jobs::find()
+        .select_only()
+        .column(Job::Id)
+        .filter(Job::TargetLibraryId.eq(library_id))
+        .filter(Job::Status.is_not_in(["completed", "skipped"]))
+}
+
+async fn check_archive_references(tx: &DatabaseTransaction, library_id: i64) -> DbResult<()> {
+    if archive_task_reference_query(library_id)
+        .into_tuple::<Uuid>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .is_some()
+    {
+        return Err(DbError::Conflict("请先将媒体库从归档任务中移除".into()));
+    }
+    if active_archive_job_reference_query(library_id)
+        .into_tuple::<Uuid>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .is_some()
+    {
+        return Err(DbError::Conflict(
+            "请先等待或清理指向该媒体库的未完成归档作业".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn check_scope(
     tx: &DatabaseTransaction,
     row: &LibraryRow,
@@ -105,7 +162,7 @@ pub(super) async fn check_scope(
     {
         return Err(DbError::ValidationError(MANAGED.into()));
     }
-    Ok(())
+    check_archive_references(tx, row.id).await
 }
 
 impl LibraryRow {
@@ -273,6 +330,37 @@ mod tests {
             row.options[SYSTEM_BOXSETS_OPTION_KEY] = marker;
             assert!(virtual_policy(&row).is_err());
         }
+    }
+
+    #[test]
+    fn archive_reference_guards_cover_task_category_map_and_unfinished_jobs() {
+        use sea_orm::{DbBackend, QueryTrait};
+
+        let task_sql = archive_task_reference_query(42)
+            .build(DbBackend::Postgres)
+            .to_string();
+        assert!(
+            task_sql.contains(r#""archive_tasks"."default_library_id" = 42"#),
+            "{task_sql}"
+        );
+        assert!(
+            task_sql.contains("jsonb_each(archive_tasks.category_library_map)")
+                && task_sql.contains("pg_input_is_valid(entry.target->>'library_id', 'bigint')")
+                && task_sql.contains("= 42"),
+            "{task_sql}"
+        );
+
+        let job_sql = active_archive_job_reference_query(42)
+            .build(DbBackend::Postgres)
+            .to_string();
+        assert!(
+            job_sql.contains(r#""archive_jobs"."target_library_id" = 42"#),
+            "{job_sql}"
+        );
+        assert!(
+            job_sql.contains(r#""archive_jobs"."status" NOT IN ('completed', 'skipped')"#),
+            "{job_sql}"
+        );
     }
 }
 

@@ -255,11 +255,7 @@ pub(super) fn unavailable_remote_subtitle_error() -> ApiError {
 }
 
 pub(super) fn valid_remote_subtitle_id(subtitle_id: &str) -> bool {
-    let file_id = subtitle_id
-        .strip_prefix("opensubtitles:")
-        .or_else(|| subtitle_id.strip_prefix("opensubtitles-xmlrpc:"))
-        .unwrap_or(subtitle_id);
-    !file_id.is_empty() && file_id.bytes().all(|byte| byte.is_ascii_digit())
+    emby_app::opensubtitles::is_valid_remote_subtitle_id(subtitle_id)
 }
 
 fn emby_language_to_opensubtitles(language: &str) -> String {

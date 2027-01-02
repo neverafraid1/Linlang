@@ -53,15 +53,28 @@ impl ArchiveService {
         }
         let task = self.task(task_id).await?;
         let storage = self.storage();
-        let mut paths = paths_to_scan(&task, &storage, subpaths).await?;
+        let explicit_subpaths = !subpaths.is_empty();
+        let mut paths: Vec<(PathBuf, bool)> = paths_to_scan(&task, &storage, subpaths)
+            .await?
+            .into_iter()
+            .map(|p| (p, explicit_subpaths))
+            .collect();
         let mut results = Vec::new();
-        while let Some(p) = paths.pop() {
-            let stamp = storage.require(&p).await?;
+        while let Some((p, required)) = paths.pop() {
+            let Some(stamp) = stat_dry_run_entry(&storage, &p, required).await? else {
+                continue;
+            };
             match eligibility(&task, &p, &stamp)? {
                 FileEligibility::InsideDiscPackage => continue,
                 FileEligibility::Ignored => {
                     if stamp.dir && !name(&p)?.eq_ignore_ascii_case("bdmv") {
-                        paths.extend(storage.list(&p, false).await?);
+                        paths.extend(
+                            storage
+                                .list(&p, false)
+                                .await?
+                                .into_iter()
+                                .map(|child| (child, false)),
+                        );
                     }
                     continue;
                 }
@@ -230,6 +243,9 @@ impl ArchiveService {
             "evaluating" => {
                 self.transition(&current, "needs_confirmation", patch)
                     .await?;
+                if !should_notify_evaluation_error(current.decision.as_deref()) {
+                    return Ok(());
+                }
                 let task = self
                     .task(current.task_id.ok_or_else(|| conflict("Missing task"))?)
                     .await?;
@@ -294,6 +310,38 @@ impl ArchiveService {
         }
     }
 }
+fn should_notify_evaluation_error(decision: Option<&str>) -> bool {
+    decision != Some("manual")
+}
+
+async fn stat_dry_run_entry(
+    storage: &Storage,
+    path: &Path,
+    required: bool,
+) -> AppResult<Option<Stamp>> {
+    if required {
+        storage.require(path).await.map(Some)
+    } else {
+        storage.stat(path).await
+    }
+}
+
+fn handle_episode_overlap(
+    manual: Option<&ResolveRequest>,
+    patch: JobPatch,
+) -> AppResult<Evaluation> {
+    if manual.is_some() {
+        return Err(conflict(
+            "Episode span still partially overlaps existing library item; adjust episode coordinates or abandon",
+        ));
+    }
+    Ok(Evaluation::new(
+        Action::Confirm,
+        "partial_episode_overlap",
+        patch,
+    ))
+}
+
 // SKIP LOCKED can return an empty queue while its only row is locked.
 // The immediate tick handles startup, later ticks bound the wait for a fresh claim.
 fn queue_timer() -> tokio::time::Interval {
@@ -449,6 +497,11 @@ impl Candidate<'_> {
         match eligibility(self.task, self.path(), self.stamp)? {
             FileEligibility::Video => {}
             FileEligibility::DiscPackage => {
+                if self.manual.is_some() {
+                    return Err(conflict(
+                        "Disc packages cannot be archived automatically; use Abandon",
+                    ));
+                }
                 return Ok(Evaluation::new(
                     Action::Confirm,
                     "disc_package",
@@ -481,12 +534,10 @@ impl Candidate<'_> {
                 None,
             ));
         }
-        let row = self
+        let naming = self
             .service
-            .get_naming_rule(self.task.config.naming_rule_id)
+            .load_naming_rule_config(self.task.config.naming_rule_id)
             .await?;
-        let naming: ArchiveNamingRuleConfig =
-            serde_json::from_value(row.config).map_err(invalid)?;
         let mut parsed = parse_media_name(
             self.task.relative(self.path())?,
             &naming.rewrite_rules,
@@ -578,8 +629,7 @@ impl Candidate<'_> {
             cfg.movie_profile_id
         };
         let profile = if let Some(id) = profile_id {
-            serde_json::from_value(self.service.get_quality_profile(id).await?.config)
-                .map_err(invalid)?
+            self.service.load_quality_profile_config(id).await?
         } else {
             ArchiveQualityProfileConfig::default()
         };
@@ -658,11 +708,7 @@ impl Candidate<'_> {
             catalog::find_incumbents_for_entity_or_episode(&self.service.db, library.id, &identity)
                 .await?;
         if !lookup.overlapping_spans.is_empty() {
-            return Ok(Evaluation::new(
-                Action::Confirm,
-                "partial_episode_overlap",
-                patch,
-            ));
+            return handle_episode_overlap(self.manual.as_ref(), patch);
         }
         let mut rows = lookup.exact_matches;
         for row in &mut rows {
@@ -785,11 +831,7 @@ impl Candidate<'_> {
             .as_ref()
             .is_some_and(|l| !l.overlapping_spans.is_empty())
         {
-            return Ok(Some(Evaluation::new(
-                Action::Confirm,
-                "partial_episode_overlap",
-                patch,
-            )));
+            return handle_episode_overlap(self.manual.as_ref(), patch).map(Some);
         }
         let forced = self.manual.as_ref().is_some_and(|r| {
             matches!(
@@ -1090,6 +1132,73 @@ mod tests {
             assert!(result.is_none());
         }
         assert_eq!(calls, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dry_run_stat_requires_explicit_subpaths_and_skips_missing_enumerated_files()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(tmp.path())?;
+        let existing = root.join("film.mkv");
+        let vanished = root.join("download.part");
+        std::fs::write(&existing, b"video")?;
+
+        let state = crate::runtime::tests::test_state();
+        let storage = Storage::new(&state.indexing);
+
+        assert!(
+            stat_dry_run_entry(&storage, &existing, true)
+                .await?
+                .is_some()
+        );
+        assert!(
+            stat_dry_run_entry(&storage, &existing, false)
+                .await?
+                .is_some()
+        );
+        assert!(matches!(
+            stat_dry_run_entry(&storage, &vanished, true).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(
+            stat_dry_run_entry(&storage, &vanished, false)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manual_episode_overlap_errors_and_suppresses_repeat_notification() -> AppResult<()> {
+        let automatic = handle_episode_overlap(None, JobPatch::default())?;
+        assert!(matches!(automatic.action, Action::Confirm));
+        assert_eq!(
+            automatic.patch.decision.as_deref(),
+            Some("partial_episode_overlap")
+        );
+
+        let manual = ResolveRequest {
+            action: ResolveAction::Retry,
+            target_version_id: None,
+            provider_ids: None,
+            media_type: Some("Episode".into()),
+            season_number: Some(1),
+            episode_start: Some(2),
+            episode_end: Some(2),
+        };
+        let err = handle_episode_overlap(Some(&manual), JobPatch::default())
+            .err()
+            .expect("manual overlap must return conflict error");
+        assert!(matches!(err, AppError::Conflict(_)));
+        assert!(
+            err.to_string()
+                .contains("Episode span still partially overlaps")
+        );
+
+        assert!(!should_notify_evaluation_error(Some("manual")));
+        assert!(should_notify_evaluation_error(None));
+        assert!(should_notify_evaluation_error(Some("new_arrival")));
         Ok(())
     }
 }

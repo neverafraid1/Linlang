@@ -14,7 +14,9 @@ use crate::error::ScannerResult;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::debug;
 
-use crate::formats::{is_media_file, is_nfo_file, is_strm_file, is_subtitle_file};
+use crate::formats::{
+    is_media_file, is_mediainfo_sidecar_file, is_nfo_file, is_strm_file, is_subtitle_file,
+};
 
 /// A discovered media file with associated metadata files.
 #[derive(Debug, Clone)]
@@ -420,8 +422,11 @@ async fn process_directory_entry(
     collect_tv_assets: bool,
     timeout: Duration,
 ) -> Option<()> {
-    result.total_files_scanned += 1;
     let path = entry.path();
+    if crate::is_linlang_atomic_temp_path(&path) {
+        return Some(());
+    }
+    result.total_files_scanned += 1;
     if options.ignore_hidden && is_hidden(&path) {
         return Some(());
     }
@@ -1169,13 +1174,6 @@ fn is_sample_media_path(path: &Path) -> bool {
     };
     stem.split(|ch: char| !ch.is_alphanumeric())
         .any(|token| token.eq_ignore_ascii_case("sample"))
-}
-
-fn is_mediainfo_sidecar_file(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_ascii_lowercase)
-        .is_some_and(|name| name.ends_with("-mediainfo.json") || name.ends_with(".mediainfo.json"))
 }
 
 pub struct CompanionIndex {
@@ -2632,6 +2630,77 @@ mod tests {
         assert!(sem_res.incomplete);
         assert!(sem_res.errors.is_empty(), "{:?}", sem_res.errors);
         assert!(sem_rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skips_linlang_atomic_temp_files_before_file_type_regardless_of_ignore_hidden()
+    -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let keep_movie = root.join("KeepMovie.mkv");
+        let hidden_movie = root.join(".hidden.mkv");
+        let vanished_tmp = root.join(".linlang-0123456789abcdef0123456789abcdef.tmp");
+        let legacy_tmp = root.join(".movie.nfo.linlang-0123456789abcdef0123456789abcdef.tmp");
+        tokio::fs::write(&keep_movie, b"video").await?;
+        tokio::fs::write(&hidden_movie, b"hidden-video").await?;
+        tokio::fs::write(&vanished_tmp, b"staging").await?;
+        tokio::fs::write(&legacy_tmp, b"legacy-staging").await?;
+        #[cfg(unix)]
+        {
+            let dangling_tmp = root.join(".linlang-fedcba9876543210fedcba9876543210.tmp");
+            std::os::unix::fs::symlink(root.join("missing_target"), &dangling_tmp)?;
+        }
+
+        let collected = read_dir_entries_for_test(root).await?;
+        // Unlink the staging temp file after readdir snapshot to simulate concurrent atomic rename.
+        tokio::fs::remove_file(&vanished_tmp).await?;
+
+        let scripted: Vec<_> = collected.into_iter().map(ScriptedDirItem::Entry).collect();
+        let mut result = ScanResult::default();
+        let batch = read_directory_files_with(
+            root,
+            &mut result,
+            &ScanOptions {
+                ignore_hidden: false,
+                ..Default::default()
+            },
+            &HashSet::new(),
+            false,
+            Duration::from_secs(1),
+            DirEntryStream::Scripted(scripted.into_iter()),
+            None,
+        )
+        .await
+        .expect("directory scan must succeed");
+
+        assert!(
+            !result.incomplete,
+            "vanished .linlang-*.tmp must never mark directory scan incomplete"
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(
+            result.excluded_prefixes.is_empty(),
+            "skipped .linlang-*.tmp must never reach file_type/symlink probing: {:?}",
+            result.excluded_prefixes
+        );
+        assert_eq!(result.total_files_scanned, 2);
+        assert_eq!(batch.media.len(), 2);
+        assert!(batch.media.contains(&keep_movie));
+        assert!(batch.media.contains(&hidden_movie));
+
+        // Also verify ignore_hidden = true still skips atomic temp files cleanly.
+        let hidden_opts = ScanOptions {
+            ignore_hidden: true,
+            ..Default::default()
+        };
+        let scan_res = scan_directory(root, Arc::new(Semaphore::new(2)), &hidden_opts)
+            .await
+            .unwrap();
+        assert!(!scan_res.incomplete);
+        assert!(scan_res.errors.is_empty(), "{:?}", scan_res.errors);
+        assert_eq!(scan_res.items.len(), 1);
+        assert_eq!(scan_res.items[0].media_path, keep_movie);
         Ok(())
     }
 }

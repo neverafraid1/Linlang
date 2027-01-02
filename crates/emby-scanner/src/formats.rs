@@ -39,6 +39,19 @@ pub fn is_image_file(path: &Path) -> bool {
     has_extension(path, IMAGE_EXTENSIONS)
 }
 
+/// Returns true if the path is a MediaInfo JSON sidecar file
+/// (`<stem>-mediainfo.json` or `<stem>.mediainfo.json`, case-insensitive).
+pub fn is_mediainfo_sidecar_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|name| {
+            name.strip_suffix("-mediainfo.json")
+                .or_else(|| name.strip_suffix(".mediainfo.json"))
+                .is_some_and(|stem| !stem.is_empty())
+        })
+}
+
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -93,5 +106,33 @@ mod tests {
         assert!(is_media_file(Path::new("movie.mkv")));
         assert!(is_media_file(Path::new("movie.strm")));
         assert!(!is_media_file(Path::new("movie.srt")));
+    }
+
+    #[test]
+    fn recognizes_mediainfo_sidecars() {
+        for path in [
+            "movie-mediainfo.json",
+            "movie.mediainfo.json",
+            "Movie.mkv-mediainfo.json",
+            "MOVIE.STRM-MEDIAINFO.JSON",
+            "三体.MediaInfo.JSON",
+        ] {
+            assert!(
+                is_mediainfo_sidecar_file(Path::new(path)),
+                "Should recognize {path}"
+            );
+        }
+        for path in [
+            "movie.json",
+            "mediainfo.json",
+            "-mediainfo.json",
+            ".mediainfo.json",
+            "movie.mkv",
+        ] {
+            assert!(
+                !is_mediainfo_sidecar_file(Path::new(path)),
+                "Should reject {path}"
+            );
+        }
     }
 }

@@ -172,9 +172,11 @@ fn mask_secrets(input: &str) -> Cow<'_, str> {
     // Cookie headers have already been masked, so only match cookie= here.
     mask!(
         concat!(
-            r"(?i)((?:^|[\s,({\[;])(?:(?:password|pw|api[-_]?key|access[-_]?token|refresh[-_]?token|",
-            r"bot(?:[-_]|%5f|%2d)?token|",
-            r#"secret|tmdb[-_]?api[-_]?key|webhook[-_]?secret|x_emby_token)\s*[:=]|cookie\s*=)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"&})\]]+)"#
+            r"(?i)((?:^|[\s,({\[;])(?:(?:[a-z0-9_-]*[-_])?(?:password|pw|api[-_]?key|",
+            r"(?:access|refresh|auth|api)[-_]?token|bot(?:[-_]|%5f|%2d)?token|",
+            r#"secret|x_emby_token)\s*[:=]|cookie\s*=)\s*)"#,
+            r#"(?:Some\(\s*"(?:\\.|[^"\\])*"(?:,?\s*\))?|Some\(\s*'(?:\\.|[^'\\])*'(?:,?\s*\))?|"#,
+            r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"&})\]]+)"#
         ),
         "${1}[REDACTED]"
     );
@@ -207,9 +209,10 @@ fn safe_prefix(buf: &[u8]) -> Option<usize> {
     .peekable();
     // Track every opening assignment, including one nested in an earlier
     // malformed field. Escaped quotes never close an assignment prematurely.
-    let mut quotes = pattern!(r#"[:=]\s*(?:String\((?:\s|\\[nrt])*)?\\*["']|\\.|["'\r\n]"#)?
-        .find_iter(text)
-        .peekable();
+    let mut quotes =
+        pattern!(r#"[:=]\s*(?:(?:String|Some)\((?:\s|\\[nrt])*)?\\*["']|\\.|["'\r\n]"#)?
+            .find_iter(text)
+            .peekable();
     let mut assignment_quote = None;
     let mut split = None;
     for space in boundaries.captures_iter(text).filter_map(|c| c.get(1)) {
@@ -262,6 +265,7 @@ fn pending_debug_string(buf: &[u8]) -> bool {
         return lines.next().is_some();
     }
     line.strip_suffix(b"String(")
+        .or_else(|| line.strip_suffix(b"Some("))
         .is_some_and(|prefix| prefix.trim_ascii_end().ends_with(b":"))
 }
 
@@ -759,6 +763,62 @@ mod tests {
             assert!(output.starts_with(prefix.as_bytes()));
             assert_eq!(&output[prefix.len()..], b" api_key=[REDACTED]");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn redacts_prefixed_keys_and_rust_option_debug_values() -> io::Result<()> {
+        for (input, expected) in [
+            (
+                r#"tvdb_api_key: Some("secret123"), fanart_api_key: Some("fan-456")"#,
+                "tvdb_api_key: [REDACTED], fanart_api_key: [REDACTED]",
+            ),
+            (
+                r#"bangumi_access_token: Some("bgm tok"), open_subtitles_api_key: Some("os \"key\"")"#,
+                "bangumi_access_token: [REDACTED], open_subtitles_api_key: [REDACTED]",
+            ),
+            (
+                r#"AuthenticateUserByName { username: Some("ada"), pw: Some("p@ss word"), password: Some('s\'ecret') }"#,
+                r#"AuthenticateUserByName { username: Some("ada"), pw: [REDACTED], password: [REDACTED] }"#,
+            ),
+            (
+                r#"open_subtitles_password="abc" open_subtitles_username="ada" tmdb_api_key_configured: true"#,
+                r#"open_subtitles_password=[REDACTED] open_subtitles_username="ada" tmdb_api_key_configured: true"#,
+            ),
+            (
+                r#"webhook_secret: Some("wh-sec-1"), display_key: Some("primary")"#,
+                r#"webhook_secret: [REDACTED], display_key: Some("primary")"#,
+            ),
+        ] {
+            assert_eq!(redact_log_text(input), expected, "input: {input}");
+        }
+
+        let multiline = concat!(
+            "Settings {\n",
+            "    tvdb_api_key: Some(\n",
+            "        \"multiline-secret\",\n",
+            "    ),\n",
+            "    open_subtitles_username: \"ada\",\n",
+            "}\n",
+        );
+        let redacted = redact_log_text(multiline);
+        assert!(!redacted.contains("multiline-secret"), "{redacted}");
+        assert!(
+            redacted.contains("open_subtitles_username: \"ada\""),
+            "{redacted}"
+        );
+
+        let mut output = Vec::new();
+        {
+            let mut writer = RedactingLineWriter::new(&mut output);
+            for chunk in multiline.as_bytes().chunks(3) {
+                writer.write_all(chunk)?;
+            }
+            writer.flush()?;
+        }
+        let streamed = String::from_utf8_lossy(&output);
+        assert!(!streamed.contains("multiline-secret"), "{streamed}");
+        assert!(streamed.contains("[REDACTED]"), "{streamed}");
         Ok(())
     }
 }

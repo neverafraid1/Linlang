@@ -487,3 +487,132 @@ fn restore_deleted_subtitle_stream_reconciles_by_path_and_allocates_fresh_index(
     assert_eq!(reused_streams[2]["Index"], 4);
     assert_eq!(reused_streams[2]["Path"], "/data/subtitles/42/old.srt");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cached_extraction_rejects_symlink_library_pointing_to_cd2_or_302_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let cd2_mount = dir.path().join("mnt_cd2");
+    let dl_real = dir.path().join("dl_real");
+    let local_dir = dir.path().join("local_lib");
+    for d in [&cd2_mount, &dl_real, &local_dir] {
+        tokio::fs::create_dir_all(d).await.unwrap();
+    }
+    let cd2_movie = cd2_mount.join("movie.mkv");
+    let dl_movie = dl_real.join("series.mkv");
+    let local_movie = local_dir.join("local.mkv");
+    tokio::fs::write(&cd2_movie, b"cd2-mkv").await.unwrap();
+    tokio::fs::write(&dl_movie, b"302-mkv").await.unwrap();
+    tokio::fs::write(&local_movie, b"local-mkv").await.unwrap();
+
+    let cd2_lib_link = dir.path().join("lib_cd2_symlink");
+    let dl_lib_link = dir.path().join("lib_302_symlink");
+    let dl_prefix_link = dir.path().join("dl_prefix_symlink");
+    std::os::unix::fs::symlink(&cd2_mount, &cd2_lib_link).unwrap();
+    std::os::unix::fs::symlink(&dl_real, &dl_lib_link).unwrap();
+    std::os::unix::fs::symlink(&dl_real, &dl_prefix_link).unwrap();
+
+    let (state, cloud) = test_api_state_for_subtitles_with_roots(
+        dir.path().to_path_buf(),
+        Ok(Default::default()),
+        vec![cd2_lib_link.clone(), dl_lib_link.clone(), local_dir.clone()],
+    );
+    state.delivery.accounts.db.close().await;
+    {
+        let mut rt = state.runtime_config.write().await;
+        rt.enable_subtitle_extraction = true;
+        rt.enable_on_the_fly_attachment_extraction = true;
+    }
+
+    // 1. Symlinked media library pointing into an active CloudDrive2 mount must be rejected,
+    //    while a genuine local file outside CD2 still succeeds under the same seeded CD2 state.
+    cloud.reconfigure(emby_clouddrive::CloudDriveConfig {
+        cloud_drive_url: "http://127.0.0.1:19798".into(),
+        api_token: "tok".into(),
+        path_prefix_overrides: format!("/CloudNAS=>{}", cd2_mount.to_string_lossy()),
+        ..Default::default()
+    });
+    cloud
+        .seed_mounts_for_test(vec![emby_clouddrive::proto::MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            is_mounted: true,
+            ..Default::default()
+        }])
+        .await;
+    let cd2_via_symlink = cd2_lib_link.join("movie.mkv");
+    let cd2_row = test_media_row(cd2_via_symlink.to_str().unwrap(), None);
+    let cd2_err = cached_extraction(
+        &state,
+        &cd2_row,
+        "subtitles",
+        "embedded-2.srt".into(),
+        |_, _| async { panic!("symlink into CloudDrive2 mount must never run extraction") },
+    )
+    .await;
+    assert!(matches!(
+        cd2_err,
+        Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+    ));
+    let local_row = test_media_row(local_movie.to_str().unwrap(), None);
+    let extracted_under_cd2 = cached_extraction(
+        &state,
+        &local_row,
+        "subtitles",
+        "embedded-1.vtt".into(),
+        |_, temp| async move {
+            tokio::fs::write(temp, b"WEBVTT\n\n").await?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::fs::read(extracted_under_cd2).await.unwrap(),
+        b"WEBVTT\n\n"
+    );
+
+    // 2. Symlinked media library pointing into a 302 DirectLink prefix (including when
+    //    the configured 302 prefix itself is a symlink) must also be rejected.
+    cloud.reconfigure(Default::default());
+    state
+        .delivery
+        .direct_link
+        .apply_config(emby_playback::direct_link::DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![1],
+            path_prefixes: vec![dl_prefix_link.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+    let dl_via_symlink = dl_lib_link.join("series.mkv");
+    let dl_row = test_media_row(dl_via_symlink.to_str().unwrap(), None);
+    let dl_err = cached_extraction(
+        &state,
+        &dl_row,
+        "attachments",
+        "3_font.ttf".into(),
+        |_, _| async { panic!("symlink into 302 prefix must never run extraction") },
+    )
+    .await;
+    assert!(matches!(
+        dl_err,
+        Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+    ));
+
+    // 3. Genuine local file outside CD2/302 prefixes still extracts cleanly.
+    let local_row = test_media_row(local_movie.to_str().unwrap(), None);
+    let extracted = cached_extraction(
+        &state,
+        &local_row,
+        "subtitles",
+        "embedded-2.vtt".into(),
+        |_, temp| async move {
+            tokio::fs::write(temp, b"WEBVTT\n\n").await?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokio::fs::read(extracted).await.unwrap(), b"WEBVTT\n\n");
+}

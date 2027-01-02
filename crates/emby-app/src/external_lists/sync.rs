@@ -318,11 +318,12 @@ struct PreparedSync {
     misses: Vec<[u8; 32]>,
 }
 
-fn enrichment_fingerprint(key: Option<&str>, proxy: Option<&str>) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash_optional_field(&mut hash, "tmdb_key", key);
-    hash_optional_field(&mut hash, "http_proxy", proxy);
-    hash.finalize().into()
+fn enrichment_fingerprint(
+    key: Option<&str>,
+    tmdb_api_base: Option<&str>,
+    proxy: Option<&str>,
+) -> [u8; 32] {
+    compute_provider_cred_hash("tmdb_list", key, tmdb_api_base, None, None, proxy)
 }
 
 fn skip_enrichment(trigger: SyncTrigger, stored: Option<[u8; 32]>, current: [u8; 32]) -> bool {
@@ -343,16 +344,14 @@ async fn enrich_window(
     }
     let existing_items = external_lists::list_items(&state.db, list.id).await?;
     merge_existing_enriched_metadata(entries, &existing_items, &snap.preferred_language);
-    let fingerprint = enrichment_fingerprint(snap.tmdb_api_key.as_deref(), snap.proxy_url());
-    let previous = recovery::enrichment_misses(&state.db, list.id).await?;
-    // A different detail endpoint can resolve prior item misses even when
-    // the credential/proxy pair governing global suppression is unchanged.
-    let mut progress = EnrichmentProgress::new(
-        entries,
-        snap.provider_cred_hash("tmdb_list"),
-        &snap.preferred_language,
-        &previous,
+    let fingerprint = enrichment_fingerprint(
+        snap.tmdb_api_key.as_deref(),
+        snap.tmdb_api_base_override.as_deref(),
+        snap.proxy_url(),
     );
+    let previous = recovery::enrichment_misses(&state.db, list.id).await?;
+    let mut progress =
+        EnrichmentProgress::new(entries, fingerprint, &snap.preferred_language, &previous);
     let stored = recovery::tmdb_suppression(&state.db).await?;
     let mut ran = false;
     if list.show_missing_items
@@ -744,10 +743,36 @@ mod recovery_tests {
 
     #[test]
     fn only_matching_automatic_enrichment_is_suppressed() {
-        let current = enrichment_fingerprint(Some("key"), None);
-        assert_eq!(current, enrichment_fingerprint(Some(" key "), Some(" ")));
-        assert_ne!(current, enrichment_fingerprint(Some("other"), None));
-        assert_ne!(current, enrichment_fingerprint(Some("key"), Some("proxy")));
+        let current = enrichment_fingerprint(Some("key"), None, None);
+        assert_eq!(
+            current,
+            enrichment_fingerprint(Some(" key "), Some(" "), Some(" "))
+        );
+        assert_ne!(current, enrichment_fingerprint(Some("other"), None, None));
+        assert_ne!(
+            current,
+            enrichment_fingerprint(Some("key"), None, Some("proxy"))
+        );
+
+        let with_base_a = enrichment_fingerprint(Some("key"), Some("https://tmdb-a.example"), None);
+        assert_eq!(
+            with_base_a,
+            enrichment_fingerprint(Some("key"), Some(" https://tmdb-a.example "), None)
+        );
+        let with_base_b = enrichment_fingerprint(Some("key"), Some("https://tmdb-b.example"), None);
+        assert_ne!(current, with_base_a);
+        assert_ne!(with_base_a, with_base_b);
+
+        let snap = RuntimeSyncSnapshot {
+            tmdb_api_key: Some("key".into()),
+            tmdb_api_base_override: Some("https://tmdb-a.example".into()),
+            trakt: None,
+            preferred_language: "zh-CN".into(),
+            http: None,
+            fallback_proxy_for_redaction: None,
+        };
+        assert_eq!(with_base_a, snap.provider_cred_hash("tmdb_list"));
+
         assert!(skip_enrichment(
             SyncTrigger::Automatic,
             Some(current),
@@ -757,6 +782,17 @@ mod recovery_tests {
             SyncTrigger::Manual,
             Some(current),
             current
+        ));
+        // Updating tmdb_api_base_override changes the fingerprint and releases old suppression.
+        assert!(!skip_enrichment(
+            SyncTrigger::Automatic,
+            Some(current),
+            with_base_a
+        ));
+        assert!(!skip_enrichment(
+            SyncTrigger::Automatic,
+            Some(with_base_a),
+            with_base_b
         ));
         assert!(!skip_enrichment(
             SyncTrigger::Automatic,

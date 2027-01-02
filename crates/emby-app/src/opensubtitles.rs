@@ -30,6 +30,20 @@ fn opensubtitles_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn validate_opensubtitles_proxy(proxy_url: &str) -> AppResult<reqwest::Proxy> {
+    crate::runtime::validate_proxy(proxy_url)
+        .map_err(|_| AppError::ValidationError("OpenSubtitles HTTP 代理地址无效".into()))?;
+    let mut sanitized = reqwest::Url::parse(proxy_url)
+        .map_err(|e| AppError::ValidationError(format!("OpenSubtitles HTTP 代理地址无效: {e}")))?;
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    emby_core::outbound::validate_http_url(sanitized.as_str()).map_err(|reason| {
+        AppError::ValidationError(format!("OpenSubtitles HTTP 代理地址无效: {reason}"))
+    })?;
+    reqwest::Proxy::all(proxy_url)
+        .map_err(|e| AppError::ValidationError(format!("OpenSubtitles HTTP 代理地址无效: {e}")))
+}
+
 fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::Client> {
     static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
     let cache_key = proxy
@@ -46,11 +60,12 @@ fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::C
     let mut builder = reqwest::Client::builder()
         .connect_timeout(OPENSUBTITLES_CONNECT_TIMEOUT)
         .timeout(OPENSUBTITLES_REQUEST_TIMEOUT)
+        .dns_resolver(emby_media::strm::metadata_blocking_dns_resolver())
         .redirect(opensubtitles_redirect_policy());
     if let Some(proxy_url) = cache_key.as_deref() {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|e| {
-            AppError::ValidationError(format!("OpenSubtitles HTTP 代理地址无效: {e}"))
-        })?);
+        builder = builder.proxy(validate_opensubtitles_proxy(proxy_url)?);
+    } else {
+        builder = builder.no_proxy();
     }
     let client = builder.build().map_err(|e| {
         AppError::InternalError(format!("Cannot create OpenSubtitles HTTP client: {e}"))
@@ -398,6 +413,10 @@ impl OpenSubtitlesClient {
     }
 
     async fn xmlrpc_login(&self) -> AppResult<String> {
+        self.xmlrpc_login_to(XMLRPC_API).await
+    }
+
+    async fn xmlrpc_login_to(&self, url: &str) -> AppResult<String> {
         let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) else {
             return Err(AppError::ValidationError(
                 "OpenSubtitles username is not configured".into(),
@@ -418,7 +437,9 @@ impl OpenSubtitlesClient {
                 opensubtitles_user_agent(),
             ],
         );
-        let login_text = self.post_xmlrpc("XML-RPC login", login_body).await?;
+        let login_text = self
+            .post_xmlrpc_to(url, "XML-RPC login", login_body)
+            .await?;
         let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
         let status = login_values.get("status").cloned().unwrap_or_default();
         if let Some(error) = classify_opensubtitles_xmlrpc_status("XML-RPC login", &status) {
@@ -430,13 +451,21 @@ impl OpenSubtitlesClient {
     }
 
     async fn download_xmlrpc(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
-        let file_id = subtitle_id
-            .strip_prefix("opensubtitles-xmlrpc:")
-            .unwrap_or(subtitle_id);
-        let token = self.xmlrpc_login().await?;
+        self.download_xmlrpc_from(XMLRPC_API, subtitle_id).await
+    }
+
+    async fn download_xmlrpc_from(
+        &self,
+        url: &str,
+        subtitle_id: &str,
+    ) -> AppResult<DownloadedSubtitle> {
+        let (id_format, file_id) = parse_xmlrpc_subtitle_id(subtitle_id)?;
+        let token = self.xmlrpc_login_to(url).await?;
 
         let download_body = xmlrpc_download_call(&token, file_id);
-        let download_text = self.post_xmlrpc("XML-RPC download", download_body).await?;
+        let download_text = self
+            .post_xmlrpc_to(url, "XML-RPC download", download_body)
+            .await?;
         let download_values = parse_xmlrpc_fields(download_text, &["status", "data"]).await?;
         let status = download_values.get("status").cloned().unwrap_or_default();
         if let Some(error) = classify_opensubtitles_xmlrpc_status("XML-RPC download", &status) {
@@ -446,11 +475,12 @@ impl OpenSubtitlesClient {
             opensubtitles_error("OpenSubtitles XML-RPC download response missing subtitle data")
         })?;
         let decoded = decode_xmlrpc_subtitle(encoded).await?;
-        let file_name = format!("opensubtitles-{file_id}.srt");
+        let format = resolve_xmlrpc_subtitle_format(id_format, &decoded);
+        let file_name = format!("opensubtitles-{file_id}.{format}");
         Ok(DownloadedSubtitle {
             data: bytes::Bytes::from(decoded),
             file_name,
-            format: "srt".into(),
+            format: format.into(),
         })
     }
 
@@ -811,6 +841,209 @@ fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
     results
 }
 
+fn normalize_xmlrpc_subtitle_format(raw: &str) -> Option<&'static str> {
+    match raw
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "srt" | "subrip" => Some("srt"),
+        "vtt" | "webvtt" => Some("vtt"),
+        "ass" => Some("ass"),
+        "ssa" => Some("ssa"),
+        "sub" => Some("sub"),
+        "smi" | "sami" => Some("smi"),
+        "ttml" => Some("ttml"),
+        _ => None,
+    }
+}
+
+fn is_numeric_subtitle_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn parse_xmlrpc_subtitle_id(subtitle_id: &str) -> AppResult<(Option<&'static str>, &str)> {
+    let invalid = || AppError::ValidationError("Invalid OpenSubtitles subtitle id".into());
+    let Some(rest) = subtitle_id.strip_prefix("opensubtitles-xmlrpc:") else {
+        if is_numeric_subtitle_id(subtitle_id) {
+            return Ok((None, subtitle_id));
+        }
+        return Err(invalid());
+    };
+    if let Some((raw_format, file_id)) = rest.split_once(':') {
+        let format = normalize_xmlrpc_subtitle_format(raw_format).ok_or_else(invalid)?;
+        if !is_numeric_subtitle_id(file_id) {
+            return Err(invalid());
+        }
+        return Ok((Some(format), file_id));
+    }
+    if !is_numeric_subtitle_id(rest) {
+        return Err(invalid());
+    }
+    Ok((None, rest))
+}
+
+/// Validate a remote subtitle provider identifier accepted by OpenSubtitles
+/// REST (`opensubtitles:{id}`) and XML-RPC (`opensubtitles-xmlrpc:{format}:{id}`
+/// or legacy `opensubtitles-xmlrpc:{id}`) endpoints.
+pub fn is_valid_remote_subtitle_id(subtitle_id: &str) -> bool {
+    if let Some(rest) = subtitle_id.strip_prefix("opensubtitles:") {
+        return is_numeric_subtitle_id(rest);
+    }
+    parse_xmlrpc_subtitle_id(subtitle_id).is_ok()
+}
+
+fn xmlrpc_declared_format(raw: &serde_json::Map<String, Value>, file_name: &str) -> &'static str {
+    raw.get("SubFormat")
+        .and_then(Value::as_str)
+        .and_then(normalize_xmlrpc_subtitle_format)
+        .or_else(|| {
+            file_name
+                .rsplit_once('.')
+                .and_then(|(_, ext)| normalize_xmlrpc_subtitle_format(ext))
+        })
+        .unwrap_or("srt")
+}
+
+fn decode_subtitle_sniff_head(data: &[u8]) -> String {
+    const MAX_SNIFF_BYTES: usize = 2048;
+    if let Some(rest) = data.strip_prefix(b"\xff\xfe") {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(MAX_SNIFF_BYTES / 2)
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = data.strip_prefix(b"\xfe\xff") {
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(MAX_SNIFF_BYTES / 2)
+            .copied()
+            .map(u16::from_be_bytes)
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let body = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let head = &body[..body.len().min(MAX_SNIFF_BYTES)];
+    String::from_utf8_lossy(head).into_owned()
+}
+
+fn looks_like_webvtt(trimmed: &str) -> bool {
+    if trimmed.len() < 6 || !trimmed.is_char_boundary(6) {
+        return false;
+    }
+    let (prefix, rest) = trimmed.split_at(6);
+    prefix.eq_ignore_ascii_case("WEBVTT")
+        && (rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n']))
+}
+
+fn sniff_ass_or_ssa(lines: &[&str]) -> Option<&'static str> {
+    let mut has_script_info = false;
+    let mut has_v4_plus_styles = false;
+    let mut has_v4_styles = false;
+    let mut script_type_v4_plain = false;
+    let mut has_events_dialogue = false;
+    for line in lines.iter().take(40) {
+        let lower = line.trim().to_ascii_lowercase();
+        if lower == "[script info]" {
+            has_script_info = true;
+        } else if lower == "[v4+ styles]" {
+            has_v4_plus_styles = true;
+        } else if lower == "[v4 styles]" {
+            has_v4_styles = true;
+        } else if let Some(val) = lower.strip_prefix("scripttype:") {
+            let version = val.trim();
+            if version.contains("v4.00+") {
+                has_v4_plus_styles = true;
+            } else if version == "v4.00" {
+                script_type_v4_plain = true;
+            }
+        } else if lower.starts_with("dialogue:") {
+            has_events_dialogue = true;
+        }
+    }
+    if has_v4_plus_styles {
+        return Some("ass");
+    }
+    if has_v4_styles || (has_script_info && script_type_v4_plain) {
+        return Some("ssa");
+    }
+    if has_script_info || has_events_dialogue {
+        return Some("ass");
+    }
+    None
+}
+
+fn looks_like_srt(lines: &[&str]) -> bool {
+    let mut non_empty = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|l| !l.is_empty());
+    let Some(first) = non_empty.next() else {
+        return false;
+    };
+    let Some(second) = non_empty.next() else {
+        return false;
+    };
+    is_numeric_subtitle_id(first) && second.contains("-->")
+}
+
+fn sniff_subtitle_format(data: &[u8]) -> Option<&'static str> {
+    let head = decode_subtitle_sniff_head(data);
+    let trimmed = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if looks_like_webvtt(trimmed) {
+        return Some("vtt");
+    }
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(256)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower_prefix.starts_with("<sami") {
+        return Some("smi");
+    }
+    if (lower_prefix.starts_with("<?xml") || lower_prefix.starts_with("<tt"))
+        && lower_prefix.contains("<tt")
+        && lower_prefix.contains("ttml")
+    {
+        return Some("ttml");
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if let Some(ass_or_ssa) = sniff_ass_or_ssa(&lines) {
+        return Some(ass_or_ssa);
+    }
+    if looks_like_srt(&lines) {
+        return Some("srt");
+    }
+    None
+}
+
+fn resolve_xmlrpc_subtitle_format(id_format: Option<&'static str>, data: &[u8]) -> &'static str {
+    match (sniff_subtitle_format(data), id_format) {
+        (Some("ass"), Some("ssa")) => {
+            let head = decode_subtitle_sniff_head(data).to_ascii_lowercase();
+            if head.contains("[v4+ styles]") || head.contains("v4.00+") {
+                "ass"
+            } else {
+                "ssa"
+            }
+        }
+        (Some(sniffed), _) => sniffed,
+        (None, Some(declared)) => declared,
+        (None, None) => "srt",
+    }
+}
+
 fn xmlrpc_subtitle_info(raw: &serde_json::Map<String, Value>) -> Option<Value> {
     let subtitle_id = raw
         .get("IDSubtitleFile")
@@ -820,12 +1053,13 @@ fn xmlrpc_subtitle_info(raw: &serde_json::Map<String, Value>) -> Option<Value> {
         .get("SubFileName")
         .and_then(Value::as_str)
         .unwrap_or("subtitle.srt");
+    let format = xmlrpc_declared_format(raw, file_name);
     let language = raw.get("SubLanguageID").and_then(Value::as_str);
     Some(json!({
-        "Id": format!("opensubtitles-xmlrpc:{subtitle_id}"),
+        "Id": format!("opensubtitles-xmlrpc:{format}:{subtitle_id}"),
         "ProviderName": "Open Subtitles",
         "Name": file_name,
-        "Format": file_name.rsplit('.').next().unwrap_or("srt").to_lowercase(),
+        "Format": format,
         "Language": language,
         "Author": raw.get("UserNickName").and_then(Value::as_str),
         "Comment": raw.get("MovieReleaseName").and_then(Value::as_str),
@@ -1020,6 +1254,200 @@ mod tests {
                 "ok" => assert_eq!(result.unwrap(), body_payload),
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[test]
+    fn opensubtitles_proxy_validation_blocks_cloud_metadata_and_allows_lan_proxies() {
+        use crate::error::AppError;
+
+        for blocked in [
+            "http://169.254.169.254:80",
+            "http://169.254.169.254:8080",
+            "http://user:pass@169.254.169.254:8080",
+            "http://100.100.100.200:8080",
+            "http://[fd00:ec2::254]:8080",
+            "http://[::ffff:169.254.169.254]:8080",
+            "http://metadata.google.internal:80",
+            "http://metadata.aliyuncs.com:80",
+            "socks5://127.0.0.1:1080",
+            "file:///etc/passwd",
+        ] {
+            let err = super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
+                api_key: String::new(),
+                username: None,
+                password: None,
+                http_proxy: Some(blocked.into()),
+            })
+            .err()
+            .unwrap_or_else(|| panic!("expected proxy to be rejected: {blocked}"));
+            assert!(
+                matches!(err, AppError::ValidationError(_)),
+                "expected ValidationError for {blocked}, got {err:?}"
+            );
+        }
+
+        for allowed in [
+            "http://127.0.0.1:7890",
+            "http://[::1]:7890",
+            "http://localhost:7890",
+            "http://192.168.1.2:7890",
+            "http://10.0.0.5:7890",
+            "http://proxy-user:proxy-pass@192.168.1.2:7890",
+            "https://proxy.example.com:8443",
+        ] {
+            assert!(
+                super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
+                    api_key: String::new(),
+                    username: None,
+                    password: None,
+                    http_proxy: Some(allowed.into()),
+                })
+                .is_ok(),
+                "expected valid proxy to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn xmlrpc_search_and_download_preserve_ass_vtt_srt_formats_and_legacy_ids() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let search_xml = r#"<?xml version="1.0"?>
+<methodResponse><params><param><value><struct>
+  <member><name>status</name><value><string>200 OK</string></value></member>
+  <member><name>data</name><value><array><data>
+    <value><struct>
+      <member><name>IDSubtitleFile</name><value><string>101</string></value></member>
+      <member><name>SubFileName</name><value><string>Anime.Ep01.ass</string></value></member>
+      <member><name>SubFormat</name><value><string>ass</string></value></member>
+    </struct></value>
+    <value><struct>
+      <member><name>IDSubtitleFile</name><value><string>102</string></value></member>
+      <member><name>SubFileName</name><value><string>Show.Ep02.vtt</string></value></member>
+    </struct></value>
+    <value><struct>
+      <member><name>IDSubtitleFile</name><value><string>103</string></value></member>
+      <member><name>SubFileName</name><value><string>Weird.exe</string></value></member>
+    </struct></value>
+  </data></array></value></member>
+</struct></value></param></params></methodResponse>"#;
+        let (status, subtitles) = parse_xmlrpc_search(search_xml.into()).await.unwrap();
+        assert_eq!(status, "200 OK");
+        assert_eq!(subtitles.len(), 3);
+        assert_eq!(subtitles[0]["Id"], "opensubtitles-xmlrpc:ass:101");
+        assert_eq!(subtitles[0]["Format"], "ass");
+        assert_eq!(subtitles[1]["Id"], "opensubtitles-xmlrpc:vtt:102");
+        assert_eq!(subtitles[1]["Format"], "vtt");
+        assert_eq!(subtitles[2]["Id"], "opensubtitles-xmlrpc:srt:103");
+        assert_eq!(subtitles[2]["Format"], "srt");
+
+        for valid in [
+            "123",
+            "opensubtitles:456",
+            "opensubtitles-xmlrpc:789",
+            "opensubtitles-xmlrpc:ass:101",
+            "opensubtitles-xmlrpc:vtt:102",
+            "opensubtitles-xmlrpc:ssa:103",
+        ] {
+            assert!(super::is_valid_remote_subtitle_id(valid), "valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "opensubtitles-xmlrpc:exe:101",
+            "opensubtitles-xmlrpc:ass:abc",
+            "opensubtitles-xmlrpc:ass:1:2",
+            "opensubtitles-xmlrpc:",
+            "other:123",
+        ] {
+            assert!(
+                !super::is_valid_remote_subtitle_id(invalid),
+                "invalid: {invalid}"
+            );
+        }
+
+        let client = super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
+            api_key: String::new(),
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+            http_proxy: None,
+        })
+        .unwrap();
+
+        let cases: &[(&str, &[u8], &str, &str)] = &[
+            (
+                "opensubtitles-xmlrpc:ass:101",
+                b"[Script Info]\nScriptType: v4.00+\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n",
+                "ass",
+                "opensubtitles-101.ass",
+            ),
+            (
+                "opensubtitles-xmlrpc:202",
+                b"\xef\xbb\xbf[Script Info]\nTitle: Legacy\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Legacy ASS\n",
+                "ass",
+                "opensubtitles-202.ass",
+            ),
+            (
+                "opensubtitles-xmlrpc:203",
+                b"\xef\xbb\xbfWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello VTT\n",
+                "vtt",
+                "opensubtitles-203.vtt",
+            ),
+            (
+                "opensubtitles-xmlrpc:srt:204",
+                b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSniffed VTT\n",
+                "vtt",
+                "opensubtitles-204.vtt",
+            ),
+            (
+                "opensubtitles-xmlrpc:205",
+                b"1\n00:00:01,000 --> 00:00:02,000\nPlain SRT\n",
+                "srt",
+                "opensubtitles-205.srt",
+            ),
+            (
+                "opensubtitles-xmlrpc:sub:206",
+                b"{100}{200}MicroDVD subtitle\n",
+                "sub",
+                "opensubtitles-206.sub",
+            ),
+        ];
+
+        for &(subtitle_id, raw_bytes, expected_fmt, expected_name) in cases {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(raw_bytes).unwrap();
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap());
+            let login_xml = r#"<?xml version="1.0"?><methodResponse><params><param><value><struct><member><name>status</name><value><string>200 OK</string></value></member><member><name>token</name><value><string>tok-1</string></value></member></struct></value></param></params></methodResponse>"#;
+            let dl_xml = format!(
+                r#"<?xml version="1.0"?><methodResponse><params><param><value><struct><member><name>status</name><value><string>200 OK</string></value></member><member><name>data</name><value><array><data><value><struct><member><name>data</name><value><string>{encoded}</string></value></member></struct></value></data></array></value></member></struct></value></param></params></methodResponse>"#
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for body_payload in [login_xml.to_string(), dl_xml] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_payload}",
+                        body_payload.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+
+            let url = format!("http://{addr}/xml-rpc");
+            let downloaded = client
+                .download_xmlrpc_from(&url, subtitle_id)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            assert_eq!(downloaded.format, expected_fmt, "id={subtitle_id}");
+            assert_eq!(downloaded.file_name, expected_name, "id={subtitle_id}");
+            assert_eq!(downloaded.data.as_ref(), raw_bytes);
         }
     }
 }

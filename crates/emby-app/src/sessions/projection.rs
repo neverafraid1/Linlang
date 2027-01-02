@@ -139,7 +139,16 @@ impl Sessions {
             (_, Some(device)) => sessions::get_active_by_device(&self.db, device).await?,
             _ => sessions::get_active(&self.db).await?,
         };
-        rows.retain(|row| actor.can_access(row) && device.is_none_or(|d| row.device_id == d));
+        let policy = if !actor.is_admin
+            && rows
+                .iter()
+                .any(|row| device.is_none_or(|d| row.device_id == d) && !actor.can_access(row))
+        {
+            emby_db::repo::users::get_policy(&self.db, actor.user_id).await?
+        } else {
+            None
+        };
+        filter_visible_rows(&mut rows, actor, policy.as_ref(), device);
         Ok(rows)
     }
     pub async fn list(
@@ -152,14 +161,21 @@ impl Sessions {
         let Ok(controllable_by) = controllable_by.map(Uuid::parse_str).transpose() else {
             return Ok(Vec::new());
         };
+        let target_policy = match controllable_by {
+            Some(target) => {
+                let Some(policy) = emby_db::repo::users::get_policy(&self.db, target).await? else {
+                    return Ok(Vec::new());
+                };
+                Some((target, policy))
+            }
+            None => None,
+        };
         let mut rows = self.visible(actor, id, device).await?;
-        if let Some(target) = controllable_by {
-            rows.retain(|row| {
-                row.user_id == Some(target) || additional_users_contains(&row.capabilities, target)
-            });
+        if let Some((target, policy)) = target_policy.as_ref() {
+            retain_sessions_controllable_by(&mut rows, *target, policy);
         }
 
-        session_rows_to_emby_json(self, rows, Some(actor), controllable_by).await
+        session_rows_to_emby_json(self, rows, Some(actor)).await
     }
     pub async fn queue(
         &self,
@@ -375,7 +391,7 @@ async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     if messages.receiver_count() == 0 {
         return Ok(());
     }
-    let sessions = session_rows_to_emby_json(state, rows, None, None).await?;
+    let sessions = session_rows_to_emby_json(state, rows, None).await?;
     if messages.receiver_count() == 0 {
         return Ok(());
     }
@@ -563,6 +579,31 @@ pub(crate) fn session_row_to_emby_json(
     session
 }
 
+fn filter_visible_rows(
+    rows: &mut Vec<emby_db::models::SessionRow>,
+    actor: SessionActor<'_>,
+    policy: Option<&Value>,
+    device: Option<&str>,
+) {
+    rows.retain(|row| {
+        device.is_none_or(|d| row.device_id == d)
+            && (actor.can_access(row) || actor.can_remote_control(row, policy))
+    });
+}
+
+fn retain_sessions_controllable_by(
+    rows: &mut Vec<emby_db::models::SessionRow>,
+    target: Uuid,
+    policy: &Value,
+) {
+    if super::control::policy_grants_global_remote_control(policy) {
+        return;
+    }
+    rows.retain(|row| {
+        row.user_id == Some(target) || additional_users_contains(&row.capabilities, target)
+    });
+}
+
 pub(crate) fn redact_session_for_viewer(
     actor: &SessionActor<'_>,
     row: &mut emby_db::models::SessionRow,
@@ -576,7 +617,6 @@ async fn session_rows_to_emby_json(
     state: &Sessions,
     rows: Vec<emby_db::models::SessionRow>,
     viewer: Option<SessionActor<'_>>,
-    controllable_by: Option<Uuid>,
 ) -> AppResult<Vec<Value>> {
     let details = SessionDetails::load(
         &state.db,
@@ -585,9 +625,6 @@ async fn session_rows_to_emby_json(
         &state.server_id,
     )
     .await?;
-    if controllable_by.is_some_and(|id| !details.user_names.contains_key(&id)) {
-        return Ok(Vec::new());
-    }
     Ok(rows
         .into_iter()
         .map(|mut row| {
@@ -804,5 +841,108 @@ mod tests {
         let mut admin_row = base_row;
         redact_session_for_viewer(&admin_actor, &mut admin_row);
         assert_eq!(admin_row.remote_end_point.as_deref(), Some("10.0.0.42"));
+    }
+
+    #[test]
+    fn visibility_and_controllable_by_honor_remote_control_and_admin_policies() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let delegate = Uuid::new_v4();
+        let admin = Uuid::new_v4();
+        let guest = Uuid::new_v4();
+        let make_row = |id: &str, user_id: Uuid, device_id: &str, additional: Option<Uuid>| {
+            let caps = match additional {
+                Some(member) => json!({
+                    "SupportsMediaControl": true,
+                    SESSION_STATE_KEY: {
+                        super::super::ADDITIONAL_USERS_STATE_KEY: [
+                            {"UserId": member.simple().to_string()}
+                        ]
+                    }
+                }),
+                None => json!({"SupportsMediaControl": true}),
+            };
+            emby_db::models::SessionRow {
+                id: id.into(),
+                user_id: Some(user_id),
+                device_id: device_id.into(),
+                device_name: Some("TV".into()),
+                client_name: Some("Emby".into()),
+                client_version: Some("1.0".into()),
+                app_version: Some("1.0".into()),
+                remote_end_point: Some("10.0.0.99".into()),
+                is_active: true,
+                last_activity_date: chrono::Utc::now(),
+                now_playing_item_id: None,
+                now_playing_position_ticks: None,
+                capabilities: caps,
+                created_at: chrono::Utc::now(),
+            }
+        };
+
+        let all_rows = vec![
+            make_row("owner-sess", owner, "dev-owner", Some(guest)),
+            make_row("other-sess", other, "dev-other", None),
+        ];
+
+        // Non-admin with EnableRemoteControlOfOtherUsers=true sees other users' sessions,
+        // still honors DeviceId filter, and has RemoteEndPoint redacted for non-owned rows.
+        let delegate_actor = SessionActor {
+            user_id: delegate,
+            session_id: "delegate-sess",
+            is_admin: false,
+        };
+        let remote_policy = json!({"EnableRemoteControlOfOtherUsers": true});
+        let mut visible = all_rows.clone();
+        filter_visible_rows(&mut visible, delegate_actor, Some(&remote_policy), None);
+        assert_eq!(visible.len(), 2);
+        for row in &mut visible {
+            redact_session_for_viewer(&delegate_actor, row);
+            assert!(row.remote_end_point.is_none());
+        }
+
+        let mut filtered_device = all_rows.clone();
+        filter_visible_rows(
+            &mut filtered_device,
+            delegate_actor,
+            Some(&remote_policy),
+            Some("dev-other"),
+        );
+        assert_eq!(filtered_device.len(), 1);
+        assert_eq!(filtered_device[0].id, "other-sess");
+
+        // Regular non-admin without EnableRemoteControlOfOtherUsers sees neither row.
+        let mut hidden = all_rows.clone();
+        filter_visible_rows(&mut hidden, delegate_actor, Some(&json!({})), None);
+        assert!(hidden.is_empty());
+
+        // ControllableByUserId for an admin or remote-control delegate who currently owns
+        // NO active session retains all visible sessions.
+        let mut admin_controlled = all_rows.clone();
+        retain_sessions_controllable_by(
+            &mut admin_controlled,
+            admin,
+            &json!({"IsAdministrator": true}),
+        );
+        assert_eq!(admin_controlled.len(), 2);
+
+        let mut delegate_controlled = all_rows.clone();
+        retain_sessions_controllable_by(&mut delegate_controlled, delegate, &remote_policy);
+        assert_eq!(delegate_controlled.len(), 2);
+
+        // Disabled admin / disabled delegate does NOT receive global remote control.
+        let mut disabled_admin = all_rows.clone();
+        retain_sessions_controllable_by(
+            &mut disabled_admin,
+            admin,
+            &json!({"IsAdministrator": true, "IsDisabled": true}),
+        );
+        assert!(disabled_admin.is_empty());
+
+        // Regular user target keeps only owned sessions and AdditionalUsers sessions.
+        let mut guest_controlled = all_rows;
+        retain_sessions_controllable_by(&mut guest_controlled, guest, &json!({}));
+        assert_eq!(guest_controlled.len(), 1);
+        assert_eq!(guest_controlled[0].id, "owner-sess");
     }
 }

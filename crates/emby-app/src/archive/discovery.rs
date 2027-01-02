@@ -10,6 +10,7 @@ use emby_clouddrive::{CloudFsChange, CloudFsChangeKind};
 use emby_db::repo::archive as db;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -19,6 +20,15 @@ use tokio::{
     time::{self, Instant, Interval, MissedTickBehavior},
 };
 use tracing::{error, warn};
+
+pub(super) const WEBHOOK_MAX_VISITED_ENTRIES: usize = 2000;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DiscoverOptions {
+    pub recursive: bool,
+    pub refresh_dirs: bool,
+    pub max_visited_entries: Option<usize>,
+}
 
 fn stability_timer() -> Interval {
     let mut timer = time::interval(Duration::from_secs(1));
@@ -144,7 +154,18 @@ impl ArchiveService {
                         if watch.next_poll.is_some_and(|at| at <= Instant::now()) {
                             let secs = watch.task.filter.fallback_poll_interval_secs;
                             watch.next_poll = Some(Instant::now() + Duration::from_secs(secs.into()));
-                            report(self.discover(&watch.task, &[], false).await);
+                            report(
+                                self.discover(
+                                    &watch.task,
+                                    &[],
+                                    DiscoverOptions {
+                                        recursive: true,
+                                        refresh_dirs: true,
+                                        max_visited_entries: None,
+                                    },
+                                )
+                                .await,
+                            );
                         }
                     }
                 }
@@ -187,7 +208,18 @@ impl ArchiveService {
     async fn event(&self, watches: &[Watch], p: &Path) {
         for w in watches {
             if let Ok(rel) = w.task.relative(p) {
-                report(self.discover(&w.task, &[rel.to_owned()], true).await);
+                report(
+                    self.discover(
+                        &w.task,
+                        &[rel.to_owned()],
+                        DiscoverOptions {
+                            recursive: true,
+                            refresh_dirs: false,
+                            max_visited_entries: None,
+                        },
+                    )
+                    .await,
+                );
             }
         }
     }
@@ -196,36 +228,17 @@ impl ArchiveService {
         &self,
         task: &Task,
         paths: &[String],
-        recursive: bool,
+        options: DiscoverOptions,
     ) -> AppResult<u64> {
         let store = self.storage();
-        let mut count = 0;
-        let mut pending = paths_to_scan(task, &store, paths).await?;
-        while let Some(p) = pending.pop() {
-            let Some(s) = store.stat(&p).await? else {
-                continue;
-            };
-            match eligibility(task, &p, &s)? {
-                FileEligibility::InsideDiscPackage => continue,
-                FileEligibility::Ignored if s.dir => {
-                    if recursive && !storage::name(&p)?.eq_ignore_ascii_case("BDMV") {
-                        pending.extend(store.list(&p, false).await?);
-                    }
-                    continue;
-                }
-                // Preserve a skipped fingerprint for ignored videos. Non-media
-                // events and download placeholders never create history rows.
-                FileEligibility::Ignored if !emby_scanner::formats::is_video_file(&p) => continue,
-                _ => {}
-            }
-            if db::upsert_observed_job(&self.db, task.id, s.source)
+        let db = &self.db;
+        let task_id = task.id;
+        walk_discover(task, &store, paths, options, |source| async move {
+            Ok(db::upsert_observed_job(db, task_id, source)
                 .await?
-                .is_some()
-            {
-                count += 1
-            }
-        }
-        Ok(count)
+                .is_some())
+        })
+        .await
     }
 
     async fn promote(&self) -> AppResult<()> {
@@ -321,6 +334,87 @@ fn observation_failure(
     })
 }
 
+async fn enqueue_directory_children(
+    task: &Task,
+    store: &Storage,
+    dir: &Path,
+    options: DiscoverOptions,
+    visited: usize,
+    pending: &mut VecDeque<PathBuf>,
+) -> AppResult<()> {
+    let mut children = store.list(dir, options.refresh_dirs).await?;
+    children.sort();
+    if let Some(limit) = options.max_visited_entries {
+        let budget = limit.saturating_sub(visited.saturating_add(pending.len()));
+        if children.len() > budget {
+            warn!(
+                task = %task.id,
+                limit,
+                skipped = children.len() - budget,
+                "Archive discovery reached visited entry limit; truncating directory listing"
+            );
+            children.truncate(budget);
+        }
+    }
+    pending.extend(children);
+    Ok(())
+}
+
+async fn walk_discover<F, Fut>(
+    task: &Task,
+    store: &Storage,
+    paths: &[String],
+    options: DiscoverOptions,
+    mut on_candidate: F,
+) -> AppResult<u64>
+where
+    F: FnMut(db::ObservedSource) -> Fut,
+    Fut: Future<Output = AppResult<bool>>,
+{
+    let mut initial = paths_to_scan(task, store, paths).await?;
+    if paths.is_empty() {
+        initial.sort();
+    }
+    let mut pending = VecDeque::from(initial);
+    let mut count = 0u64;
+    let mut visited = 0usize;
+    while let Some(p) = pending.pop_front() {
+        if let Some(limit) = options.max_visited_entries {
+            if visited >= limit {
+                warn!(
+                    task = %task.id,
+                    limit,
+                    remaining = pending.len() + 1,
+                    "Archive discovery reached visited entry limit; truncating traversal"
+                );
+                break;
+            }
+            visited += 1;
+        }
+        let Some(s) = store.stat(&p).await? else {
+            continue;
+        };
+        match eligibility(task, &p, &s)? {
+            FileEligibility::InsideDiscPackage => continue,
+            FileEligibility::Ignored if s.dir => {
+                if options.recursive && !storage::name(&p)?.eq_ignore_ascii_case("BDMV") {
+                    enqueue_directory_children(task, store, &p, options, visited, &mut pending)
+                        .await?;
+                }
+                continue;
+            }
+            // Preserve a skipped fingerprint for ignored videos. Non-media
+            // events and download placeholders never create history rows.
+            FileEligibility::Ignored if !emby_scanner::formats::is_video_file(&p) => continue,
+            _ => {}
+        }
+        if on_candidate(s.source).await? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 pub(super) fn eligibility(task: &Task, p: &Path, s: &Stamp) -> AppResult<FileEligibility> {
     Ok(classify_candidate(
         task.relative(p)?,
@@ -402,6 +496,151 @@ mod tests {
         assert!(queued && at <= deadline + Duration::from_secs(1));
         tx.send_replace(true);
         worker.await?;
+        Ok(())
+    }
+
+    fn test_task(source: &Path, disc_policy: config::DiscPolicy) -> Task {
+        let filter = config::ArchiveFilterConfig {
+            min_filesize_mb: 0,
+            disc_policy,
+            ..Default::default()
+        };
+        Task {
+            id: uuid::Uuid::new_v4(),
+            config: ArchiveTaskConfig {
+                name: "test".into(),
+                enabled: true,
+                source_path: source.to_string_lossy().into_owned(),
+                default_library_id: 1,
+                default_dest_root: "/dest".into(),
+                category_library_map: serde_json::json!({}),
+                naming_rule_id: uuid::Uuid::new_v4(),
+                movie_profile_id: None,
+                tv_profile_id: None,
+                fallback_poll_enabled: filter.fallback_poll_enabled,
+                fallback_poll_interval_secs: filter.fallback_poll_interval_secs as i32,
+                stability_window_secs: filter.stability_window_secs as i32,
+                filter_config: serde_json::json!({}),
+                wash_config: serde_json::json!({}),
+                disposal_config: serde_json::json!({}),
+            },
+            targets: std::collections::BTreeMap::new(),
+            filter,
+            disposal: config::ArchiveDisposalConfig::recycle_dir("/recycle"),
+            wash: config::ArchiveWashConfig::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recursive_discovery_finds_nested_episodes_protects_bdmv_and_respects_entry_limit()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(tmp.path())?;
+        let ep1 = root.join("Show/Season 01/Show.S01E01.mkv");
+        let ep2 = root.join("Show/Season 01/Show.S01E02.mkv");
+        let bdmv_dir = root.join("Movie/BDMV");
+        let bdmv_stream = bdmv_dir.join("STREAM/00001.m2ts");
+        std::fs::create_dir_all(ep1.parent().unwrap())?;
+        std::fs::create_dir_all(bdmv_stream.parent().unwrap())?;
+        std::fs::write(&ep1, b"ep1")?;
+        std::fs::write(&ep2, b"ep2")?;
+        std::fs::write(&bdmv_stream, b"disc-stream")?;
+
+        let state = crate::runtime::tests::test_state();
+        let store = Storage::new(&state.indexing);
+        let task = test_task(&root, config::DiscPolicy::NeedsConfirmation);
+
+        // 1. Full poll recursion discovers nested TV episodes and Movie/BDMV as one unit,
+        //    never unpacking BDMV/STREAM/*.m2ts.
+        let mut paths = Vec::new();
+        let count = walk_discover(
+            &task,
+            &store,
+            &[],
+            DiscoverOptions {
+                recursive: true,
+                refresh_dirs: true,
+                max_visited_entries: None,
+            },
+            |source| {
+                paths.push(source.source_path);
+                std::future::ready(Ok(true))
+            },
+        )
+        .await?;
+        paths.sort();
+        assert_eq!(count, 3);
+        assert_eq!(
+            paths,
+            vec![
+                bdmv_dir.to_string_lossy().into_owned(),
+                ep1.to_string_lossy().into_owned(),
+                ep2.to_string_lossy().into_owned(),
+            ]
+        );
+
+        // 2. Webhook directory trigger recursively expands nested show and movie directories.
+        let mut webhook_paths = Vec::new();
+        let webhook_count = walk_discover(
+            &task,
+            &store,
+            &["Show".into(), "Movie".into()],
+            DiscoverOptions {
+                recursive: true,
+                refresh_dirs: false,
+                max_visited_entries: Some(WEBHOOK_MAX_VISITED_ENTRIES),
+            },
+            |source| {
+                webhook_paths.push(source.source_path);
+                std::future::ready(Ok(true))
+            },
+        )
+        .await?;
+        webhook_paths.sort();
+        assert_eq!(webhook_count, 3);
+        assert_eq!(webhook_paths, paths);
+
+        // 3. DiscPolicy::Ignore still skips descending into BDMV.
+        let ignore_task = test_task(&root, config::DiscPolicy::Ignore);
+        let mut ignore_found = Vec::new();
+        let ignore_count = walk_discover(
+            &ignore_task,
+            &store,
+            &["Movie".into()],
+            DiscoverOptions {
+                recursive: true,
+                refresh_dirs: true,
+                max_visited_entries: None,
+            },
+            |source| {
+                ignore_found.push(source.source_path);
+                std::future::ready(Ok(true))
+            },
+        )
+        .await?;
+        assert_eq!(ignore_count, 0);
+        assert!(ignore_found.is_empty());
+
+        // 4. Entry limit caps traversal cleanly on deep/wide directories.
+        let mut capped_found = Vec::new();
+        let capped_count = walk_discover(
+            &task,
+            &store,
+            &["Show".into()],
+            DiscoverOptions {
+                recursive: true,
+                refresh_dirs: false,
+                max_visited_entries: Some(3),
+            },
+            |source| {
+                capped_found.push(source.source_path);
+                std::future::ready(Ok(true))
+            },
+        )
+        .await?;
+        // Show (1) -> Season 01 (2) -> S01E01.mkv (3); S01E02.mkv is truncated by limit 3.
+        assert_eq!(capped_count, 1);
+        assert_eq!(capped_found, vec![ep1.to_string_lossy().into_owned()]);
         Ok(())
     }
 }

@@ -120,8 +120,16 @@ pub struct WebhookDeliveryRecord {
     pub error: Option<String>,
 }
 
+fn redact_opt(value: &Option<String>) -> Option<&'static str> {
+    value.as_ref().map(|_| "[REDACTED]")
+}
+
+fn redact_proxy_url(url: &str) -> &str {
+    if url.contains('@') { "[REDACTED]" } else { url }
+}
+
 /// GET /Linlang/MetadataProviders always includes every key. Unset secrets are null.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct MetadataProviderSettings {
@@ -142,9 +150,52 @@ pub struct MetadataProviderSettings {
     pub http_proxy: String,
 }
 
+impl std::fmt::Debug for MetadataProviderSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetadataProviderSettings")
+            .field("tmdb_api_key", &redact_opt(&self.tmdb_api_key))
+            .field("tmdb_api_key_configured", &self.tmdb_api_key_configured)
+            .field("tvdb_api_key", &redact_opt(&self.tvdb_api_key))
+            .field("tvdb_api_key_configured", &self.tvdb_api_key_configured)
+            .field("fanart_api_key", &redact_opt(&self.fanart_api_key))
+            .field("fanart_api_key_configured", &self.fanart_api_key_configured)
+            .field(
+                "bangumi_access_token",
+                &redact_opt(&self.bangumi_access_token),
+            )
+            .field(
+                "bangumi_access_token_configured",
+                &self.bangumi_access_token_configured,
+            )
+            .field(
+                "open_subtitles_api_key",
+                &redact_opt(&self.open_subtitles_api_key),
+            )
+            .field(
+                "open_subtitles_api_key_configured",
+                &self.open_subtitles_api_key_configured,
+            )
+            .field("open_subtitles_username", &self.open_subtitles_username)
+            .field(
+                "open_subtitles_username_configured",
+                &self.open_subtitles_username_configured,
+            )
+            .field(
+                "open_subtitles_password",
+                &redact_opt(&self.open_subtitles_password),
+            )
+            .field(
+                "open_subtitles_password_configured",
+                &self.open_subtitles_password_configured,
+            )
+            .field("http_proxy", &redact_proxy_url(&self.http_proxy))
+            .finish()
+    }
+}
+
 /// Writable provider fields currently posted as part of /System/Configuration.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct UpdateMetadataProviderSettingsPayload {
@@ -164,6 +215,33 @@ pub struct UpdateMetadataProviderSettingsPayload {
     pub open_subtitles_password: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional))]
     pub http_proxy: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateMetadataProviderSettingsPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateMetadataProviderSettingsPayload")
+            .field("tmdb_api_key", &redact_opt(&self.tmdb_api_key))
+            .field("tvdb_api_key", &redact_opt(&self.tvdb_api_key))
+            .field("fanart_api_key", &redact_opt(&self.fanart_api_key))
+            .field(
+                "bangumi_access_token",
+                &redact_opt(&self.bangumi_access_token),
+            )
+            .field(
+                "open_subtitles_api_key",
+                &redact_opt(&self.open_subtitles_api_key),
+            )
+            .field("open_subtitles_username", &self.open_subtitles_username)
+            .field(
+                "open_subtitles_password",
+                &redact_opt(&self.open_subtitles_password),
+            )
+            .field(
+                "http_proxy",
+                &self.http_proxy.as_deref().map(redact_proxy_url),
+            )
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -251,5 +329,56 @@ mod tests {
             "OpenSubtitlesUsername": "ada",
             "HttpProxy": "http://localhost:8080"
         }))
+    }
+
+    #[test]
+    fn metadata_provider_settings_debug_redacts_credentials() {
+        let settings = MetadataProviderSettings {
+            tmdb_api_key: Some("tmdb-secret".into()),
+            tmdb_api_key_configured: true,
+            tvdb_api_key: Some("tvdb-secret".into()),
+            tvdb_api_key_configured: true,
+            fanart_api_key: Some("fanart-secret".into()),
+            fanart_api_key_configured: true,
+            bangumi_access_token: Some("bgm-secret".into()),
+            bangumi_access_token_configured: true,
+            open_subtitles_api_key: Some("os-key-secret".into()),
+            open_subtitles_api_key_configured: true,
+            open_subtitles_username: "ada".into(),
+            open_subtitles_username_configured: true,
+            open_subtitles_password: Some("os-pass-secret".into()),
+            open_subtitles_password_configured: true,
+            http_proxy: "http://proxy-user:proxy-secret@127.0.0.1:8080".into(),
+        };
+        let payload = UpdateMetadataProviderSettingsPayload {
+            tmdb_api_key: Some("tmdb-secret".into()),
+            tvdb_api_key: Some("tvdb-secret".into()),
+            fanart_api_key: Some("fanart-secret".into()),
+            bangumi_access_token: Some("bgm-secret".into()),
+            open_subtitles_api_key: Some("os-key-secret".into()),
+            open_subtitles_username: Some("ada".into()),
+            open_subtitles_password: Some("os-pass-secret".into()),
+            http_proxy: Some("http://proxy-user:proxy-secret@127.0.0.1:8080".into()),
+        };
+        for rendered in [
+            format!("{settings:?}"),
+            format!("{settings:#?}"),
+            format!("{payload:?}"),
+            format!("{payload:#?}"),
+        ] {
+            assert!(rendered.contains("ada"), "{rendered}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+            for secret in [
+                "tmdb-secret",
+                "tvdb-secret",
+                "fanart-secret",
+                "bgm-secret",
+                "os-key-secret",
+                "os-pass-secret",
+                "proxy-secret",
+            ] {
+                assert!(!rendered.contains(secret), "{secret} leaked in {rendered}");
+            }
+        }
     }
 }

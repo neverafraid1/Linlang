@@ -588,50 +588,26 @@ impl WsNetworkEvidence {
     }
 }
 
-// Authenticate before Axum extracts a management body. Keep the three
-// notification discovery endpoints available to regular users.
-fn notification_access(path: &str, method: &axum::http::Method, admin: bool) -> Option<Response> {
-    let path = strip_emby_prefix(path);
-    let test = path.eq_ignore_ascii_case("/Webhooks/Test");
-    if !admin
-        && (test
-            || [
-                "/Notifications/Services/Configured",
-                "/Notifications/Services/Test",
-                "/Notifications/Admin",
-                "/Webhooks/Sample",
-                "/Linlang/Webhooks/Test",
-                "/Linlang/Webhooks/Deliveries",
-            ]
-            .iter()
-            .any(|candidate| path.eq_ignore_ascii_case(candidate)))
-    {
-        return Some(ApiError::Forbidden("Administrator access required".into()).into_response());
-    }
-    if test && method == axum::http::Method::POST {
-        debug!("Received webhook test request");
-        return Some(StatusCode::NO_CONTENT.into_response());
-    }
-    None
-}
-
 pub async fn auth_middleware(
     State(state): State<Accounts>,
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
-
-    // Skip auth for public endpoints
-    if is_public(&path) {
-        debug!("Public endpoint, skipping auth: {path}");
-        return next.run(req).await;
-    }
-
     let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip());
+
+    // Skip auth for public endpoints, while still enforcing server-wide remote
+    // access controls (`EnableRemoteAccess` / `RemoteIPFilter`) fail-closed.
+    if is_public(&path) {
+        if let Some(denied) = remote_access_denial(&state, req.headers(), peer_ip, None).await {
+            return denied;
+        }
+        debug!("Public endpoint, skipping auth: {path}");
+        return next.run(req).await;
+    }
 
     if is_archive_trigger(req.method(), &path) {
         for (name, value) in req.headers_mut().iter_mut() {
@@ -719,9 +695,6 @@ pub async fn auth_middleware(
         remote_access_denial(&state, req.headers(), peer_ip, Some(session.user_id)).await
     {
         return denied;
-    }
-    if let Some(response) = notification_access(&path, req.method(), session.is_admin) {
-        return response;
     }
     req.extensions_mut().insert(AuthenticatedUser {
         user_id: session.user_id,
@@ -1289,6 +1262,11 @@ mod tests {
         let app = Router::new()
             .route("/Items", get(|| async { StatusCode::OK }))
             .route("/socket", get(|| async { StatusCode::OK }))
+            .route("/System/Ping", get(|| async { StatusCode::OK }))
+            .route("/System/Info/Public", get(|| async { StatusCode::OK }))
+            .route("/Setup/Status", get(|| async { StatusCode::OK }))
+            .route("/Users/ForgotPassword", get(|| async { StatusCode::OK }))
+            .route("/web/index.html", get(|| async { StatusCode::OK }))
             .route(
                 "/Items/{id}/Images/{image_type}",
                 get(|| async { StatusCode::OK }),
@@ -1312,10 +1290,21 @@ mod tests {
 
         let lan: SocketAddr = "127.0.0.1:12345".parse().unwrap();
         let wan: SocketAddr = "203.0.113.5:54321".parse().unwrap();
+        let public_paths = [
+            "/System/Ping",
+            "/System/Info/Public",
+            "/Setup/Status",
+            "/Users/ForgotPassword",
+            "/web/index.html",
+        ];
 
         // Both global & user enabled -> WAN & LAN allowed.
         assert_eq!(send("/Items", Some("tok-1"), wan).await, StatusCode::OK);
         assert_eq!(send("/socket", Some("tok-1"), wan).await, StatusCode::OK);
+        for path in public_paths {
+            assert_eq!(send(path, None, wan).await, StatusCode::OK, "{path}");
+            assert_eq!(send(path, None, lan).await, StatusCode::OK, "{path}");
+        }
 
         state.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
             remote_ip_filter: vec!["198.51.100.0/24".into()],
@@ -1328,6 +1317,10 @@ mod tests {
         ] {
             assert_eq!(send(path, token, wan).await, StatusCode::FORBIDDEN);
             assert_eq!(send(path, token, lan).await, StatusCode::OK);
+        }
+        for path in public_paths {
+            assert_eq!(send(path, None, wan).await, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(send(path, None, lan).await, StatusCode::OK, "{path}");
         }
         state.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
 
@@ -1369,6 +1362,10 @@ mod tests {
             send("/Items/42/Images/Primary", None, lan).await,
             StatusCode::OK
         );
+        for path in public_paths {
+            assert_eq!(send(path, None, wan).await, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(send(path, None, lan).await, StatusCode::OK, "{path}");
+        }
 
         if let Err(error) = assert_upgrade_reclassification(&state, user_id).await {
             panic!("upgrade test failed: {error}");
@@ -1383,6 +1380,14 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(send("/Items", Some("tok-1"), lan).await, StatusCode::OK);
+        for path in public_paths {
+            assert_eq!(
+                send(path, None, wan).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{path}"
+            );
+            assert_eq!(send(path, None, lan).await, StatusCode::OK, "{path}");
+        }
     }
 
     async fn assert_upgrade_reclassification(

@@ -470,10 +470,8 @@ fn minimize_scan_candidates(candidates: std::collections::HashSet<PathBuf>) -> V
 }
 
 pub fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
-    let looks_like_media_or_sidecar = emby_scanner::formats::is_media_file(path)
-        || emby_scanner::formats::is_nfo_file(path)
-        || emby_scanner::formats::is_subtitle_file(path)
-        || emby_scanner::formats::is_image_file(path);
+    let looks_like_media_or_sidecar =
+        emby_scanner::formats::is_media_file(path) || is_sidecar_file(path);
     if looks_like_media_or_sidecar {
         path.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -540,6 +538,7 @@ pub fn is_sidecar_file(path: &Path) -> bool {
     emby_scanner::formats::is_nfo_file(path)
         || emby_scanner::formats::is_subtitle_file(path)
         || emby_scanner::formats::is_image_file(path)
+        || emby_scanner::formats::is_mediainfo_sidecar_file(path)
 }
 
 #[cfg(test)]
@@ -619,5 +618,29 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn mediainfo_sidecars_are_recognized_and_collapsed_to_parent_dir() {
+        let dir = Path::new("/media/Movies/Dune (2021)");
+        for name in [
+            "Dune-mediainfo.json",
+            "Dune.mediainfo.json",
+            "Dune.strm-mediainfo.json",
+            "DUNE.MEDIAINFO.JSON",
+        ] {
+            let sidecar = dir.join(name);
+            assert!(is_sidecar_file(&sidecar), "{name}");
+            assert_eq!(
+                collapse_incremental_target_dir(&sidecar),
+                dir.to_path_buf(),
+                "{name}"
+            );
+        }
+        for other in ["metadata.json", "mediainfo.json", "-mediainfo.json"] {
+            let path = dir.join(other);
+            assert!(!is_sidecar_file(&path), "{other}");
+            assert_eq!(collapse_incremental_target_dir(&path), path, "{other}");
+        }
     }
 }

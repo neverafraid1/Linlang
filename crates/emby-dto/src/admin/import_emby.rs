@@ -5,7 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn redact_server_url(url: &str) -> &str {
+    if url.contains('@') || url.contains('?') {
+        "[REDACTED]"
+    } else {
+        url
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyMigrationPreviewRequest {
@@ -13,7 +21,16 @@ pub struct EmbyMigrationPreviewRequest {
     pub api_key: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for EmbyMigrationPreviewRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbyMigrationPreviewRequest")
+            .field("server_url", &redact_server_url(&self.server_url))
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
 pub struct EmbyMigrationRequest {
@@ -53,6 +70,31 @@ pub struct EmbyMigrationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub source_tz_offset_minutes: Option<i32>,
+}
+
+impl std::fmt::Debug for EmbyMigrationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbyMigrationRequest")
+            .field("server_url", &redact_server_url(&self.server_url))
+            .field("api_key", &"[REDACTED]")
+            .field("expected_server_id", &self.expected_server_id)
+            .field("library_ids", &self.library_ids)
+            .field("user_ids", &self.user_ids)
+            .field("import_all_libraries", &self.import_all_libraries)
+            .field("import_all_users", &self.import_all_users)
+            .field("path_mappings", &self.path_mappings)
+            .field("user_mappings", &self.user_mappings)
+            .field("import_user_data", &self.import_user_data)
+            .field("import_playlists", &self.import_playlists)
+            .field(
+                "replace_existing_playlists",
+                &self.replace_existing_playlists,
+            )
+            .field("import_playback_history", &self.import_playback_history)
+            .field("playback_history_days", &self.playback_history_days)
+            .field("source_tz_offset_minutes", &self.source_tz_offset_minutes)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,5 +435,30 @@ mod tests {
             "Libraries": counts, "Collections": counts, "Users": counts,
             "UserData": counts, "Playlists": counts, "PlaybackHistory": counts
         }))
+    }
+
+    #[test]
+    fn migration_requests_debug_redact_api_key_and_url_credentials() -> serde_json::Result<()> {
+        let preview = EmbyMigrationPreviewRequest {
+            server_url: "https://media.example.org".into(),
+            api_key: "emby-preview-secret".into(),
+        };
+        let request: EmbyMigrationRequest = from_value(json!({
+            "ServerUrl": "https://user:url-secret@media.example.org?api_key=query-secret",
+            "ApiKey": "emby-import-secret",
+            "LibraryIds": ["12"]
+        }))?;
+        for rendered in [format!("{preview:?}"), format!("{preview:#?}")] {
+            assert!(rendered.contains("https://media.example.org"), "{rendered}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+            assert!(!rendered.contains("emby-preview-secret"), "{rendered}");
+        }
+        for rendered in [format!("{request:?}"), format!("{request:#?}")] {
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+            assert!(!rendered.contains("emby-import-secret"), "{rendered}");
+            assert!(!rendered.contains("url-secret"), "{rendered}");
+            assert!(!rendered.contains("query-secret"), "{rendered}");
+        }
+        Ok(())
     }
 }

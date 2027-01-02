@@ -612,6 +612,114 @@ async fn restore_backup(
     result
 }
 
+async fn cleanup_unused_restore_point(root: &Path) {
+    match tokio::fs::remove_dir_all(root).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(
+                path = %root.display(),
+                %error,
+                "Failed to remove unused pre-restore directory"
+            );
+        }
+    }
+}
+
+async fn create_restore_point_and_quiesce(
+    state: &BackupContext,
+    restart: &mut bool,
+) -> AppResult<RestorePoint> {
+    let point = RestorePoint::create(&backups_dir(state)).await?;
+    state.set_message("Entering restore maintenance window");
+    if let Err(error) = quiesce_for_restore(state, restart).await {
+        cleanup_unused_restore_point(&point.root).await;
+        return Err(error);
+    }
+    Ok(point)
+}
+
+async fn prepare_rollback_dump(
+    state: &BackupContext,
+    endpoint: &VerifiedEndpoint,
+    point: &RestorePoint,
+) -> AppResult<VerifiedDump> {
+    let rollback = create_database_dump(&endpoint.params, &point.database(), Some(state)).await?;
+    tokio::fs::File::open(point.database())
+        .await?
+        .sync_all()
+        .await?;
+    Ok(rollback)
+}
+
+async fn run_rollback_dump_step<R>(
+    point: &RestorePoint,
+    dump: impl Future<Output = AppResult<R>>,
+) -> AppResult<R> {
+    match dump.await {
+        Ok(rollback) => Ok(rollback),
+        Err(error) => {
+            cleanup_unused_restore_point(&point.root).await;
+            Err(error)
+        }
+    }
+}
+
+async fn begin_restore_or_cleanup(
+    state: &BackupContext,
+    point: &RestorePoint,
+    restart: &mut bool,
+) -> AppResult<rollback::RestoreWindow> {
+    begin_restore_or_cleanup_with(state, point, restart, point.begin_restore(state)).await
+}
+
+async fn begin_restore_or_cleanup_with(
+    state: &BackupContext,
+    point: &RestorePoint,
+    restart: &mut bool,
+    begin: impl Future<Output = AppResult<rollback::RestoreWindow>>,
+) -> AppResult<rollback::RestoreWindow> {
+    *restart = false;
+    match begin.await {
+        Ok(window) => Ok(window),
+        Err(error) => {
+            // If directory sync failed after publication, retain the marker
+            // and never request automatic restart.
+            let unpublished = check_interrupted_restore(&state.config).await.is_ok();
+            *restart = unpublished;
+            if unpublished {
+                cleanup_unused_restore_point(&point.root).await;
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn settle_restore_window(
+    window: rollback::RestoreWindow,
+    point: &RestorePoint,
+    restart: &mut bool,
+    cleanup_unused: bool,
+    result: AppResult<()>,
+) -> AppResult<()> {
+    settle_restore_window_with(point, restart, cleanup_unused, result, window.finish(point)).await
+}
+
+async fn settle_restore_window_with(
+    point: &RestorePoint,
+    restart: &mut bool,
+    cleanup_unused: bool,
+    result: AppResult<()>,
+    finish: impl Future<Output = AppResult<()>>,
+) -> AppResult<()> {
+    finish.await?;
+    if cleanup_unused {
+        cleanup_unused_restore_point(&point.root).await;
+    }
+    *restart = true;
+    result
+}
+
 async fn restore_verified_backup(
     state: &BackupContext,
     endpoint: &VerifiedEndpoint,
@@ -621,9 +729,7 @@ async fn restore_verified_backup(
 ) -> AppResult<()> {
     state.check_shutdown()?;
     state.check_cleanup()?;
-    let mut point = RestorePoint::create(&backups_dir(state)).await?;
-    state.set_message("Entering restore maintenance window");
-    quiesce_for_restore(state, restart).await?;
+    let mut point = create_restore_point_and_quiesce(state, restart).await?;
     let result =
         install_verified_backup(state, endpoint, incoming, staging, restart, &mut point).await;
     state.jobs.maintenance.complete(*restart);
@@ -648,24 +754,12 @@ async fn install_verified_backup(
     // Until the first schema reset, a failed rollback dump only requires reopening the pool.
     *restart = true;
     state.set_message("Creating a pre-restore database rollback point");
-    let rollback = create_database_dump(&endpoint.params, &point.database(), Some(state)).await?;
-    tokio::fs::File::open(point.database())
-        .await?
-        .sync_all()
-        .await?;
+    let rollback =
+        run_rollback_dump_step(point, prepare_rollback_dump(state, endpoint, point)).await?;
 
     // A large rollback dump can outlast a shutdown request. This is the
     // last safe place to stop before changing the live database.
-    *restart = false;
-    let window = match point.begin_restore(state).await {
-        Ok(window) => window,
-        Err(error) => {
-            // If directory sync failed after publication, retain the marker
-            // and never request automatic restart.
-            *restart = check_interrupted_restore(&state.config).await.is_ok();
-            return Err(error);
-        }
-    };
+    let window = begin_restore_or_cleanup(state, point, restart).await?;
     state.set_message("Restoring PostgreSQL database");
     let data = staging.join("data");
     let install =
@@ -681,10 +775,14 @@ async fn install_verified_backup(
             }
             Err(error) => Err(error),
         };
+    let mut cleanup_unused = false;
     let result = match install {
         // The pool is closed, so a restart is still required. The schema
         // and live trees are intact and must not be reset a second time.
-        Err(RestoreFailure::BeforeMutation(error)) => Err(error),
+        Err(RestoreFailure::BeforeMutation(error)) => {
+            cleanup_unused = true;
+            Err(error)
+        }
         Err(RestoreFailure::MutationStarted(error)) => {
             // Never race a second schema reset against a possibly unreaped writer.
             if state.check_cleanup().is_err() {
@@ -705,9 +803,7 @@ async fn install_verified_backup(
             Ok(())
         }
     };
-    window.finish(point).await?;
-    *restart = true;
-    result
+    settle_restore_window(window, point, restart, cleanup_unused, result).await
 }
 
 pub fn backups_dir(app: &BackupContext) -> PathBuf {

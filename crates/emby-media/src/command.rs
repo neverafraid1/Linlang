@@ -57,6 +57,12 @@ pub struct TranscodeParams {
     /// Source video codec, used to avoid forcing a hardware decoder for an
     /// unsupported source while still allowing a hardware encoder.
     pub source_video_codec: Option<String>,
+    /// Source video bit depth (e.g. `8`, `10`), used to skip hardware decoding
+    /// when a GPU decoder cannot accept the stream (such as 10-bit H.264 / Hi10P).
+    pub source_video_bit_depth: Option<i32>,
+    /// Source video codec profile (e.g. `"High"`, `"High 10"`, `"High 4:2:2"`),
+    /// checked alongside `source_video_bit_depth` before emitting `-hwaccel`.
+    pub source_video_profile: Option<String>,
     /// Configured preset for software H.264/H.265 encoders.
     pub video_preset: Option<String>,
     /// Configured constant rate factor for software H.264/H.265 encoders.
@@ -418,6 +424,16 @@ fn scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> Option<Strin
     }
 }
 
+fn source_uses_hardware_decoder(params: &TranscodeParams, backend: HardwareAcceleration) -> bool {
+    params.source_video_codec.as_deref().is_some_and(|codec| {
+        backend.can_decode_video(
+            codec,
+            params.source_video_bit_depth,
+            params.source_video_profile.as_deref(),
+        )
+    })
+}
+
 fn append_hardware_input_args(
     args: &mut Vec<String>,
     params: &TranscodeParams,
@@ -426,11 +442,7 @@ fn append_hardware_input_args(
     let Some(backend) = hardware else {
         return;
     };
-    let uses_hardware_decoder = params
-        .source_video_codec
-        .as_deref()
-        .map(|codec| backend.can_decode(codec))
-        .unwrap_or(false);
+    let uses_hardware_decoder = source_uses_hardware_decoder(params, backend);
     if !uses_hardware_decoder {
         // Software decode + hardware encode still requires initializing the
         // VAAPI/QSV device so `hwupload` has a hardware device context.
@@ -487,11 +499,7 @@ fn video_filter(
     let Some(backend) = hardware else {
         return scale;
     };
-    let source_is_hardware_decodable = params
-        .source_video_codec
-        .as_deref()
-        .map(|codec| backend.can_decode(codec))
-        .unwrap_or(false);
+    let source_is_hardware_decodable = source_uses_hardware_decoder(params, backend);
     let target_is_8bit = params.video_codec.as_deref().is_some_and(|codec| {
         codec.eq_ignore_ascii_case("h264") || codec.eq_ignore_ascii_case("avc")
     });
@@ -506,7 +514,11 @@ fn video_filter(
             ))
         }
         HardwareAcceleration::Nvenc if params.uses_gpu_scale() => {
-            let prefix = (!source_is_hardware_decodable).then_some("hwupload_cuda,");
+            let prefix = (!source_is_hardware_decodable).then_some(if target_is_8bit {
+                "format=nv12,hwupload_cuda,"
+            } else {
+                "hwupload_cuda,"
+            });
             let scale = cuda_scale_filter(params.max_width, params.max_height, target_is_8bit);
             Some(format!("{}{}", prefix.unwrap_or_default(), scale))
         }
@@ -1297,6 +1309,74 @@ mod tests {
             ..Default::default()
         });
         assert!(!uncapped_args.iter().any(|a| a == "-map"));
+    }
+
+    #[test]
+    fn hw_decode_allows_8bit_h264_and_skips_10bit_or_high10_h264() {
+        let h264_8bit = build_stream_args(&TranscodeParams {
+            input: "/media/8bit.mkv".into(),
+            video_codec: Some("h264".into()),
+            source_video_codec: Some("h264".into()),
+            source_video_bit_depth: Some(8),
+            source_video_profile: Some("High".into()),
+            hw_accel: Some(HardwareAcceleration::Vaapi),
+            container: "mpegts".into(),
+            ..Default::default()
+        });
+        assert!(
+            h264_8bit
+                .windows(2)
+                .any(|pair| pair == ["-hwaccel", "vaapi"])
+        );
+
+        let h264_10bit = build_stream_args(&TranscodeParams {
+            input: "/media/hi10p.mkv".into(),
+            video_codec: Some("h264".into()),
+            source_video_codec: Some("h264".into()),
+            source_video_bit_depth: Some(10),
+            hw_accel: Some(HardwareAcceleration::Vaapi),
+            container: "mpegts".into(),
+            ..Default::default()
+        });
+        assert!(
+            !h264_10bit.iter().any(|arg| arg == "-hwaccel"),
+            "10-bit H.264 must skip -hwaccel: {h264_10bit:?}"
+        );
+        assert!(
+            h264_10bit
+                .windows(2)
+                .any(|pair| pair == ["-vaapi_device", "/dev/dri/renderD128"])
+        );
+        let vf_pos = h264_10bit.iter().position(|arg| arg == "-vf").unwrap();
+        assert!(h264_10bit[vf_pos + 1].starts_with("format=nv12,hwupload,"));
+
+        let h264_high10_profile = build_stream_args(&TranscodeParams {
+            input: "/media/hi10p.mkv".into(),
+            video_codec: Some("h264".into()),
+            source_video_codec: Some("h264".into()),
+            source_video_profile: Some("High 10".into()),
+            hw_accel: Some(HardwareAcceleration::Nvenc),
+            container: "mpegts".into(),
+            ..Default::default()
+        });
+        assert!(
+            !h264_high10_profile.iter().any(|arg| arg == "-hwaccel"),
+            "High 10 H.264 must skip -hwaccel: {h264_high10_profile:?}"
+        );
+        assert!(
+            h264_high10_profile
+                .windows(2)
+                .any(|pair| pair == ["-c:v", "h264_nvenc"])
+        );
+        let vf_pos = h264_high10_profile
+            .iter()
+            .position(|arg| arg == "-vf")
+            .unwrap();
+        assert!(
+            h264_high10_profile[vf_pos + 1].starts_with("format=nv12,hwupload_cuda,"),
+            "NVENC SW-decode of Hi10P targeting H.264 must convert to nv12 before upload: {}",
+            h264_high10_profile[vf_pos + 1]
+        );
     }
 }
 

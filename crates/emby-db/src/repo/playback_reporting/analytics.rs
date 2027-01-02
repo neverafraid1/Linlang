@@ -727,21 +727,25 @@ fn video_codec_label() -> Expr {
     )
 }
 
-/// Count canonical entities once. Runtime and buckets use primary versions,
-/// while storage covers all non-synthetic local versions.
-pub async fn query_library_asset_stats(pool: &PgPool) -> DbResult<LibraryAssetStats> {
-    let db = orm_db(pool);
-    let playable = VerCol::Id
-        .is_not_null()
-        .and(playable_media(EntCol::Type.into_expr()));
-    let (primary, values) = MediaEntities::find()
+fn primary_asset_query() -> Select<MediaEntities> {
+    let playable = playable_media(EntCol::Type.into_expr());
+    MediaEntities::find()
         .select_only()
         .column_as(EntCol::Type, "item_type")
         .column(VerCol::RunTimeTicks)
         .column_as(playable, "playable")
         .column_as(resolution_label(), "resolution")
         .column_as(video_codec_label(), "codec")
-        .join(JoinType::LeftJoin, EntRel::MediaVersions.def())
+        .filter(EntCol::PrimaryVersionId.is_not_null())
+        .filter(EntCol::Type.is_in(["Movie", "Series", "Episode"]))
+        .join(JoinType::InnerJoin, EntRel::MediaVersions.def())
+}
+
+/// Count canonical entities once. Runtime and buckets use primary versions,
+/// while storage covers all non-synthetic local versions.
+pub async fn query_library_asset_stats(pool: &PgPool) -> DbResult<LibraryAssetStats> {
+    let db = orm_db(pool);
+    let (primary, values) = primary_asset_query()
         .into_query()
         .build(PostgresQueryBuilder);
 
@@ -796,4 +800,35 @@ pub async fn query_library_asset_stats(pool: &PgPool) -> DbResult<LibraryAssetSt
         .await?
         .unwrap_or_default();
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_asset_query_filters_primary_versions_and_core_types_with_inner_join() {
+        let sql = primary_asset_query()
+            .into_query()
+            .to_string(PostgresQueryBuilder);
+        assert!(
+            str::contains(sql.as_str(), r#"INNER JOIN "media_versions""#),
+            "{sql}"
+        );
+        assert!(!str::contains(sql.as_str(), "LEFT JOIN"), "{sql}");
+        assert!(
+            str::contains(
+                sql.as_str(),
+                r#""media_entities"."primary_version_id" IS NOT NULL"#
+            ),
+            "{sql}"
+        );
+        assert!(
+            str::contains(
+                sql.as_str(),
+                r#""media_entities"."type" IN ('Movie', 'Series', 'Episode')"#
+            ),
+            "{sql}"
+        );
+    }
 }

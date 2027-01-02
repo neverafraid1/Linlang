@@ -5,15 +5,15 @@
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
-    extract::{Extension, State},
+    extract::State,
+    middleware::from_fn,
     routing::{get, post},
 };
 use emby_dto::admin::{BackgroundTriggerResponse, EnhancementsPayload, LibraryEnhancementPatch};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::access::require_admin;
-use crate::middleware::auth::AuthenticatedUser;
+use crate::access::{AdminUser, require_admin_layer};
 use emby_app::resource_ids::parse_media_id;
 #[derive(Clone)]
 pub(crate) struct EnhancementRoutes {
@@ -42,13 +42,13 @@ pub(crate) fn router() -> Router<EnhancementRoutes> {
             "/Linlang/Enhancements/CatchUpRefresh",
             post(trigger_catch_up_refresh),
         )
+        .route_layer(from_fn(require_admin_layer))
 }
 
 async fn get_enhancements(
     State(state): State<EnhancementRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<EnhancementsPayload>> {
-    require_admin(&auth)?;
     Ok(Json(
         emby_app::enhancements::load_enhancements_payload(&state.service).await?,
     ))
@@ -63,11 +63,9 @@ struct IncomingEnhancementsPatch {
 
 async fn update_enhancements(
     State(state): State<EnhancementRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<IncomingEnhancementsPatch>,
 ) -> ApiResult<Json<EnhancementsPayload>> {
-    require_admin(&auth)?;
-
     let mut resolved_patches: Vec<(i64, LibraryEnhancementPatch)> = Vec::new();
     if let Some(patches) = body.libraries {
         for patch in patches {
@@ -93,9 +91,8 @@ async fn update_enhancements(
 
 async fn rebuild_search_index(
     State(state): State<EnhancementRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<BackgroundTriggerResponse>> {
-    require_admin(&auth)?;
     Ok(Json(emby_app::enhancements::trigger_search_index_rebuild(
         &state.service,
     )?))
@@ -103,9 +100,8 @@ async fn rebuild_search_index(
 
 async fn trigger_catch_up_refresh(
     State(state): State<EnhancementRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<BackgroundTriggerResponse>> {
-    require_admin(&auth)?;
     Ok(Json(
         emby_app::enhancements::trigger_catch_up_refresh(state.task_service()?).await?,
     ))

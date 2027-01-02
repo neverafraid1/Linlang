@@ -24,6 +24,7 @@ use emby_app::workers::{spawn_session_maintenance_worker, start_search_backfill}
 use std::net::SocketAddr;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -400,36 +401,257 @@ async fn load_runtime_config(
     );
 }
 
-fn run_local_probe() {
+fn run_local_probe() -> ExitCode {
     #[cfg(feature = "native-probe")]
     let outcome = emby_media::probe::run_local_probe_worker();
     #[cfg(not(feature = "native-probe"))]
     let outcome: Result<(), &str> = Err("Native media probing is disabled");
     if let Err(error) = outcome {
         eprintln!("{error}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn bind_http_listener(config: &AppConfig) -> Result<tokio::net::TcpListener, String> {
+    let configured_addr = format!("{}:{}", config.server_host, config.server_port);
+    let addr: SocketAddr = configured_addr
+        .parse()
+        .map_err(|error| format!("Invalid server address {configured_addr:?}: {error}"))?;
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|error| format!("Cannot bind to {addr}: {error}"))?;
+    info!("Bound HTTP listener on http://{addr}");
+    Ok(listener)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerExit {
+    Success,
+    Failure,
+}
+
+impl ServerExit {
+    fn into_exit_code(self) -> ExitCode {
+        match self {
+            Self::Success => ExitCode::SUCCESS,
+            Self::Failure => ExitCode::FAILURE,
+        }
     }
 }
 
-async fn bind_http_listener(config: &AppConfig) -> tokio::net::TcpListener {
-    let configured_addr = format!("{}:{}", config.server_host, config.server_port);
-    let addr: SocketAddr = match configured_addr.parse() {
-        Ok(address) => address,
-        Err(error) => {
-            error!("FATAL: Invalid server address {configured_addr:?}: {error}");
-            std::process::exit(1);
+fn resolve_server_exit<F>(
+    control: ServerControl,
+    server_failed: bool,
+    backups_clean: bool,
+    transcode_shutdown: emby_media::transcode::ShutdownReport,
+    log_guards: Option<[WorkerGuard; 2]>,
+    restart: F,
+) -> ServerExit
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
+    match control {
+        ServerControl::Restart => {
+            if !backups_clean {
+                error!("Refusing System/Restart because backup cleanup or recovery is incomplete");
+                return ServerExit::Failure;
+            }
+            if !transcode_shutdown.is_clean() {
+                error!(
+                    remaining_processes = transcode_shutdown.remaining_processes,
+                    remaining_launches = transcode_shutdown.remaining_launches,
+                    "Refusing System/Restart exec() because transcode shutdown drain did not complete"
+                );
+                return ServerExit::Failure;
+            }
+            info!("Restart requested through System/Restart");
+            drop(log_guards);
+            if let Err(error) = restart() {
+                eprintln!("Cannot restart server process: {error}");
+                return ServerExit::Failure;
+            }
+            ServerExit::Success
         }
-    };
+        ServerControl::Shutdown => {
+            info!("Server stopped through System/Shutdown");
+            if server_failed {
+                ServerExit::Failure
+            } else {
+                ServerExit::Success
+            }
+        }
+        ServerControl::None => {
+            info!("Server stopped");
+            if server_failed {
+                ServerExit::Failure
+            } else {
+                ServerExit::Success
+            }
+        }
+    }
+}
 
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("FATAL: Cannot bind to {addr}: {e}");
-            std::process::exit(1);
-        }
-    };
-    info!("Listening on http://{addr}");
-    listener
+struct MaintenanceWorkerInputs<'a> {
+    admission: &'a Arc<emby_app::runtime::MaintenanceAdmission>,
+    factory: &'a ServiceFactory,
+    pool: &'a emby_db::PgPool,
+    config: &'a AppConfig,
+    task_service: &'a emby_app::tasks::TaskService,
+    archive: &'a emby_app::archive::ArchiveService,
+    posterizarr: &'a Arc<emby_app::posterizarr::PosterizarrService>,
+    scrobble_state: &'a Arc<emby_app::scrobble::ScrobbleState>,
+    scrobble_rx: mpsc::Receiver<emby_core::scrobble::ScrobbleEvent>,
+    retry_network: bool,
+    rendered_image_budget: Option<std::num::NonZeroU64>,
+}
+
+fn start_maintenance_workers(
+    started: &mut Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    inputs: MaintenanceWorkerInputs<'_>,
+) -> emby_app::AppResult<()> {
+    let admission = inputs.admission;
+    let factory = inputs.factory;
+    let pool = inputs.pool;
+    let config = inputs.config;
+    let retry_network = inputs.retry_network;
+    let rendered_image_budget = inputs.rendered_image_budget;
+
+    started.push((
+        "network_settings",
+        admission.start_worker(|stop| {
+            let runtime = factory.runtime_config.clone();
+            let db = pool.clone();
+            tokio::spawn(async move {
+                if retry_network {
+                    retry_network_settings(stop, || runtime.reload_network_services(&db)).await;
+                }
+            })
+        })?,
+    ));
+    started.push((
+        "search_backfill",
+        admission.start_worker(|stop| {
+            start_search_backfill(
+                pool.clone(),
+                factory.media_cache.clone(),
+                factory.search_index_rebuild_running.clone(),
+                stop,
+            )
+        })?,
+    ));
+    started.push((
+        "scrobble_dispatcher",
+        emby_app::scrobble::start_scrobble_dispatcher(
+            factory.scrobble_context(),
+            Arc::clone(inputs.scrobble_state),
+            inputs.scrobble_rx,
+            factory.jobs.subscribe_job_shutdown(),
+        )?,
+    ));
+    let tasks = inputs.task_service.clone();
+    started.push((
+        "task_claims",
+        admission.start_worker(|stop| tokio::spawn(drain_restore_claims(tasks, stop)))?,
+    ));
+    started.push((
+        "rendered_image_retention",
+        admission.start_worker(|stop| {
+            start_rendered_image_cache_retention_worker(
+                config.cache_dir.clone(),
+                rendered_image_budget,
+                stop,
+            )
+        })?,
+    ));
+    started.push((
+        "orphaned_image_retention",
+        admission.start_worker(|stop| {
+            start_orphaned_image_cache_retention_worker(
+                pool.clone(),
+                config.cache_dir.clone(),
+                stop,
+            )
+        })?,
+    ));
+    started.push((
+        "daily_maintenance",
+        admission.start_worker(|stop| {
+            start_daily_maintenance_worker(
+                pool.clone(),
+                inputs.archive.clone(),
+                config.cache_dir.clone(),
+                stop,
+            )
+        })?,
+    ));
+    started.push((
+        "posterizarr_sync",
+        admission.start_worker(|stop| {
+            tokio::spawn(emby_app::posterizarr::ws_sync::run(
+                factory.image_store(),
+                Arc::clone(inputs.posterizarr),
+                stop,
+            ))
+        })?,
+    ));
+    started.push((
+        "metadata_scrape_resume_worker",
+        admission.start_worker(|stop| {
+            tokio::spawn(emby_scraping::resume::metadata_scrape_resume_worker(
+                factory.scraping(),
+                stop,
+            ))
+        })?,
+    ));
+    started.push((
+        "actor_enrichment",
+        admission.start_worker(|stop| {
+            tokio::spawn(factory.actor_enrichment.clone().run_until_shutdown(stop))
+        })?,
+    ));
+    started.push(("archive", inputs.archive.start_background_workers()?));
+    Ok(())
+}
+
+struct PartialStartupShutdown<'a> {
+    jobs: &'a emby_app::runtime::JobRuntime,
+    admission: &'a Arc<emby_app::runtime::MaintenanceAdmission>,
+    task_service: &'a emby_app::tasks::TaskService,
+    task_shutdown_tx: &'a watch::Sender<bool>,
+    transcode_manager: &'a Arc<TranscodeManager>,
+    scheduler: tokio::task::JoinHandle<()>,
+    supervisor: tokio::task::JoinHandle<()>,
+    worker_shutdown_tx: watch::Sender<bool>,
+    flush_handles: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+}
+
+async fn shutdown_partial_startup(ctx: PartialStartupShutdown<'_>) {
+    ctx.jobs.close_critical_exchanges();
+    ctx.admission.stop_workers();
+    let cancel_timeout = TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT.min(ACTIVE_JOB_SHUTDOWN_TIMEOUT);
+    let started = begin_server_shutdown(
+        ctx.task_service,
+        ctx.task_shutdown_tx,
+        ctx.task_service.begin_shutdown(cancel_timeout),
+        ctx.transcode_manager.shutdown_all(),
+        async {},
+    )
+    .await;
+    ctx.jobs.drain_critical_exchanges().await;
+    ctx.admission.drain_leases().await;
+    drain_jobs_and_flush_workers(
+        ctx.jobs,
+        ctx.task_service,
+        ctx.scheduler,
+        ctx.supervisor,
+        ctx.worker_shutdown_tx,
+        ctx.flush_handles,
+        started,
+    )
+    .await;
+    let _ = ctx.transcode_manager.shutdown_all().await;
 }
 
 async fn initialize_identity(config: AppConfig) -> Result<AppConfig, String> {
@@ -442,15 +664,14 @@ async fn initialize_identity(config: AppConfig) -> Result<AppConfig, String> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     emby_core::register_build_identity(
         option_env!("LINLANG_VERSION").unwrap_or("dev"),
         option_env!("LINLANG_GIT_REVISION").unwrap_or("local"),
     );
     disable_transparent_huge_pages();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--probe-local")) {
-        run_local_probe();
-        return;
+        return run_local_probe();
     }
     // 1. Load configuration
     let config = match AppConfig::from_env_before_identity() {
@@ -664,6 +885,17 @@ async fn main() {
         }
     }
 
+    // Bind the HTTP port before starting any background workers so an occupied
+    // port or invalid bind address fails fast with a non-zero exit code instead
+    // of abruptly terminating already-started DB writers.
+    let tcp_listener = match bind_http_listener(&config).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            error!("FATAL: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     // 10. Start background workers with a shared shutdown channel so in-memory
     // batching workers can flush pending writes cleanly before process exit.
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
@@ -673,7 +905,7 @@ async fn main() {
     let archive = &wiring.archive;
     if let Err(error) = archive.recover_on_startup().await {
         error!(%error, "Archive recovery failed before indexing startup");
-        return;
+        return ExitCode::FAILURE;
     }
     let (scan_workers, scan_handle) = match admission
         .start_worker_group(|stop| {
@@ -684,7 +916,7 @@ async fn main() {
         Ok(group) => group,
         Err(error) => {
             error!(%error, "Cannot start filesystem watchers");
-            return;
+            return ExitCode::FAILURE;
         }
     };
     let (task_shutdown_tx, task_shutdown_rx) = watch::channel(false);
@@ -699,92 +931,40 @@ async fn main() {
     let scheduler = TaskScheduler::spawn(task_service.clone(), task_shutdown_rx);
     let logs =
         start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
-    let maintenance_workers = (|| -> emby_app::AppResult<_> {
-        let network_settings = admission.start_worker(|stop| {
-            let runtime = app_state.runtime_config.clone();
-            let db = pool.clone();
-            tokio::spawn(async move {
-                if retry_network {
-                    retry_network_settings(stop, || runtime.reload_network_services(&db)).await;
-                }
-            })
-        })?;
-        let backfill = admission.start_worker(|stop| {
-            start_search_backfill(
-                pool.clone(),
-                app_state.media_cache.clone(),
-                app_state.search_index_rebuild_running.clone(),
-                stop,
-            )
-        })?;
-        let scrobble = emby_app::scrobble::start_scrobble_dispatcher(
-            app_state.scrobble_context(),
-            Arc::clone(&scrobble_state),
+    let mut flush_handles: Vec<(&'static str, tokio::task::JoinHandle<()>)> =
+        vec![("log_retention", logs)];
+    flush_handles.extend(scan_workers);
+    if let Err(error) = start_maintenance_workers(
+        &mut flush_handles,
+        MaintenanceWorkerInputs {
+            admission: &admission,
+            factory: &app_state,
+            pool: &pool,
+            config: &config,
+            task_service: &task_service,
+            archive,
+            posterizarr: &wiring.posterizarr,
+            scrobble_state: &scrobble_state,
             scrobble_rx,
-            app_state.jobs.subscribe_job_shutdown(),
-        )?;
-        let tasks = task_service.clone();
-        let claims =
-            admission.start_worker(|stop| tokio::spawn(drain_restore_claims(tasks, stop)))?;
-        let rendered = admission.start_worker(|stop| {
-            start_rendered_image_cache_retention_worker(
-                config.cache_dir.clone(),
-                rendered_image_budget,
-                stop,
-            )
-        })?;
-        let orphaned = admission.start_worker(|stop| {
-            start_orphaned_image_cache_retention_worker(
-                pool.clone(),
-                config.cache_dir.clone(),
-                stop,
-            )
-        })?;
-        let daily = admission.start_worker(|stop| {
-            start_daily_maintenance_worker(
-                pool.clone(),
-                archive.clone(),
-                config.cache_dir.clone(),
-                stop,
-            )
-        })?;
-        let poster_sync = admission.start_worker(|stop| {
-            tokio::spawn(emby_app::posterizarr::ws_sync::run(
-                app_state.image_store(),
-                wiring.posterizarr.clone(),
-                stop,
-            ))
-        })?;
-        let scrape_resume = admission.start_worker(|stop| {
-            tokio::spawn(emby_scraping::resume::metadata_scrape_resume_worker(
-                app_state.scraping(),
-                stop,
-            ))
-        })?;
-        let actor_enrichment = admission.start_worker(|stop| {
-            tokio::spawn(app_state.actor_enrichment.clone().run_until_shutdown(stop))
-        })?;
-        Ok([
-            ("archive", archive.start_background_workers()?),
-            ("network_settings", network_settings),
-            ("search_backfill", backfill),
-            ("scrobble_dispatcher", scrobble),
-            ("task_claims", claims),
-            ("rendered_image_retention", rendered),
-            ("orphaned_image_retention", orphaned),
-            ("daily_maintenance", daily),
-            ("posterizarr_sync", poster_sync),
-            ("metadata_scrape_resume_worker", scrape_resume),
-            ("actor_enrichment", actor_enrichment),
-        ])
-    })();
-    let maintenance_workers = match maintenance_workers {
-        Ok(handles) => handles,
-        Err(error) => {
-            error!(%error, "Cannot start maintenance workers");
-            return;
-        }
-    };
+            retry_network,
+            rendered_image_budget,
+        },
+    ) {
+        error!(%error, "Cannot start maintenance workers");
+        shutdown_partial_startup(PartialStartupShutdown {
+            jobs: &app_state.jobs,
+            admission: &admission,
+            task_service: &task_service,
+            task_shutdown_tx: &task_shutdown_tx,
+            transcode_manager: &transcode_manager,
+            scheduler,
+            supervisor,
+            worker_shutdown_tx,
+            flush_handles,
+        })
+        .await;
+        return ExitCode::FAILURE;
+    }
     let discovery_handle = discovery::start_lan_discovery(
         app_state.config.clone(),
         app_state.runtime_config.clone(),
@@ -825,22 +1005,19 @@ async fn main() {
         poster_rx,
         worker_shutdown_rx.clone(),
     ));
-    let mut flush_handles = vec![
+    flush_handles.extend([
         ("clouddrive_bridge", cloud_bridge),
         ("clouddrive_prefetch", prefetch_worker),
-        ("log_retention", logs),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
         ("posterizarr_dispatcher", poster_dispatch),
         ("playback_reporting_worker", playback_reporting_handle),
-    ];
+    ]);
 
     // 12. 定期维护 sessions：
     //   - 存在活跃播放（或刚结束/启动首轮）时每 60 秒清理残留的 now-playing 状态（2 分钟无心跳）
     //   - 完全空闲时跳过 60 秒查库，每 15 分钟统一执行 now-playing 兜底、24 小时非活跃超时及 30 天清理
-    flush_handles.extend(scan_workers);
-    flush_handles.extend(maintenance_workers);
     if let Some(discovery) = discovery_handle {
         flush_handles.push(("discovery", discovery));
     }
@@ -861,10 +1038,11 @@ async fn main() {
     let service = build_service(services);
 
     // 12. Start HTTP servers
-    let listener = http_listener::HttpListener::new(
-        bind_http_listener(&config).await,
-        admission.subscribe_transfer_shutdown(),
-    );
+    if let Ok(local_addr) = tcp_listener.local_addr() {
+        info!("Listening on http://{local_addr}");
+    }
+    let listener =
+        http_listener::HttpListener::new(tcp_listener, admission.subscribe_transfer_shutdown());
     app_state
         .library_events()
         .emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
@@ -908,9 +1086,13 @@ async fn main() {
         )
         .await
     });
-    if let Err(error) = result {
-        error!("Server error: {error}");
-    }
+    let server_failed = match result {
+        Ok(()) => false,
+        Err(error) => {
+            error!("Server error: {error}");
+            true
+        }
+    };
 
     // The job shutdown signal has closed admission to destructive restores.
     // Do not let the regular job budget truncate an install or rollback.
@@ -933,27 +1115,15 @@ async fn main() {
     // ensuring no FFmpeg child survives across `System/Restart` `exec()`.
     let transcode_shutdown = transcode_manager.shutdown_all().await;
 
-    match *server_control_rx.borrow() {
-        ServerControl::Restart => {
-            if !backups_clean {
-                error!("Refusing System/Restart because backup cleanup or recovery is incomplete");
-            } else if !transcode_shutdown.is_clean() {
-                error!(
-                    remaining_processes = transcode_shutdown.remaining_processes,
-                    remaining_launches = transcode_shutdown.remaining_launches,
-                    "Refusing System/Restart exec() because transcode shutdown drain did not complete"
-                );
-            } else {
-                info!("Restart requested through System/Restart");
-                drop(log_guards);
-                if let Err(error) = restart_current_process() {
-                    eprintln!("Cannot restart server process: {error}");
-                }
-            }
-        }
-        ServerControl::Shutdown => info!("Server stopped through System/Shutdown"),
-        ServerControl::None => info!("Server stopped"),
-    }
+    resolve_server_exit(
+        *server_control_rx.borrow(),
+        server_failed,
+        backups_clean,
+        transcode_shutdown,
+        Some(log_guards),
+        restart_current_process,
+    )
+    .into_exit_code()
 }
 
 const TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);

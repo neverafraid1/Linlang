@@ -73,6 +73,7 @@ pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
         || emby_scanner::formats::is_nfo_file(path)
         || emby_scanner::formats::is_subtitle_file(path)
         || emby_scanner::formats::is_image_file(path)
+        || emby_scanner::formats::is_mediainfo_sidecar_file(path)
 }
 
 /// Pre-filter confirmed no-op CloudDrive2 push events (such as empty directory
@@ -820,15 +821,69 @@ mod tests {
         assert!(should_ingest_created_file(Path::new("/m/a.nfo")));
         assert!(should_ingest_created_file(Path::new("/m/a.srt")));
         assert!(should_ingest_created_file(Path::new("/m/poster.jpg")));
+        assert!(should_ingest_created_file(Path::new("/m/a-mediainfo.json")));
+        assert!(should_ingest_created_file(Path::new("/m/a.mediainfo.json")));
+        assert!(should_ingest_created_file(Path::new(
+            "/m/Movie.STRM-MEDIAINFO.JSON"
+        )));
+        assert!(!should_ingest_created_file(Path::new("/m/a.json")));
+        assert!(!should_ingest_created_file(Path::new("/m/-mediainfo.json")));
+        assert!(!should_ingest_created_file(Path::new("/m/.mediainfo.json")));
         assert!(!should_ingest_created_file(Path::new("/m/a.mkv.tmp")));
         assert!(!should_ingest_created_file(Path::new("/m/.DS_Store")));
 
-        for path in [Path::new("/m/a.mkv"), Path::new("/m/sub/a.nfo")] {
+        for path in [
+            Path::new("/m/a.mkv"),
+            Path::new("/m/sub/a.nfo"),
+            Path::new("/m/sub/a-mediainfo.json"),
+        ] {
             let event = delete_event(1, path, false).unwrap();
             assert_eq!(event.path, path);
             assert!(matches!(event.kind, FsEventKind::Deleted));
         }
         assert!(delete_event(1, Path::new("/m/sub/a.tmp"), false).is_none());
+    }
+
+    #[test]
+    fn mediainfo_sidecar_changes_are_admitted_across_create_delete_and_rename() {
+        let create = CloudFsChange {
+            kind: CloudFsChangeKind::Create,
+            is_directory: false,
+            server_paths: vec!["/media/Movies/Film-mediainfo.json".into()],
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+        assert!(is_relevant_cloud_change(&create));
+
+        let delete = CloudFsChange {
+            kind: CloudFsChangeKind::Delete,
+            is_directory: false,
+            server_paths: vec!["/media/Movies/Film.mediainfo.json".into()],
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+        assert!(is_relevant_cloud_change(&delete));
+
+        let atomic_rename = CloudFsChange {
+            kind: CloudFsChangeKind::Rename,
+            is_directory: false,
+            server_paths: vec!["/media/Movies/Film-mediainfo.json.tmp".into()],
+            new_server_paths: vec!["/media/Movies/Film-mediainfo.json".into()],
+            rename_pairs: vec![(
+                "/media/Movies/Film-mediainfo.json.tmp".into(),
+                "/media/Movies/Film-mediainfo.json".into(),
+            )],
+        };
+        assert!(is_relevant_cloud_change(&atomic_rename));
+
+        let unrelated_json = CloudFsChange {
+            kind: CloudFsChangeKind::Create,
+            is_directory: false,
+            server_paths: vec!["/media/Movies/metadata.json".into()],
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+        assert!(!is_relevant_cloud_change(&unrelated_json));
     }
 
     #[test]

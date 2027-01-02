@@ -1,5 +1,6 @@
 //! Editor and remote-artwork reads use the same collection and item visibility.
 use crate::access::{AccessService, UserAccessContext, item_if_accessible};
+use crate::presentation::normalize_provider_ids;
 use emby_db::DbResult;
 use uuid::Uuid;
 pub enum MetadataReadResource {
@@ -17,10 +18,10 @@ impl MetadataReadResource {
 
     pub fn provider_ids(&self) -> std::collections::HashMap<String, String> {
         let value = match self {
-            Self::Collection(collection) => collection.provider_ids.clone(),
-            Self::Item(item) => item.provider_ids.clone(),
+            Self::Collection(collection) => &collection.provider_ids,
+            Self::Item(item) => &item.provider_ids,
         };
-        serde_json::from_value(value).unwrap_or_default()
+        normalize_provider_ids(value)
     }
 }
 
@@ -116,4 +117,50 @@ async fn collection_for_metadata_access(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn provider_ids_leniently_normalizes_numbers_and_nulls_for_items_and_collections() {
+        let mixed = json!({
+            "Tmdb": 123,
+            "Imdb": null,
+            "Tvdb": "456",
+            "bangumi": 400602,
+        });
+        let expected = HashMap::from([
+            ("Tmdb".into(), "123".into()),
+            ("Tvdb".into(), "456".into()),
+            ("Bangumi".into(), "400602".into()),
+        ]);
+
+        let mut item = emby_db::sample_media_row(false, json!([]), json!({}));
+        item.provider_ids = mixed.clone();
+        assert_eq!(
+            MetadataReadResource::Item(Box::new(item)).provider_ids(),
+            expected
+        );
+
+        let now = chrono::Utc::now();
+        let collection = emby_db::models::CollectionRow {
+            id: 7,
+            name: "Collection".into(),
+            user_id: None,
+            created_at: now,
+            overview: None,
+            provider_ids: mixed,
+            is_locked: false,
+            date_modified: now,
+            pinyin_sort_name: "collection".into(),
+        };
+        assert_eq!(
+            MetadataReadResource::Collection(collection).provider_ids(),
+            expected
+        );
+    }
 }

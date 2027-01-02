@@ -277,11 +277,30 @@ pub fn build_router(state: HttpServices) -> Router {
         .route(
             "/",
             axum::routing::get(|| async { Redirect::permanent("/web/") }),
-        )
-        // Normalize Emby query parameters only after authentication succeeds
-        // (and inside TraceLayer/CatchPanicLayer) so unauthenticated malformed
-        // queries still receive 401 and every middleware stage has tracing &
-        // panic protection.
+        );
+
+    // ── Web UI 静态文件（挂载在认证与远程访问中间件内）───────────────
+    if let Some(web_dir) = &config.web_dir {
+        // runtime-guard: allow-blocking(boot-web-directory-check)
+        if web_dir.exists() {
+            let index = web_dir.join("index.html");
+            let serve = ServeDir::new(web_dir).fallback(ServeFile::new(&index));
+            // nest_service 只处理 /web/ 前缀，不影响已注册的精确 API 路由
+            api_router = api_router.nest_service("/web", serve);
+            tracing::info!("Web UI 已启用，目录: {}", web_dir.display());
+        } else {
+            tracing::warn!(
+                "web_dir 配置了但目录不存在: {}，Web UI 已禁用",
+                web_dir.display()
+            );
+        }
+    }
+
+    // Normalize Emby query parameters only after authentication succeeds
+    // (and inside TraceLayer/CatchPanicLayer) so unauthenticated malformed
+    // queries still receive 401 and every middleware stage has tracing &
+    // panic protection.
+    let api_router = api_router
         .layer(middleware::from_fn(
             crate::query::omit_empty_query_parameters,
         ))
@@ -352,24 +371,6 @@ pub fn build_router(state: HttpServices) -> Router {
         .layer(tower::util::MapResponseLayer::new(
             crate::middleware::etag::finish_json_response,
         ));
-
-    // ── Web UI 静态文件（作为 fallback service）──────────────────────
-    // 使用 fallback_service 而不是 nest_service，避免路由冲突
-    if let Some(web_dir) = &config.web_dir {
-        // runtime-guard: allow-blocking(boot-web-directory-check)
-        if web_dir.exists() {
-            let index = web_dir.join("index.html");
-            let serve = ServeDir::new(web_dir).fallback(ServeFile::new(&index));
-            // nest_service 只处理 /web/ 前缀，不影响其他路由
-            api_router = api_router.nest_service("/web", serve);
-            tracing::info!("Web UI 已启用，目录: {}", web_dir.display());
-        } else {
-            tracing::warn!(
-                "web_dir 配置了但目录不存在: {}，Web UI 已禁用",
-                web_dir.display()
-            );
-        }
-    }
 
     // Outermost, including static files and both API prefixes. Track the
     // final body after delivery permits, range selection and compression.
@@ -624,5 +625,89 @@ mod tests {
             .body(Body::from(large))
             .unwrap();
         assert!(!ApiCompressionPredicate.should_compress(&partial));
+    }
+
+    #[tokio::test]
+    async fn web_static_routes_enforce_remote_access_controls_through_auth_middleware()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{extract::ConnectInfo, http::Request};
+        use emby_app::runtime::{ClientNetworkConfig, ServiceFactory};
+        use emby_core::config::AppConfig;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let root = tempfile::tempdir()?;
+        let web_dir = root.path().join("web");
+        std::fs::create_dir_all(&web_dir)?;
+        std::fs::write(web_dir.join("index.html"), "<html>linlang</html>")?;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: root.path().into(),
+            cache_dir: root.path().into(),
+            config_dir: root.path().into(),
+            data_dir: root.path().into(),
+            server_id: "web-remote-access-test".into(),
+            web_dir: Some(web_dir),
+        };
+        let state = ServiceFactory::isolated(config)?;
+        state.db.close().await;
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(false));
+
+        let app = build_router(state.isolated_wiring().finish());
+        let lan: SocketAddr = "127.0.0.1:12345".parse()?;
+        let wan: SocketAddr = "203.0.113.5:54321".parse()?;
+
+        let send = |uri: &str, peer: SocketAddr| {
+            let app = app.clone();
+            let req = Request::get(uri)
+                .extension(ConnectInfo(peer))
+                .body(Body::empty());
+            async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(req?).await?.status()) }
+        };
+
+        // EnableRemoteAccess=false -> LAN serves /web/ and /System/Ping without token, WAN is 403.
+        assert_eq!(send("/web/index.html", lan).await?, StatusCode::OK);
+        assert_eq!(send("/System/Ping", lan).await?, StatusCode::OK);
+        assert_eq!(send("/web/index.html", wan).await?, StatusCode::FORBIDDEN);
+        assert_eq!(send("/web/", wan).await?, StatusCode::FORBIDDEN);
+        assert_eq!(send("/System/Ping", wan).await?, StatusCode::FORBIDDEN);
+        assert_eq!(send("/", wan).await?, StatusCode::FORBIDDEN);
+
+        // Authenticated /web/* API endpoints still require auth even from LAN.
+        assert_eq!(
+            send("/web/ConfigurationPages", lan).await?,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // EnableRemoteAccess=true with RemoteIPFilter blocking WAN -> WAN 403, LAN 200.
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
+            remote_ip_filter: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        });
+        assert_eq!(send("/web/index.html", wan).await?, StatusCode::FORBIDDEN);
+        assert_eq!(send("/web/index.html", lan).await?, StatusCode::OK);
+
+        // EnableRemoteAccess=true with no filter -> WAN 200.
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+        assert_eq!(send("/web/index.html", wan).await?, StatusCode::OK);
+
+        // Corrupt EnableRemoteAccess fails closed on WAN (500), allows LAN (200).
+        state.runtime_config.write().await.enable_remote_access = Some(Err(
+            emby_core::DomainError::InvalidConfiguration("corrupt".into()),
+        ));
+        assert_eq!(
+            send("/web/index.html", wan).await?,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(send("/web/index.html", lan).await?, StatusCode::OK);
+        Ok(())
     }
 }

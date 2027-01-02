@@ -1,5 +1,7 @@
 //! Per-season audio fingerprinting and marker detection.
-use crate::process::media_command;
+use crate::process::{
+    SubprocessOutcome, SubprocessOutputLimits, media_command, run_cancellable_output,
+};
 use async_trait::async_trait;
 use butu_markers::{
     CmdOutput, EpisodeInput, MarkerType as DetectedMarkerType, MediaKind, MediaRunner, NullSink,
@@ -11,14 +13,13 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, atomic::AtomicBool},
 };
-use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 const TICKS_PER_MILLISECOND: i64 = 10_000;
-const MAX_MEDIA_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024;
+const MAX_MEDIA_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_FINGERPRINT_PCM_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
@@ -138,10 +139,18 @@ pub struct LinlangMediaRunner {
     pub cancel_rx: watch::Receiver<bool>,
 }
 
-fn ffmpeg_input_whitelist(args: &[String]) -> Result<(bool, &'static str), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FfmpegInputSpec {
+    is_remote: bool,
+    protocol_whitelist: &'static str,
+    supports_rw_timeout: bool,
+}
+
+fn inspect_ffmpeg_inputs(args: &[String]) -> Result<FfmpegInputSpec, String> {
     let mut found_input = false;
     let mut saw_local = false;
     let mut remote_whitelist: Option<&'static str> = None;
+    let mut all_support_rw_timeout = true;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -161,10 +170,12 @@ fn ffmpeg_input_whitelist(args: &[String]) -> Result<(bool, &'static str), Strin
                 return Err("ffmpeg invocation mixes incompatible remote protocols".into());
             }
             remote_whitelist = Some(whitelist);
+            all_support_rw_timeout &= crate::command::supports_rw_timeout(input);
         } else {
-            crate::strm::validate_local_media(std::path::Path::new(input), &[])
+            crate::strm::validate_local_media(Path::new(input), &[])
                 .map_err(|error| error.to_string())?;
             saw_local = true;
+            all_support_rw_timeout = false;
         }
     }
 
@@ -173,87 +184,91 @@ fn ffmpeg_input_whitelist(args: &[String]) -> Result<(bool, &'static str), Strin
     }
     match (saw_local, remote_whitelist) {
         (true, Some(_)) => Err("ffmpeg invocation mixes local and remote inputs".into()),
-        (true, None) => Ok((false, "file,pipe")),
-        (false, Some(whitelist)) => Ok((true, whitelist)),
+        (true, None) => Ok(FfmpegInputSpec {
+            is_remote: false,
+            protocol_whitelist: "file,pipe",
+            supports_rw_timeout: false,
+        }),
+        (false, Some(protocol_whitelist)) => Ok(FfmpegInputSpec {
+            is_remote: true,
+            protocol_whitelist,
+            supports_rw_timeout: all_support_rw_timeout,
+        }),
         (false, None) => Err("ffmpeg invocation has no valid input".into()),
     }
+}
+
+#[cfg(test)]
+fn ffmpeg_input_whitelist(args: &[String]) -> Result<(bool, &'static str), String> {
+    inspect_ffmpeg_inputs(args).map(|spec| (spec.is_remote, spec.protocol_whitelist))
+}
+
+fn build_intro_ffmpeg_command(
+    ffmpeg_path: &Path,
+    args: &[String],
+    spec: FfmpegInputSpec,
+) -> tokio::process::Command {
+    let mut command = media_command(ffmpeg_path);
+    command
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-threads")
+        .arg("1")
+        .arg("-filter_threads")
+        .arg("1")
+        .args(["-protocol_whitelist", spec.protocol_whitelist]);
+    if spec.supports_rw_timeout {
+        command.args(["-rw_timeout", crate::command::REMOTE_IO_TIMEOUT_MICROS]);
+    } else if !spec.is_remote {
+        command.args(["-format_whitelist", crate::strm::LOCAL_MEDIA_FORMATS]);
+    }
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
 }
 
 #[async_trait]
 impl MediaRunner for LinlangMediaRunner {
     async fn ffmpeg(&self, args: &[String]) -> std::result::Result<CmdOutput, String> {
-        let mut cancel_rx = self.cancel_rx.clone();
-        let (is_remote, protocol_whitelist) = ffmpeg_input_whitelist(args)?;
+        let spec = inspect_ffmpeg_inputs(args)?;
         let _permits = crate::analysis::acquire(
             &self.analysis_gate,
             &self.io_semaphore,
             &self.background_cpu_budget,
             &self.remote_strm_throttle,
-            is_remote.then_some(self.remote_strm_interval_ms),
-            Some(&cancel_rx),
+            spec.is_remote.then_some(self.remote_strm_interval_ms),
+            Some(&self.cancel_rx),
         )
         .await?
         .ok_or("intro detection cancelled")?;
-        let mut command = media_command(&self.ffmpeg_path);
-        command
-            .arg("-nostdin")
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-threads")
-            .arg("1")
-            .arg("-filter_threads")
-            .arg("1")
-            .args(["-protocol_whitelist", protocol_whitelist]);
-        if is_remote {
-            command.args(["-rw_timeout", "30000000"]);
-        } else {
-            command.args(["-format_whitelist", crate::strm::LOCAL_MEDIA_FORMATS]);
-        }
-        command
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("spawn ffmpeg {}: {error}", self.ffmpeg_path.display()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "capture ffmpeg stdout failed".to_string())?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "capture ffmpeg stderr failed".to_string())?;
-        let run = async {
-            tokio::join!(
-                read_command_pipe(stdout),
-                read_command_pipe(stderr),
-                child.wait()
-            )
-        };
+        let command = build_intro_ffmpeg_command(&self.ffmpeg_path, args, spec);
         const INTRO_FFMPEG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-        tokio::select! {
-            timed = tokio::time::timeout(INTRO_FFMPEG_TIMEOUT, run) => {
-                let (stdout, stderr, status) = timed.map_err(|_| {
-                    "ffmpeg intro decode timed out after 120s".to_string()
-                })?;
-                let stdout = stdout?;
-                let stderr = stderr?;
-                Ok(CmdOutput {
-                    code: status
-                        .map_err(|error| format!("wait for ffmpeg failed: {error}"))?
-                        .code()
-                        .unwrap_or(-1),
-                    stdout,
-                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
-                })
+        const INTRO_OUTPUT_LIMITS: SubprocessOutputLimits = SubprocessOutputLimits {
+            max_stdout_bytes: MAX_MEDIA_COMMAND_OUTPUT_BYTES,
+            max_stderr_bytes: MAX_MEDIA_COMMAND_OUTPUT_BYTES,
+        };
+        match run_cancellable_output(
+            command,
+            INTRO_FFMPEG_TIMEOUT,
+            Some(&self.cancel_rx),
+            INTRO_OUTPUT_LIMITS,
+        )
+        .await
+        .map_err(|error| format!("run ffmpeg {}: {error}", self.ffmpeg_path.display()))?
+        {
+            SubprocessOutcome::Exited(output) => Ok(CmdOutput {
+                code: output.status.code().unwrap_or(-1),
+                stdout: output.stdout,
+                stderr: output.stderr,
+            }),
+            SubprocessOutcome::TimedOut => {
+                Err("ffmpeg intro decode timed out after 120s".to_string())
             }
-            _ = cancel_rx.wait_for(|is_cancelled| *is_cancelled) => {
-                // Dropping `run` drops `child` which has `kill_on_drop(true)`
-                // and immediately terminates the in-flight FFmpeg decode.
-                Err("intro detection cancelled".into())
-            }
+            SubprocessOutcome::Cancelled => Err("intro detection cancelled".into()),
         }
     }
 
@@ -283,27 +298,6 @@ impl MediaRunner for LinlangMediaRunner {
         .await
         .map_err(|error| format!("fingerprint worker panicked: {error}"))?
     }
-}
-
-async fn read_command_pipe<R>(pipe: R) -> std::result::Result<Vec<u8>, String>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    tokio::pin!(pipe);
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let read = pipe
-            .read(&mut chunk)
-            .await
-            .map_err(|error| format!("read ffmpeg diagnostics failed: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        let remaining = MAX_MEDIA_COMMAND_OUTPUT_BYTES.saturating_sub(bytes.len() as u64) as usize;
-        bytes.extend_from_slice(&chunk[..read.min(remaining)]);
-    }
-    Ok(bytes)
 }
 
 fn fingerprint_pcm(args: &[String]) -> std::result::Result<CmdOutput, String> {
@@ -375,7 +369,11 @@ fn required_arg<'a>(args: &'a [String], flag: &str) -> std::result::Result<&'a s
 
 #[cfg(test)]
 mod tests {
-    use super::{ffmpeg_input_whitelist, fingerprint_pcm, ms_to_ticks};
+    use super::{
+        build_intro_ffmpeg_command, ffmpeg_input_whitelist, fingerprint_pcm, inspect_ffmpeg_inputs,
+        ms_to_ticks,
+    };
+    use std::path::Path;
 
     #[test]
     fn marker_ticks_use_emby_timebase() {
@@ -409,6 +407,84 @@ mod tests {
                 "expected blocked input to fail: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn intro_ffmpeg_command_sets_rw_timeout_only_for_supported_protocols() {
+        for (input, expect_rw_timeout, expect_format_whitelist) in [
+            ("https://cdn.example.com/s01e01.mkv", true, false),
+            ("rtsp://cam.example.com/stream", false, false),
+            ("rtmp://ingest.example.com/live", false, false),
+            ("/media/show/s01e01.mkv", false, true),
+        ] {
+            let raw_args = vec!["-i".into(), input.into()];
+            let spec = inspect_ffmpeg_inputs(&raw_args).unwrap();
+            let command = build_intro_ffmpeg_command(Path::new("ffmpeg"), &raw_args, spec);
+            let argv: Vec<String> = command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                argv.windows(2)
+                    .any(|pair| pair == ["-rw_timeout", crate::command::REMOTE_IO_TIMEOUT_MICROS]),
+                expect_rw_timeout,
+                "input={input} argv={argv:?}"
+            );
+            assert_eq!(
+                argv.iter().any(|arg| arg == "-format_whitelist"),
+                expect_format_whitelist,
+                "input={input} argv={argv:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intro_ffmpeg_redacts_urls_in_stderr() {
+        use super::LinlangMediaRunner;
+        use butu_markers::MediaRunner;
+        use emby_core::concurrency::{DynamicGate, RemoteStrmThrottle};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use tokio::sync::{Semaphore, watch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ffmpeg = dir.path().join("fake-ffmpeg.sh");
+        tokio::fs::write(
+            &fake_ffmpeg,
+            "#!/bin/sh\necho 'Error opening https://user:secret@cdn.example.com/s01e01.mkv?token=topsecret' >&2\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let runner = LinlangMediaRunner {
+            ffmpeg_path: fake_ffmpeg,
+            io_semaphore: Arc::new(Semaphore::new(1)),
+            background_cpu_budget: Arc::new(Semaphore::new(1)),
+            analysis_gate: Arc::new(DynamicGate::new(1)),
+            remote_strm_throttle: Arc::new(RemoteStrmThrottle::new()),
+            remote_strm_interval_ms: 0,
+            cancel_rx,
+        };
+        let output = runner
+            .ffmpeg(&["-i".into(), "https://cdn.example.com/s01e01.mkv".into()])
+            .await
+            .unwrap();
+        assert_eq!(output.code, 1);
+        assert!(!output.stderr.contains("secret"));
+        assert!(!output.stderr.contains("topsecret"));
+        assert!(
+            output
+                .stderr
+                .contains("https://***@cdn.example.com/s01e01.mkv?***"),
+            "unexpected stderr: {}",
+            output.stderr
+        );
     }
 
     #[test]

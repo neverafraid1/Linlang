@@ -630,15 +630,9 @@ async fn execute_playlist_items_query(
     Ok(q.paged_items(items, total))
 }
 
-const MAX_HTTP_ITEMS_LIMIT: i64 = 100_000;
-
 impl ItemsQuery {
     fn normalize_http_page(&mut self) {
-        self.limit = Some(
-            self.limit
-                .unwrap_or(MAX_HTTP_ITEMS_LIMIT)
-                .clamp(0, MAX_HTTP_ITEMS_LIMIT),
-        );
+        self.limit = Some(normalize_http_items_limit(self.limit));
     }
 }
 
@@ -1263,9 +1257,15 @@ pub async fn get_item_counts(
             _ => result.item_count += c as i32,
         }
     }
-    result.box_set_count +=
-        visible_collection_count(&state, visibility_user_id, admin_bypass, q.is_favorite, &[])
-            .await?;
+    result.box_set_count += visible_collection_count(
+        &state,
+        visibility_user_id,
+        auth.is_admin,
+        admin_bypass,
+        q.is_favorite,
+        &[],
+    )
+    .await?;
     serde_json::to_value(result)
         .map_err(|error| AppError::InternalError(format!("Cannot encode item counts: {error}")))
 }
@@ -1534,8 +1534,9 @@ mod query_unit_tests {
     #[test]
     fn http_pages_have_a_finite_ceiling_and_keep_count_only_requests() {
         for (raw, expected) in [
-            (None, 100_000),
-            (Some(120_000), 100_000),
+            (None, MAX_HTTP_ITEMS_LIMIT),
+            (Some(999_999), MAX_HTTP_ITEMS_LIMIT),
+            (Some(120_000), MAX_HTTP_ITEMS_LIMIT),
             (Some(12_000), 12_000),
             (Some(0), 0),
             (Some(-1), 0),

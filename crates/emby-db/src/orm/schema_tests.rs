@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const ARCHIVE: &str = include_str!("../../../../migrations/pg19/011_archive_and_wash.sql");
+const ARCHIVE_LIBRARY_SET_NULL: &str =
+    include_str!("../../../../migrations/pg19/012_archive_job_library_set_null.sql");
 
 #[derive(Default, Debug, PartialEq)]
 struct Mapping {
@@ -267,7 +269,7 @@ fn archive_constraints_match_migration() -> TestResult {
             .next()
             .ok_or("missing FK column")?
             .to_string();
-        if column == "task_id" {
+        if matches!(column.as_str(), "task_id" | "target_library_id") {
             assert!(matches!(rel.on_delete, Some(ForeignKeyAction::SetNull)));
         } else {
             assert!(
@@ -276,6 +278,8 @@ fn archive_constraints_match_migration() -> TestResult {
             );
         }
     }
+    assert!(ARCHIVE_LIBRARY_SET_NULL.contains("ON DELETE SET NULL"));
+    assert!(ARCHIVE_LIBRARY_SET_NULL.contains("idx_archive_jobs_target_library"));
     Ok(())
 }
 
@@ -512,8 +516,132 @@ async fn check_archive(pool: &PgPool) -> TestResult {
     assert_eq!(history.items[0].task_id, None);
     assert_eq!(history.items[0].task_name_snapshot, "Original task");
     assert_eq!(clear_terminal_jobs(pool, false).await?, 1);
+    check_archive_library_deletion(pool, rule.id).await?;
     assert!(delete_quality_profile(pool, profile.id).await?);
     assert!(delete_naming_rule(pool, rule.id).await?);
+    Ok(())
+}
+
+async fn check_archive_library_deletion(pool: &PgPool, naming_rule_id: Uuid) -> TestResult {
+    use crate::repo::archive::*;
+
+    let db = super::orm_db(pool);
+    let mut libs = Vec::with_capacity(3);
+    for name in ["Archive Default", "Archive Category", "Archive Job"] {
+        libs.push(
+            libraries::ActiveModel {
+                name: Set(name.into()),
+                r#type: Set("movies".into()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await?
+            .id,
+        );
+    }
+    let [lib_default, lib_category, lib_job] = [libs[0], libs[1], libs[2]];
+    let task = create_task(
+        pool,
+        ArchiveTaskConfig {
+            name: "Library deletion guard".into(),
+            enabled: true,
+            source_path: "/pending-guard".into(),
+            default_library_id: lib_default,
+            default_dest_root: "/library-default".into(),
+            category_library_map: json!({
+                "films": {"library_id": lib_category, "dest_root": "/library-category"}
+            }),
+            naming_rule_id,
+            movie_profile_id: None,
+            tv_profile_id: None,
+            fallback_poll_enabled: true,
+            fallback_poll_interval_secs: 300,
+            stability_window_secs: 30,
+            filter_config: json!({}),
+            wash_config: json!({}),
+            disposal_config: json!({}),
+        },
+        None,
+    )
+    .await?;
+    for referenced in [lib_default, lib_category] {
+        assert!(matches!(
+            crate::repo::libraries::delete(pool, referenced).await,
+            Err(crate::DbError::Conflict(_))
+        ));
+    }
+    check_archive_job_library_set_null(pool, task.id, lib_job).await?;
+    assert!(delete_task(pool, task.id).await?);
+    assert_eq!(clear_terminal_jobs(pool, false).await?, 1);
+    for library_id in [lib_default, lib_category] {
+        crate::repo::libraries::delete(pool, library_id).await?;
+    }
+    Ok(())
+}
+
+async fn check_archive_job_library_set_null(
+    pool: &PgPool,
+    task_id: Uuid,
+    library_id: i64,
+) -> TestResult {
+    use crate::repo::archive::*;
+
+    let job = upsert_observed_job(
+        pool,
+        task_id,
+        ObservedSource {
+            source_path: "/pending-guard/movie.mkv".into(),
+            source_size: 42,
+            source_mtime: None,
+            source_remote_id: None,
+            source_fingerprint: "guard-fp".into(),
+        },
+    )
+    .await?
+    .ok_or("missing observed guard job")?;
+    sqlx::query("UPDATE archive_jobs SET status = 'queued', observe_after_at = NULL WHERE id = $1")
+        .bind(job.id)
+        .execute(pool)
+        .await?;
+    let claimed = claim_next_queued_job(pool)
+        .await?
+        .ok_or("missing claimed guard job")?;
+    let owner = claimed.execution_id.ok_or("missing guard execution ID")?;
+    let assigned = JobPatch {
+        target_library_id: Some(library_id),
+        ..Default::default()
+    };
+    assert!(
+        transition_job_cas(
+            pool,
+            claimed.id,
+            owner,
+            "evaluating",
+            "evaluating",
+            assigned
+        )
+        .await?
+    );
+    assert!(matches!(
+        crate::repo::libraries::delete(pool, library_id).await,
+        Err(crate::DbError::Conflict(_))
+    ));
+    assert!(
+        transition_job_cas(
+            pool,
+            claimed.id,
+            owner,
+            "evaluating",
+            "skipped",
+            JobPatch::default(),
+        )
+        .await?
+    );
+    crate::repo::libraries::delete(pool, library_id).await?;
+    let stored = get_job(pool, claimed.id)
+        .await?
+        .ok_or("lost terminal guard job")?;
+    assert_eq!(stored.target_library_id, None);
     Ok(())
 }
 
@@ -787,10 +915,11 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
                             'media_presentations_library_source_group_pattern_idx',
                             'images_path_pattern_idx', 'idx_archive_jobs_active_source',
                             'idx_archive_jobs_terminal_fp', 'idx_archive_jobs_dispatch',
-                            'idx_archive_jobs_task_status_updated')
+                            'idx_archive_jobs_task_status_updated',
+                            'idx_archive_jobs_target_library')
         ORDER BY c.relname";
     let installed: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
-    assert_eq!(installed.len(), 20);
+    assert_eq!(installed.len(), 21);
     for (name, _, definition) in &installed {
         if name == "media_entities_scrape_issues_idx" {
             assert!(definition.contains("needs_confirmation"), "{definition}");
@@ -821,6 +950,9 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     sqlx::raw_sql(REPLACE_IMAGE_PATHS).execute(pool).await?;
     sqlx::raw_sql(ENRICHED_LANGUAGE).execute(pool).await?;
     sqlx::raw_sql(ARCHIVE).execute(pool).await?;
+    sqlx::raw_sql(ARCHIVE_LIBRARY_SET_NULL)
+        .execute(pool)
+        .await?;
     let reapplied: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
     assert_eq!(installed, reapplied);
     Ok(())
@@ -892,7 +1024,8 @@ async fn target_schema_roundtrip() -> TestResult {
                 (8, true),
                 (9, true),
                 (10, true),
-                (11, true)
+                (11, true),
+                (12, true)
             ]
         );
         check_repeatable_catalog_indexes(&pool).await?;

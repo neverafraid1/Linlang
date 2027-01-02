@@ -65,6 +65,94 @@ fn audio_label(s: &MediaStream) -> Option<String> {
     };
     Some(format!("{normalized}{}", if atmos { " Atmos" } else { "" }))
 }
+const AUDIO_TIER_TRUEHD_ATMOS: u8 = 5;
+const AUDIO_TIER_LOSSLESS_HD: u8 = 4;
+const AUDIO_TIER_DDP_ATMOS: u8 = 3;
+const AUDIO_TIER_DDP_DTS: u8 = 2;
+const AUDIO_TIER_AAC: u8 = 1;
+const AUDIO_TIER_OTHER: u8 = 0;
+
+fn audio_quality_tier(label: &str) -> u8 {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("truehd") && lower.contains("atmos") {
+        AUDIO_TIER_TRUEHD_ATMOS
+    } else if lower.contains("truehd") || lower.contains("dts-hd ma") {
+        AUDIO_TIER_LOSSLESS_HD
+    } else if lower.contains("ddp") && lower.contains("atmos") {
+        AUDIO_TIER_DDP_ATMOS
+    } else if lower.contains("ddp") || lower == "dts" || lower.starts_with("dts") {
+        AUDIO_TIER_DDP_DTS
+    } else if lower == "aac" {
+        AUDIO_TIER_AAC
+    } else {
+        AUDIO_TIER_OTHER
+    }
+}
+
+fn unknown_audio_potential_tier(s: &MediaStream) -> u8 {
+    let Some(codec) = s.codec.as_deref() else {
+        return AUDIO_TIER_TRUEHD_ATMOS;
+    };
+    match codec.to_ascii_lowercase().as_str() {
+        "truehd" => AUDIO_TIER_TRUEHD_ATMOS,
+        "eac3" | "e-ac-3" | "ddp" => AUDIO_TIER_DDP_ATMOS,
+        _ => AUDIO_TIER_TRUEHD_ATMOS,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AudioRank {
+    tier: u8,
+    channels: i32,
+    is_default: bool,
+    index: std::cmp::Reverse<i32>,
+    pos: std::cmp::Reverse<usize>,
+}
+
+fn select_audio_codec(tracks: &[MediaStream]) -> TriState<String> {
+    use std::cmp::Reverse;
+    let mut has_audio = false;
+    let mut best_known: Option<(AudioRank, String)> = None;
+    let mut max_unknown_tier: Option<u8> = None;
+
+    for (pos, stream) in tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.stream_type == Some(MediaStreamType::Audio))
+    {
+        has_audio = true;
+        match audio_label(stream) {
+            Some(label) => {
+                let rank = AudioRank {
+                    tier: audio_quality_tier(&label),
+                    channels: stream.channels.unwrap_or(0),
+                    is_default: stream.is_default,
+                    index: Reverse(stream.index),
+                    pos: Reverse(pos),
+                };
+                if best_known.as_ref().is_none_or(|(best, _)| rank > *best) {
+                    best_known = Some((rank, label));
+                }
+            }
+            None => {
+                let ceiling = unknown_audio_potential_tier(stream);
+                max_unknown_tier = Some(max_unknown_tier.map_or(ceiling, |cur| cur.max(ceiling)));
+            }
+        }
+    }
+
+    if !has_audio {
+        return TriState::Absent;
+    }
+    match (best_known, max_unknown_tier) {
+        (Some((best, _)), Some(unknown_ceiling)) if unknown_ceiling > best.tier => {
+            TriState::Unknown
+        }
+        (Some((_, label)), _) => TriState::Known(label),
+        (None, _) => TriState::Unknown,
+    }
+}
+
 // A scope film often has its black bars cropped (e.g. 3840 × 1608).
 // Keep the same width thresholds as the Telegram quality label.
 fn resolution(width: Option<i32>, height: Option<i32>) -> TriState<String> {
@@ -133,11 +221,7 @@ pub(super) fn spec_for(
         .find(|s| s.stream_type == Some(MediaStreamType::Video))
     {
         video_facts(&mut facts, v);
-        let audio = tracks
-            .iter()
-            .filter(|s| s.stream_type == Some(MediaStreamType::Audio))
-            .max_by_key(|s| (s.is_default, s.channels));
-        facts.audio_codec = audio.map_or(Absent, |s| audio_label(s).map_or(Unknown, Known));
+        facts.audio_codec = select_audio_codec(tracks);
         let subs: Vec<_> = tracks
             .iter()
             .filter(|s| s.stream_type == Some(MediaStreamType::Subtitle))
@@ -555,6 +639,69 @@ mod tests {
             )
         );
         assert!(!has_video(&streams(&subs)?));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_multi_audio_prefers_highest_quality_tier_earlier_index_and_unknown_protection()
+    -> AppResult<()> {
+        let path = Path::new("/in/Film.mkv");
+        let parsed = parse_media_name("Film.mkv", &[], &[]).map_err(invalid)?;
+
+        // 1. TrueHD Atmos 5.1 + trailing AC3 5.1 -> must select TrueHD Atmos, not trailing AC3.
+        let tracks = streams(&json!([
+            {"Index":0,"Type":"Video","Height":2160},
+            {"Index":1,"Type":"Audio","Codec":"truehd","Channels":6,"IsAtmos":true,"IsDefault":false},
+            {"Index":2,"Type":"Audio","Codec":"ac3","Channels":6,"IsDefault":false}
+        ]))?;
+        assert_eq!(
+            spec_for(&parsed, path, 10, &tracks, None)?.audio_codec,
+            TriState::Known("TrueHD Atmos".into())
+        );
+
+        // 2. Default AAC 2.0 + non-default TrueHD Atmos 7.1 -> quality tier beats IsDefault.
+        let tracks = streams(&json!([
+            {"Index":0,"Type":"Video","Height":2160},
+            {"Index":1,"Type":"Audio","Codec":"aac","Channels":2,"IsDefault":true},
+            {"Index":2,"Type":"Audio","Codec":"truehd","Channels":8,"IsAtmos":true,"IsDefault":false}
+        ]))?;
+        assert_eq!(
+            spec_for(&parsed, path, 10, &tracks, None)?.audio_codec,
+            TriState::Known("TrueHD Atmos".into())
+        );
+
+        // 3. Unknown TrueHD (legacy IsAtmos=None) + AC3 5.1 -> Unknown preserves IncompleteEvidence.
+        let tracks = streams(&json!([
+            {"Index":0,"Type":"Video","Height":2160},
+            {"Index":1,"Type":"Audio","Codec":"truehd","Channels":8},
+            {"Index":2,"Type":"Audio","Codec":"ac3","Channels":6,"IsDefault":true}
+        ]))?;
+        assert_eq!(
+            spec_for(&parsed, path, 10, &tracks, None)?.audio_codec,
+            TriState::Unknown
+        );
+
+        // 4. Unknown EAC3 (ceiling DDP Atmos) does not downgrade a confirmed TrueHD track.
+        let tracks = streams(&json!([
+            {"Index":0,"Type":"Video","Height":2160},
+            {"Index":1,"Type":"Audio","Codec":"eac3","Channels":6},
+            {"Index":2,"Type":"Audio","Codec":"truehd","Channels":6,"IsAtmos":false}
+        ]))?;
+        assert_eq!(
+            spec_for(&parsed, path, 10, &tracks, None)?.audio_codec,
+            TriState::Known("TrueHD".into())
+        );
+
+        // 5. Equal-tier equal-channel tie breaks toward the earlier stream index, not the last.
+        let tracks = streams(&json!([
+            {"Index":1,"Type":"Video","Height":2160},
+            {"Index":2,"Type":"Audio","Codec":"eac3","Channels":6,"IsAtmos":false,"IsDefault":false},
+            {"Index":3,"Type":"Audio","Codec":"dts","Channels":6,"IsDefault":false}
+        ]))?;
+        assert_eq!(
+            spec_for(&parsed, path, 10, &tracks, None)?.audio_codec,
+            TriState::Known("DDP".into())
+        );
         Ok(())
     }
 }

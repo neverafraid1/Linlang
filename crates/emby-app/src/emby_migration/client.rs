@@ -32,6 +32,9 @@ static PREVIEW_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Sema
 
 pub(super) const MAX_SOURCE_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_PAGINATION_PAGES: usize = 2_000;
+const MAX_CONSECUTIVE_PLAYBACK_HISTORY_TIMEOUTS: usize = 2;
+pub(super) const MAX_SOURCE_ITEM_TARGETS_CACHE: usize = 100_000;
+pub(super) const MAX_SERIES_PROVIDER_IDS_CACHE: usize = 100_000;
 
 #[derive(Debug, Clone)]
 pub(super) struct SourceUserItemState {
@@ -824,9 +827,18 @@ impl SourceEmby {
         Ok((members, malformed))
     }
 
+    pub(super) fn playback_history_cursor(
+        &self,
+        win_start: chrono::NaiveDate,
+        win_end: chrono::NaiveDate,
+    ) -> PlaybackHistoryWindowCursor {
+        PlaybackHistoryWindowCursor::new(win_start, win_end)
+    }
+
     /// Fetches Playback Reporting `UserPlaylist` rows for the exact closed local
     /// date interval `[win_start, win_end]`. Automatically bisects the window
-    /// (down to 1 day) if the response exceeds 32 MiB or times out.
+    /// (down to 1 day) on oversized responses and up to a bounded consecutive
+    /// timeout streak.
     #[doc(hidden)]
     pub async fn user_playback_history_window(
         &self,
@@ -834,51 +846,10 @@ impl SourceEmby {
         win_start: chrono::NaiveDate,
         win_end: chrono::NaiveDate,
     ) -> AppResult<Vec<SourcePlaybackHistoryRow>> {
-        let mut stack = vec![(win_start, win_end)];
+        let mut cursor = self.playback_history_cursor(win_start, win_end);
         let mut out = Vec::new();
-        while let Some((start, end)) = stack.pop() {
-            let days_span = (end - start).num_days().max(0);
-            let end_str = end.format("%Y-%m-%d").to_string();
-            let mut url = self.endpoint(&["user_usage_stats", "UserPlaylist"])?;
-            url.query_pairs_mut()
-                .append_pair("days", &days_span.to_string())
-                .append_pair("end_date", &end_str)
-                .append_pair("user_id", source_user_id_raw)
-                .append_pair("aggregate_data", "false");
-            match self.get_json_bounded(url, "playback history", None).await {
-                Ok(value) => {
-                    let rows = value.as_array().ok_or_else(|| {
-                        AppError::BadGateway(
-                            "源 Emby 播放统计历史接口未返回有效的 JSON 数组".into(),
-                        )
-                    })?;
-                    for row in rows {
-                        if let Some(parsed) = parse_source_playback_history_row(row) {
-                            // Clip immediately to this sub-window `[start, end]` so a server
-                            // that clamps `days=0` to `1` never duplicates the previous day's
-                            // rows across adjacent bisected windows.
-                            let Ok(row_date) =
-                                chrono::NaiveDate::parse_from_str(parsed.date.trim(), "%Y-%m-%d")
-                            else {
-                                continue;
-                            };
-                            if row_date < start || row_date > end {
-                                continue;
-                            }
-                            out.push(parsed);
-                        }
-                    }
-                }
-                Err(JsonFetchError::TooLarge | JsonFetchError::Timeout(_)) if days_span > 0 => {
-                    let mid = start + chrono::Duration::days(days_span / 2);
-                    // Push right half first so left half is processed first (oldest -> newest).
-                    if mid < end {
-                        stack.push((mid + chrono::Duration::days(1), end));
-                    }
-                    stack.push((start, mid));
-                }
-                Err(err) => return Err(err.into()),
-            }
+        while let Some(rows) = cursor.next(self, source_user_id_raw).await? {
+            out.extend(rows);
         }
         Ok(out)
     }
@@ -1249,12 +1220,157 @@ pub struct DownloadedImage {
     pub content_type: Option<String>,
 }
 
+pub(super) struct PlaybackHistoryWindowCursor {
+    stack: Vec<(chrono::NaiveDate, chrono::NaiveDate)>,
+    consecutive_timeouts: usize,
+}
+
+impl PlaybackHistoryWindowCursor {
+    pub(super) fn new(win_start: chrono::NaiveDate, win_end: chrono::NaiveDate) -> Self {
+        Self {
+            stack: vec![(win_start, win_end)],
+            consecutive_timeouts: 0,
+        }
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        source: &SourceEmby,
+        source_user_id_raw: &str,
+    ) -> AppResult<Option<Vec<SourcePlaybackHistoryRow>>> {
+        self.next_with(|start, end| async move {
+            let days_span = (end - start).num_days().max(0);
+            let end_str = end.format("%Y-%m-%d").to_string();
+            let mut url = source
+                .endpoint(&["user_usage_stats", "UserPlaylist"])
+                .map_err(JsonFetchError::Other)?;
+            url.query_pairs_mut()
+                .append_pair("days", &days_span.to_string())
+                .append_pair("end_date", &end_str)
+                .append_pair("user_id", source_user_id_raw)
+                .append_pair("aggregate_data", "false");
+            source.get_json_bounded(url, "playback history", None).await
+        })
+        .await
+    }
+
+    pub(super) async fn next_with<F, Fut>(
+        &mut self,
+        mut fetch: F,
+    ) -> AppResult<Option<Vec<SourcePlaybackHistoryRow>>>
+    where
+        F: FnMut(chrono::NaiveDate, chrono::NaiveDate) -> Fut,
+        Fut: Future<Output = Result<Value, JsonFetchError>>,
+    {
+        while let Some((start, end)) = self.stack.pop() {
+            let days_span = (end - start).num_days().max(0);
+            match fetch(start, end).await {
+                Ok(value) => {
+                    self.consecutive_timeouts = 0;
+                    match parse_clipped_playback_history_rows(&value, start, end) {
+                        Ok(rows) => return Ok(Some(rows)),
+                        Err(err) => {
+                            self.stack.clear();
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(JsonFetchError::TooLarge) if days_span > 0 => {
+                    self.consecutive_timeouts = 0;
+                    self.bisect(start, end, days_span);
+                }
+                Err(JsonFetchError::Timeout(_))
+                    if days_span > 0
+                        && self.consecutive_timeouts
+                            < MAX_CONSECUTIVE_PLAYBACK_HISTORY_TIMEOUTS =>
+                {
+                    self.consecutive_timeouts += 1;
+                    self.bisect(start, end, days_span);
+                }
+                Err(err) => {
+                    self.stack.clear();
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn bisect(&mut self, start: chrono::NaiveDate, end: chrono::NaiveDate, days_span: i64) {
+        let mid = start + chrono::Duration::days(days_span / 2);
+        // Push right half first so left half is processed first (oldest -> newest).
+        if mid < end {
+            self.stack.push((mid + chrono::Duration::days(1), end));
+        }
+        self.stack.push((start, mid));
+    }
+}
+
+fn parse_clipped_playback_history_rows(
+    value: &Value,
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> AppResult<Vec<SourcePlaybackHistoryRow>> {
+    let rows = value.as_array().ok_or_else(|| {
+        AppError::BadGateway("源 Emby 播放统计历史接口未返回有效的 JSON 数组".into())
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        if let Some(parsed) = parse_source_playback_history_row(row) {
+            // Clip immediately to this sub-window `[start, end]` so a server
+            // that clamps `days=0` to `1` never duplicates the previous day's
+            // rows across adjacent bisected windows.
+            let Ok(row_date) = chrono::NaiveDate::parse_from_str(parsed.date.trim(), "%Y-%m-%d")
+            else {
+                continue;
+            };
+            if row_date < start || row_date > end {
+                continue;
+            }
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Default)]
 pub(super) struct MigrationImportCache {
     pub(super) imported_images: Arc<ImportedImageCache>,
     pub(super) people: PersonImportCache,
     pub(super) source_item_targets: HashMap<String, i64>,
     pub(super) series_provider_ids: HashMap<String, Value>,
+}
+
+impl MigrationImportCache {
+    pub(super) fn release_people(&mut self) {
+        self.people.clear();
+        self.people.shrink_to_fit();
+    }
+
+    pub(super) fn record_source_item_target(&mut self, source_id: String, version_id: i64) {
+        self.record_source_item_target_with_limit(
+            source_id,
+            version_id,
+            MAX_SOURCE_ITEM_TARGETS_CACHE,
+        );
+    }
+
+    pub(super) fn record_source_item_target_with_limit(
+        &mut self,
+        source_id: String,
+        version_id: i64,
+        limit: usize,
+    ) -> bool {
+        if let Some(existing) = self.source_item_targets.get_mut(&source_id) {
+            *existing = version_id;
+            return true;
+        }
+        if self.source_item_targets.len() >= limit {
+            return false;
+        }
+        self.source_item_targets.insert(source_id, version_id);
+        true
+    }
 }
 
 fn parse_source_user_item_state(item: &Value) -> Option<SourceUserItemState> {
@@ -1467,5 +1583,145 @@ mod tests {
         assert_eq!(state.watch.hide_from_resume, Some(false));
         assert_eq!(state.watch.play_count, 0);
         assert_eq!(state.watch.playback_position_ticks, 0);
+    }
+
+    fn mock_history_row(date: &str) -> Value {
+        json!({
+            "date": date,
+            "time": "20:00:00",
+            "user_id": "u1",
+            "item_id": "m1",
+            "item_name": "Movie",
+            "item_type": "Movie",
+            "duration": 120
+        })
+    }
+
+    #[tokio::test]
+    async fn playback_history_cursor_fails_fast_after_consecutive_timeout_limit()
+    -> anyhow::Result<()> {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
+            .ok_or_else(|| anyhow::anyhow!("valid start date"))?;
+        let end = chrono::NaiveDate::from_ymd_opt(2026, 6, 29)
+            .ok_or_else(|| anyhow::anyhow!("valid end date"))?;
+        let mut cursor = PlaybackHistoryWindowCursor::new(start, end);
+        let mut attempts = Vec::new();
+        let err = cursor
+            .next_with(|s, e| {
+                attempts.push((s, e));
+                std::future::ready(Err(JsonFetchError::Timeout("source hung".into())))
+            })
+            .await
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected GatewayTimeout"))?;
+        assert!(matches!(err, AppError::GatewayTimeout(_)));
+        assert_eq!(
+            attempts.len(),
+            MAX_CONSECUTIVE_PLAYBACK_HISTORY_TIMEOUTS + 1
+        );
+        // After returning an error, the cursor stops without issuing further fetches.
+        assert!(
+            cursor
+                .next_with(|_, _| std::future::ready(Err(JsonFetchError::TooLarge)))
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playback_history_cursor_streams_subwindows_and_bisects_oversized_unconditionally()
+    -> anyhow::Result<()> {
+        let d = |day| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, day)
+                .ok_or_else(|| anyhow::anyhow!("valid day {day}"))
+        };
+
+        // 1. Streaming per sub-window + resetting timeout streak after a successful window.
+        let mut cursor = PlaybackHistoryWindowCursor::new(d(20)?, d(23)?);
+        let mut streamed_batches: Vec<Vec<String>> = Vec::new();
+        while let Some(rows) = cursor
+            .next_with(|start, end| {
+                let span = (end - start).num_days();
+                let reply = if span >= 3 {
+                    Err(JsonFetchError::TooLarge)
+                } else if span >= 1 {
+                    Err(JsonFetchError::Timeout("slow 2-day slice".into()))
+                } else {
+                    let prev = (start - chrono::Duration::days(1))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    let cur = start.format("%Y-%m-%d").to_string();
+                    Ok(json!([mock_history_row(&prev), mock_history_row(&cur)]))
+                };
+                std::future::ready(reply)
+            })
+            .await?
+        {
+            streamed_batches.push(rows.into_iter().map(|r| r.date).collect());
+        }
+        assert_eq!(
+            streamed_batches,
+            vec![
+                vec!["2026-12-20".to_string()],
+                vec!["2026-12-21".to_string()],
+                vec!["2026-12-22".to_string()],
+                vec!["2026-12-23".to_string()],
+            ]
+        );
+
+        // 2. TooLarge bisects unconditionally beyond the timeout streak limit (16d -> 1d).
+        let mut big_cursor = PlaybackHistoryWindowCursor::new(d(1)?, d(16)?);
+        let mut days_seen = 0usize;
+        while let Some(rows) = big_cursor
+            .next_with(|start, end| {
+                let reply = if end > start {
+                    Err(JsonFetchError::TooLarge)
+                } else {
+                    Ok(json!([mock_history_row(
+                        &start.format("%Y-%m-%d").to_string()
+                    )]))
+                };
+                std::future::ready(reply)
+            })
+            .await?
+        {
+            assert_eq!(rows.len(), 1);
+            days_seen += 1;
+        }
+        assert_eq!(days_seen, 16);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_import_cache_releases_people_and_bounds_source_item_targets() {
+        let mut cache = MigrationImportCache::default();
+        for idx in 0..32 {
+            cache.people.insert(
+                format!("p-{idx}"),
+                CachedPerson {
+                    identity: format!("name:p-{idx}"),
+                    id: Some(idx),
+                    tag: None,
+                    profile_completed: true,
+                    portrait: PortraitImportState::NotDeclared,
+                },
+            );
+        }
+        assert_eq!(cache.people.len(), 32);
+        assert!(cache.people.capacity() >= 32);
+        cache.release_people();
+        assert!(cache.people.is_empty());
+        assert_eq!(cache.people.capacity(), 0);
+
+        assert!(cache.record_source_item_target_with_limit("a".into(), 1, 2));
+        assert!(cache.record_source_item_target_with_limit("b".into(), 2, 2));
+        // Updating an existing entry succeeds without exceeding capacity.
+        assert!(cache.record_source_item_target_with_limit("a".into(), 10, 2));
+        assert_eq!(cache.source_item_targets.get("a"), Some(&10));
+        // Entries beyond the cap are skipped so callers fall back to DB marker lookups.
+        assert!(!cache.record_source_item_target_with_limit("c".into(), 3, 2));
+        assert_eq!(cache.source_item_targets.len(), 2);
+        assert!(!cache.source_item_targets.contains_key("c"));
     }
 }

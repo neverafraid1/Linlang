@@ -22,7 +22,10 @@ use crate::browse::access::{
 };
 use crate::browse::{
     ItemListOptions,
-    params::{catalog_cache_key_fragment, empty_items_value, favorite_filter, played_filter},
+    params::{
+        catalog_cache_key_fragment, empty_items_value, favorite_filter, normalize_http_items_limit,
+        played_filter,
+    },
 };
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
@@ -42,7 +45,7 @@ use emby_db::repo::{
     items::ItemQuery,
 };
 
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct BrowseQuery {
     #[serde(alias = "userId", alias = "userid", alias = "UserID")]

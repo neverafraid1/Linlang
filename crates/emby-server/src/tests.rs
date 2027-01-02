@@ -4621,3 +4621,162 @@ async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Res
     assert_eq!(adapters.detect_markers().await, Err(error.to_string()));
     Ok(())
 }
+
+#[tokio::test]
+async fn bind_http_listener_reports_invalid_address_and_occupied_port_as_errors()
+-> anyhow::Result<()> {
+    let mut cfg = AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        server_host: "not-a-valid-ip".into(),
+        server_port: 8096,
+        ffmpeg_path: PathBuf::from("ffmpeg"),
+        ffprobe_path: PathBuf::from("ffprobe"),
+        transcode_dir: std::env::temp_dir(),
+        cache_dir: std::env::temp_dir(),
+        config_dir: std::env::temp_dir(),
+        data_dir: std::env::temp_dir(),
+        server_id: "bind-test".into(),
+        web_dir: None,
+    };
+    assert!(bind_http_listener(&cfg).await.is_err());
+
+    cfg.server_host = "127.0.0.1".into();
+    cfg.server_port = 0;
+    let first = bind_http_listener(&cfg).await.map_err(anyhow::Error::msg)?;
+    let occupied_port = first.local_addr()?.port();
+
+    cfg.server_port = occupied_port;
+    assert!(
+        bind_http_listener(&cfg).await.is_err(),
+        "binding an already-occupied port must fail before workers start"
+    );
+    drop(first);
+    Ok(())
+}
+
+#[test]
+fn server_exit_returns_failure_for_refused_or_failed_restart_and_server_error() {
+    use emby_media::transcode::ShutdownReport;
+
+    let clean = ShutdownReport::default();
+    let dirty = ShutdownReport {
+        remaining_processes: 1,
+        remaining_launches: 0,
+    };
+
+    // Refused restart due to dirty backup cleanup -> Failure, restart() never invoked.
+    let mut invoked = false;
+    assert_eq!(
+        resolve_server_exit(ServerControl::Restart, false, false, clean, None, || {
+            invoked = true;
+            Ok(())
+        }),
+        ServerExit::Failure
+    );
+    assert!(!invoked);
+
+    // Refused restart due to incomplete transcode drain -> Failure, restart() never invoked.
+    assert_eq!(
+        resolve_server_exit(ServerControl::Restart, false, true, dirty, None, || {
+            invoked = true;
+            Ok(())
+        }),
+        ServerExit::Failure
+    );
+    assert!(!invoked);
+
+    // Failed restart_current_process() -> Failure.
+    assert_eq!(
+        resolve_server_exit(ServerControl::Restart, false, true, clean, None, || {
+            Err(std::io::Error::other("exec failed"))
+        }),
+        ServerExit::Failure
+    );
+
+    // Successful restart -> Success.
+    assert_eq!(
+        resolve_server_exit(ServerControl::Restart, false, true, clean, None, || {
+            invoked = true;
+            Ok(())
+        }),
+        ServerExit::Success
+    );
+    assert!(invoked);
+
+    // Normal shutdown vs server error.
+    assert_eq!(
+        resolve_server_exit(ServerControl::Shutdown, false, true, clean, None, || Ok(())),
+        ServerExit::Success
+    );
+    assert_eq!(
+        resolve_server_exit(ServerControl::Shutdown, true, true, clean, None, || Ok(())),
+        ServerExit::Failure
+    );
+    assert_eq!(
+        resolve_server_exit(ServerControl::None, false, true, clean, None, || Ok(())),
+        ServerExit::Success
+    );
+    assert_eq!(
+        resolve_server_exit(ServerControl::None, true, true, clean, None, || Ok(())),
+        ServerExit::Failure
+    );
+}
+
+#[tokio::test]
+async fn partial_startup_shutdown_drains_already_spawned_workers_before_returning()
+-> anyhow::Result<()> {
+    let state = shutdown_test_state()?;
+    let admission = state.jobs.maintenance.clone();
+    let wiring = linlang_server::wiring::build_task_wiring(state.task_context());
+    let (task_shutdown_tx, mut task_shutdown_rx) = watch::channel(false);
+    let (worker_shutdown_tx, mut worker_shutdown_rx) = watch::channel(false);
+    let transcode_manager = Arc::new(TranscodeManager::new(
+        state.config.ffmpeg_path.clone(),
+        state.config.transcode_dir.clone(),
+    ));
+
+    let (admitted_done_tx, admitted_done_rx) = tokio::sync::oneshot::channel();
+    let admitted_worker = admission.start_worker(|mut stop| {
+        tokio::spawn(async move {
+            wait_for_shutdown(&mut stop).await;
+            let _ = admitted_done_tx.send(());
+        })
+    })?;
+    let (flush_done_tx, flush_done_rx) = tokio::sync::oneshot::channel();
+    let flush_worker = tokio::spawn(async move {
+        wait_for_shutdown(&mut worker_shutdown_rx).await;
+        let _ = flush_done_tx.send(());
+    });
+    let mut supervisor_rx = task_shutdown_rx.clone();
+    let supervisor = tokio::spawn(async move {
+        wait_for_shutdown(&mut supervisor_rx).await;
+        drop(wiring.commands);
+    });
+    let scheduler = tokio::spawn(async move {
+        wait_for_shutdown(&mut task_shutdown_rx).await;
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        shutdown_partial_startup(PartialStartupShutdown {
+            jobs: &state.jobs,
+            admission: &admission,
+            task_service: &wiring.service,
+            task_shutdown_tx: &task_shutdown_tx,
+            transcode_manager: &transcode_manager,
+            scheduler,
+            supervisor,
+            worker_shutdown_tx,
+            flush_handles: vec![
+                ("admitted_worker", admitted_worker),
+                ("flush_worker", flush_worker),
+            ],
+        }),
+    )
+    .await?;
+
+    assert!(admitted_done_rx.await.is_ok());
+    assert!(flush_done_rx.await.is_ok());
+    Ok(())
+}

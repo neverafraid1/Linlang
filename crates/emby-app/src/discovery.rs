@@ -115,18 +115,11 @@ async fn run_discovery_loop(
             continue;
         }
 
-        let (server_name, advertise_url) = {
+        let Some((server_name, advertise_url)) = ({
             let rt = runtime.read().await;
-            let Ok((true, url)) = rt.discovery_policy() else {
-                continue;
-            };
-            (
-                rt.server_name
-                    .clone()
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string()),
-                url.map(str::to_owned),
-            )
+            authorized_discovery_target(&rt, peer.ip())
+        }) else {
+            continue;
         };
         let address =
             resolve_advertise_address(advertise_url.as_deref(), peer, config.server_port).await;
@@ -135,6 +128,29 @@ async fn run_discovery_loop(
             debug!(%peer, %error, "Failed to send LAN UDP discovery reply");
         }
     }
+}
+
+fn authorized_discovery_target(
+    rt: &crate::runtime::RuntimeConfig,
+    peer_ip: IpAddr,
+) -> Option<(String, Option<String>)> {
+    if !rt
+        .client_network
+        .as_ref()
+        .is_some_and(|net| net.is_local_ip(Some(peer_ip)))
+    {
+        return None;
+    }
+    let Ok((true, url)) = rt.discovery_policy() else {
+        return None;
+    };
+    Some((
+        rt.server_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string()),
+        url.map(str::to_owned),
+    ))
 }
 
 fn is_emby_discovery_probe(message: &str) -> bool {
@@ -269,6 +285,126 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), loop_handle)
             .await
             .expect("discovery loop should stop cleanly on shutdown")
+            .unwrap();
+    }
+
+    #[test]
+    fn discovery_authorization_fails_closed_for_public_peers_and_missing_or_corrupt_policy() {
+        use crate::runtime::{ClientNetworkConfig, RuntimeConfig};
+
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let loopback_v6: IpAddr = "::1".parse().unwrap();
+        let mapped_lan: IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        let cgnat: IpAddr = "100.64.0.5".parse().unwrap();
+        let wan: IpAddr = "203.0.113.10".parse().unwrap();
+        let wan_v6: IpAddr = "2001:db8::1".parse().unwrap();
+
+        let mut rt = RuntimeConfig {
+            server_name: Some("Linlang NAS".into()),
+            discovery_enabled: Some(Ok(true)),
+            discovery_advertise_url: Some(Ok(Some("http://192.168.1.2:8096".into()))),
+            client_network: None,
+            ..Default::default()
+        };
+
+        // Missing/corrupt client_network policy must fail closed even for loopback/LAN.
+        for peer in [loopback, lan, wan] {
+            assert!(authorized_discovery_target(&rt, peer).is_none(), "{peer}");
+        }
+
+        // Loaded default network policy allows loopback/LAN/CGNAT and silently drops public peers.
+        rt.client_network = Some(ClientNetworkConfig::default());
+        for peer in [loopback, loopback_v6, lan, mapped_lan, cgnat] {
+            assert_eq!(
+                authorized_discovery_target(&rt, peer),
+                Some((
+                    "Linlang NAS".to_string(),
+                    Some("http://192.168.1.2:8096".to_string()),
+                )),
+                "{peer}"
+            );
+        }
+        for peer in [wan, wan_v6] {
+            assert!(authorized_discovery_target(&rt, peer).is_none(), "{peer}");
+        }
+
+        // Custom trusted local_networks allows matching subnet while keeping other public peers blocked.
+        rt.client_network = Some(ClientNetworkConfig {
+            local_networks: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        });
+        assert!(authorized_discovery_target(&rt, wan).is_some());
+        assert!(authorized_discovery_target(&rt, "198.51.100.7".parse().unwrap()).is_none());
+
+        // Disabled or corrupt discovery policy fails closed even for LAN peers.
+        rt.discovery_enabled = Some(Ok(false));
+        assert!(authorized_discovery_target(&rt, loopback).is_none());
+        rt.discovery_enabled = Some(Err(DomainError::InvalidConfiguration("corrupt".into())));
+        assert!(authorized_discovery_target(&rt, loopback).is_none());
+        rt.discovery_enabled = Some(Ok(true));
+        rt.discovery_advertise_url = Some(Err(DomainError::InvalidConfiguration("corrupt".into())));
+        assert!(authorized_discovery_target(&rt, loopback).is_none());
+    }
+
+    #[tokio::test]
+    async fn run_discovery_loop_answers_local_probe_when_network_policy_loaded() {
+        use crate::runtime::ClientNetworkConfig;
+        use emby_core::config::AppConfig;
+
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let config = Arc::new(AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 18096,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "disc-test".into(),
+            web_dir: None,
+        });
+        let runtime = Arc::new(RuntimeConfigStore::default());
+        {
+            let mut rt = runtime.write().await;
+            rt.server_name = Some("Local Linlang".into());
+            rt.client_network = Some(ClientNetworkConfig::default());
+            rt.discovery_enabled = Some(Ok(true));
+            rt.discovery_advertise_url = Some(Ok(None));
+        }
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(run_discovery_loop(
+            server_socket,
+            config,
+            runtime,
+            shutdown_rx,
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(b"who is EmbyServer?", server_addr)
+            .await
+            .unwrap();
+        let mut reply_buf = [0u8; 512];
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut reply_buf))
+                .await
+                .expect("discovery loop should reply to loopback probe")
+                .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&reply_buf[..len]).unwrap();
+        assert_eq!(parsed["Id"], json!("disc-test"));
+        assert_eq!(parsed["Name"], json!("Local Linlang"));
+        assert_eq!(parsed["Address"], json!("http://127.0.0.1:18096"));
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("discovery loop should exit on shutdown")
             .unwrap();
     }
 }

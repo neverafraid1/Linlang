@@ -1,14 +1,14 @@
 //! Direct-link administrator configuration and resolver diagnostics.
 use crate::{
     ApiError, ApiResult,
-    access::require_admin,
+    access::{AdminUser, require_admin_layer},
     delivery::{DirectLinkRequest, diagnostic_context},
-    middleware::auth::AuthenticatedUser,
 };
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Extension, State},
     http::HeaderMap,
+    middleware::from_fn,
     routing::{get, post},
 };
 use emby_app::delivery::Delivery;
@@ -28,23 +28,22 @@ pub fn router() -> Router<Delivery> {
         .route("/Linlang/DirectLink/Test", post(test_resolve))
         .route("/Linlang/DirectLink/Logs", get(get_logs))
         .route("/Linlang/DirectLink/Cache/Clear", post(clear_cache))
+        .route_layer(from_fn(require_admin_layer))
 }
 
 async fn get_config(
     State(state): State<Delivery>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
-    require_admin(&auth)?;
     state.load().await?;
     Ok(Json(state.direct_link.config_view()))
 }
 
 async fn update_config(
     State(state): State<Delivery>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(patch): Json<UpdateDirectLinkConfigPayload>,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
-    require_admin(&auth)?;
     Ok(Json(state.update(patch).await?))
 }
 
@@ -59,12 +58,11 @@ pub(crate) fn parse_request_type(value: Option<&str>) -> ApiResult<DirectLinkReq
 
 async fn test_resolve(
     State(state): State<Delivery>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    AdminUser(auth): AdminUser,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DirectLinkTestRequest>,
 ) -> ApiResult<Json<DirectLinkTestResult>> {
-    require_admin(&auth)?;
     state.load().await?;
     let request_type = parse_request_type(req.request_type.as_deref())?;
     let (path, item) = state.test_source(&req).await?;
@@ -80,17 +78,15 @@ async fn test_resolve(
 
 async fn get_logs(
     State(state): State<Delivery>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<Vec<DirectLinkLogEntry>>> {
-    require_admin(&auth)?;
     Ok(Json(state.direct_link.logs()))
 }
 
 async fn clear_cache(
     State(state): State<Delivery>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<DirectLinkCacheClearResult>> {
-    require_admin(&auth)?;
     Ok(Json(DirectLinkCacheClearResult {
         cleared_entries: state.direct_link.clear_cache(),
     }))

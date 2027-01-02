@@ -342,12 +342,15 @@ impl ScrobbleClient {
         // `device_code` is still active so a concurrent Disconnect or
         // newer DeviceCode session cannot be overwritten by a stale poll.
         let lock = self.account_locks.lock_for((user_id, provider));
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         let still_matching = self
             .pending_flows
             .get(&(user_id, provider))
             .is_some_and(|cur| cur.id == flow.id);
         if !still_matching {
+            drop(guard);
+            self.revoke_token_best_effort(state, provider, &token.access_token)
+                .await;
             return Ok(DevicePollResultDto {
                 status: PollStatus::NotFound,
                 interval: flow.interval_secs,
@@ -373,7 +376,12 @@ impl ScrobbleClient {
         }
         self.pending_flows
             .remove_if(&(user_id, provider), |_, cur| cur.id == flow.id);
-        saved?;
+        drop(guard);
+        if let Err(err) = saved {
+            self.revoke_token_best_effort(state, provider, &token.access_token)
+                .await;
+            return Err(err.into());
+        }
         publication?;
 
         Ok(DevicePollResultDto {
@@ -678,6 +686,212 @@ mod tests {
             PollStatus::Denied
         );
         assert!(!client.pending_flows.contains_key(&key));
+        Ok(())
+    }
+
+    async fn read_mock_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> std::io::Result<(String, Vec<u8>)> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await?;
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await?;
+            if line.is_empty() || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).await?;
+        }
+        Ok((request_line, body))
+    }
+
+    async fn write_mock_json_response(
+        stream: &mut tokio::net::TcpStream,
+        body: &str,
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        stream.shutdown().await
+    }
+
+    fn mock_scrobble_state(
+        addr: std::net::SocketAddr,
+    ) -> std::sync::Arc<crate::scrobble::ScrobbleState> {
+        let mut overrides = ScrobbleRuntimeOverrides::default();
+        overrides.endpoints.insert(
+            ScrobbleProvider::Trakt,
+            crate::scrobble::ScrobbleEndpointOverride {
+                api_base_url: format!("http://{addr}"),
+                auth_base_url: format!("http://{addr}"),
+                client_id: Some("mock-client".into()),
+            },
+        );
+        std::sync::Arc::new(crate::scrobble::ScrobbleState::new_with_overrides(
+            overrides,
+        ))
+    }
+
+    fn insert_ready_flow(client: &ScrobbleClient, user_id: Uuid, provider: ScrobbleProvider) {
+        let now = Instant::now();
+        client.pending_flows.insert(
+            (user_id, provider),
+            PendingDeviceFlow {
+                id: Uuid::new_v4(),
+                device_code: "dev-code".into(),
+                user_code: "USER-123".into(),
+                verification_url: "https://trakt.tv/activate".into(),
+                activate_url: "https://trakt.tv/activate?code=USER-123".into(),
+                created_at: now,
+                expires_at: now + Duration::from_secs(60),
+                interval_secs: 5,
+                next_poll_at: now,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_device_flow_revokes_orphan_token_when_flow_is_cleared_concurrently()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let scrobble = mock_scrobble_state(listener.local_addr()?);
+        let state = crate::runtime::tests::test_state().scrobble_context();
+        let user_id = Uuid::new_v4();
+        let provider = ScrobbleProvider::Trakt;
+        insert_ready_flow(&scrobble.client, user_id, provider);
+
+        let (token_issued_tx, token_issued_rx) = tokio::sync::oneshot::channel();
+        let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+        let scrobble_server = std::sync::Arc::clone(&scrobble);
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await?;
+            let (line, _) = read_mock_http_request(&mut s1).await?;
+            assert!(line.starts_with("POST /oauth/device/token "));
+            write_mock_json_response(
+                &mut s1,
+                r#"{"access_token":"orphan-disconnected-tok","refresh_token":"ref-1","expires_in":3600}"#,
+            )
+            .await?;
+
+            let (mut s2, _) = listener.accept().await?;
+            let (line, _) = read_mock_http_request(&mut s2).await?;
+            assert!(line.starts_with("GET /users/me"));
+            let _ = token_issued_tx.send(());
+            let _ = proceed_rx.await;
+            write_mock_json_response(&mut s2, r#"{"username":"alice"}"#).await?;
+
+            let (mut s3, _) = listener.accept().await?;
+            let (line, body) = read_mock_http_request(&mut s3).await?;
+            assert!(line.starts_with("POST /oauth/revoke "));
+            // Must never hold `account_locks` across the remote revocation I/O.
+            assert!(
+                scrobble_server
+                    .client
+                    .account_locks
+                    .lock_for((user_id, provider))
+                    .try_lock()
+                    .is_ok()
+            );
+            let payload: Value = serde_json::from_slice(&body)?;
+            assert_eq!(payload["token"], "orphan-disconnected-tok");
+            assert_eq!(payload["client_id"], "mock-client");
+            write_mock_json_response(&mut s3, "{}").await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let scrobble_poll = std::sync::Arc::clone(&scrobble);
+        let poll_task = tokio::spawn(async move {
+            scrobble_poll
+                .client
+                .poll_device_flow(&state, &scrobble_poll, user_id, provider)
+                .await
+        });
+
+        token_issued_rx.await?;
+        scrobble.client.clear_pending_flow(user_id, provider);
+        let _ = proceed_tx.send(());
+
+        let result = poll_task.await??;
+        assert_eq!(result.status, PollStatus::NotFound);
+        server
+            .await?
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poll_device_flow_revokes_orphan_token_when_upsert_fails()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let scrobble = mock_scrobble_state(listener.local_addr()?);
+        let state = crate::runtime::tests::test_state().scrobble_context();
+        state.db.close().await;
+        let user_id = Uuid::new_v4();
+        let provider = ScrobbleProvider::Trakt;
+        insert_ready_flow(&scrobble.client, user_id, provider);
+
+        let scrobble_server = std::sync::Arc::clone(&scrobble);
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await?;
+            let (line, _) = read_mock_http_request(&mut s1).await?;
+            assert!(line.starts_with("POST /oauth/device/token "));
+            write_mock_json_response(
+                &mut s1,
+                r#"{"access_token":"orphan-upsert-fail-tok","refresh_token":"ref-2","expires_in":3600}"#,
+            )
+            .await?;
+
+            let (mut s2, _) = listener.accept().await?;
+            let (line, _) = read_mock_http_request(&mut s2).await?;
+            assert!(line.starts_with("GET /users/me"));
+            write_mock_json_response(&mut s2, r#"{"username":"alice"}"#).await?;
+
+            let (mut s3, _) = listener.accept().await?;
+            let (line, body) = read_mock_http_request(&mut s3).await?;
+            assert!(line.starts_with("POST /oauth/revoke "));
+            assert!(
+                scrobble_server
+                    .client
+                    .account_locks
+                    .lock_for((user_id, provider))
+                    .try_lock()
+                    .is_ok()
+            );
+            let payload: Value = serde_json::from_slice(&body)?;
+            assert_eq!(payload["token"], "orphan-upsert-fail-tok");
+            assert_eq!(payload["client_id"], "mock-client");
+            write_mock_json_response(&mut s3, "{}").await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let result = scrobble
+            .client
+            .poll_device_flow(&state, &scrobble, user_id, provider)
+            .await;
+        assert!(result.is_err());
+        assert!(
+            !scrobble
+                .client
+                .pending_flows
+                .contains_key(&(user_id, provider))
+        );
+        server
+            .await?
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
         Ok(())
     }
 }

@@ -22,7 +22,7 @@ pub struct PreIdentifyQuery {
     pub title: String,
     pub original_title: Option<String>,
     pub year: Option<i32>,
-    /// Filename/parent evidence using the scanner's Tmdb, Tvdb and Imdb keys.
+    /// Filename/parent evidence using the scanner's Tmdb, Tvdb, Imdb and Bangumi keys.
     pub explicit_provider_ids: HashMap<String, String>,
     pub conflicting_provider_ids: bool,
 }
@@ -78,7 +78,9 @@ fn explicit_ids(input: &Ids) -> Result<Option<Ids>, ScrapeError> {
                     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
                 })
         } else {
-            (key.eq_ignore_ascii_case("Tmdb") || key.eq_ignore_ascii_case("Tvdb"))
+            (key.eq_ignore_ascii_case("Tmdb")
+                || key.eq_ignore_ascii_case("Tvdb")
+                || key.eq_ignore_ascii_case("Bangumi"))
                 && is_numeric_provider_id(id)
         };
         if !valid {
@@ -367,6 +369,12 @@ pub async fn pre_identify_media(
             ));
         }
     };
+    let has_verifiable_explicit = explicit.contains_key("Tmdb")
+        || explicit.contains_key("Tvdb")
+        || explicit.contains_key("Imdb");
+    if explicit.contains_key("Bangumi") && !has_verifiable_explicit {
+        return Ok(PreIdentifyOutcome::Ambiguous(vec![]));
+    }
     let tmdb = providers.tmdb.filter(|p| p.supports(kind));
     for source in sources(providers, kind, &explicit).into_iter().flatten() {
         let mut hits = candidates(source, query, kind, &explicit).await?;
@@ -383,6 +391,9 @@ pub async fn pre_identify_media(
                 return Ok(outcome);
             }
         }
+    }
+    if explicit.contains_key("Bangumi") {
+        return Ok(PreIdentifyOutcome::Ambiguous(vec![]));
     }
     Ok(PreIdentifyOutcome::Missing)
 }
@@ -824,6 +835,83 @@ mod tests {
             );
             assert_eq!(provider.lookups.load(Ordering::Relaxed), 0);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bangumi_explicit_ids_fail_closed_and_validate_numeric_format()
+    -> Result<(), ScrapeError> {
+        let provider = Provider::default();
+
+        // Single valid [bangumiid=400602] tag cannot be verified by TMDB/TVDB:
+        // must fail closed as Ambiguous without triggering searches or ValidationError.
+        let extracted =
+            emby_core::media_name::extract_provider_ids_from_text("Frieren [bangumiid=400602]");
+        assert_eq!(
+            extracted,
+            HashMap::from([("Bangumi".into(), "400602".into())])
+        );
+        for explicit_ids in [
+            extracted,
+            HashMap::from([("bangumi".into(), "400602".into())]),
+            HashMap::from([
+                ("Bangumi".into(), "400602".into()),
+                ("BANGUMI".into(), "400603".into()),
+            ]),
+        ] {
+            let mut query = query();
+            query.explicit_provider_ids = explicit_ids;
+            assert_eq!(
+                pre_identify_media(&provider.registry(), &query).await?,
+                PreIdentifyOutcome::Ambiguous(vec![])
+            );
+        }
+        assert_eq!(provider.searches.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.lookups.load(Ordering::Relaxed), 0);
+
+        // Invalid non-numeric / non-positive Bangumi IDs still return ValidationError.
+        assert!(
+            emby_core::media_name::extract_provider_ids_from_text("Frieren [bangumiid=abc]")
+                .is_empty()
+        );
+        for invalid in ["abc", "0", "400602:1"] {
+            let mut query = query();
+            query.explicit_provider_ids = HashMap::from([("Bangumi".into(), invalid.into())]);
+            assert!(
+                matches!(
+                    pre_identify_media(&provider.registry(), &query).await,
+                    Err(ScrapeError::ValidationError(_))
+                ),
+                "expected ValidationError for Bangumi={invalid}"
+            );
+        }
+        assert_eq!(provider.searches.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.lookups.load(Ordering::Relaxed), 0);
+
+        // Mixed TMDB + Bangumi still cannot auto-verify because TMDB does not corroborate Bangumi.
+        let mut mixed = query();
+        mixed.explicit_provider_ids = HashMap::from([
+            ("Tmdb".into(), "42".into()),
+            ("Bangumi".into(), "400602".into()),
+        ]);
+        let PreIdentifyOutcome::Ambiguous(works) =
+            pre_identify_media(&provider.registry(), &mixed).await?
+        else {
+            panic!("unverified Bangumi ID must remain Ambiguous even alongside TMDB");
+        };
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].tmdb_id, Some(42));
+        assert_eq!(provider.searches.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.lookups.load(Ordering::Relaxed), 1);
+
+        let missing_provider = Provider {
+            missing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            pre_identify_media(&missing_provider.registry(), &mixed).await?,
+            PreIdentifyOutcome::Ambiguous(vec![])
+        );
         Ok(())
     }
 }

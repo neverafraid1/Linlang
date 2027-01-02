@@ -720,8 +720,7 @@ impl MediaPage<'_> {
     ) -> AppResult<Option<ArtworkPlan>> {
         if let Some(id) = string_field(item, "Id") {
             self.cache
-                .source_item_targets
-                .insert(id, committed.outcome.write.version_id);
+                .record_source_item_target(id, committed.outcome.write.version_id);
         }
         let outcome =
             committed.register(&mut target.context, &mut self.targets, locks, pending, info)?;

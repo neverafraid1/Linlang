@@ -72,7 +72,7 @@ fn tags(items: &[(&'static str, &str)]) -> Result<Tags, regex::Error> {
     items
         .iter()
         .map(|&(name, expression)| {
-            let pattern = format!(r"(?i)(?:^|[^a-z0-9])(?:{expression})(?:$|[^a-z0-9])");
+            let pattern = format!(r"(?i)(?:^|[^a-z0-9])({expression})(?:$|[^a-z0-9])");
             Ok((name, Regex::new(&pattern)?))
         })
         .collect()
@@ -274,7 +274,7 @@ impl Patterns {
             .editions
             .iter()
             .chain(&self.sources)
-            .filter_map(|(_, re)| re.find(title))
+            .filter_map(|(_, re)| re.captures(title).and_then(|c| c.get(1)))
             .map(|m| m.start())
             .filter(|&i| i > 0)
             .min();
@@ -1174,5 +1174,37 @@ mod tests {
             replacement: "x".into(),
         };
         assert!(parse_media_name("a.mkv", &[bad], &[]).is_err());
+    }
+
+    #[test]
+    fn chinese_titles_adjacent_to_editions_and_sources_preserve_final_character() {
+        for (name, title, edition, resource_type) in [
+            ("影3D版.mkv", "影", Some("3D"), None),
+            (
+                "正义联盟导演剪辑版.2160p.mkv",
+                "正义联盟",
+                Some("Director's Cut"),
+                None,
+            ),
+            ("阿凡达加长版.mkv", "阿凡达", Some("Extended"), None),
+            ("泰坦尼克号3D版.mkv", "泰坦尼克号", Some("3D"), None),
+            ("流浪地球IMAX.mkv", "流浪地球", Some("IMAX"), None),
+            ("流浪地球BluRay.mkv", "流浪地球", None, Some("BluRay")),
+            (
+                "让子弹飞未删减版.1080p.WEB-DL.mkv",
+                "让子弹飞",
+                Some("Uncut"),
+                Some("WEB-DL"),
+            ),
+        ] {
+            let parsed = parse(name);
+            assert_eq!(parsed.title, title, "{name}");
+            assert_eq!(parsed.edition.as_deref(), edition, "{name}");
+            assert_eq!(parsed.resource_type.as_deref(), resource_type, "{name}");
+        }
+        let leading = parse("3D肉蒲团.2011.mkv");
+        assert_eq!(leading.title, "3D肉蒲团");
+        assert_eq!(leading.year, Some(2011));
+        assert_eq!(leading.edition, None);
     }
 }

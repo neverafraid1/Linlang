@@ -144,6 +144,184 @@ const LIBRARY_DISPLAY_KEYS: &[&str] = &[
     "LinlangLibraryDisplayOrder",
 ];
 
+pub const MAX_TYPED_SETTINGS_KEYS: usize = 64;
+pub const MAX_TYPED_SETTING_KEY_BYTES: usize = 256;
+pub const MAX_TYPED_SETTING_VALUE_BYTES: usize = 4096;
+pub const MAX_TYPED_SETTINGS_SUBTREE_BYTES: usize = 64 * 1024;
+pub const MAX_TYPED_SETTING_DEPTH: usize = 6;
+
+pub const MAX_USER_CONFIGURATION_KEYS: usize = 128;
+pub const MAX_USER_CONFIGURATION_KEY_BYTES: usize = 256;
+pub const MAX_USER_CONFIGURATION_DEPTH: usize = 8;
+pub const MAX_USER_CONFIGURATION_BYTES: usize = 128 * 1024;
+
+fn validate_key_name(key: &str, max_bytes: usize, label: &str) -> DbResult<()> {
+    if key.is_empty() || key.len() > max_bytes || key.chars().any(char::is_control) {
+        return Err(DbError::ValidationError(format!(
+            "{label} key must be 1..={max_bytes} non-control bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_json_depth_and_keys(
+    value: &Value,
+    max_depth: usize,
+    max_key_bytes: usize,
+    label: &str,
+) -> DbResult<()> {
+    let mut stack = vec![(value, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(DbError::ValidationError(format!(
+                        "{label} nesting depth cannot exceed {max_depth}"
+                    )));
+                }
+                for (key, child) in map {
+                    validate_key_name(key, max_key_bytes, label)?;
+                    stack.push((child, next_depth));
+                }
+            }
+            Value::Array(items) => {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(DbError::ValidationError(format!(
+                        "{label} nesting depth cannot exceed {max_depth}"
+                    )));
+                }
+                for item in items {
+                    stack.push((item, next_depth));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_total_configuration_bytes(config: &Value) -> DbResult<()> {
+    let serialized_bytes = serde_json::to_vec(config)
+        .map_err(|err| DbError::InternalError(format!("Failed to serialize configuration: {err}")))?
+        .len();
+    if serialized_bytes > MAX_USER_CONFIGURATION_BYTES {
+        return Err(DbError::ValidationError(format!(
+            "User configuration exceeds maximum size of {MAX_USER_CONFIGURATION_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_typed_setting_entry_db(key: &str, value: &Value) -> DbResult<()> {
+    if key.trim().is_empty() {
+        return Err(DbError::ValidationError(
+            "TypedSetting key cannot be empty".into(),
+        ));
+    }
+    validate_key_name(key, MAX_TYPED_SETTING_KEY_BYTES, "TypedSetting")?;
+    validate_json_depth_and_keys(
+        value,
+        MAX_TYPED_SETTING_DEPTH,
+        MAX_TYPED_SETTING_KEY_BYTES,
+        "TypedSetting",
+    )?;
+    let value_bytes = serde_json::to_vec(value)
+        .map_err(|err| DbError::InternalError(format!("Failed to serialize TypedSetting: {err}")))?
+        .len();
+    if value_bytes > MAX_TYPED_SETTING_VALUE_BYTES {
+        return Err(DbError::ValidationError(format!(
+            "TypedSetting value cannot exceed {MAX_TYPED_SETTING_VALUE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_typed_setting_entry(key: &str, value: &Value) -> AppResult<()> {
+    validate_typed_setting_entry_db(key, value).map_err(Into::into)
+}
+
+pub(crate) fn apply_typed_setting(config: &mut Value, key: &str, value: Value) -> DbResult<()> {
+    validate_typed_setting_entry_db(key, &value)?;
+    let config_obj = config
+        .as_object()
+        .ok_or_else(|| DbError::InternalError("Invalid user configuration JSON".into()))?;
+    let mut candidate = match config_obj.get("TypedSettings") {
+        Some(Value::Object(existing)) => existing.clone(),
+        Some(_) => {
+            return Err(DbError::InternalError(
+                "Invalid TypedSettings configuration section".into(),
+            ));
+        }
+        None => Map::new(),
+    };
+    candidate.insert(key.to_owned(), value);
+    if candidate.len() > MAX_TYPED_SETTINGS_KEYS {
+        return Err(DbError::ValidationError(format!(
+            "TypedSettings cannot exceed {MAX_TYPED_SETTINGS_KEYS} keys"
+        )));
+    }
+    let subtree_bytes = serde_json::to_vec(&candidate)
+        .map_err(|err| DbError::InternalError(format!("Failed to serialize TypedSettings: {err}")))?
+        .len();
+    if subtree_bytes > MAX_TYPED_SETTINGS_SUBTREE_BYTES {
+        return Err(DbError::ValidationError(format!(
+            "TypedSettings exceeds maximum size of {MAX_TYPED_SETTINGS_SUBTREE_BYTES} bytes"
+        )));
+    }
+    let mut next_config = config_obj.clone();
+    next_config.insert("TypedSettings".into(), Value::Object(candidate));
+    let next_value = Value::Object(next_config);
+    validate_total_configuration_bytes(&next_value)?;
+    *config = next_value;
+    Ok(())
+}
+
+fn validate_configuration_input(body: &Value) -> DbResult<()> {
+    let map = body.as_object().ok_or_else(|| {
+        DbError::ValidationError("User configuration must be a JSON object".into())
+    })?;
+    if map.len() > MAX_USER_CONFIGURATION_KEYS {
+        return Err(DbError::ValidationError(format!(
+            "User configuration cannot exceed {MAX_USER_CONFIGURATION_KEYS} keys"
+        )));
+    }
+    validate_json_depth_and_keys(
+        body,
+        MAX_USER_CONFIGURATION_DEPTH,
+        MAX_USER_CONFIGURATION_KEY_BYTES,
+        "User configuration",
+    )?;
+    validate_total_configuration_bytes(body)
+}
+
+fn validate_merged_configuration_limits(config: &Value) -> DbResult<()> {
+    let map = config
+        .as_object()
+        .ok_or_else(|| DbError::InternalError("Invalid stored user configuration".into()))?;
+    if map.len() > MAX_USER_CONFIGURATION_KEYS {
+        return Err(DbError::ValidationError(format!(
+            "User configuration cannot exceed {MAX_USER_CONFIGURATION_KEYS} keys"
+        )));
+    }
+    for (key, value) in map {
+        if ACCOUNT_CONFIGURATION_KEYS.contains(&key.as_str())
+            || LIBRARY_DISPLAY_KEYS.contains(&key.as_str())
+        {
+            continue;
+        }
+        validate_key_name(key, MAX_USER_CONFIGURATION_KEY_BYTES, "User configuration")?;
+        validate_json_depth_and_keys(
+            value,
+            MAX_USER_CONFIGURATION_DEPTH - 1,
+            MAX_USER_CONFIGURATION_KEY_BYTES,
+            "User configuration",
+        )?;
+    }
+    validate_total_configuration_bytes(config)
+}
+
 /// UserConfiguration includes view order. Client state and Connect identity
 /// belong to the source account even when the administrator copies preferences.
 pub(crate) fn copy_user_configuration(mut configuration: Value) -> AppResult<Value> {
@@ -285,6 +463,7 @@ impl ConfigurationUpdate<'_> {
             }
             Err(_) => repair_subtitle_override(config, body, global_mode)?,
         };
+        validate_configuration_input(body)?;
         let mut next = match self {
             Self::Replace(body) => preserve_private_user_configuration(config, body),
             Self::Patch(_) => config.clone(),
@@ -302,6 +481,7 @@ impl ConfigurationUpdate<'_> {
             fields.remove("LinlangCustomSubtitleMode");
             fields.remove("SubtitleMode");
         }
+        validate_merged_configuration_limits(&next)?;
         validate_user_tracks(&next).map_err(invalid_stored_track)?;
         *config = next;
         Ok(())
@@ -315,11 +495,7 @@ pub async fn update_configuration(
     update: ConfigurationUpdate<'_>,
 ) -> AppResult<bool> {
     let (ConfigurationUpdate::Replace(body) | ConfigurationUpdate::Patch(body)) = update;
-    if !body.is_object() {
-        return Err(AppError::ValidationError(
-            "User configuration must be a JSON object".into(),
-        ));
-    }
+    validate_configuration_input(body)?;
     validate_user_tracks(body)
         .map_err(|field| AppError::ValidationError(format!("Invalid track preference: {field}")))?;
     let mode = state
@@ -586,5 +762,151 @@ mod tests {
         assert_eq!(merged["LinlangSubtitleLanguageOrder"], json!(["eng"]));
         assert_eq!(merged["LinlangPreferAssSubtitles"], false);
         assert_eq!(merged["LinlangCustomSubtitleMode"], true);
+    }
+
+    #[test]
+    fn typed_settings_enforces_key_value_count_depth_subtree_and_total_limits() {
+        let mut config = json!({});
+
+        // Key length & control characters rejected.
+        assert!(matches!(
+            apply_typed_setting(
+                &mut config,
+                &"k".repeat(MAX_TYPED_SETTING_KEY_BYTES + 1),
+                json!(1)
+            ),
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            apply_typed_setting(&mut config, "bad\nkey", json!(1)),
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            apply_typed_setting(&mut config, "   ", json!(1)),
+            Err(DbError::ValidationError(_))
+        ));
+
+        // Single value > 4 KiB rejected.
+        let oversized_val = json!("v".repeat(MAX_TYPED_SETTING_VALUE_BYTES));
+        assert!(matches!(
+            apply_typed_setting(&mut config, "big", oversized_val),
+            Err(DbError::ValidationError(_))
+        ));
+
+        // Excess nesting depth rejected.
+        let mut deep = json!(1);
+        for _ in 0..=MAX_TYPED_SETTING_DEPTH {
+            deep = json!([deep]);
+        }
+        assert!(matches!(
+            apply_typed_setting(&mut config, "deep", deep),
+            Err(DbError::ValidationError(_))
+        ));
+
+        // Key count limit (64 pass, 65th fails; updating an existing key at 64 succeeds).
+        for idx in 0..MAX_TYPED_SETTINGS_KEYS {
+            apply_typed_setting(&mut config, &format!("k{idx}"), json!(idx)).unwrap();
+        }
+        assert!(matches!(
+            apply_typed_setting(&mut config, "k_over", json!(1)),
+            Err(DbError::ValidationError(_))
+        ));
+        apply_typed_setting(&mut config, "k0", json!("updated")).unwrap();
+        assert_eq!(config["TypedSettings"]["k0"], "updated");
+
+        // Subtree serialized size cap (64 KiB).
+        let mut size_cfg = json!({});
+        let chunk = json!("x".repeat(MAX_TYPED_SETTING_VALUE_BYTES - 2));
+        let mut hit_subtree_cap = false;
+        for idx in 0..24 {
+            match apply_typed_setting(&mut size_cfg, &format!("c{idx}"), chunk.clone()) {
+                Ok(()) => {}
+                Err(DbError::ValidationError(_)) => {
+                    hit_subtree_cap = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(hit_subtree_cap, "TypedSettings subtree must cap at 64 KiB");
+
+        // Malformed TypedSettings container fails closed without mutating.
+        let mut corrupt = json!({"TypedSettings": "not-an-object"});
+        let snapshot = corrupt.clone();
+        assert!(matches!(
+            apply_typed_setting(&mut corrupt, "k", json!(1)),
+            Err(DbError::InternalError(_))
+        ));
+        assert_eq!(corrupt, snapshot);
+    }
+
+    #[test]
+    fn user_configuration_replace_and_patch_enforce_size_key_and_depth_caps() {
+        // Oversized key name rejected.
+        let mut config = json!({});
+        let mut long_key_obj = Map::new();
+        long_key_obj.insert(
+            "k".repeat(MAX_USER_CONFIGURATION_KEY_BYTES + 1),
+            json!(true),
+        );
+        let long_key_body = Value::Object(long_key_obj);
+        assert!(matches!(
+            ConfigurationUpdate::Patch(&long_key_body).apply(&mut config, "Smart"),
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            ConfigurationUpdate::Replace(&long_key_body).apply(&mut config, "Smart"),
+            Err(DbError::ValidationError(_))
+        ));
+
+        // Excessive nesting depth rejected (depth == max succeeds, max + 1 fails).
+        let mut at_limit = json!(true);
+        for _ in 0..MAX_USER_CONFIGURATION_DEPTH {
+            at_limit = json!({"n": at_limit});
+        }
+        assert!(
+            ConfigurationUpdate::Patch(&at_limit)
+                .apply(&mut config, "Smart")
+                .is_ok()
+        );
+        let too_deep = json!({"n": at_limit});
+        assert!(matches!(
+            ConfigurationUpdate::Patch(&too_deep).apply(&mut config, "Smart"),
+            Err(DbError::ValidationError(_))
+        ));
+
+        // Cumulative keys via /Configuration/Partial cap at MAX_USER_CONFIGURATION_KEYS.
+        let mut keyed = json!({});
+        for idx in 0..MAX_USER_CONFIGURATION_KEYS {
+            let patch = json!({ format!("custom_{idx}"): idx });
+            ConfigurationUpdate::Patch(&patch)
+                .apply(&mut keyed, "Smart")
+                .unwrap();
+        }
+        let extra = json!({ "custom_overflow": 1 });
+        assert!(matches!(
+            ConfigurationUpdate::Patch(&extra).apply(&mut keyed, "Smart"),
+            Err(DbError::ValidationError(_))
+        ));
+
+        // Whole users.configuration serialized size cap (128 KiB) across accumulated fields.
+        let mut bulky = json!({});
+        let big_str = "a".repeat(32 * 1024);
+        let mut hit_total_cap = false;
+        for idx in 0..6 {
+            let patch = json!({ format!("blob_{idx}"): big_str.clone() });
+            match ConfigurationUpdate::Patch(&patch).apply(&mut bulky, "Smart") {
+                Ok(()) => {}
+                Err(DbError::ValidationError(_)) => {
+                    hit_total_cap = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(
+            hit_total_cap,
+            "merged users.configuration must cap at 128 KiB"
+        );
     }
 }

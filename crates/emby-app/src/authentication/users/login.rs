@@ -1,5 +1,7 @@
 use super::*;
-use crate::authentication::{self, LoginDeviceInfo, LoginError, LoginIdentity};
+use crate::authentication::{
+    self, LoginDeviceInfo, LoginError, LoginIdentity, limits::effective_rate_limit_ip,
+};
 use crate::sessions::{
     additional_user_ids, load_now_playing_items, projection::session_row_to_emby_json,
 };
@@ -9,13 +11,14 @@ pub async fn login(
     identity: LoginIdentity,
     password: String,
     device: LoginDeviceInfo,
-    rate_limit_ip: Option<std::net::IpAddr>,
+    client_ip: Option<std::net::IpAddr>,
     is_lan: bool,
 ) -> Result<Value, LoginError> {
     let initial_account_key = match &identity {
         LoginIdentity::Name(name) => name.to_lowercase(),
         LoginIdentity::Id(id, _) => id.simple().to_string(),
     };
+    let rate_limit_ip = effective_rate_limit_ip(client_ip, is_lan);
     let mut attempt_guard = match rate_limit_ip {
         Some(ip) => Some(
             LoginRateLimiter::try_acquire(&state.login_rate_limiter, ip, &initial_account_key)
@@ -25,12 +28,14 @@ pub async fn login(
     };
     let permit = state.password_gate.acquire().await;
     // A WAN policy can change while a login waits for a password permit.
+    // Always evaluate `permits_ip` against the real resolved `client_ip`
+    // (preserving `None` for malformed proxy headers so blacklist mode fails closed).
     if !is_lan
         && !state
             .accounts
             .network_settings()
             .await?
-            .permits_ip(rate_limit_ip)
+            .permits_ip(client_ip)
     {
         return Err(LoginError::RemoteAccessDenied);
     }
@@ -177,6 +182,50 @@ mod tests {
             "wrong".into(),
             device,
             Some(wan_ip),
+            false,
+        ));
+        assert!(matches!(
+            futures_util::poll!(&mut fut),
+            std::task::Poll::Ready(Err(LoginError::Limited(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unresolved_non_lan_login_uses_sentinel_rate_limit_bucket() {
+        use crate::authentication::limits::UNKNOWN_REMOTE_RATE_LIMIT_IP;
+
+        let factory = crate::runtime::tests::test_state();
+        factory.db.close().await;
+        let password_gate = Arc::new(DynamicGate::new(1));
+        let limiter = Arc::new(LoginRateLimiter::default());
+        let users = factory.users(
+            Arc::new(SessionUpdates::default()),
+            Arc::new(emby_media::transcode::TranscodeManager::new(
+                "ffmpeg",
+                factory.config.cache_dir.join("transcodes"),
+            )),
+            Arc::clone(&password_gate),
+            Arc::clone(&limiter),
+            Arc::new(ScrobbleState::new()),
+            Arc::new(factory.webhooks()),
+        );
+        for _ in 0..5 {
+            limiter.record_failure(UNKNOWN_REMOTE_RATE_LIMIT_IP, "alice");
+        }
+        let _held_permit = password_gate.acquire().await;
+        let device = LoginDeviceInfo {
+            device_id: "dev-malformed-xff".into(),
+            device_name: None,
+            client_name: None,
+            version: None,
+            remote_end_point: None,
+        };
+        let mut fut = std::pin::pin!(login(
+            users,
+            LoginIdentity::Name("Alice".into()),
+            "wrong".into(),
+            device,
+            None,
             false,
         ));
         assert!(matches!(

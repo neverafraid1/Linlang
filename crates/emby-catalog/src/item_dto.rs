@@ -8,7 +8,7 @@ use emby_dto::{
 use serde_json::Value;
 use std::path::Path;
 
-use crate::presentation::{emby_date, stable_tag};
+use crate::presentation::{emby_date, normalize_provider_ids, stable_tag};
 
 pub fn decode_jsonb_or_default<T>(
     item_id: i64,
@@ -370,7 +370,10 @@ pub fn row_to_dto_with_server_id(
         file_name,
         width: row.width,
         height: row.height,
-        provider_ids: serde_json::from_value(row.provider_ids).ok(),
+        provider_ids: row
+            .provider_ids
+            .is_object()
+            .then(|| normalize_provider_ids(&row.provider_ids)),
         primary_image_tag: primary_image_tag.clone(),
         primary_image_item_id: if has_primary_image {
             Some(id.clone())
@@ -1437,5 +1440,33 @@ mod tests {
         denied.apply_viewer_capabilities(std::slice::from_mut(&mut playlist));
         assert_eq!(box_set.can_delete, Some(true));
         assert_eq!(playlist.can_delete, Some(true));
+    }
+
+    #[test]
+    fn row_to_dto_leniently_normalizes_mixed_provider_ids_without_dropping_valid_keys() {
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let mut row = emby_db::sample_media_row(false, json!([]), json!({}));
+        row.provider_ids = json!({
+            "Tmdb": 123,
+            "Imdb": null,
+            "Tvdb": "456",
+            "CustomKey": "  val  ",
+            "Blank": "   ",
+        });
+        let dto = row_to_dto(row);
+        assert_eq!(
+            dto.provider_ids,
+            Some(HashMap::from([
+                ("Tmdb".into(), "123".into()),
+                ("Tvdb".into(), "456".into()),
+                ("CustomKey".into(), "val".into()),
+            ]))
+        );
+
+        let mut null_row = emby_db::sample_media_row(false, json!([]), json!({}));
+        null_row.provider_ids = Value::Null;
+        assert_eq!(row_to_dto(null_row).provider_ids, None);
     }
 }

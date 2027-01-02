@@ -422,6 +422,174 @@ fn verify_disposal(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DisposalClassification {
+    AlreadyComplete,
+    Pending {
+        pending: Vec<usize>,
+        disposed: Vec<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RejectionDecision {
+    CompleteWithoutWinnerCheck,
+    ProceedDisposal,
+    ReturnToConfirmation,
+    RollbackRecycledThenConfirm,
+    QuarantineFailedReview,
+}
+
+fn decide_rejection_step(
+    pending_empty: bool,
+    any_disposed: bool,
+    winner_valid: bool,
+    policy: Option<&DisposalPolicy>,
+) -> RejectionDecision {
+    if pending_empty {
+        return RejectionDecision::CompleteWithoutWinnerCheck;
+    }
+    if winner_valid {
+        return RejectionDecision::ProceedDisposal;
+    }
+    if !any_disposed {
+        return RejectionDecision::ReturnToConfirmation;
+    }
+    match policy {
+        Some(DisposalPolicy::RecycleDir { .. }) => RejectionDecision::RollbackRecycledThenConfirm,
+        _ => RejectionDecision::QuarantineFailedReview,
+    }
+}
+
+async fn classify_disposal_with<F, Fut>(
+    plan: &mut Plan,
+    old: bool,
+    store: &Storage,
+    mut is_referenced: F,
+) -> AppResult<DisposalClassification>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = AppResult<bool>>,
+{
+    let mut pending = vec![];
+    let mut disposed = vec![];
+    for (i, f) in plan
+        .files
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, f)| f.role.old() == old)
+    {
+        let referenced = is_referenced(text(&f.src_path)?.to_owned()).await?;
+        let src = store.stat(&f.src_path).await?;
+        let target = if let Some(p) = &f.dst_path {
+            store.stat(p).await?
+        } else {
+            None
+        };
+        if f.done && src.is_none() && f.dst_path.is_none() && !referenced {
+            disposed.push(i);
+            continue;
+        }
+        let apply = verify_disposal(
+            &f.expected_fingerprint,
+            src.as_ref().map(|s| s.fp()),
+            target.as_ref().map(|s| s.fp()),
+            referenced,
+        )
+        .map_err(conflict)?;
+        if apply && f.done {
+            return Err(conflict("Disposed source reappeared"));
+        }
+        if apply {
+            pending.push(i);
+        } else {
+            // A crash after rename, before persisting the checkpoint.
+            f.done = true;
+            disposed.push(i);
+        }
+    }
+    if pending.is_empty() {
+        Ok(DisposalClassification::AlreadyComplete)
+    } else {
+        Ok(DisposalClassification::Pending { pending, disposed })
+    }
+}
+
+async fn rollback_recycled_files<F, Fut>(
+    plan: &mut Plan,
+    disposed: &[usize],
+    store: &Storage,
+    lease: &Lease,
+    mut is_referenced: F,
+) -> AppResult<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = AppResult<bool>>,
+{
+    let Some(DisposalPolicy::RecycleDir { path: bin, .. }) = &plan.policy else {
+        return Err(conflict("Irreversible disposal cannot be rolled back"));
+    };
+    let recycle_root = bucket(plan.task_id, Path::new(bin));
+    for &idx in disposed {
+        let f = &plan.files[idx];
+        let dst = f
+            .dst_path
+            .as_deref()
+            .ok_or_else(|| conflict("Missing recycle destination for rollback"))?;
+        if store.stat(&f.src_path).await?.is_some() {
+            return Err(conflict(
+                "Cannot roll back rejection: staging path is occupied",
+            ));
+        }
+        store.verify(dst, &f.expected_fingerprint).await?;
+        if is_referenced(text(dst)?.to_owned()).await?
+            || is_referenced(text(&f.src_path)?.to_owned()).await?
+        {
+            return Err(conflict("Cannot roll back a catalogued file"));
+        }
+    }
+    for &idx in disposed.iter().rev() {
+        let f = &plan.files[idx];
+        let dst = f
+            .dst_path
+            .as_deref()
+            .ok_or_else(|| conflict("Missing recycle destination for rollback"))?;
+        let mut current = dst;
+        if let Some(via) = f.via.as_deref() {
+            store
+                .change(
+                    lease,
+                    current,
+                    Some(via),
+                    &f.expected_fingerprint,
+                    &plan.backend,
+                )
+                .await?;
+            current = via;
+        }
+        store
+            .change(
+                lease,
+                current,
+                Some(&f.src_path),
+                &f.expected_fingerprint,
+                &plan.backend,
+            )
+            .await?;
+        if let Some(dir) = dst.parent()
+            && let Err(error) = store.cleanup(lease, dir, &recycle_root).await
+        {
+            warn!(
+                %error,
+                dir = %dir.display(),
+                "Failed to remove empty recycle directory after rejection rollback"
+            );
+        }
+        plan.files[idx].done = false;
+    }
+    Ok(())
+}
+
 impl ArchiveService {
     pub(super) async fn owned_subtitles(
         &self,
@@ -940,30 +1108,92 @@ impl ArchiveService {
         Ok(())
     }
 
-    async fn authorize_rejection(
+    async fn verify_rejection_evidence(
         &self,
         job: &ArchiveJobRow,
         plan: &Plan,
         store: &Storage,
-    ) -> AppResult<bool> {
-        let result = match (job.decision.as_deref(), &plan.winner) {
-            (Some("hard_reject" | "discard_source"), None) => return Ok(true),
+    ) -> AppResult<()> {
+        match (job.decision.as_deref(), &plan.winner) {
+            (Some("hard_reject" | "discard_source"), None) => Ok(()),
             (Some("reject_lower_quality"), Some(winner)) => winner.verify(self, job, store).await,
             _ => Err(conflict("Missing or inconsistent rejection evidence")),
-        };
-        if let Err(error) = result {
-            self.transition(
-                job,
-                "needs_confirmation",
-                JobPatch {
-                    error_message: Some(error.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            return Ok(false);
         }
-        Ok(true)
+    }
+
+    async fn return_rejection_to_confirmation(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &Plan,
+        error: &AppError,
+    ) -> AppResult<()> {
+        self.transition(
+            job,
+            "needs_confirmation",
+            JobPatch {
+                error_message: Some(error.to_string()),
+                recycle_paths: Some(vec![]),
+                operation_plan: Some(json(plan)?),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn handle_rejection_winner_loss(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &mut Plan,
+        disposed: &[usize],
+        store: &Storage,
+        lease: &Lease,
+        error: AppError,
+    ) -> AppResult<()> {
+        match decide_rejection_step(false, !disposed.is_empty(), false, plan.policy.as_ref()) {
+            RejectionDecision::ReturnToConfirmation => {
+                self.return_rejection_to_confirmation(job, plan, &error)
+                    .await
+            }
+            RejectionDecision::RollbackRecycledThenConfirm => {
+                let db = &self.db;
+                rollback_recycled_files(plan, disposed, store, lease, |path| async move {
+                    Ok(is_path_referenced_elsewhere(db, None, &path).await?)
+                })
+                .await
+                .map_err(|rollback_err| {
+                    conflict(format!(
+                        "Winning version changed after partial disposal ({error}); rollback failed: {rollback_err}"
+                    ))
+                })?;
+                self.return_rejection_to_confirmation(job, plan, &error)
+                    .await
+            }
+            RejectionDecision::QuarantineFailedReview
+            | RejectionDecision::CompleteWithoutWinnerCheck
+            | RejectionDecision::ProceedDisposal => Err(conflict(format!(
+                "Winning version changed after partial irreversible disposal: {error}"
+            ))),
+        }
+    }
+
+    async fn complete_disposal(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &Plan,
+        store: &Storage,
+        lease: &Lease,
+    ) -> AppResult<()> {
+        self.transition(
+            job,
+            "completed",
+            JobPatch {
+                operation_plan: Some(json(plan)?),
+                ..Default::default()
+            },
+        )
+        .await?;
+        cleanup(plan, store, lease).await;
+        Ok(())
     }
 
     async fn finish_disposal(
@@ -975,56 +1205,38 @@ impl ArchiveService {
     ) -> AppResult<()> {
         let old = job.status == "disposing_old";
         if old {
-            self.verify_commit(job, plan, store).await?
+            self.verify_commit(job, plan, store).await?;
         } else if job.status != "rejecting_source" || job.committed_content_revision.is_some() {
             return Err(conflict("Unauthorized disposal"));
         }
-        if !old && !self.authorize_rejection(job, plan, store).await? {
-            return Ok(());
-        }
-        let mut pending = vec![];
-        for (i, f) in plan
-            .files
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, f)| f.role.old() == old)
-        {
-            let referenced =
-                is_path_referenced_elsewhere(&self.db, None, text(&f.src_path)?).await?;
-            let src = store.stat(&f.src_path).await?;
-            let target = if let Some(p) = &f.dst_path {
-                store.stat(p).await?
-            } else {
-                None
+        let db = &self.db;
+        let (pending, mut disposed) =
+            match classify_disposal_with(plan, old, store, |path| async move {
+                Ok(is_path_referenced_elsewhere(db, None, &path).await?)
+            })
+            .await?
+            {
+                DisposalClassification::AlreadyComplete => {
+                    return self.complete_disposal(job, plan, store, lease).await;
+                }
+                DisposalClassification::Pending { pending, disposed } => (pending, disposed),
             };
-            if f.done && src.is_none() && f.dst_path.is_none() && !referenced {
-                continue;
-            }
-            let apply = verify_disposal(
-                &f.expected_fingerprint,
-                src.as_ref().map(|s| s.fp()),
-                target.as_ref().map(|s| s.fp()),
-                referenced,
-            )
-            .map_err(conflict)?;
-            if apply && f.done {
-                return Err(conflict("Disposed source reappeared"));
-            }
-            if apply {
-                pending.push(i)
-            } else {
-                // A crash after rename, before persisting the checkpoint.
-                f.done = true;
-            }
+        if !old && let Err(error) = self.verify_rejection_evidence(job, plan, store).await {
+            return self
+                .handle_rejection_winner_loss(job, plan, &disposed, store, lease, error)
+                .await;
         }
         for index in pending {
-            let f = &plan.files[index];
-            if is_path_referenced_elsewhere(&self.db, None, text(&f.src_path)?).await? {
+            let src_path = plan.files[index].src_path.clone();
+            if is_path_referenced_elsewhere(&self.db, None, text(&src_path)?).await? {
                 return Err(conflict("Disposal target acquired a reference"));
             }
-            if !old && !self.authorize_rejection(job, plan, store).await? {
-                return Ok(());
+            if !old && let Err(error) = self.verify_rejection_evidence(job, plan, store).await {
+                return self
+                    .handle_rejection_winner_loss(job, plan, &disposed, store, lease, error)
+                    .await;
             }
+            let f = &plan.files[index];
             store
                 .change(
                     lease,
@@ -1035,18 +1247,9 @@ impl ArchiveService {
                 )
                 .await?;
             self.checkpoint(job, plan, index).await?;
+            disposed.push(index);
         }
-        self.transition(
-            job,
-            "completed",
-            JobPatch {
-                operation_plan: Some(json(&*plan)?),
-                ..Default::default()
-            },
-        )
-        .await?;
-        cleanup(plan, store, lease).await;
-        Ok(())
+        self.complete_disposal(job, plan, store, lease).await
     }
 }
 
@@ -1258,5 +1461,190 @@ mod tests {
         assert!(verify_disposal("old", Some("old"), None, true).is_err());
         assert_eq!(verify_disposal("old", Some("old"), None, false), Ok(true));
         assert_eq!(verify_disposal("old", None, Some("old"), false), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn archive_rejection_already_disposed_completes_even_if_winner_changed()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(tmp.path())?;
+        let staging = root.join("staging");
+        let recycle = root.join("recycle");
+        std::fs::create_dir_all(&staging)?;
+        std::fs::create_dir_all(&recycle)?;
+        let video = staging.join("Lower.mkv");
+        let sub = staging.join("Lower.zh.srt");
+        std::fs::write(&video, b"lower-video")?;
+        std::fs::write(&sub, b"lower-subtitle")?;
+
+        let state = crate::runtime::tests::test_state();
+        let store = Storage::new(&state.indexing);
+        let backend = store.locate(&staging).await?.backend;
+        let task_id = Uuid::new_v4();
+        let execution_id = Uuid::new_v4();
+        let policy = DisposalPolicy::RecycleDir {
+            path: recycle.to_string_lossy().into_owned(),
+            retention_days: 7,
+        };
+        let mut plan = Plan {
+            execution_id,
+            task_id,
+            backend: backend.clone(),
+            source_root: staging.clone(),
+            cleanup: false,
+            policy: Some(policy),
+            expires_at: Some(Utc::now().timestamp() + 86_400),
+            files: vec![],
+            version_id: None,
+            expected_content_revision: None,
+            summary: None,
+            winner: None,
+            published_revision: None,
+            manual: None,
+            defer_for_playback: false,
+        };
+        let sub_stamp = store.require(&sub).await?;
+        plan.add_group(&store, &video, None, false, vec![sub_stamp])
+            .await?;
+        let lease = storage::own(&state.indexing, &plan.lock_paths()).await;
+
+        // Simulate a crash after every file was moved to recycle, before checkpoint/completed CAS.
+        for f in &plan.files {
+            store
+                .change(
+                    &lease,
+                    &f.src_path,
+                    f.dst_path.as_deref(),
+                    &f.expected_fingerprint,
+                    &backend,
+                )
+                .await?;
+        }
+
+        let classified =
+            classify_disposal_with(&mut plan, false, &store, |_| async { Ok(false) }).await?;
+        assert_eq!(classified, DisposalClassification::AlreadyComplete);
+        assert!(plan.files.iter().all(|f| f.done));
+        assert_eq!(
+            decide_rejection_step(true, true, false, plan.policy.as_ref()),
+            RejectionDecision::CompleteWithoutWinnerCheck
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_partial_rejection_winner_loss_rolls_back_recycle_or_quarantines()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(tmp.path())?;
+        let staging = root.join("staging");
+        let recycle = root.join("recycle");
+        std::fs::create_dir_all(&staging)?;
+        std::fs::create_dir_all(&recycle)?;
+        let video = staging.join("Lower.mkv");
+        let sub = staging.join("Lower.zh.srt");
+        std::fs::write(&video, b"lower-video")?;
+        std::fs::write(&sub, b"lower-subtitle")?;
+
+        let state = crate::runtime::tests::test_state();
+        let store = Storage::new(&state.indexing);
+        let backend = store.locate(&staging).await?.backend;
+        let task_id = Uuid::new_v4();
+        let execution_id = Uuid::new_v4();
+        let policy = DisposalPolicy::RecycleDir {
+            path: recycle.to_string_lossy().into_owned(),
+            retention_days: 7,
+        };
+        let mut plan = Plan {
+            execution_id,
+            task_id,
+            backend: backend.clone(),
+            source_root: staging.clone(),
+            cleanup: false,
+            policy: Some(policy),
+            expires_at: Some(Utc::now().timestamp() + 86_400),
+            files: vec![],
+            version_id: None,
+            expected_content_revision: None,
+            summary: None,
+            winner: None,
+            published_revision: None,
+            manual: None,
+            defer_for_playback: false,
+        };
+        let sub_stamp = store.require(&sub).await?;
+        plan.add_group(&store, &video, None, false, vec![sub_stamp])
+            .await?;
+        let lease = storage::own(&state.indexing, &plan.lock_paths()).await;
+
+        // Dispose primary video into recycle, leave subtitle still in staging.
+        let primary_dst = plan.files[0].dst_path.clone().unwrap();
+        store
+            .change(
+                &lease,
+                &plan.files[0].src_path,
+                Some(&primary_dst),
+                &plan.files[0].expected_fingerprint,
+                &backend,
+            )
+            .await?;
+        assert!(!video.exists() && primary_dst.exists() && sub.exists());
+
+        // Classification must report partial disposal, and winner loss must roll back the
+        // recycled primary file instead of leaving it in RecycleDir for sweep_entry to delete.
+        let classified =
+            classify_disposal_with(&mut plan, false, &store, |_| async { Ok(false) }).await?;
+        let DisposalClassification::Pending { pending, disposed } = classified else {
+            panic!("expected partial disposal classification");
+        };
+        assert_eq!(pending, vec![1]);
+        assert_eq!(disposed, vec![0]);
+        assert_eq!(
+            decide_rejection_step(false, true, false, plan.policy.as_ref()),
+            RejectionDecision::RollbackRecycledThenConfirm
+        );
+
+        rollback_recycled_files(&mut plan, &disposed, &store, &lease, |_| async {
+            Ok(false)
+        })
+        .await?;
+        assert_eq!(std::fs::read(&video)?, b"lower-video");
+        assert!(!primary_dst.exists());
+        assert!(!primary_dst.parent().unwrap().exists());
+        assert!(!plan.files[0].done);
+
+        // If rollback is blocked (staging occupied), fail closed so recover_operation quarantines.
+        store
+            .change(
+                &lease,
+                &plan.files[0].src_path,
+                Some(&primary_dst),
+                &plan.files[0].expected_fingerprint,
+                &backend,
+            )
+            .await?;
+        std::fs::write(&video, b"unrelated-new-file")?;
+        assert!(matches!(
+            rollback_recycled_files(&mut plan, &disposed, &store, &lease, |_| async {
+                Ok(false)
+            })
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+
+        // Irreversible Delete policy with partial disposal must quarantine into failed_needs_review.
+        plan.policy = Some(DisposalPolicy::Delete);
+        assert_eq!(
+            decide_rejection_step(false, true, false, plan.policy.as_ref()),
+            RejectionDecision::QuarantineFailedReview
+        );
+        assert!(matches!(
+            rollback_recycled_files(&mut plan, &disposed, &store, &lease, |_| async {
+                Ok(false)
+            })
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        Ok(())
     }
 }

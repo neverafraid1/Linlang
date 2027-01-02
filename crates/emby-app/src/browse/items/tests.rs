@@ -900,3 +900,48 @@ fn standard_people_page_requires_simple_sorts_and_no_exclusions() {
         "ExcludeItemIds requires the filtered person query"
     );
 }
+
+#[test]
+fn user_scoped_collection_access_never_bypasses_other_users_private_collections() {
+    let viewer = Uuid::new_v4();
+    let other_user = Uuid::new_v4();
+
+    // Unscoped global admin routes preserve bypass.
+    assert_eq!(
+        single_collection_sql_bypass(true, true, Some(other_user), viewer),
+        Some(true)
+    );
+
+    // User-scoped paths (bypass_user_scope = false) strictly reject another
+    // user's private collection regardless of viewer admin status.
+    assert_eq!(
+        single_collection_sql_bypass(true, false, Some(other_user), viewer),
+        None
+    );
+    assert_eq!(
+        single_collection_sql_bypass(false, false, Some(other_user), viewer),
+        None
+    );
+
+    // Non-admin viewers (including when an admin queries /Users/{target}/...)
+    // must keep SQL visible-member checks enabled (Some(false)).
+    assert_eq!(
+        single_collection_sql_bypass(false, false, None, viewer),
+        Some(false)
+    );
+    assert_eq!(
+        single_collection_sql_bypass(false, false, Some(viewer), viewer),
+        Some(false)
+    );
+
+    // An actual administrator viewer may still inspect/favorite empty server or
+    // self-owned collections once Col::UserId ownership is verified.
+    assert_eq!(
+        single_collection_sql_bypass(true, false, None, viewer),
+        Some(true)
+    );
+    assert_eq!(
+        single_collection_sql_bypass(true, false, Some(viewer), viewer),
+        Some(true)
+    );
+}

@@ -1,10 +1,14 @@
 //! Admin CRUD, preview, templates, and shared query evaluation for dynamic
 //! virtual smart libraries (`/Linlang/VirtualLibraries/*`).
-use crate::{access::require_admin, error::ApiResult, middleware::auth::AuthenticatedUser};
+use crate::{
+    access::{AdminUser, require_admin_layer},
+    error::ApiResult,
+};
 use axum::{
     Json, Router,
-    extract::{Extension, Path, State},
+    extract::{Path, State},
     http::StatusCode,
+    middleware::from_fn,
     response::IntoResponse,
     routing::{get, post, put},
 };
@@ -31,20 +35,19 @@ pub fn router() -> Router<LibraryAdmin> {
             "/Linlang/VirtualLibraries/{id}/Sync",
             post(sync_smart_collection_handler),
         )
+        .route_layer(from_fn(require_admin_layer))
 }
 async fn list_virtual_libraries(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<VirtualLibraryListResponse>> {
-    require_admin(&auth)?;
     Ok(Json(admin::list_virtual_libraries(&state).await?))
 }
 async fn create_virtual_library(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Json(body): Json<UpsertVirtualLibraryRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let (output_mode, dto) = admin::create_virtual_library(&state, body).await?;
     let status = match output_mode {
         VirtualOutputModeDto::VirtualLibrary => StatusCode::OK,
@@ -54,46 +57,41 @@ async fn create_virtual_library(
 }
 async fn update_virtual_library(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id_str): Path<String>,
     Json(body): Json<UpsertVirtualLibraryRequest>,
 ) -> ApiResult<Json<VirtualLibraryDto>> {
-    require_admin(&auth)?;
     Ok(Json(
         admin::update_virtual_library(&state, id_str, body).await?,
     ))
 }
 async fn delete_virtual_library(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id_str): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     admin::delete_virtual_library(&state, id_str).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn sync_smart_collection_handler(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     Path(id_str): Path<String>,
 ) -> ApiResult<Json<SmartCollectionSyncResponse>> {
-    require_admin(&auth)?;
     Ok(Json(
         admin::sync_smart_collection_handler(&state, id_str).await?,
     ))
 }
 async fn get_virtual_library_templates(
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
 ) -> ApiResult<Json<VirtualLibraryTemplatesResponse>> {
-    require_admin(&auth)?;
     Ok(Json(admin::get_virtual_library_templates()?))
 }
 async fn preview_virtual_library(
     State(state): State<LibraryAdmin>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    AdminUser(auth): AdminUser,
     Json(body): Json<VirtualLibraryPreviewRequest>,
 ) -> ApiResult<Json<VirtualLibraryPreviewResponse>> {
-    require_admin(&auth)?;
     Ok(Json(
         admin::preview_virtual_library(&state, auth.user_id, body).await?,
     ))

@@ -94,7 +94,7 @@ pub enum Relation {
         from = "Column::TargetLibraryId",
         to = "super::libraries::Column::Id",
         on_update = "NoAction",
-        on_delete = "Restrict"
+        on_delete = "SetNull"
     )]
     Libraries,
 }

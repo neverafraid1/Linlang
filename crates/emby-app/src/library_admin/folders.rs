@@ -390,28 +390,47 @@ pub struct DeleteVirtualFolderQuery {
     refresh_library: Option<bool>,
 }
 
+async fn run_library_delete_owned<F, Fut>(
+    state: &LibraryAdmin,
+    library_id: i64,
+    delete_op: F,
+) -> AppResult<()>
+where
+    F: FnOnce(emby_db::PgPool) -> Fut + Send + 'static,
+    Fut: Future<Output = AppResult<emby_catalog::library_admin::DeletedLibrary>> + Send,
+{
+    let owner = state.clone();
+    state
+        .jobs
+        .run_owned(async move {
+            let gate = owner.indexing.library_scan_lock(library_id);
+            let mutation = gate.lock_owned().await;
+            if owner.indexing.is_library_import_active(library_id) {
+                return Err(AppError::Conflict("Library import in progress".into()));
+            }
+            let deleted = delete_op(owner.db.clone()).await?;
+            drop(mutation);
+            owner.library_removed(deleted).await;
+            Ok(())
+        })
+        .await
+}
+
 pub async fn delete_virtual_folder(
     state: &LibraryAdmin,
     q: DeleteVirtualFolderQuery,
 ) -> AppResult<()> {
     let id_str = q.id.as_deref().ok_or(AppError::MissingObject)?;
     let library = virtual_folder_by_id(state, id_str).await?;
-    use emby_catalog::library_admin::{LibraryAdminService, LibraryDeleteIntent};
-    // Keep the scan handle registered through deletion. Import admission
-    // rejects other handles, so the gate itself is free during database I/O.
-    let gate = state.indexing.library_scan_lock(library.id);
-    {
-        let _mutation = gate.lock().await;
-        if state.indexing.is_library_import_active(library.id) {
-            return Err(AppError::Conflict("Library import in progress".into()));
-        }
-    }
-    let deleted = LibraryAdminService::new(&state.db)
-        .delete(library.id, LibraryDeleteIntent::Administrator)
-        .await
-        .map_err(crate::error::reference_error)?;
-    state.library_removed(deleted).await;
-    Ok(())
+    let library_id = library.id;
+    run_library_delete_owned(state, library_id, move |db| async move {
+        use emby_catalog::library_admin::{LibraryAdminService, LibraryDeleteIntent};
+        LibraryAdminService::new(&db)
+            .delete(library_id, LibraryDeleteIntent::Administrator)
+            .await
+            .map_err(crate::error::reference_error)
+    })
+    .await
 }
 
 pub async fn rename_virtual_folder(state: &LibraryAdmin, body: Value) -> AppResult<()> {
@@ -1238,5 +1257,80 @@ mod tests {
                 "expected ManualRefresh for {full_case:?}, got {kind:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn delete_virtual_folder_holds_scan_lock_through_commit_and_outlives_caller_abort() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let factory = crate::runtime::tests::test_state();
+        let admin = factory.library_admin();
+        let library_id = 77_i64;
+
+        // Active import must be rejected while holding the scan lock without invoking delete_op.
+        let import_guard = admin.indexing.begin_library_import(library_id);
+        let invoked = Arc::new(AtomicBool::new(false));
+        let invoked_flag = Arc::clone(&invoked);
+        let err = super::run_library_delete_owned(&admin, library_id, move |_| async move {
+            invoked_flag.store(true, Ordering::SeqCst);
+            Ok(emby_catalog::library_admin::DeletedLibrary {
+                id: library_id,
+                image_paths: Vec::new(),
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::AppError::Conflict(_)));
+        assert!(!invoked.load(Ordering::SeqCst));
+        drop(import_guard);
+
+        // Caller abort must not drop the owned deletion mid-flight; scan lock remains held
+        // throughout delete_op and is released once committed.
+        let gate = admin.indexing.library_scan_lock(library_id);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let admin_for_req = admin.clone();
+        let gate_in_op = Arc::clone(&gate);
+        let request = tokio::spawn(async move {
+            super::run_library_delete_owned(&admin_for_req, library_id, move |_| async move {
+                assert!(gate_in_op.try_lock().is_err());
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                assert!(gate_in_op.try_lock().is_err());
+                Ok(emby_catalog::library_admin::DeletedLibrary {
+                    id: library_id,
+                    image_paths: Vec::new(),
+                })
+            })
+            .await
+        });
+
+        entered_rx.await.unwrap();
+        assert!(gate.try_lock().is_err());
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        // Owned task keeps running and holding the scan lock after request cancellation.
+        assert!(gate.try_lock().is_err());
+        factory
+            .jobs
+            .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+        assert!(!factory.jobs.wait_for_active_jobs(Duration::ZERO).await);
+
+        let watcher_wait = admin.indexing.library_watchers_notify.notified();
+        tokio::pin!(watcher_wait);
+        watcher_wait.as_mut().enable();
+
+        release_tx.send(()).unwrap();
+        assert!(
+            factory
+                .jobs
+                .wait_for_active_jobs(Duration::from_secs(1))
+                .await
+        );
+        assert!(gate.try_lock().is_ok());
+        assert!(futures_util::poll!(&mut watcher_wait).is_ready());
     }
 }

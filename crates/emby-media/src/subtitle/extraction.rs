@@ -1,5 +1,7 @@
 use super::{MediaError, MediaResult, SubtitleFormat};
-use crate::{process::extraction_command, strm::redact_media_urls_in_text};
+use crate::process::{
+    SubprocessOutcome, SubprocessOutputLimits, extraction_command, run_child_cancellable,
+};
 use std::path::Path;
 
 pub async fn extract_embedded(
@@ -26,10 +28,9 @@ pub async fn extract_embedded(
     let (status, stderr) =
         wait_for_extraction(&mut child, std::time::Duration::from_secs(60)).await?;
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        let redacted = redact_media_urls_in_text(stderr.trim());
         return Err(MediaError::InternalError(format!(
-            "ffmpeg subtitle extraction exited with {status}: {redacted}"
+            "ffmpeg subtitle extraction exited with {status}: {}",
+            stderr.trim()
         )));
     }
     // A successful extraction of a track with no cues is still a valid
@@ -49,29 +50,18 @@ pub async fn extract_embedded(
 async fn wait_for_extraction(
     child: &mut tokio::process::Child,
     timeout: std::time::Duration,
-) -> MediaResult<(std::process::ExitStatus, Vec<u8>)> {
-    use tokio::io::AsyncReadExt;
-    // stdout goes to /dev/null. Drain the entire diagnostic pipe concurrently
-    // with wait, retaining only a bounded prefix even for malformed inputs.
-    let mut stderr = child.stderr.take();
-    let drain = async {
-        let mut bytes = Vec::new();
-        if let Some(pipe) = &mut stderr {
-            (&mut *pipe).take(32 * 1024).read_to_end(&mut bytes).await?;
-            tokio::io::copy(pipe, &mut tokio::io::sink()).await?;
-        }
-        Ok::<_, std::io::Error>(bytes)
+) -> MediaResult<(std::process::ExitStatus, String)> {
+    const LIMITS: SubprocessOutputLimits = SubprocessOutputLimits {
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 32 * 1024,
     };
-    let result =
-        tokio::time::timeout(timeout, async { tokio::try_join!(child.wait(), drain) }).await;
-    let error = match result {
-        Ok(Ok(output)) => return Ok(output),
-        Ok(Err(error)) => MediaError::IoError(error),
-        Err(_) => MediaError::GatewayTimeout("提取内嵌字幕超时（60 秒）".into()),
-    };
-    let _ = child.start_kill();
-    child.wait().await?;
-    Err(error)
+    match run_child_cancellable(child, timeout, None, LIMITS).await? {
+        SubprocessOutcome::Exited(output) => Ok((output.status, output.stderr)),
+        SubprocessOutcome::TimedOut => Err(MediaError::GatewayTimeout(
+            "提取内嵌字幕超时（60 秒）".into(),
+        )),
+        SubprocessOutcome::Cancelled => Err(MediaError::InternalError("提取内嵌字幕已取消".into())),
+    }
 }
 
 #[cfg(all(test, unix))]

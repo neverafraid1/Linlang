@@ -815,3 +815,96 @@ fn remux_disabled_never_advertises_copy_only_transcoding_url_even_when_direct_av
     assert!(url.contains("VideoCodec=copy"), "{url}");
     assert!(url.contains("AudioCodec=copy"), "{url}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn playback_info_suppresses_embedded_extraction_for_symlink_to_cd2_or_302() {
+    let dir = tempfile::tempdir().unwrap();
+    let cd2_dir = dir.path().join("cd2_mount");
+    let local_dir = dir.path().join("local_media");
+    for d in [&cd2_dir, &local_dir] {
+        tokio::fs::create_dir_all(d).await.unwrap();
+    }
+    let cd2_file = cd2_dir.join("movie.mkv");
+    let local_file = local_dir.join("local.mkv");
+    tokio::fs::write(&cd2_file, b"cloud").await.unwrap();
+    tokio::fs::write(&local_file, b"local").await.unwrap();
+
+    let symlink_lib = dir.path().join("symlink_lib");
+    std::os::unix::fs::symlink(&cd2_dir, &symlink_lib).unwrap();
+
+    let config = emby_core::config::AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: std::path::PathBuf::from("/nonexistent/ffmpeg"),
+        ffprobe_path: std::path::PathBuf::from("/nonexistent/ffprobe"),
+        transcode_dir: dir.path().join("transcodes"),
+        cache_dir: dir.path().join("cache"),
+        config_dir: dir.path().join("config"),
+        data_dir: dir.path().join("data"),
+        server_id: "m4-2-playback-info-test".into(),
+        web_dir: None,
+    };
+    let app = crate::runtime::ServiceFactory::isolated(config).unwrap();
+    app.db.close().await;
+    let wiring = app.isolated_wiring();
+    let dl = wiring.direct_link.clone();
+    let services = wiring.finish();
+    dl.apply_config(emby_playback::direct_link::DirectLinkConfig {
+        enabled: true,
+        resolver_url: "https://resolver.example.com/resolve".into(),
+        library_ids: vec![1],
+        path_prefixes: vec![cd2_dir.to_string_lossy().into_owned()],
+        ..Default::default()
+    });
+
+    let query = PlaybackInfoQuery::default();
+    let ctx = PlaybackSourceConfigContext {
+        fallback_item_id: "1",
+        play_session_id: "ps",
+        device_id: "tv",
+        token: "",
+        query: &query,
+        enable_subtitle_extraction: true,
+        policy: profile::SourcePlanPolicy {
+            allow_direct_play: true,
+            allow_direct_stream: true,
+            allow_transcoding: true,
+            video_transcoding_allowed: true,
+            audio_transcoding_allowed: true,
+            remuxing_allowed: true,
+            effective_max_bitrate: None,
+        },
+    };
+    let make_source = |path: &std::path::Path| MediaSourceInfo {
+        path: Some(path.to_string_lossy().into_owned()),
+        media_streams: vec![MediaStream {
+            stream_type: Some(MediaStreamType::Subtitle),
+            index: 2,
+            codec: Some("subrip".into()),
+            is_external: false,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let symlinked_source = make_source(&symlink_lib.join("movie.mkv"));
+    assert!(
+        !source_allows_embedded_subtitle_extraction(
+            &services.playback_info,
+            1,
+            &symlinked_source,
+            &ctx,
+        )
+        .await,
+        "symlinked library targeting a 302 prefix must not advertise embedded extraction"
+    );
+
+    let local_source = make_source(&local_file);
+    assert!(
+        source_allows_embedded_subtitle_extraction(&services.playback_info, 1, &local_source, &ctx)
+            .await
+    );
+}

@@ -2454,6 +2454,36 @@ mod tests {
                 "&lt;扫描&gt;",
             ),
             (
+                WebhookEvent::ScheduledTask {
+                    kind: TaskWebhookKind::Failed,
+                    task_id: "private".into(),
+                    task_name: "凭证任务".into(),
+                    task_key: "private".into(),
+                    error_message: Some("Authorization: Bearer private-token".into()),
+                },
+                "凭证任务",
+            ),
+            (
+                WebhookEvent::ScheduledTask {
+                    kind: TaskWebhookKind::Failed,
+                    task_id: "private".into(),
+                    task_name: "接口任务".into(),
+                    task_key: "private".into(),
+                    error_message: Some("Upstream failed: api_key=private-key".into()),
+                },
+                "接口任务",
+            ),
+            (
+                WebhookEvent::AdminNotification {
+                    name: "管理员告警".into(),
+                    description: "token=private-admin-token".into(),
+                    image_url: None,
+                    url: None,
+                    level: "Warning".into(),
+                },
+                "管理员告警",
+            ),
+            (
                 WebhookEvent::AdminNotification {
                     name: "通知".into(),
                     description: "a < b & c".into(),

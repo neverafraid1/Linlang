@@ -35,7 +35,7 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
     // playback and external subtitle delivery remain independently available.
     state
         .delivery
-        .check_subtitle_extraction(library_id, path)
+        .check_subtitle_extraction_for_playback_info(library_id, path)
         .await
         .is_ok()
 }

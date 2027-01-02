@@ -76,13 +76,47 @@ impl SourceMediaDescriptor {
     }
 }
 
+trait SeriesProviderStore {
+    fn get_series_providers(&self, series_id: &str) -> Option<&Value>;
+}
+
+impl SeriesProviderStore for HashMap<String, Value> {
+    fn get_series_providers(&self, series_id: &str) -> Option<&Value> {
+        self.get(series_id)
+    }
+}
+
+struct SeriesProviderLookup<'a> {
+    cached: &'a HashMap<String, Value>,
+    overflow: &'a HashMap<String, Value>,
+}
+
+impl SeriesProviderStore for SeriesProviderLookup<'_> {
+    fn get_series_providers(&self, series_id: &str) -> Option<&Value> {
+        self.cached
+            .get(series_id)
+            .or_else(|| self.overflow.get(series_id))
+    }
+}
+
 /// Batch-populates parent Series `ProviderIds` for any Season/Episode
-/// descriptors whose `series_id` is not yet cached.
+/// descriptors whose `series_id` is not yet cached. Entries beyond the
+/// bounded cache limit are returned for the current batch only.
 async fn ensure_series_providers(
     source: &SourceEmby,
     descriptors: &[SourceMediaDescriptor],
     cache: &mut HashMap<String, Value>,
-) -> AppResult<()> {
+) -> AppResult<HashMap<String, Value>> {
+    ensure_series_providers_with_limit(source, descriptors, cache, MAX_SERIES_PROVIDER_IDS_CACHE)
+        .await
+}
+
+async fn ensure_series_providers_with_limit(
+    source: &SourceEmby,
+    descriptors: &[SourceMediaDescriptor],
+    cache: &mut HashMap<String, Value>,
+    limit: usize,
+) -> AppResult<HashMap<String, Value>> {
     let mut missing: Vec<String> = descriptors
         .iter()
         .filter(|d| matches!(d.item_type.as_str(), "Season" | "Episode"))
@@ -93,14 +127,30 @@ async fn ensure_series_providers(
     missing.sort();
     missing.dedup();
     if missing.is_empty() {
-        return Ok(());
+        return Ok(HashMap::new());
     }
     let fetched = source.items_provider_ids_by_ids(&missing).await?;
-    for id in missing {
+    Ok(record_series_provider_ids(cache, missing, &fetched, limit))
+}
+
+fn record_series_provider_ids(
+    cache: &mut HashMap<String, Value>,
+    ids: impl IntoIterator<Item = String>,
+    fetched: &HashMap<String, Value>,
+    limit: usize,
+) -> HashMap<String, Value> {
+    let mut overflow = HashMap::new();
+    for id in ids {
         let providers = fetched.get(&id).cloned().unwrap_or_else(|| json!({}));
-        cache.insert(id, providers);
+        if let Some(existing) = cache.get_mut(&id) {
+            *existing = providers;
+        } else if cache.len() < limit {
+            cache.insert(id, providers);
+        } else {
+            overflow.insert(id, providers);
+        }
     }
-    Ok(())
+    overflow
 }
 
 /// A unique selection guarantees that all eligible versions share this key.
@@ -171,12 +221,12 @@ fn series_provider_pairs_from_value(
 
 fn effective_series_provider_pairs(
     d: &SourceMediaDescriptor,
-    series_provider_cache: &HashMap<String, Value>,
+    series_provider_cache: &impl SeriesProviderStore,
 ) -> Vec<(String, String)> {
     let series_pids = d
         .series_id
         .as_ref()
-        .and_then(|sid| series_provider_cache.get(sid));
+        .and_then(|sid| series_provider_cache.get_series_providers(sid));
     series_provider_pairs_from_value(&d.provider_ids, series_pids)
 }
 
@@ -217,7 +267,7 @@ fn tv_child_key(
 impl SourceMediaDescriptor {
     fn provider_queries(
         &self,
-        cache: &HashMap<String, Value>,
+        cache: &impl SeriesProviderStore,
     ) -> (Vec<DirectKey>, Vec<TvChildKey>) {
         if !matches!(
             self.item_type.as_str(),
@@ -271,10 +321,13 @@ impl Selection {
     fn resolve(
         self,
         d: &SourceMediaDescriptor,
-        cache: &HashMap<String, Value>,
+        cache: &impl SeriesProviderStore,
         targets: &HashMap<i64, MigrationTarget>,
     ) -> Option<ResolvedMediaRef> {
-        let series = d.series_id.as_ref().and_then(|id| cache.get(id));
+        let series = d
+            .series_id
+            .as_ref()
+            .and_then(|id| cache.get_series_providers(id));
         let target = match self {
             Self::Absent => return build_deferred_provider_ref(d, series),
             Self::Rejected => return None,
@@ -308,7 +361,7 @@ impl CandidateIndex<'_> {
         &self,
         d: &SourceMediaDescriptor,
         mappings: &[PathMapping],
-        cache: &HashMap<String, Value>,
+        cache: &impl SeriesProviderStore,
     ) -> Selection {
         let pick = |candidates: &[MigrationMediaCandidate]| {
             pick_unambiguous_candidate(
@@ -422,10 +475,10 @@ impl<'a> ResolverContext<'a> {
     ) -> AppResult<Option<Vec<Option<ResolvedMediaRef>>>> {
         let fetch =
             ensure_series_providers(self.context.source, descriptors, self.series_provider_ids);
-        let Some(()) = until_cancelled(cancel_rx, fetch).await.transpose()? else {
+        let Some(overflow) = until_cancelled(cancel_rx, fetch).await.transpose()? else {
             return Ok(None);
         };
-        let resolved = resolve_media_batch(self, descriptors).await?;
+        let resolved = resolve_media_batch(self, descriptors, &overflow).await?;
         Ok((!is_cancelled(cancel_rx)).then_some(resolved))
     }
 
@@ -447,6 +500,7 @@ impl<'a> ResolverContext<'a> {
 async fn resolve_media_batch(
     resolver: &ResolverContext<'_>,
     descriptors: &[SourceMediaDescriptor],
+    series_provider_overflow: &HashMap<String, Value>,
 ) -> AppResult<Vec<Option<ResolvedMediaRef>>> {
     let ImportContext {
         state,
@@ -455,7 +509,10 @@ async fn resolve_media_batch(
         ..
     } = resolver.context;
     let source_item_targets = resolver.source_item_targets;
-    let series_provider_cache = &*resolver.series_provider_ids;
+    let series_provider_cache = SeriesProviderLookup {
+        cached: resolver.series_provider_ids,
+        overflow: series_provider_overflow,
+    };
     if descriptors.is_empty() {
         return Ok(Vec::new());
     }
@@ -476,7 +533,7 @@ async fn resolve_media_batch(
         if let Some(p) = &d.path {
             remapped_paths.push(remap_path(p, mappings));
         }
-        let (direct, children) = d.provider_queries(series_provider_cache);
+        let (direct, children) = d.provider_queries(&series_provider_cache);
         direct_provider_queries.extend(direct);
         tv_series_provider_queries.extend(children);
     }
@@ -521,7 +578,7 @@ async fn resolve_media_batch(
         .iter()
         .map(|d| match source_item_targets.get(&d.source_item_id) {
             Some(&id) => Selection::Cached(id),
-            None => index.select(d, mappings, series_provider_cache),
+            None => index.select(d, mappings, &series_provider_cache),
         })
         .collect();
     let ids: Vec<_> = selections
@@ -532,7 +589,7 @@ async fn resolve_media_batch(
     Ok(selections
         .into_iter()
         .zip(descriptors)
-        .map(|(selection, d)| selection.resolve(d, series_provider_cache, &targets))
+        .map(|(selection, d)| selection.resolve(d, &series_provider_cache, &targets))
         .collect())
 }
 
@@ -925,5 +982,53 @@ mod tests {
             .is_none(),
             "broad preferred_libraries must not resolve conflicting UDKs across libraries"
         );
+    }
+
+    #[test]
+    fn series_provider_cache_respects_capacity_cap_while_overflow_resolves_current_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cache = HashMap::new();
+        let fetched = HashMap::from([
+            ("s1".to_owned(), json!({"Tmdb": "11"})),
+            ("s2".to_owned(), json!({"Tmdb": "22"})),
+            ("s3".to_owned(), json!({"Tmdb": "33"})),
+        ]);
+        let overflow = record_series_provider_ids(
+            &mut cache,
+            ["s1".to_owned(), "s2".to_owned(), "s3".to_owned()],
+            &fetched,
+            2,
+        );
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key("s1") && cache.contains_key("s2"));
+        assert!(!cache.contains_key("s3"));
+        assert_eq!(overflow.get("s3"), Some(&json!({"Tmdb": "33"})));
+
+        let lookup = SeriesProviderLookup {
+            cached: &cache,
+            overflow: &overflow,
+        };
+        let ep = SourceMediaDescriptor::from_value(&json!({
+            "Id": "ep-3",
+            "Type": "Episode",
+            "SeriesId": "s3",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 4
+        }))
+        .ok_or("missing descriptor")?;
+        let (direct, children) = ep.provider_queries(&lookup);
+        assert!(direct.is_empty());
+        assert_eq!(
+            children,
+            vec![(
+                "tmdb".into(),
+                "33".into(),
+                "Episode".into(),
+                Some(1),
+                Some(4),
+                None
+            )]
+        );
+        Ok(())
     }
 }

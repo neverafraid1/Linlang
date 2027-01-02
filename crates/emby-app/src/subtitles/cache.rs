@@ -147,6 +147,7 @@ pub async fn read_resolved_subtitle(
     read_verified_subtitle_payload(verified, request).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn read_subtitle_payload(
     path: &str,
     request: SubtitleRequest,

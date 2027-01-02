@@ -152,7 +152,12 @@ impl CloudDriveService {
                 || (old.config.enable_playback_prefetch && !sanitized.enable_playback_prefetch);
             // A reader belongs to a CloudDrive server and cloud path. Reuse
             // its path locks across credential, mapping and prefetch changes.
-            let same_server = old.config.cloud_drive_url == sanitized.cloud_drive_url;
+            let same_server = old.config.is_configured()
+                && sanitized.is_configured()
+                && old
+                    .config
+                    .url_origin()
+                    .is_some_and(|origin| Some(origin) == sanitized.url_origin());
             let next_snapshot = Arc::new(RuntimeSnapshot {
                 config: sanitized,
                 config_loaded: true,
@@ -426,12 +431,22 @@ impl CloudDriveService {
         let Ok(client) = snap.client.as_ref().map(Arc::clone) else {
             return;
         };
-        let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
+        let Some(key) = PlaybackInstanceKey::try_new(auth_session_id, play_session_id.as_deref())
+        else {
+            return;
+        };
+        let Some(permit) = snap.prefetch.try_acquire_rpc_permit() else {
+            tracing::debug!(
+                "Dropping CloudDrive2 playback start prefetch: RPC concurrency limit reached"
+            );
+            return;
+        };
         let Some(token) = snap.prefetch.begin_start(&snap.config, key, &server_path) else {
             return;
         };
         let snap = Arc::clone(&snap);
         tokio::spawn(async move {
+            let _permit = permit;
             snap.prefetch
                 .complete_start(&client, &snap.config, token)
                 .await;
@@ -455,7 +470,17 @@ impl CloudDriveService {
         let Ok(client) = snap.client.as_ref().map(Arc::clone) else {
             return;
         };
-        let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
+        let Some(key) = PlaybackInstanceKey::try_new(auth_session_id, play_session_id.as_deref())
+        else {
+            return;
+        };
+        let Some(permit) = snap.prefetch.try_acquire_rpc_permit() else {
+            snap.prefetch.touch_existing_instance(&key, &server_path);
+            tracing::debug!(
+                "Dropping CloudDrive2 playback progress prefetch: RPC concurrency limit reached"
+            );
+            return;
+        };
         let Some(action) = snap.prefetch.begin_progress(
             &snap.config,
             key,
@@ -467,6 +492,7 @@ impl CloudDriveService {
         };
         let snap = Arc::clone(&snap);
         tokio::spawn(async move {
+            let _permit = permit;
             snap.prefetch
                 .complete_progress(&client, &snap.config, action)
                 .await;
@@ -482,7 +508,10 @@ impl CloudDriveService {
         server_path: Option<String>,
     ) {
         let snap = self.snapshot_tx.borrow();
-        let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
+        let Some(key) = PlaybackInstanceKey::try_new(auth_session_id, play_session_id.as_deref())
+        else {
+            return;
+        };
         let released = snap.prefetch.begin_stopped(&key, server_path.as_deref());
         Self::spawn_cleanup(Arc::clone(&snap), released);
     }
@@ -1075,5 +1104,92 @@ mod tests {
         assert_eq!(updated.cloud_drive_url, "http://127.0.0.1:19798");
         assert_eq!(updated.api_token, "tok-123");
         assert_eq!(updated.prefetch_head_megabytes, 32);
+    }
+
+    #[test]
+    fn reconfigure_reuses_prefetch_state_for_equivalent_url_origin_and_replaces_on_origin_change() {
+        let service = CloudDriveService::new(CloudDriveConfig {
+            cloud_drive_url: "http://cd2.local:80".into(),
+            api_token: "tok-1".into(),
+            ..Default::default()
+        });
+        let before = Arc::clone(&service.snapshot().prefetch);
+
+        service.reconfigure(CloudDriveConfig {
+            cloud_drive_url: "HTTP://CD2.LOCAL/".into(),
+            api_token: "tok-2".into(),
+            ..Default::default()
+        });
+        let same_origin = Arc::clone(&service.snapshot().prefetch);
+        assert!(
+            Arc::ptr_eq(&before, &same_origin),
+            "equivalent normalized url_origin must preserve prefetch state and path locks"
+        );
+
+        service.reconfigure(CloudDriveConfig {
+            cloud_drive_url: "http://cd2.local:19798".into(),
+            api_token: "tok-2".into(),
+            ..Default::default()
+        });
+        let different_port = Arc::clone(&service.snapshot().prefetch);
+        assert!(
+            !Arc::ptr_eq(&same_origin, &different_port),
+            "changing port must isolate prefetch state"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_playback_start_drops_when_rpc_semaphore_is_saturated() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            local_mount: true,
+            read_only: false,
+            is_mounted: true,
+        }];
+        state.files.lock().unwrap().push(MockCloudFile {
+            name: "Bounded.mkv".into(),
+            full_path: "/115/Movies/Bounded.mkv".into(),
+            size: 50 * 1024 * 1024,
+            is_dir: false,
+            cloud_api: None,
+        });
+        let server = MockServer::start(state.clone()).await;
+        let service = CloudDriveService::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
+            ..Default::default()
+        });
+
+        let mut held = Vec::new();
+        while let Some(permit) = service.snapshot().prefetch.try_acquire_rpc_permit() {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), crate::prefetch::MAX_CONCURRENT_PREFETCH_RPCS);
+
+        // Saturated semaphore must drop non-critical start prefetch without hitting CloudDrive.
+        service.spawn_playback_start(
+            "sess-1".into(),
+            Some("play-dropped".into()),
+            "/CloudNAS/115/Movies/Bounded.mkv".into(),
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 0);
+
+        // Releasing a permit allows new starts to proceed normally.
+        held.pop();
+        service.spawn_playback_start(
+            "sess-1".into(),
+            Some("play-allowed".into()),
+            "/CloudNAS/115/Movies/Bounded.mkv".into(),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.prefetches.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.prefetches.lock().unwrap().len(), 1);
     }
 }

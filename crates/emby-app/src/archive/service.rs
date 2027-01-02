@@ -264,8 +264,17 @@ fn edit_error(error: emby_db::DbError) -> AppError {
     }
 }
 
+fn ensure_resolvable_decision(decision: Option<&str>, action: ResolveAction) -> AppResult<()> {
+    if action != ResolveAction::Abandon && decision == Some("disc_package") {
+        return Err(conflict(
+            "Disc packages cannot be archived automatically; use Abandon",
+        ));
+    }
+    Ok(())
+}
+
 macro_rules! documents {
-    ($config:ty,$list:ident,$get:ident,$create:ident,$update:ident,$delete:ident) => {
+    ($config:ty,$list:ident,$get:ident,$load:ident,$create:ident,$update:ident,$delete:ident) => {
         pub async fn $list(&self) -> AppResult<Vec<ArchiveConfigRow>> {
             let rows = db::$list(&self.db).await?;
             for row in &rows {
@@ -277,6 +286,10 @@ macro_rules! documents {
             let row = found(db::$get(&self.db, id).await?, id)?;
             <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)?;
             Ok(row)
+        }
+        pub(super) async fn $load(&self, id: Uuid) -> AppResult<$config> {
+            let row = found(db::$get(&self.db, id).await?, id)?;
+            <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)
         }
         pub async fn $create(&self, name: &str, config: $config) -> AppResult<ArchiveConfigRow> {
             validate_name(name)?;
@@ -311,6 +324,7 @@ impl ArchiveService {
         ArchiveQualityProfileConfig,
         list_quality_profiles,
         get_quality_profile,
+        load_quality_profile_config,
         create_quality_profile,
         update_quality_profile,
         delete_quality_profile
@@ -319,6 +333,7 @@ impl ArchiveService {
         ArchiveNamingRuleConfig,
         list_naming_rules,
         get_naming_rule,
+        load_naming_rule_config,
         create_naming_rule,
         update_naming_rule,
         delete_naming_rule
@@ -435,9 +450,7 @@ impl ArchiveService {
 
     async fn validate_edit(&self, id: Uuid, cfg: &ArchiveTaskConfig) -> AppResult<()> {
         let task = Task::decode(id, cfg.clone())?;
-        let naming = self.get_naming_rule(cfg.naming_rule_id).await?;
-        let rules: ArchiveNamingRuleConfig =
-            serde_json::from_value(naming.config).map_err(invalid)?;
+        let rules = self.load_naming_rule_config(cfg.naming_rule_id).await?;
         for key in task.targets.keys() {
             if !rules
                 .categories
@@ -453,7 +466,7 @@ impl ArchiveService {
             .into_iter()
             .flatten()
         {
-            self.get_quality_profile(id).await?;
+            let _ = self.load_quality_profile_config(id).await?;
         }
         let storage = self.storage();
         self.validate_paths(&task, &storage).await?;
@@ -574,12 +587,31 @@ impl ArchiveService {
             rel_paths,
         )?;
         let task = Task::decode(task_id, record.task.config)?;
-        self.discover(&task, rel_paths, false).await
+        self.discover(
+            &task,
+            rel_paths,
+            super::discovery::DiscoverOptions {
+                recursive: true,
+                refresh_dirs: false,
+                max_visited_entries: Some(super::discovery::WEBHOOK_MAX_VISITED_ENTRIES),
+            },
+        )
+        .await
     }
     pub async fn trigger_manual_run(&self, task_id: Uuid) -> AppResult<u64> {
         let _lease = self.jobs.maintenance.admit()?;
         let task = self.task(task_id).await?;
-        let count = self.discover(&task, &[], true).await?;
+        let count = self
+            .discover(
+                &task,
+                &[],
+                super::discovery::DiscoverOptions {
+                    recursive: true,
+                    refresh_dirs: true,
+                    max_visited_entries: None,
+                },
+            )
+            .await?;
         if !db::mark_task_run(&self.db, task_id).await? {
             return Err(conflict("Task no longer exists"));
         }
@@ -613,6 +645,7 @@ impl ArchiveService {
         ) {
             return Err(conflict("Job cannot be resolved from this state"));
         }
+        ensure_resolvable_decision(job.decision.as_deref(), req.action)?;
         if req.action == ResolveAction::Abandon {
             // Close the review without changing its evidence or touching storage.
             return self
@@ -708,5 +741,22 @@ mod tests {
         }
         assert!(check("secret", true, &vec!["a".into(); 201]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn disc_package_resolution_allows_only_abandon() {
+        assert!(ensure_resolvable_decision(Some("disc_package"), ResolveAction::Abandon).is_ok());
+        for action in [
+            ResolveAction::WashReplace,
+            ResolveAction::KeepMultiVersion,
+            ResolveAction::DiscardSource,
+            ResolveAction::Retry,
+        ] {
+            assert!(matches!(
+                ensure_resolvable_decision(Some("disc_package"), action),
+                Err(AppError::Conflict(_))
+            ));
+            assert!(ensure_resolvable_decision(Some("unidentified"), action).is_ok());
+        }
     }
 }

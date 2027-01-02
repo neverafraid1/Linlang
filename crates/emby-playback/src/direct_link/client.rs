@@ -43,10 +43,48 @@ impl Default for DirectLinkService {
     }
 }
 
+fn filter_resolved_metadata_addrs(
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let mut allowed = Vec::new();
+    for addr in addrs {
+        if emby_core::outbound::is_blocked_metadata_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS resolution targeted a blocked cloud metadata IP address",
+            ));
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    Ok(allowed)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MetadataBlockingDnsResolver;
+
+impl reqwest::dns::Resolve for MetadataBlockingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let allowed = filter_resolved_metadata_addrs(resolved)?;
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 impl DirectLinkService {
     pub fn new() -> Self {
         let client = Client::builder()
             .no_proxy()
+            .dns_resolver(Arc::new(MetadataBlockingDnsResolver))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok();
@@ -988,5 +1026,53 @@ mod tests {
             false,
         )
         .await;
+    }
+
+    #[test]
+    fn dns_resolver_blocks_cloud_metadata_ips_and_allows_loopback_lan_and_public() {
+        use std::net::{IpAddr, SocketAddr};
+
+        for blocked in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.169.253",
+            "169.254.169.123",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "fe80::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let addr = SocketAddr::new(blocked.parse::<IpAddr>().unwrap(), 80);
+            assert_eq!(
+                filter_resolved_metadata_addrs([addr]).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected metadata IP to be rejected: {blocked}"
+            );
+        }
+
+        let mixed = [
+            SocketAddr::new("127.0.0.1".parse().unwrap(), 8097),
+            SocketAddr::new("169.254.169.254".parse().unwrap(), 80),
+        ];
+        assert_eq!(
+            filter_resolved_metadata_addrs(mixed).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            filter_resolved_metadata_addrs(std::iter::empty())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrNotAvailable
+        );
+
+        let allowed = [
+            SocketAddr::new("127.0.0.1".parse().unwrap(), 8097),
+            SocketAddr::new("::1".parse().unwrap(), 8097),
+            SocketAddr::new("192.168.1.42".parse().unwrap(), 9090),
+            SocketAddr::new("1.1.1.1".parse().unwrap(), 443),
+        ];
+        assert_eq!(filter_resolved_metadata_addrs(allowed).unwrap(), allowed);
     }
 }

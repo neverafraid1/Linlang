@@ -302,17 +302,30 @@ fn only_external_subtitle_files_are_deletable() {
 
 #[test]
 fn remote_subtitle_ids_must_use_numeric_provider_file_ids() {
-    for subtitle_id in ["123", "opensubtitles:456", "opensubtitles-xmlrpc:789"] {
-        assert!(valid_remote_subtitle_id(subtitle_id));
+    for subtitle_id in [
+        "123",
+        "opensubtitles:456",
+        "opensubtitles-xmlrpc:789",
+        "opensubtitles-xmlrpc:srt:101",
+        "opensubtitles-xmlrpc:ass:102",
+        "opensubtitles-xmlrpc:vtt:103",
+        "opensubtitles-xmlrpc:ssa:104",
+        "opensubtitles-xmlrpc:ttml:105",
+    ] {
+        assert!(valid_remote_subtitle_id(subtitle_id), "{subtitle_id}");
     }
     for subtitle_id in [
         "",
         "not-valid",
         "opensubtitles:abc",
         "opensubtitles-xmlrpc:abc",
+        "opensubtitles-xmlrpc:exe:101",
+        "opensubtitles-xmlrpc:ass:abc",
+        "opensubtitles-xmlrpc:ass:1:2",
+        "opensubtitles-xmlrpc:",
         "other:123",
     ] {
-        assert!(!valid_remote_subtitle_id(subtitle_id));
+        assert!(!valid_remote_subtitle_id(subtitle_id), "{subtitle_id}");
     }
 }
 

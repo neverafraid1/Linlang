@@ -15,8 +15,8 @@ use crate::browse::access::{UserAccessContext, parse_emby_path_user_id};
 use crate::browse::{
     ItemListOptions,
     params::{
-        empty_items_value, favorite_filter, item_type_filters, paged_items_value, played_filter,
-        resumable_filter,
+        empty_items_value, favorite_filter, item_type_filters, normalize_http_items_limit,
+        paged_items_value, played_filter, resumable_filter,
     },
 };
 use crate::library_helpers::ensure_system_boxsets_library_for_state;
@@ -972,6 +972,7 @@ pub async fn get_user_suggestions(
     } else {
         (None, Some(include_types), None)
     };
+    let limit = Some(normalize_http_items_limit(q.limit));
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
         enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
@@ -983,7 +984,7 @@ pub async fn get_user_suggestions(
         sort_by: q.sort_by.clone().or_else(|| Some("DateCreated".into())),
         sort_order: q.sort_order.clone().or_else(|| Some("Descending".into())),
         start_index: q.start_index.unwrap_or(0).max(0),
-        limit: q.limit,
+        limit,
         is_folder,
         is_played,
         is_favorite,
@@ -1029,7 +1030,7 @@ pub async fn get_user_suggestions(
                     is_resumable,
                     local_only: true,
                     start_index: q.start_index.unwrap_or(0).max(0),
-                    limit: q.limit,
+                    limit,
                     ..Default::default()
                 };
                 let (items, total) = crate::browse::charts::evaluate_external_list_for_library(
@@ -1046,7 +1047,7 @@ pub async fn get_user_suggestions(
                     items,
                     total,
                     q.start_index,
-                    q.limit,
+                    limit,
                     q.enable_total_record_count,
                 ));
             }
@@ -1078,7 +1079,7 @@ pub async fn get_user_suggestions(
         items,
         result.total_count as i32,
         q.start_index,
-        q.limit,
+        limit,
         q.enable_total_record_count,
     ))
 }
@@ -1293,5 +1294,30 @@ mod tests {
             false,
         );
         assert_eq!(hidden, vec![10]);
+    }
+
+    #[test]
+    fn suggestions_limit_converges_omitted_and_oversized_requests_to_http_ceiling() {
+        use super::{SuggestionsQuery, normalize_http_items_limit, paged_items_value};
+        use crate::browse::params::MAX_HTTP_ITEMS_LIMIT;
+
+        for (raw, expected) in [
+            ("", MAX_HTTP_ITEMS_LIMIT),
+            ("Limit=", MAX_HTTP_ITEMS_LIMIT),
+            ("Limit=999999", MAX_HTTP_ITEMS_LIMIT),
+            ("Limit=25", 25),
+            ("Limit=0", 0),
+            ("Limit=-5", 0),
+        ] {
+            let query: SuggestionsQuery = serde_urlencoded::from_str(raw).unwrap();
+            let normalized = normalize_http_items_limit(query.limit);
+            assert_eq!(normalized, expected, "raw={raw}");
+            let envelope = paged_items_value(Vec::new(), 42, Some(10), Some(normalized), None);
+            assert_eq!(
+                envelope["TotalRecordCount"],
+                if expected == 0 { 42 } else { 0 },
+                "raw={raw}"
+            );
+        }
     }
 }

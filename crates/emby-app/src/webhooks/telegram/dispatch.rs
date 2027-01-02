@@ -90,14 +90,43 @@ pub(in crate::webhooks) struct TelegramDispatchDeps<'a> {
 
 type ClientFailure = (String, bool);
 
-fn telegram_builder(builder: reqwest::ClientBuilder, has_proxy: bool) -> reqwest::ClientBuilder {
+struct TelegramDirectDns {
+    policy: OutboundPolicy,
+}
+
+impl TelegramDirectDns {
+    fn validate(&self, addresses: Vec<SocketAddr>) -> std::io::Result<reqwest::dns::Addrs> {
+        check_addresses(&addresses, self.policy)
+            .map_err(|(message, _)| std::io::Error::other(message))?;
+        Ok(Box::new(addresses.into_iter()))
+    }
+}
+
+impl reqwest::dns::Resolve for TelegramDirectDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.policy;
+        Box::pin(async move {
+            let addresses: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            Self { policy }.validate(addresses).map_err(Into::into)
+        })
+    }
+}
+
+fn telegram_builder(
+    builder: reqwest::ClientBuilder,
+    has_proxy: bool,
+    policy: OutboundPolicy,
+) -> reqwest::ClientBuilder {
     let builder = builder
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
     if has_proxy {
         builder
     } else {
-        builder.no_proxy()
+        builder
+            .no_proxy()
+            .dns_resolver(Arc::new(TelegramDirectDns { policy }))
     }
 }
 
@@ -155,19 +184,24 @@ pub(in crate::webhooks) async fn build_telegram_http_client(
     let host = url.host_str().ok_or_else(invalid)?;
     let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
     let snapshot = cache
-        .get_or_build_snapshot(runtime_config, telegram_builder)
+        .get_or_build_snapshot(runtime_config, |builder, has_proxy| {
+            telegram_builder(builder, has_proxy, policy)
+        })
         .await
         .map_err(|_| ("Cannot configure Telegram client".to_owned(), false))?;
     // Only an explicitly configured proxy may resolve the final destination.
     if snapshot.has_proxy && !test_loopback(host, ip, policy) {
         return Ok(snapshot.client);
     }
-    let addresses = resolve_addresses(host, ip).await?;
-    check_addresses(&addresses, policy)?;
-    if ip.is_some() && !snapshot.has_proxy {
+    if !snapshot.has_proxy {
+        if let Some(ip) = ip {
+            check_addresses(&[SocketAddr::new(ip, 0)], policy)?;
+        }
         return Ok(snapshot.client);
     }
-    telegram_builder(reqwest::Client::builder(), false)
+    let addresses = resolve_addresses(host, ip).await?;
+    check_addresses(&addresses, policy)?;
+    telegram_builder(reqwest::Client::builder(), false, policy)
         .resolve_to_addrs(host, &addresses)
         .build()
         .map_err(|_| ("Cannot configure direct Telegram client".into(), false))
@@ -1295,6 +1329,146 @@ mod tests {
         let policy = OutboundPolicy::AllowLoopbackForTests;
         assert!(check_addresses(&[local], policy).is_ok());
         assert!(check_addresses(&[local, private], policy).is_err());
+        Ok(())
+    }
+
+    fn spawn_telegram_keep_alive_server(
+        listener: tokio::net::TcpListener,
+        accepts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    loop {
+                        let mut request = String::new();
+                        while !request.ends_with("\r\n\r\n") {
+                            match reader.read_line(&mut request).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        }
+                        if reader
+                            .get_mut()
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn telegram_direct_dns_reuses_cached_client_and_blocks_disallowed_ips()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        struct FixedTelegramDns {
+            policy: OutboundPolicy,
+            addresses: Vec<SocketAddr>,
+        }
+        impl reqwest::dns::Resolve for FixedTelegramDns {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let policy = self.policy;
+                let addresses = self.addresses.clone();
+                Box::pin(async move {
+                    TelegramDirectDns { policy }
+                        .validate(addresses)
+                        .map_err(Into::into)
+                })
+            }
+        }
+
+        // Direct DNS resolver rejects empty, cloud metadata, and mixed private+public answers
+        // as permanent (non-retryable) failures.
+        for blocked in [
+            vec![],
+            vec!["169.254.169.254:0".parse()?],
+            vec!["8.8.8.8:0".parse()?, "10.0.0.1:0".parse()?],
+            vec!["127.0.0.1:0".parse()?],
+        ] {
+            let resolver = TelegramDirectDns {
+                policy: OutboundPolicy::PublicOnly,
+            };
+            let err = resolver
+                .validate(blocked.clone())
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected Telegram DNS rejection"))?;
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(FixedTelegramDns {
+                    policy: OutboundPolicy::PublicOnly,
+                    addresses: blocked,
+                }))
+                .build()?;
+            let send_err = client
+                .get("http://api.telegram.invalid/bot/getMe")
+                .send()
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected blocked request to fail"))?;
+            assert!(!crate::error::transient_http_transport(&send_err));
+        }
+
+        // Direct domain target reuses the cached client without calling `lookup_host` or
+        // rebuilding `reqwest::Client` on each call.
+        let runtime = RuntimeConfigStore::default();
+        runtime
+            .write()
+            .await
+            .load_network_services(&Default::default())
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let cache = ProxyHttpClientCache::new();
+        let endpoint = telegram_endpoint()?;
+        let Some(base_target) = endpoint.target.as_telegram() else {
+            panic!("expected a Telegram endpoint");
+        };
+        let mut domain_target = base_target.clone();
+        domain_target.api_base_url = "https://api.telegram.invalid".into();
+        for _ in 0..2 {
+            build_telegram_http_client(
+                &cache,
+                &runtime,
+                &domain_target,
+                OutboundPolicy::PublicOnly,
+            )
+            .await
+            .map_err(|(msg, _)| anyhow::Error::msg(msg))?;
+        }
+
+        // Two direct calls with `AllowLoopbackForTests` reuse one Keep-Alive TCP connection.
+        let loopback_cache = ProxyHttpClientCache::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let mut local_target = base_target.clone();
+        local_target.api_base_url = base_url.clone();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server = spawn_telegram_keep_alive_server(listener, Arc::clone(&accepts));
+        for _ in 0..2 {
+            let client = build_telegram_http_client(
+                &loopback_cache,
+                &runtime,
+                &local_target,
+                OutboundPolicy::AllowLoopbackForTests,
+            )
+            .await
+            .map_err(|(msg, _)| anyhow::Error::msg(msg))?;
+            let resp = client.get(base_url.as_str()).send().await?;
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.text().await?, "ok");
+        }
+        server.abort();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

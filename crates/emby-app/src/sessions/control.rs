@@ -49,6 +49,12 @@ fn target_user_is_disabled(policy: &Value) -> bool {
     }
 }
 
+pub(super) fn policy_grants_global_remote_control(policy: &Value) -> bool {
+    !target_user_is_disabled(policy)
+        && (policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true)
+            || policy_allows_remote_control_other_users(Some(policy)))
+}
+
 impl SessionActor<'_> {
     /// Strict session ownership/management check. Never grants write access to
     /// `AdditionalUsers` members or `EnableRemoteControlOfOtherUsers` delegates.

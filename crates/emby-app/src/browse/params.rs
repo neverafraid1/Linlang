@@ -124,6 +124,14 @@ pub fn csv_media_ids(value: Option<&str>) -> AppResult<Vec<i64>> {
         .collect()
 }
 
+pub(crate) const MAX_HTTP_ITEMS_LIMIT: i64 = 100_000;
+
+pub(crate) fn normalize_http_items_limit(limit: Option<i64>) -> i64 {
+    limit
+        .unwrap_or(MAX_HTTP_ITEMS_LIMIT)
+        .clamp(0, MAX_HTTP_ITEMS_LIMIT)
+}
+
 pub fn empty_items_value() -> Value {
     json!({ "Items": [], "TotalRecordCount": 0 })
 }
@@ -166,4 +174,25 @@ pub fn catalog_cache_key_fragment(
         access.policy_inclusive(),
         access.block_unrated.bits(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_HTTP_ITEMS_LIMIT, normalize_http_items_limit};
+
+    #[test]
+    fn http_items_limit_caps_omitted_and_oversized_values_while_clamping_negatives() {
+        for (raw, expected) in [
+            (None, MAX_HTTP_ITEMS_LIMIT),
+            (Some(999_999), MAX_HTTP_ITEMS_LIMIT),
+            (Some(i64::MAX), MAX_HTTP_ITEMS_LIMIT),
+            (Some(MAX_HTTP_ITEMS_LIMIT), MAX_HTTP_ITEMS_LIMIT),
+            (Some(50), 50),
+            (Some(0), 0),
+            (Some(-1), 0),
+            (Some(i64::MIN), 0),
+        ] {
+            assert_eq!(normalize_http_items_limit(raw), expected, "raw={raw:?}");
+        }
+    }
 }

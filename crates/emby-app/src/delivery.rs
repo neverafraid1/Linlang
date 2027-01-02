@@ -130,20 +130,154 @@ impl crate::runtime::ServiceFactory {
     }
 }
 impl Delivery {
-    pub async fn check_subtitle_extraction(&self, library_id: i64, path: &str) -> AppResult<()> {
-        if self.direct_link.manages_subtitle_path(library_id, path)?
-            || self
-                .clouddrive
-                .is_managed_media_path(path)
-                .await
-                .map_err(|message| AppError::ServiceUnavailable(message.into()))?
+    async fn is_subtitle_path_managed_lexical(
+        &self,
+        library_id: i64,
+        path: &str,
+    ) -> AppResult<bool> {
+        if self.direct_link.manages_subtitle_path(library_id, path)? {
+            return Ok(true);
+        }
+        self.clouddrive
+            .is_managed_media_path(path)
+            .await
+            .map_err(|message| AppError::ServiceUnavailable(message.into()))
+    }
+
+    async fn resolve_local_path_checking_managed(
+        &self,
+        library_id: i64,
+        initial_path: &str,
+    ) -> AppResult<Option<PathBuf>> {
+        let mut current = normalize_lexical_path(Path::new(initial_path));
+        if !current.is_absolute() {
+            return Ok(Some(current));
+        }
+        let normalized_managed = {
+            let normalized_str = current.to_string_lossy();
+            normalized_str.as_ref() != initial_path
+                && self
+                    .is_subtitle_path_managed_lexical(library_id, &normalized_str)
+                    .await?
+        };
+        if normalized_managed {
+            return Ok(None);
+        }
+        for _ in 0..MAX_SUBTITLE_SYMLINK_HOPS {
+            let Some(next) = next_symlink_hop(&current, &[]).await else {
+                return Ok(Some(current));
+            };
+            let managed = {
+                let next_str = next.to_string_lossy();
+                self.is_subtitle_path_managed_lexical(library_id, &next_str)
+                    .await?
+            };
+            if managed {
+                return Ok(None);
+            }
+            current = next;
+        }
+        // Symlink loop -> fail closed.
+        Ok(None)
+    }
+
+    async fn collect_managed_subtitle_prefixes(&self, library_id: i64) -> Vec<String> {
+        let mut prefixes = Vec::new();
+        let dl_cfg = self.direct_link.config();
+        if dl_cfg.enabled
+            && !dl_cfg.path_prefixes.is_empty()
+            && (dl_cfg.library_ids.is_empty() || dl_cfg.library_ids.contains(&library_id))
         {
-            return Err(AppError::NotFound(
-                "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
-                    .into(),
-            ));
+            prefixes.extend(dl_cfg.path_prefixes);
+        }
+        let cd_cfg = self.clouddrive.config();
+        if cd_cfg.is_configured() {
+            prefixes.extend(self.clouddrive.authorized_mount_roots().await);
+            if let Ok(overrides) =
+                emby_clouddrive::path::parse_prefix_overrides(&cd_cfg.path_prefix_overrides)
+            {
+                for rule in overrides {
+                    if !prefixes.contains(&rule.to) {
+                        prefixes.push(rule.to);
+                    }
+                }
+            }
+        }
+        prefixes
+    }
+
+    async fn matches_canonical_managed_prefix(&self, library_id: i64, resolved: &Path) -> bool {
+        let prefixes = self.collect_managed_subtitle_prefixes(library_id).await;
+        if prefixes.is_empty() {
+            return false;
+        }
+        let stop_parents: Vec<PathBuf> = prefixes
+            .iter()
+            .map(|p| normalize_lexical_path(Path::new(p.trim())))
+            .filter(|p| p.is_absolute() && p.parent().is_some())
+            .collect();
+        for prefix in &prefixes {
+            if let Some(canon_prefix) = resolve_prefix_symlinks(prefix, &stop_parents).await
+                && resolved.starts_with(&canon_prefix)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn check_subtitle_extraction_inner(
+        &self,
+        library_id: i64,
+        path: &str,
+        canonicalize_prefixes: bool,
+    ) -> AppResult<()> {
+        self.load().await?;
+        if self
+            .is_subtitle_path_managed_lexical(library_id, path)
+            .await?
+        {
+            return Err(subtitle_extraction_blocked_error());
+        }
+        let dl_cfg = self.direct_link.config();
+        let dl_has_scoped_prefixes = dl_cfg.enabled
+            && !dl_cfg.path_prefixes.is_empty()
+            && (dl_cfg.library_ids.is_empty() || dl_cfg.library_ids.contains(&library_id));
+        let cd2_active = self.clouddrive.config().is_configured();
+        if !dl_has_scoped_prefixes && !cd2_active {
+            return Ok(());
+        }
+        let Some(resolved) = self
+            .resolve_local_path_checking_managed(library_id, path)
+            .await?
+        else {
+            return Err(subtitle_extraction_blocked_error());
+        };
+        if canonicalize_prefixes
+            && self
+                .matches_canonical_managed_prefix(library_id, &resolved)
+                .await
+        {
+            return Err(subtitle_extraction_blocked_error());
         }
         Ok(())
+    }
+
+    pub async fn check_subtitle_extraction(&self, library_id: i64, path: &str) -> AppResult<()> {
+        self.check_subtitle_extraction_inner(library_id, path, true)
+            .await
+    }
+
+    /// Lightweight variant for PlaybackInfo hot paths: verifies lexical rules
+    /// and local symlink ancestors of `path` without touching unrelated
+    /// configured 302 prefixes that might point at a hung FUSE mount.
+    pub async fn check_subtitle_extraction_for_playback_info(
+        &self,
+        library_id: i64,
+        path: &str,
+    ) -> AppResult<()> {
+        self.check_subtitle_extraction_inner(library_id, path, false)
+            .await
     }
     pub async fn relay(
         &self,
@@ -326,6 +460,9 @@ impl Delivery {
         row: &DeliverySource,
         path: &str,
     ) -> AppResult<VerifiedLocalFile> {
+        if row.is_local_strm() {
+            self.load().await?;
+        }
         let policy = self
             .resolve_base_library_policy(row.library_id, row.is_local_strm())
             .await?;
@@ -341,9 +478,6 @@ impl Delivery {
     ) -> AppResult<Option<VerifiedLocalFile>> {
         if row.remote() {
             return Ok(None);
-        }
-        if row.is_local_strm() {
-            self.load().await?;
         }
         self.open_local_media(row, path).await.map(Some)
     }
@@ -432,6 +566,98 @@ impl Delivery {
         .await?;
         authorize_file_delete_in_roots(path, &roots).await
     }
+}
+
+const MAX_SUBTITLE_SYMLINK_HOPS: usize = 40;
+
+fn subtitle_extraction_blocked_error() -> AppError {
+    AppError::NotFound(
+        "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
+            .into(),
+    )
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn expand_symlink_step(
+    prefix: &Path,
+    link_target: PathBuf,
+    rest: &[std::ffi::OsString],
+) -> PathBuf {
+    let base = if link_target.is_absolute() {
+        link_target
+    } else {
+        prefix
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(link_target)
+    };
+    let mut next = normalize_lexical_path(&base);
+    for tail in rest {
+        next.push(tail);
+    }
+    normalize_lexical_path(&next)
+}
+
+fn normal_path_components(path: &Path) -> Vec<std::ffi::OsString> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_os_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn path_under_any_known_root(path: &Path, known_roots: &[PathBuf]) -> bool {
+    known_roots.iter().any(|root| path.starts_with(root))
+}
+
+async fn next_symlink_hop(current: &Path, stop_parents: &[PathBuf]) -> Option<PathBuf> {
+    let components = normal_path_components(current);
+    let mut prefix = PathBuf::from(Component::RootDir.as_os_str());
+    for (idx, part) in components.iter().enumerate() {
+        if idx > 0 && path_under_any_known_root(&prefix, stop_parents) {
+            return None;
+        }
+        prefix.push(part);
+        match tokio::fs::read_link(&prefix).await {
+            Ok(target) => {
+                return Some(expand_symlink_step(&prefix, target, &components[idx + 1..]));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+async fn resolve_prefix_symlinks(raw_prefix: &str, stop_parents: &[PathBuf]) -> Option<PathBuf> {
+    let path = Path::new(raw_prefix.trim());
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut current = normalize_lexical_path(path);
+    for _ in 0..MAX_SUBTITLE_SYMLINK_HOPS {
+        let Some(next) = next_symlink_hop(&current, stop_parents).await else {
+            return Some(current);
+        };
+        current = next;
+    }
+    None
 }
 
 /// An opened regular file whose canonical path has been verified via the opened
@@ -812,10 +1038,20 @@ async fn append_runtime_local_strm_roots_raw(
         }
     }
     if let Some(dl) = direct_link {
-        if dl.load_failure().is_none() {
-            let cfg = dl.config();
-            append_direct_link_prefixes_for_library(shared_roots, library_id, &cfg);
+        if dl.load_failure().is_some() {
+            if let Some(pool) = db {
+                dl.ensure_loaded(pool)
+                    .await
+                    .map_err(|_| AppError::ServiceUnavailable(CONFIG_UNAVAILABLE.into()))?;
+            } else {
+                return Err(AppError::ServiceUnavailable(CONFIG_UNAVAILABLE.into()));
+            }
         }
+        if dl.load_failure().is_some() {
+            return Err(AppError::ServiceUnavailable(CONFIG_UNAVAILABLE.into()));
+        }
+        let cfg = dl.config();
+        append_direct_link_prefixes_for_library(shared_roots, library_id, &cfg);
     } else if let Some(pool) = db
         && let Some(raw) = emby_db::repo::settings::get(pool, DIRECT_LINK_SETTING_KEY).await?
     {
@@ -825,8 +1061,9 @@ async fn append_runtime_local_strm_roots_raw(
                 tracing::warn!(
                     library_id,
                     %error,
-                    "Ignoring malformed persisted DirectLink configuration when resolving local STRM roots"
+                    "Malformed persisted DirectLink configuration when resolving local STRM roots"
                 );
+                return Err(AppError::ServiceUnavailable(CONFIG_UNAVAILABLE.into()));
             }
         }
     }
@@ -1147,6 +1384,7 @@ mod file_access_tests {
             .delivery(dl.clone(), cloud)
             .with_test_library_roots(vec![lib_b_strm.clone()])
             .with_test_other_library_roots(vec![lib_a_root.clone()]);
+        delivery.accounts.db.close().await;
 
         let lib_b_strm_row = |target: &Path| DeliverySource {
             id: 20,
@@ -1200,7 +1438,9 @@ mod file_access_tests {
                     unassigned_movie.to_str().unwrap(),
                 )
                 .await,
-            Err(AppError::Forbidden(_))
+            Err(AppError::Playback(
+                emby_playback::PlaybackError::DirectLinkUnavailable
+            ))
         ));
 
         // (c) Enabled DirectLink covering Library B authorizes unassigned paths under
@@ -1263,6 +1503,210 @@ mod file_access_tests {
                     &lib_b_strm_row(&lib_a_secret),
                     lib_a_secret.to_str().unwrap()
                 )
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_link_load_failure_fails_closed_as_service_unavailable_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let strm_dir = dir.path().join("strm");
+        let cd2_dir = dir.path().join("mnt/cd2");
+        for d in [&strm_dir, &cd2_dir] {
+            tokio::fs::create_dir_all(d).await.unwrap();
+        }
+        let target_movie = cd2_dir.join("movie.mkv");
+        tokio::fs::write(&target_movie, b"media-bytes")
+            .await
+            .unwrap();
+
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
+            ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
+            transcode_dir: dir.path().join("transcodes"),
+            cache_dir: dir.path().join("cache"),
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            server_id: "m4-6-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (factory, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx);
+        let dl = Arc::new(DirectLinkService::new());
+        let cloud = emby_clouddrive::CloudDriveService::new(Default::default());
+        let delivery = factory
+            .delivery(dl.clone(), cloud.clone())
+            .with_test_library_roots(vec![strm_dir.clone()]);
+        delivery.accounts.db.close().await;
+
+        let strm_row = DeliverySource {
+            id: 77,
+            library_id: 3,
+            path: Some(strm_dir.join("movie.strm").to_string_lossy().into_owned()),
+            target: Some(target_movie.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let target_str = target_movie.to_str().unwrap();
+
+        // 1. Transient DB failure on DirectLink must fail closed (never silently
+        //    skip prefixes into 403 Forbidden).
+        dl.mark_load_failed(emby_playback::direct_link::DirectLinkLoadFailure::DatabaseUnavailable);
+
+        let mut shared_roots = Vec::new();
+        assert!(matches!(
+            append_runtime_local_strm_roots_raw(
+                &mut shared_roots,
+                None,
+                3,
+                Some(&cloud),
+                Some(&dl),
+            )
+            .await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            delivery.check_subtitle_extraction(3, target_str).await,
+            Err(AppError::Playback(
+                emby_playback::PlaybackError::DirectLinkUnavailable
+            ))
+        ));
+        assert!(matches!(
+            delivery.open_local_media(&strm_row, target_str).await,
+            Err(AppError::Playback(
+                emby_playback::PlaybackError::DirectLinkUnavailable
+            ))
+        ));
+        assert!(matches!(
+            delivery
+                .authorize_local_media_path(&strm_row, target_str)
+                .await,
+            Err(AppError::Playback(
+                emby_playback::PlaybackError::DirectLinkUnavailable
+            ))
+        ));
+
+        // 2. Once DirectLink recovers via its persisted loader, both local STRM
+        //    authorization and subtitle extraction protection resume cleanly.
+        let recovered_json = serde_json::to_string(&DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![3],
+            path_prefixes: vec![cd2_dir.to_string_lossy().into_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        dl.ensure_loaded_with(std::future::ready(Ok(Some(recovered_json))))
+            .await
+            .unwrap();
+        assert!(dl.load_failure().is_none());
+
+        let authorized = delivery
+            .authorize_local_media_path(&strm_row, target_str)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorized,
+            tokio::fs::canonicalize(&target_movie).await.unwrap()
+        );
+        assert!(matches!(
+            delivery.check_subtitle_extraction(3, target_str).await,
+            Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subtitle_extraction_guard_blocks_symlinks_and_canonicalized_302_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cd2_real = dir.path().join("real_cd2");
+        let local_dir = dir.path().join("local_disk");
+        for d in [&cd2_real, &local_dir] {
+            tokio::fs::create_dir_all(d).await.unwrap();
+        }
+        let cd2_movie = cd2_real.join("movie.mkv");
+        let local_movie = local_dir.join("local.mkv");
+        tokio::fs::write(&cd2_movie, b"cloud-mkv").await.unwrap();
+        tokio::fs::write(&local_movie, b"local-mkv").await.unwrap();
+
+        let lib_symlink = dir.path().join("lib_link");
+        let prefix_symlink = dir.path().join("prefix_link");
+        std::os::unix::fs::symlink(&cd2_real, &lib_symlink).unwrap();
+        std::os::unix::fs::symlink(&cd2_real, &prefix_symlink).unwrap();
+
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
+            ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
+            transcode_dir: dir.path().join("transcodes"),
+            cache_dir: dir.path().join("cache"),
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            server_id: "m4-2-delivery-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (factory, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx);
+        let dl = Arc::new(DirectLinkService::new());
+        let cloud = emby_clouddrive::CloudDriveService::new(Default::default());
+        let delivery = factory.delivery(dl.clone(), cloud);
+        delivery.accounts.db.close().await;
+
+        // 1. Symlinked library pointing at a direct 302 prefix is blocked on both full and hot-path checks.
+        dl.apply_config(DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![5],
+            path_prefixes: vec![cd2_real.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let symlinked_movie = lib_symlink.join("movie.mkv");
+        assert!(matches!(
+            delivery
+                .check_subtitle_extraction(5, symlinked_movie.to_str().unwrap())
+                .await,
+            Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        ));
+        assert!(matches!(
+            delivery
+                .check_subtitle_extraction_for_playback_info(5, symlinked_movie.to_str().unwrap())
+                .await,
+            Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        ));
+        assert!(
+            delivery
+                .check_subtitle_extraction(5, local_movie.to_str().unwrap())
+                .await
+                .is_ok()
+        );
+
+        // 2. When the 302 prefix itself is a symlink, checking the canonical verified target still blocks.
+        dl.apply_config(DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![5],
+            path_prefixes: vec![prefix_symlink.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let canonical_cd2_movie = tokio::fs::canonicalize(&cd2_movie).await.unwrap();
+        assert!(matches!(
+            delivery
+                .check_subtitle_extraction(5, canonical_cd2_movie.to_str().unwrap())
+                .await,
+            Err(AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+        ));
+        assert!(
+            delivery
+                .check_subtitle_extraction(5, local_movie.to_str().unwrap())
                 .await
                 .is_ok()
         );

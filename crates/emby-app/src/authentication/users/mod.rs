@@ -659,12 +659,14 @@ pub async fn set_typed_setting(
     key: String,
     setting_value: Value,
 ) -> AppResult<()> {
-    user_repo::change_setting(
-        &state.accounts.db,
-        uid,
-        SettingChange::SetTyped(key, setting_value),
-    )
+    crate::user_helpers::validate_typed_setting_entry(&key, &setting_value)?;
+    let updated = user_repo::update_configuration_with(&state.accounts.db, uid, |config| {
+        crate::user_helpers::apply_typed_setting(config, &key, setting_value)
+    })
     .await?;
+    if !updated {
+        return Err(AppError::NotFound(format!("User {uid} not found")));
+    }
     Ok(())
 }
 

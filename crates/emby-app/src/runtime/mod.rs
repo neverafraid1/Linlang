@@ -440,6 +440,33 @@ impl ServiceFactory {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl ServiceFactory {
+    pub fn isolated(config: AppConfig) -> crate::AppResult<Self> {
+        let pool =
+            emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let state = Self::new(pool, config, tx).0;
+        // The offline fixture has no outbound proxy or discovery overrides.
+        state
+            .runtime_config
+            .try_write()
+            .map_err(|error| crate::AppError::InternalError(error.to_string()))?
+            .load_network_services(&Default::default())?;
+        Ok(state)
+    }
+
+    pub fn isolated_wiring(&self) -> crate::assembly::ServiceWiring<'_> {
+        crate::assembly::ServiceWiring::new(
+            self,
+            Arc::new(emby_media::transcode::TranscodeManager::new(
+                &self.config.ffmpeg_path,
+                &self.config.transcode_dir,
+            )),
+        )
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 

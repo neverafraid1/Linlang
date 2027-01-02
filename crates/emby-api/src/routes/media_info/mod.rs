@@ -99,7 +99,8 @@ async fn live_stream_noop(
 }
 
 fn require_live_stream_id(query: Option<&str>) -> ApiResult<()> {
-    let live_stream_id = query_parameter_values(query, "LiveStreamId").join(",");
+    let live_stream_id =
+        crate::query::parse_emby_string_query_parameter(query, "LiveStreamId").unwrap_or_default();
     if live_stream_id.trim().is_empty() {
         return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
@@ -133,7 +134,7 @@ async fn bitrate_test(
 }
 
 fn parse_bitrate_test_size(query: Option<&str>) -> ApiResult<u64> {
-    let joined = query_parameter_values(query, "Size").join(",");
+    let joined = crate::query::parse_emby_string_query_parameter(query, "Size").unwrap_or_default();
     if joined.trim().is_empty() {
         return Ok(102_400);
     }
@@ -151,20 +152,6 @@ fn parse_bitrate_test_size(query: Option<&str>) -> ApiResult<u64> {
         )));
     }
     Ok(size)
-}
-
-fn query_parameter_values(query: Option<&str>, parameter: &str) -> Vec<String> {
-    query
-        .into_iter()
-        .flat_map(|query| query.split('&'))
-        .filter_map(|part| part.split_once('='))
-        .filter(|(name, value)| !value.is_empty() && name.eq_ignore_ascii_case(parameter))
-        .map(|(_, value)| {
-            urlencoding::decode(&value.replace('+', " "))
-                .unwrap_or_else(|_| value.into())
-                .into_owned()
-        })
-        .collect()
 }
 
 #[cfg(test)]

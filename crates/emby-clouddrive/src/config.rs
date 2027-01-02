@@ -1,6 +1,69 @@
 //! Persisted CloudDrive2 integration configuration.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use serde::{Deserialize, Serialize};
+
+fn is_blocked_metadata_ipv4(v4: Ipv4Addr) -> bool {
+    matches!(
+        v4.octets(),
+        [169, 254, 169, 254]
+            | [169, 254, 170, 2]
+            | [169, 254, 169, 253]
+            | [169, 254, 169, 123]
+            | [100, 100, 100, 200]
+    )
+}
+
+fn is_blocked_metadata_ipv6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        || segs == [0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+    {
+        return true;
+    }
+    if v6.to_ipv4_mapped().is_some_and(is_blocked_metadata_ipv4) {
+        return true;
+    }
+    // Deprecated IPv4-compatible IPv6 form (`::a.b.c.d`).
+    if segs[..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        if is_blocked_metadata_ipv4(embedded) {
+            return true;
+        }
+    }
+    // NAT64 well-known prefix (`64:ff9b::a.b.c.d`).
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        if is_blocked_metadata_ipv4(embedded) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `ip` targets a well-known cloud instance metadata
+/// endpoint (AWS/GCP/Azure/Alibaba/Tencent IMDS), preserving ordinary LAN,
+/// loopback, CGNAT, and public endpoints.
+pub(crate) fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
+    }
+}
+
+pub(crate) fn is_blocked_metadata_host(lower_host: &str) -> bool {
+    matches!(
+        lower_host,
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.internal"
+            | "metadata.tencentyun.com"
+            | "metadata.aliyuncs.com"
+    )
+}
 
 /// Key in PostgreSQL `server_settings` storing the JSON-encoded [`CloudDriveConfig`].
 pub const CLOUDDRIVE_SETTING_KEY: &str = "linlang_clouddrive_v1";
@@ -142,8 +205,20 @@ impl CloudDriveConfig {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("CloudDrive2 URL must use http:// or https://.".into());
         }
-        if parsed.host_str().is_none() {
+        let Some(host) = parsed.host_str() else {
             return Err("CloudDrive2 URL must include a host.".into());
+        };
+        let lower_host = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if is_blocked_metadata_host(&lower_host) {
+            return Err("CloudDrive2 URL target host is not allowed.".into());
+        }
+        if let Ok(ip) = lower_host.parse::<IpAddr>()
+            && is_blocked_metadata_ip(ip)
+        {
+            return Err("CloudDrive2 URL target metadata IP is not allowed.".into());
         }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err("CloudDrive2 URL must not contain embedded username or password.".into());
@@ -328,6 +403,60 @@ mod tests {
             assert!(
                 cfg.normalized_url().is_err(),
                 "expected URL with credentials/query/fragment to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_url_blocks_cloud_metadata_ips_and_hosts_while_allowing_lan_loopback_and_public() {
+        for blocked in [
+            "http://169.254.169.254",
+            "http://169.254.169.254:19798",
+            "http://169.254.170.2/v2/credentials",
+            "http://169.254.169.253",
+            "http://169.254.169.123",
+            "http://100.100.100.200",
+            "http://2852039166",
+            "http://[fd00:ec2::254]:19798",
+            "http://[fe80::a9fe:a9fe]:19798",
+            "http://[::ffff:169.254.169.254]:19798",
+            "http://[::169.254.169.254]:19798",
+            "http://[64:ff9b::169.254.169.254]:19798",
+            "http://metadata.google.internal",
+            "http://metadata.google.internal.:80",
+            "http://metadata.goog",
+            "http://instance-data",
+            "http://instance-data.ec2.internal",
+            "http://metadata.azure.internal",
+            "http://metadata.tencentyun.com",
+            "http://metadata.aliyuncs.com",
+        ] {
+            let cfg = CloudDriveConfig {
+                cloud_drive_url: blocked.into(),
+                ..Default::default()
+            };
+            assert!(
+                cfg.normalized_url().is_err(),
+                "expected cloud metadata endpoint to be rejected: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "http://127.0.0.1:19798",
+            "http://[::1]:19798",
+            "http://localhost:19798",
+            "http://192.168.1.50:19798",
+            "http://10.0.0.10:19798",
+            "http://100.64.0.12:19798",
+            "https://cd2.example.com:19798",
+        ] {
+            let cfg = CloudDriveConfig {
+                cloud_drive_url: allowed.into(),
+                ..Default::default()
+            };
+            assert!(
+                cfg.normalized_url().is_ok(),
+                "expected normal endpoint to be allowed: {allowed}"
             );
         }
     }

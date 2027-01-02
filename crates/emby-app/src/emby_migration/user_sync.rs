@@ -629,6 +629,125 @@ async fn playback_history_targets(
         .collect())
 }
 
+struct PlaybackHistoryImportUser<'a> {
+    user: &'a ResolvedMigrationUser,
+    norm_source_uid: &'a str,
+    target_uid_raw: &'a str,
+    tz_mins: i32,
+}
+
+async fn persist_playback_history_subwindow(
+    resolver: &ResolverContext<'_>,
+    target: &PlaybackHistoryImportUser<'_>,
+    rows: Vec<SourcePlaybackHistoryRow>,
+    cancel_rx: &mut ImportCancellation,
+    stats: &mut UserSyncProgress<'_>,
+) -> AppResult<bool> {
+    let ImportContext {
+        state,
+        source_server_id,
+        ..
+    } = resolver.context;
+
+    // Filter to rows strictly belonging to this source user (`client.rs`
+    // already clipped every sub-window row to `[start, end]`).
+    let mut valid_rows: Vec<(SourcePlaybackHistoryRow, DateTime<Utc>)> = Vec::new();
+    for row in rows {
+        if normalize_raw_uid(&row.user_id) != target.norm_source_uid {
+            stats.record_skipped(1);
+            continue;
+        }
+        let Some((_, started_at)) =
+            parse_local_playback_timestamp(&row.date, &row.time, target.tz_mins)
+        else {
+            stats.record_skipped(1);
+            continue;
+        };
+        valid_rows.push((row, started_at));
+    }
+    if valid_rows.is_empty() {
+        return Ok(true);
+    }
+
+    // Sort deterministically (including duration as stable tie-breaker for
+    // identical same-second events) before assigning occurrence indices so
+    // reversed response ordering on re-runs never inflates durations.
+    valid_rows.sort_by(|(a, ta), (b, tb)| {
+        ta.cmp(tb)
+            .then_with(|| a.item_id.cmp(&b.item_id))
+            .then_with(|| a.item_name.cmp(&b.item_name))
+            .then_with(|| a.item_type.cmp(&b.item_type))
+            .then_with(|| a.remote_address.cmp(&b.remote_address))
+            .then_with(|| a.duration_secs.cmp(&b.duration_secs))
+    });
+
+    let targets = playback_history_targets(resolver, &valid_rows).await?;
+
+    // Closed date sub-windows do not overlap, so `(item_id, date, time)` counts
+    // are complete within each sub-window and memory can be freed immediately.
+    let mut occ_counter: HashMap<(String, String, String), usize> = HashMap::new();
+    let mut entries = Vec::with_capacity(valid_rows.len());
+    for (row, started_at) in valid_rows {
+        let occ_key = (row.item_id.clone(), row.date.clone(), row.time.clone());
+        let occ = occ_counter
+            .entry(occ_key)
+            .and_modify(|c| *c += 1)
+            .or_insert(0);
+        let import_key = compute_playback_import_key(
+            source_server_id,
+            target.norm_source_uid,
+            &row.item_id,
+            &row.date,
+            &row.time,
+            *occ,
+        );
+        let local_meta = targets.get(&row.item_id);
+        let play_secs = row.duration_secs.max(0);
+        let updated_at = started_at + ChronoDuration::seconds(i64::from(play_secs));
+        let series_name = local_meta
+            .and_then(|m| m.series_name.clone())
+            .or_else(|| extract_episode_series_name_fallback(&row.item_type, &row.item_name));
+
+        entries.push(ImportedPlaybackActivity {
+            source_import_key: import_key,
+            started_at,
+            updated_at,
+            user_id: target.user.target_user_id,
+            user_id_raw: target.target_uid_raw.to_owned(),
+            user_name_snapshot: target.user.target_name.clone(),
+            item_id: local_meta.map(|m| m.item_id),
+            entity_id: local_meta.map(|m| m.entity_id),
+            series_id: local_meta.and_then(|m| m.series_id),
+            series_name,
+            item_type: row.item_type,
+            item_name: row.item_name,
+            playback_method: "Unknown".into(),
+            remote_address: row.remote_address,
+            play_duration_secs: play_secs,
+        });
+    }
+
+    for chunk in entries.chunks(PLAYBACK_HISTORY_BATCH_SIZE) {
+        if is_cancelled(cancel_rx) {
+            return Ok(false);
+        }
+        let res =
+            emby_db::repo::playback_reporting::insert_imported_activities_batch(&state.db, chunk)
+                .await?;
+        stats.record_playback_batch(&res);
+        if res.conflict_skipped > 0 {
+            tracing::warn!(
+                user = %target.user.target_name,
+                source_user = %target.user.source_user_id,
+                conflict_skipped = res.conflict_skipped,
+                "Skipped imported playback history rows whose source_import_key already belongs to a different Linlang user (user mapping changed)"
+            );
+        }
+    }
+
+    Ok(true)
+}
+
 /// Imports Playback Reporting history for one resolved user across non-overlapping
 /// closed date windows, using a duration-independent idempotency fingerprint.
 pub(super) async fn sync_playback_history_for_user(
@@ -639,12 +758,7 @@ pub(super) async fn sync_playback_history_for_user(
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
-    let ImportContext {
-        state,
-        source,
-        source_server_id,
-        ..
-    } = resolver.context;
+    let source = resolver.context.source;
     let now = Utc::now();
     let tz_mins = match source_tz_offset_minutes {
         Some(minutes) => minutes,
@@ -663,108 +777,30 @@ pub(super) async fn sync_playback_history_for_user(
 
     let norm_source_uid = normalize_raw_uid(&user.source_user_id);
     let target_uid_raw = uuid_to_raw(user.target_user_id);
+    let target = PlaybackHistoryImportUser {
+        user,
+        norm_source_uid: &norm_source_uid,
+        target_uid_raw: &target_uid_raw,
+        tz_mins,
+    };
 
     for (win_start, win_end) in windows {
-        let query = source.user_playback_history_window(&norm_source_uid, win_start, win_end);
-        let Some(rows) = until_cancelled(cancel_rx, query).await.transpose()? else {
-            return Ok(());
-        };
-        if rows.is_empty() {
-            continue;
-        }
-
-        // Filter to rows strictly belonging to this source user (`client.rs`
-        // already clipped every sub-window row to `[win_start, win_end]`).
-        let mut valid_rows: Vec<(SourcePlaybackHistoryRow, DateTime<Utc>)> = Vec::new();
-        for row in rows {
-            if normalize_raw_uid(&row.user_id) != norm_source_uid {
-                stats.record_skipped(1);
-                continue;
-            }
-            let Some((_, started_at)) =
-                parse_local_playback_timestamp(&row.date, &row.time, tz_mins)
-            else {
-                stats.record_skipped(1);
-                continue;
-            };
-            valid_rows.push((row, started_at));
-        }
-        if valid_rows.is_empty() {
-            continue;
-        }
-
-        // Sort deterministically (including duration as stable tie-breaker for
-        // identical same-second events) before assigning occurrence indices so
-        // reversed response ordering on re-runs never inflates durations.
-        valid_rows.sort_by(|(a, ta), (b, tb)| {
-            ta.cmp(tb)
-                .then_with(|| a.item_id.cmp(&b.item_id))
-                .then_with(|| a.item_name.cmp(&b.item_name))
-                .then_with(|| a.item_type.cmp(&b.item_type))
-                .then_with(|| a.remote_address.cmp(&b.remote_address))
-                .then_with(|| a.duration_secs.cmp(&b.duration_secs))
-        });
-
-        let targets = playback_history_targets(resolver, &valid_rows).await?;
-
-        let mut occ_counter: HashMap<(String, String, String), usize> = HashMap::new();
-        let mut entries = Vec::with_capacity(valid_rows.len());
-        for (row, started_at) in valid_rows {
-            let occ_key = (row.item_id.clone(), row.date.clone(), row.time.clone());
-            let occ = occ_counter
-                .entry(occ_key)
-                .and_modify(|c| *c += 1)
-                .or_insert(0);
-            let import_key = compute_playback_import_key(
-                source_server_id,
-                &norm_source_uid,
-                &row.item_id,
-                &row.date,
-                &row.time,
-                *occ,
-            );
-            let local_meta = targets.get(&row.item_id);
-            let play_secs = row.duration_secs.max(0);
-            let updated_at = started_at + ChronoDuration::seconds(i64::from(play_secs));
-            let series_name = local_meta
-                .and_then(|m| m.series_name.clone())
-                .or_else(|| extract_episode_series_name_fallback(&row.item_type, &row.item_name));
-
-            entries.push(ImportedPlaybackActivity {
-                source_import_key: import_key,
-                started_at,
-                updated_at,
-                user_id: user.target_user_id,
-                user_id_raw: target_uid_raw.clone(),
-                user_name_snapshot: user.target_name.clone(),
-                item_id: local_meta.map(|m| m.item_id),
-                entity_id: local_meta.map(|m| m.entity_id),
-                series_id: local_meta.and_then(|m| m.series_id),
-                series_name,
-                item_type: row.item_type,
-                item_name: row.item_name,
-                playback_method: "Unknown".into(),
-                remote_address: row.remote_address,
-                play_duration_secs: play_secs,
-            });
-        }
-
-        for chunk in entries.chunks(PLAYBACK_HISTORY_BATCH_SIZE) {
-            if is_cancelled(cancel_rx) {
+        let mut cursor = source.playback_history_cursor(win_start, win_end);
+        loop {
+            let fetch = cursor.next(source, &norm_source_uid);
+            let Some(next) = until_cancelled(cancel_rx, fetch).await.transpose()? else {
                 return Ok(());
+            };
+            let Some(rows) = next else {
+                break;
+            };
+            if rows.is_empty() {
+                continue;
             }
-            let res = emby_db::repo::playback_reporting::insert_imported_activities_batch(
-                &state.db, chunk,
-            )
-            .await?;
-            stats.record_playback_batch(&res);
-            if res.conflict_skipped > 0 {
-                tracing::warn!(
-                    user = %user.target_name,
-                    source_user = %user.source_user_id,
-                    conflict_skipped = res.conflict_skipped,
-                    "Skipped imported playback history rows whose source_import_key already belongs to a different Linlang user (user mapping changed)"
-                );
+            if !persist_playback_history_subwindow(resolver, &target, rows, cancel_rx, stats)
+                .await?
+            {
+                return Ok(());
             }
         }
     }

@@ -528,6 +528,12 @@ pub(crate) fn merge_config_update(
     merge_fields(current, patch).map_err(AppError::ValidationError)
 }
 
+fn validate_clouddrive_endpoint(url: &str) -> Result<(), String> {
+    emby_core::outbound::validate_http_url(url)
+        .map(|_| ())
+        .map_err(|reason| format!("CloudDrive2 URL {reason}"))
+}
+
 fn merge_fields(
     current: &CloudDriveConfig,
     patch: UpdateCloudDriveConfigPayload,
@@ -541,6 +547,7 @@ fn merge_fields(
         next.cloud_drive_url = url.trim().to_owned();
         if next.is_configured() {
             next.cloud_drive_url = next.normalized_url()?;
+            validate_clouddrive_endpoint(&next.cloud_drive_url)?;
         }
         if current.is_configured() && next.url_origin() != current.url_origin() {
             origin_changed = true;
@@ -644,23 +651,30 @@ async fn update_config(
 }
 
 fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudDriveConfig> {
-    if body.is_empty() {
-        return Ok(current);
+    let draft = if body.is_empty() {
+        current
+    } else {
+        let patch: UpdateCloudDriveConfigPayload =
+            serde_json::from_slice(body).map_err(|error| {
+                // This endpoint exposes Serde's expected struct name in the JSON validation error.
+                let detail = error.to_string();
+                let location = format!(" at line {} column {}", error.line(), error.column());
+                let expected = format!("expected struct UpdateCloudDriveConfigPayload{location}");
+                let message = match detail.strip_suffix(&expected) {
+                    Some(prefix) => {
+                        format!("{prefix}expected struct UpdateCloudDriveConfigRequest{location}")
+                    }
+                    None => detail,
+                };
+                AppError::ValidationError(format!("Invalid request body: {message}"))
+            })?;
+        merge_config_update(&current, patch)?
+    };
+    if draft.is_configured() {
+        let normalized = draft.normalized_url().map_err(AppError::ValidationError)?;
+        validate_clouddrive_endpoint(&normalized).map_err(AppError::ValidationError)?;
     }
-    let patch: UpdateCloudDriveConfigPayload = serde_json::from_slice(body).map_err(|error| {
-        // This endpoint exposes Serde's expected struct name in the JSON validation error.
-        let detail = error.to_string();
-        let location = format!(" at line {} column {}", error.line(), error.column());
-        let expected = format!("expected struct UpdateCloudDriveConfigPayload{location}");
-        let message = match detail.strip_suffix(&expected) {
-            Some(prefix) => {
-                format!("{prefix}expected struct UpdateCloudDriveConfigRequest{location}")
-            }
-            None => detail,
-        };
-        AppError::ValidationError(format!("Invalid request body: {message}"))
-    })?;
-    merge_config_update(&current, patch)
+    Ok(draft)
 }
 
 #[cfg(test)]
@@ -1282,5 +1296,66 @@ mod tests {
             &scope,
         );
         assert!(mappings.mappings.is_empty());
+    }
+
+    #[test]
+    fn merge_and_test_draft_block_cloud_metadata_endpoints_while_allowing_lan_and_loopback() {
+        for blocked in [
+            "http://169.254.169.254",
+            "http://169.254.169.254:19798",
+            "http://169.254.170.2/v2/credentials",
+            "http://100.100.100.200:19798",
+            "http://[fd00:ec2::254]:19798",
+            "http://[::ffff:169.254.169.254]:19798",
+            "http://metadata.google.internal",
+            "http://metadata.aliyuncs.com:80",
+        ] {
+            let patch = UpdateCloudDriveConfigPayload {
+                cloud_drive_url: Some(blocked.into()),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    merge_config_update(&CloudDriveConfig::default(), patch),
+                    Err(AppError::ValidationError(_))
+                ),
+                "expected merge_config_update to block metadata URL: {blocked}"
+            );
+            let bad_baseline = CloudDriveConfig {
+                cloud_drive_url: blocked.into(),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    test_config_draft(bad_baseline, b""),
+                    Err(AppError::ValidationError(_))
+                ),
+                "expected empty-body test_config_draft to block metadata URL: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "http://127.0.0.1:19798",
+            "http://[::1]:19798",
+            "http://localhost:19798",
+            "http://192.168.1.50:19798",
+            "http://10.0.0.10:19798",
+            "http://100.64.0.12:19798",
+            "https://cd2.example.com:19798",
+        ] {
+            let patch = UpdateCloudDriveConfigPayload {
+                cloud_drive_url: Some(allowed.into()),
+                ..Default::default()
+            };
+            let merged = merge_config_update(&CloudDriveConfig::default(), patch)
+                .expect("valid LAN/loopback/public CD2 endpoint must be allowed");
+            assert_eq!(merged.cloud_drive_url, allowed);
+            assert_eq!(
+                test_config_draft(merged.clone(), b"")
+                    .unwrap()
+                    .cloud_drive_url,
+                allowed
+            );
+        }
     }
 }

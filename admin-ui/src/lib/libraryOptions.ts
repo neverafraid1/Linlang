@@ -68,12 +68,10 @@ export function applyLibraryNumericDrafts(
 
   if (draft.sampleIgnoreMb !== undefined) {
     const parsed = validateNumericDraft(
-      draft.sampleIgnoreMb,
-      LIBRARY_SAMPLE_IGNORE_MIN_MB,
-      LIBRARY_SAMPLE_IGNORE_MAX_MB,
+      draft.sampleIgnoreMb, LIBRARY_SAMPLE_IGNORE_MIN_MB, LIBRARY_SAMPLE_IGNORE_MAX_MB, '忽略样片阈值（MB）',
     )
     if (parsed.value === null) {
-      errors.push(`忽略样片阈值（MB）：${parsed.error}`)
+      errors.push(parsed.error)
     } else {
       const baselineMb = Math.round((options.SampleIgnoreSize ?? 0) / (1024 * 1024))
       if (parsed.value !== baselineMb) {
@@ -85,12 +83,10 @@ export function applyLibraryNumericDrafts(
 
   if (collectionType === 'movies' && draft.minCollectionItems !== undefined) {
     const parsed = validateNumericDraft(
-      draft.minCollectionItems,
-      LIBRARY_MIN_COLLECTION_ITEMS_MIN,
-      LIBRARY_MIN_COLLECTION_ITEMS_MAX,
+      draft.minCollectionItems, LIBRARY_MIN_COLLECTION_ITEMS_MIN, LIBRARY_MIN_COLLECTION_ITEMS_MAX, '合集最少电影数',
     )
     if (parsed.value === null) {
-      errors.push(`合集最少电影数：${parsed.error}`)
+      errors.push(parsed.error)
     } else if (parsed.value !== (options.MinCollectionItems ?? 2)) {
       ensureClone()
       next.MinCollectionItems = parsed.value
@@ -117,18 +113,18 @@ export function applyLibraryNumericDrafts(
     const rowPatch: Partial<Pick<ImageOption, 'Limit' | 'MinWidth'>> = {}
 
     if (entry.Limit !== undefined) {
-      const parsed = validateNumericDraft(entry.Limit, LIBRARY_IMAGE_LIMIT_MIN, LIBRARY_IMAGE_LIMIT_MAX)
+      const parsed = validateNumericDraft(entry.Limit, LIBRARY_IMAGE_LIMIT_MIN, LIBRARY_IMAGE_LIMIT_MAX, `${prefix} 数量上限`)
       if (parsed.value === null) {
-        errors.push(`${prefix} 数量上限：${parsed.error}`)
+        errors.push(parsed.error)
       } else if (parsed.value !== currentLimit) {
         rowPatch.Limit = parsed.value
       }
     }
 
     if (entry.MinWidth !== undefined) {
-      const parsed = validateNumericDraft(entry.MinWidth, LIBRARY_IMAGE_MIN_WIDTH_MIN, LIBRARY_IMAGE_MIN_WIDTH_MAX)
+      const parsed = validateNumericDraft(entry.MinWidth, LIBRARY_IMAGE_MIN_WIDTH_MIN, LIBRARY_IMAGE_MIN_WIDTH_MAX, `${prefix} 最小宽度`)
       if (parsed.value === null) {
-        errors.push(`${prefix} 最小宽度：${parsed.error}`)
+        errors.push(parsed.error)
       } else if (parsed.value !== currentMinWidth) {
         rowPatch.MinWidth = parsed.value
       }

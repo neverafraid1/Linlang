@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { ArrowDownToLine, RefreshCw } from 'lucide-react'
 import { api, logSocketUrl, type LogFile } from '../api'
 import { Button } from '../components/ui/button'
@@ -22,6 +22,28 @@ const LOG_LEVEL_OPTIONS: Array<{ value: '' | LogLevel; label: string }> = [
   { value: 'TRACE', label: 'TRACE' },
 ]
 
+const EMPTY_LINES: string[] = []
+
+const LEVEL_TONE_CLASS: Record<LogLevel, string> = {
+  ERROR: 'text-danger',
+  WARN: 'text-warning',
+  INFO: 'text-ink',
+  DEBUG: 'text-ink-muted',
+  TRACE: 'text-ink-faint',
+}
+
+interface ParsedLogLine {
+  text: string
+  level: LogLevel | undefined
+  className: string
+}
+
+interface LogSnapshot {
+  log: string
+  lines: string[]
+  total: number
+}
+
 function logLevel(line: string): LogLevel | undefined {
   if (/\bERROR\b|\bFATAL\b/i.test(line)) return 'ERROR'
   if (/\bWARN\b|\bWARNING\b/i.test(line)) return 'WARN'
@@ -31,25 +53,17 @@ function logLevel(line: string): LogLevel | undefined {
   return undefined
 }
 
-function lineToneClass(line: string): string {
-  if (/\bERROR\b|\bFATAL\b/i.test(line)) return 'text-danger'
-  if (/\bWARN\b|\bWARNING\b/i.test(line)) return 'text-warning'
-  if (/\bDEBUG\b/i.test(line)) return 'text-ink-muted'
-  if (/\bTRACE\b/i.test(line)) return 'text-ink-faint'
-  return 'text-ink'
-}
-
 export default function LogsPage() {
   const [logFiles, setLogFiles] = useState<LogFile[]>([])
   const [selectedLog, setSelectedLog] = useState('')
+  const selectedLogRef = useRef('')
   const [day, setDay] = useState(() => utcDay())
   const serverOffset = useRef(0)
   const [listError, setListError] = useState('')
   const [streamError, setStreamError] = useState('')
   const [retry, setRetry] = useState(0)
   const listRequest = useRef<AbortController | null>(null)
-  const [lines, setLines] = useState<string[]>([])
-  const [totalLines, setTotalLines] = useState(0)
+  const [snapshot, setSnapshot] = useState<LogSnapshot>({ log: '', lines: EMPTY_LINES, total: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [liveStream, setLiveStream] = useState(true)
@@ -61,6 +75,17 @@ export default function LogsPage() {
   const followBottomRef = useRef(followBottom)
   followBottomRef.current = followBottom
   const active = !!selectedLog && isActiveLogFile(selectedLog, day)
+  const lines = snapshot.log === selectedLog ? snapshot.lines : EMPTY_LINES
+  const totalLines = snapshot.log === selectedLog ? snapshot.total : 0
+
+  const selectLog = useCallback((name: string) => {
+    if (selectedLogRef.current === name) return
+    selectedLogRef.current = name
+    setSelectedLog(name)
+    setSnapshot({ log: name, lines: EMPTY_LINES, total: 0 })
+    setError('')
+    setLoading(Boolean(name))
+  }, [])
 
   const pinnedLog = useRef<string | null>(null)
   const directoryTimer = useRef<number | undefined>(undefined)
@@ -81,7 +106,7 @@ export default function LogsPage() {
       setDay(today)
       setListError('')
       setLogFiles(files)
-      setSelectedLog(selection.name)
+      selectLog(selection.name)
       if (!files.length) setLoading(false)
       // The first write to today's file may lag UTC midnight.
       if (selection.waiting && attempt < 6) recheck = 2000 * 2 ** attempt
@@ -98,7 +123,7 @@ export default function LogsPage() {
     directoryTimer.current = window.setTimeout(
       () => void readDirectory(retrySoon ? attempt + 1 : 0), retrySoon ? recheck : midnight,
     )
-  }, [])
+  }, [selectLog])
 
   useEffect(() => {
     const update = () => void refreshList()
@@ -110,13 +135,6 @@ export default function LogsPage() {
       document.removeEventListener('visibilitychange', update)
     }
   }, [refreshList])
-
-  useEffect(() => {
-    setLines([])
-    setTotalLines(0)
-    setError('')
-    setLoading(!!selectedLog)
-  }, [selectedLog])
 
   useEffect(() => {
     setStreamError('')
@@ -148,12 +166,11 @@ export default function LogsPage() {
       running = true
       let wait = 1000
       try {
-        const snapshot = await fetchLogTail(
+        const tail = await fetchLogTail(
           limit => api.getLogLines(selectedLog, 0, limit, signal, true), lineCount,
         )
         if (signal.aborted) return
-        setLines(snapshot.lines)
-        setTotalLines(snapshot.total)
+        setSnapshot({ log: selectedLog, lines: tail.lines, total: tail.total })
         setError('')
         failures = 0
       } catch (reason) {
@@ -208,7 +225,23 @@ export default function LogsPage() {
     }
   }, [lines])
 
-  const displayed = levelFilter ? lines.filter(line => logLevel(line) === levelFilter) : lines
+  const parsedLines = useMemo<ParsedLogLine[]>(
+    () =>
+      lines.map(text => {
+        const level = logLevel(text)
+        return {
+          text,
+          level,
+          className: level ? LEVEL_TONE_CLASS[level] : 'text-ink',
+        }
+      }),
+    [lines],
+  )
+
+  const displayed = useMemo(
+    () => (levelFilter ? parsedLines.filter(item => item.level === levelFilter) : parsedLines),
+    [parsedLines, levelFilter],
+  )
 
   return (
     <div className="flex flex-col h-[calc(100vh-112px)]">
@@ -223,7 +256,7 @@ export default function LogsPage() {
                   value={selectedLog}
                   onValueChange={name => {
                     pinnedLog.current = liveStream && isActiveLogFile(name, day) ? null : name
-                    setSelectedLog(name)
+                    selectLog(name)
                     setLevelFilter('')
                   }}
                   options={logFiles.map(f => ({ value: f.Name, label: `${f.Name} (${formatBytes(f.Size)})` }))}
@@ -319,9 +352,9 @@ export default function LogsPage() {
         ) : displayed.length === 0 ? (
           <div className="text-ink-faint">{levelFilter ? '无匹配日志' : '日志为空'}</div>
         ) : (
-          displayed.map((line, i) => (
-            <div key={i} className={cn('whitespace-pre-wrap break-all py-0.5', lineToneClass(line))}>
-              {line}
+          displayed.map((item, i) => (
+            <div key={i} className={cn('whitespace-pre-wrap break-all py-0.5', item.className)}>
+              {item.text}
             </div>
           ))
         )}

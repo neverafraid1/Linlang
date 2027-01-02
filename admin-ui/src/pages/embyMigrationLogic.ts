@@ -525,7 +525,24 @@ export function updateMigrationJob(history: MigrationHistory, id: string, data: 
   }
 }
 
-export function finishedMigrationJobs(previous: EmbyImportJob[], next: EmbyImportJob[]) {
-  const active = new Set(next.filter(isMigrationJobActive).map(job => job.Id))
-  return previous.filter(job => isMigrationJobActive(job) && !active.has(job.Id))
+export function finishedMigrationJobs(previous: EmbyImportJob[], next: EmbyImportJob[]): EmbyImportJob[] {
+  let activeIds: Set<string> | null = null
+  let finished: EmbyImportJob[] | null = null
+  for (let i = 0; i < previous.length; i++) {
+    const job = previous[i]
+    if (!isMigrationJobActive(job)) continue
+    const sameSlot = next[i]
+    if (sameSlot && sameSlot.Id === job.Id && isMigrationJobActive(sameSlot)) continue
+    if (!activeIds) {
+      activeIds = new Set<string>()
+      for (const candidate of next) {
+        if (isMigrationJobActive(candidate)) activeIds.add(candidate.Id)
+      }
+    }
+    if (!activeIds.has(job.Id)) {
+      finished ??= []
+      finished.push(job)
+    }
+  }
+  return finished ?? []
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ImgHTMLAttributes, type ReactNode } from 'react'
+import { useState, type ImgHTMLAttributes, type ReactNode } from 'react'
 
 type SafeImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'alt' | 'onError'> & {
   src?: string | null
@@ -7,11 +7,8 @@ type SafeImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'alt' | 
 }
 
 export default function SafeImage({ src, alt, fallback, ...props }: SafeImageProps) {
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    setFailed(false)
-  }, [src])
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const failed = Boolean(src && failedSrc === src)
 
   if (!src || failed) {
     return <>{fallback}</>
@@ -22,7 +19,7 @@ export default function SafeImage({ src, alt, fallback, ...props }: SafeImagePro
       {...props}
       src={src}
       alt={alt}
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
     />
   )
 }

@@ -1,23 +1,8 @@
-import { type FormEvent, useEffect, useMemo, useState } from 'react'
+import { type Dispatch, type FormEvent, type SetStateAction, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import {
-  AlertTriangle,
-  ArrowRightLeft,
-  BarChart3,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  FolderKanban,
-  History,
-  ListVideo,
-  Plus,
-  RefreshCw,
-  Server,
-  Square,
-  Trash2,
-  Users,
-  X,
+  AlertTriangle, ArrowRightLeft, BarChart3, CheckCircle2, ChevronDown, ChevronRight,
+  Download, FolderKanban, History, ListVideo, Plus, RefreshCw, Server, Square, Trash2, Users, X,
 } from 'lucide-react'
 import { useEmbyImportJobs } from './useEmbyImportJobs'
 import {
@@ -30,38 +15,18 @@ import {
   type EmbyMigrationSummary,
 } from '../api'
 import {
-  buildMigrationRequestPayload,
-  buildSubmittedPathMappings,
-  clampTimezoneOffset,
-  collectSelectedPathStatus,
-  defaultPreviewOptions,
-  filterMigrationFailures,
-  getDefaultHistoryDays,
-  getHistoryDaysOptions,
-  getMigrationFailures,
-  getMigrationFailureStageCounts,
-  getMigrationFailureStageLabel,
-  getMigrationJobBadge,
-  getSourceLibraryDisplayMeta,
-  hasUnmappedSameNameWarning,
-  isMigrationJobActive,
-  isMigrationJobFinished,
-  isPathCoveredByMappings,
-  nextSelectionsAfterSubmit,
-  parseTimezoneOffsetInput,
-  shouldAutoExpandPathMapping,
-  validateUserMappingsForSubmit,
+  buildMigrationRequestPayload, buildSubmittedPathMappings, clampTimezoneOffset,
+  collectSelectedPathStatus, defaultPreviewOptions, filterMigrationFailures,
+  getDefaultHistoryDays, getHistoryDaysOptions, getMigrationFailures,
+  getMigrationFailureStageCounts, getMigrationFailureStageLabel, getMigrationJobBadge,
+  getSourceLibraryDisplayMeta, isMigrationJobActive, isMigrationJobFinished,
+  isPathCoveredByMappings, nextSelectionsAfterSubmit, parseTimezoneOffsetInput,
+  shouldAutoExpandPathMapping, validateUserMappingsForSubmit,
 } from './embyMigrationLogic'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
 import { Field, Input } from '../components/ui/input'
-import {
-  AlertBanner,
-  Badge,
-  EmptyState,
-  PageHeader,
-  SectionCard,
-} from '../components/ui/primitives'
+import { AlertBanner, Badge, EmptyState, PageHeader, SectionCard } from '../components/ui/primitives'
 import { SwitchRow } from '../components/ui/switch'
 import { formatDateTime } from '../lib/format'
 import { cn } from '../lib/utils'
@@ -132,10 +97,9 @@ function MigrationFailureDetails({ failures, truncated }: {
 }) {
   const [selectedFailureStage, setSelectedFailureStage] = useState('all')
   const [expanded, setExpanded] = useState(failures.length <= 20)
-  const stageCounts = getMigrationFailureStageCounts(failures)
-  const filter = stageCounts.some(({ stage }) => stage === selectedFailureStage)
-    ? selectedFailureStage
-    : 'all'
+  const stageCounts = useMemo(() => getMigrationFailureStageCounts(failures), [failures])
+  const filter = stageCounts.some(({ stage }) => stage === selectedFailureStage) ? selectedFailureStage : 'all'
+  const filteredFailures = useMemo(() => filterMigrationFailures(failures, filter), [failures, filter])
 
   return (
     <div className="space-y-2 border-t border-line pt-3 text-xs">
@@ -144,12 +108,7 @@ function MigrationFailureDetails({ failures, truncated }: {
           <h3 className="font-semibold text-ink">失败明细（{failures.length} 项）</h3>
           {truncated > 0 && <Badge tone="warning">+ 另有 {truncated} 项未保存</Badge>}
         </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(open => !open)}
-        >
+        <Button variant="ghost" size="sm" aria-expanded={expanded} onClick={() => setExpanded(open => !open)}>
           {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           {expanded ? '收起' : '展开'}
         </Button>
@@ -187,7 +146,7 @@ function MigrationFailureDetails({ failures, truncated }: {
                 </tr>
               </thead>
               <tbody className="divide-y divide-line wrap-anywhere text-ink">
-                {filterMigrationFailures(failures, filter).map((item, index) => (
+                {filteredFailures.map((item, index) => (
                   <tr key={index} className="align-top">
                     <td className="px-3 py-2">
                       <Badge tone="warning">{getMigrationFailureStageLabel(item.Stage)}</Badge>
@@ -221,136 +180,147 @@ function MigrationFailureDetails({ failures, truncated }: {
   )
 }
 
-export default function EmbyMigrationPage() {
+const MigrationUserMappingList = memo(function MigrationUserMappingList({
+  preview, selectedUsers, userMappingMap, submitting, onToggleUser, onChangeUserMapping,
+}: {
+  preview: EmbyMigrationPreview
+  selectedUsers: Set<string>
+  userMappingMap: Record<string, string>
+  submitting: boolean
+  onToggleUser: (id: string) => void
+  onChangeUserMapping: (sourceUserId: string, targetUserId: string) => void
+}) {
+  const { autoResumedSourceIds, existingLowerNames } = useMemo(() => {
+    const resumed = new Set<string>()
+    const lowerNames = new Set<string>()
+    for (const ex of preview.ExistingUsers) {
+      if (ex.SourceServerId === preview.ServerId && ex.SourceUserId != null) resumed.add(ex.SourceUserId)
+      lowerNames.add(ex.Name.toLowerCase())
+    }
+    return { autoResumedSourceIds: resumed, existingLowerNames: lowerNames }
+  }, [preview])
+
+  if (preview.Users.length === 0) {
+    return <EmptyState icon={<Users className="h-6 w-6" />} title="源服务器没有用户" />
+  }
+
+  return (
+    <div className="divide-y divide-line rounded-xl border border-line bg-canvas/40">
+      {preview.Users.map(u => {
+        const checked = selectedUsers.has(u.Id)
+        const mappedTargetId = userMappingMap[u.Id] || ''
+        const unmappedSameName = checked && !mappedTargetId.trim()
+          && !autoResumedSourceIds.has(u.Id) && existingLowerNames.has(u.Name.toLowerCase())
+        return (
+          <div key={u.Id} className="flex flex-col gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <label className="flex cursor-pointer items-center gap-3 text-sm">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-sky-500"
+                checked={checked}
+                disabled={submitting}
+                onChange={() => onToggleUser(u.Id)}
+              />
+              <div className="flex flex-wrap items-center gap-2 font-medium text-ink">
+                <span>{u.Name}</span>
+                <Badge tone={u.Policy?.IsAdministrator ? 'accent' : 'neutral'}>
+                  {u.Policy?.IsAdministrator ? '源管理员' : '普通用户'}
+                </Badge>
+                {unmappedSameName && <Badge tone="warning">本地已有同名用户，未关联将跳过</Badge>}
+              </div>
+            </label>
+
+            <div className="flex items-center gap-2 pl-7 sm:pl-0">
+              <span className="shrink-0 text-xs text-ink-faint">目标：</span>
+              <select
+                value={mappedTargetId}
+                disabled={!checked || submitting}
+                onChange={e => onChangeUserMapping(u.Id, e.target.value)}
+                className="h-8 max-w-64 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink disabled:opacity-45 focus:border-accent focus:outline-none"
+              >
+                <option value="">新建禁用用户（自动续接同源迁移账号）</option>
+                {preview.ExistingUsers.map(ex => (
+                  <option key={ex.Id} value={ex.Id}>
+                    关联已有：{ex.Name}
+                    {ex.IsAdministrator ? '（管理员）' : ''}
+                    {ex.SourceServerId === preview.ServerId && ex.SourceUserId === u.Id ? ' · 曾迁移' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )
+      })}
+    </div>
+  )
+})
+
+const MigrationPreviewPanel = memo(function MigrationPreviewPanel({
+  preview, serverUrl, apiKey, submitting, hasRunningJob, setSubmitting, setError, onSubmitted,
+}: {
+  preview: EmbyMigrationPreview
+  serverUrl: string
+  apiKey: string
+  submitting: boolean
+  hasRunningJob: boolean
+  setSubmitting: Dispatch<SetStateAction<boolean>>
+  setError: Dispatch<SetStateAction<string>>
+  onSubmitted: (job: EmbyImportJob) => void
+}) {
   const feedback = useFeedback()
-  const [serverUrl, setServerUrl] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  const [connecting, setConnecting] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState('')
-
-  const [preview, setPreview] = useState<EmbyMigrationPreview | null>(null)
-  const [selectedLibraries, setSelectedLibraries] = useState<Set<string>>(new Set())
-  const [selectedUsers, setSelectedUsers] = useState<Set<string>>(new Set())
-  // source_user_id -> '' (create new) | target_user_id
-  const [userMappingMap, setUserMappingMap] = useState<Record<string, string>>({})
+  const [selectedLibraries, setSelectedLibraries] = useState(
+    () => new Set(preview.Libraries.filter(l => l.Supported).map(l => l.Id)),
+  )
+  const [selectedUsers, setSelectedUsers] = useState(() => new Set(preview.Users.map(u => u.Id)))
+  const [userMappingMap, setUserMappingMap] = useState<Record<string, string>>(() => {
+    const nextMappings: Record<string, string> = {}
+    for (const srcUser of preview.Users) {
+      const previouslyImported = preview.ExistingUsers.find(
+        ex => ex.SourceServerId === preview.ServerId && ex.SourceUserId === srcUser.Id,
+      )
+      nextMappings[srcUser.Id] = previouslyImported ? previouslyImported.Id : ''
+    }
+    return nextMappings
+  })
   const [pathRows, setPathRows] = useState<Array<{ from: string; to: string }>>([])
-  const [pathMappingExpanded, setPathMappingExpanded] = useState(false)
+  const [pathMappingExpanded, setPathMappingExpanded] = useState(() => {
+    const initialLibs = new Set(preview.Libraries.filter(l => l.Supported).map(l => l.Id))
+    return shouldAutoExpandPathMapping(collectSelectedPathStatus(preview.Libraries, initialLibs), [])
+  })
 
-  // Data module switches
   const [importUserData, setImportUserData] = useState(true)
   const [importPlaylists, setImportPlaylists] = useState(true)
-  const [replaceExistingPlaylists, setReplaceExistingPlaylists] = useState(false)
-  const [importPlaybackHistory, setImportPlaybackHistory] = useState(false)
-  const [playbackHistoryDays, setPlaybackHistoryDays] = useState(90)
-  const [sourceTzInput, setSourceTzInput] = useState(() =>
-    String(clampTimezoneOffset(-new Date().getTimezoneOffset())),
+  const [replaceExistingPlaylists, setReplaceExistingPlaylists] = useState(
+    () => defaultPreviewOptions(-new Date().getTimezoneOffset()).replaceExistingPlaylists,
+  )
+  const [importPlaybackHistory, setImportPlaybackHistory] = useState(
+    () => defaultPreviewOptions(-new Date().getTimezoneOffset()).importPlaybackHistory,
+  )
+  const [playbackHistoryDays, setPlaybackHistoryDays] = useState(
+    () => getDefaultHistoryDays(preview.CurrentPlaybackRetentionDays),
+  )
+  const [sourceTzInput, setSourceTzInput] = useState(
+    () => String(defaultPreviewOptions(-new Date().getTimezoneOffset()).sourceTzOffsetMinutes),
   )
 
-  const {
-    jobs, activeJobId, setActiveJobId, hasRunningJob, cancellingJobIds,
-    loadingJobs, jobsError, syncJobs, trackSubmittedJob, handleCancelJob, handleDeleteJob,
-    loadMoreHistory, hasMoreHistory, loadingMoreHistory, historyError,
-  } = useEmbyImportJobs()
-
-  // Clear in-memory API key on unmount.
-  useEffect(() => {
-    return () => {
-      setApiKey('')
-    }
-  }, [])
-
-  const activeJob = useMemo(
-    () => jobs.find(j => j.Id === activeJobId) ?? null,
-    [jobs, activeJobId],
-  )
-
-  const { items: failures, truncated } = useMemo(
-    () => getMigrationFailures(activeJob?.SummaryJson),
-    [activeJob?.SummaryJson],
-  )
-
-  const supportedLibraries = useMemo(
-    () => preview?.Libraries.filter(l => l.Supported) ?? [],
-    [preview],
-  )
-
+  const supportedLibraries = useMemo(() => preview.Libraries.filter(l => l.Supported), [preview.Libraries])
   const selectedPathStatus = useMemo(
-    () => collectSelectedPathStatus(preview?.Libraries ?? [], selectedLibraries),
-    [preview, selectedLibraries],
+    () => collectSelectedPathStatus(preview.Libraries, selectedLibraries),
+    [preview.Libraries, selectedLibraries],
   )
-
   const uncoveredMissingLocations = useMemo(
-    () =>
-      selectedPathStatus.missingLocations.filter(
-        loc => !isPathCoveredByMappings(loc, pathRows),
-      ),
+    () => selectedPathStatus.missingLocations.filter(loc => !isPathCoveredByMappings(loc, pathRows)),
     [selectedPathStatus.missingLocations, pathRows],
   )
-
   const historyDaysOptions = useMemo(
-    () => getHistoryDaysOptions(preview?.CurrentPlaybackRetentionDays ?? 0),
-    [preview?.CurrentPlaybackRetentionDays],
+    () => getHistoryDaysOptions(preview.CurrentPlaybackRetentionDays),
+    [preview.CurrentPlaybackRetentionDays],
   )
-
-  function clearPreviewState() {
-    setPreview(null)
-    setSelectedLibraries(new Set())
-    setSelectedUsers(new Set())
-    setUserMappingMap({})
-    setPathRows([])
-    setPathMappingExpanded(false)
-    const defaults = defaultPreviewOptions(-new Date().getTimezoneOffset())
-    setImportPlaybackHistory(defaults.importPlaybackHistory)
-    setReplaceExistingPlaylists(defaults.replaceExistingPlaylists)
-    setSourceTzInput(String(defaults.sourceTzOffsetMinutes))
-  }
-
-  async function handleConnect(event: FormEvent) {
-    event.preventDefault()
-    setConnecting(true)
-    setError('')
-    clearPreviewState()
-    try {
-      const result = await api.previewEmbyMigration(serverUrl.trim(), apiKey.trim())
-      const initialLibraries = new Set(
-        result.Libraries.filter(l => l.Supported).map(l => l.Id),
-      )
-      setPreview(result)
-      setSelectedLibraries(initialLibraries)
-      setSelectedUsers(new Set(result.Users.map(u => u.Id)))
-
-      // Pre-populate mappings ONLY for users previously imported from this exact source server.
-      const nextMappings: Record<string, string> = {}
-      for (const srcUser of result.Users) {
-        const previouslyImported = result.ExistingUsers.find(
-          existing =>
-            existing.SourceServerId === result.ServerId &&
-            existing.SourceUserId === srcUser.Id,
-        )
-        nextMappings[srcUser.Id] = previouslyImported ? previouslyImported.Id : ''
-      }
-      setUserMappingMap(nextMappings)
-
-      const initialPathStatus = collectSelectedPathStatus(result.Libraries, initialLibraries)
-      setPathRows([])
-      setPathMappingExpanded(shouldAutoExpandPathMapping(initialPathStatus, []))
-
-      setPlaybackHistoryDays(getDefaultHistoryDays(result.CurrentPlaybackRetentionDays))
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '无法连接源 Emby 服务器')
-    } finally {
-      setConnecting(false)
-    }
-  }
 
   function updateSelectedLibraries(next: Set<string>) {
     setSelectedLibraries(next)
-    if (preview) {
-      const nextStatus = collectSelectedPathStatus(preview.Libraries, next)
-      if (nextStatus.missingLocations.length > 0) {
-        setPathMappingExpanded(true)
-      }
+    if (collectSelectedPathStatus(preview.Libraries, next).missingLocations.length > 0) {
+      setPathMappingExpanded(true)
     }
   }
 
@@ -363,44 +333,40 @@ export default function EmbyMigrationPage() {
 
   function addMissingPathRow(sourcePath: string) {
     setPathMappingExpanded(true)
-    setPathRows(curr => {
-      if (curr.some(row => row.from.trim() === sourcePath)) return curr
-      return [...curr, { from: sourcePath, to: '' }]
-    })
+    setPathRows(curr => (curr.some(row => row.from.trim() === sourcePath) ? curr : [...curr, { from: sourcePath, to: '' }]))
   }
 
-  function toggleUser(id: string) {
+  const toggleUser = useCallback((id: string) => {
     setSelectedUsers(curr => {
       const next = new Set(curr)
       if (next.has(id)) next.delete(id)
       else next.add(id)
       return next
     })
-  }
+  }, [])
+
+  const changeUserMapping = useCallback((sourceUserId: string, targetUserId: string) => {
+    setUserMappingMap(curr => ({ ...curr, [sourceUserId]: targetUserId }))
+  }, [])
 
   async function handleStartMigration() {
-    if (!preview) return
     const libIds = Array.from(selectedLibraries)
     const userIds = Array.from(selectedUsers)
     if (libIds.length === 0 && userIds.length === 0) {
       setError('请至少选择一个媒体库或用户')
       return
     }
-
     const pathRes = buildSubmittedPathMappings(pathRows, preview, selectedLibraries)
     if (!pathRes.ok) {
       setError(pathRes.error)
       return
     }
-
     const mappingRes = validateUserMappingsForSubmit(preview, userIds, userMappingMap)
     if (!mappingRes.ok) {
       setError(mappingRes.error)
       return
     }
-
-    const enableHistory =
-      userIds.length > 0 && preview.PlaybackReportingAvailable && importPlaybackHistory
+    const enableHistory = userIds.length > 0 && preview.PlaybackReportingAvailable && importPlaybackHistory
     let parsedTzOffset = clampTimezoneOffset(-new Date().getTimezoneOffset())
     if (enableHistory) {
       const parsed = parseTimezoneOffsetInput(sourceTzInput)
@@ -416,22 +382,13 @@ export default function EmbyMigrationPage() {
     try {
       const accepted = await api.importEmbyMigration(
         buildMigrationRequestPayload({
-          serverUrl,
-          apiKey,
-          preview,
-          libraryIds: libIds,
-          userIds,
-          pathMappings: pathRes.mappings,
-          userMappings: mappingRes.mappings,
-          importUserData,
-          importPlaylists,
-          replaceExistingPlaylists,
-          importPlaybackHistory,
-          playbackHistoryDays,
-          sourceTzOffsetMinutes: parsedTzOffset,
+          serverUrl, apiKey, preview, libraryIds: libIds, userIds,
+          pathMappings: pathRes.mappings, userMappings: mappingRes.mappings,
+          importUserData, importPlaylists, replaceExistingPlaylists,
+          importPlaybackHistory, playbackHistoryDays, sourceTzOffsetMinutes: parsedTzOffset,
         }),
       )
-      const optimisticJob: EmbyImportJob = {
+      onSubmitted({
         Id: accepted.Id,
         Scope: libIds.length > 0 && userIds.length > 0 ? 'Full' : libIds.length > 0 ? 'Libraries' : 'UsersAndData',
         SourceUrl: serverUrl.trim(),
@@ -451,17 +408,8 @@ export default function EmbyMigrationPage() {
         StartedAt: null,
         CompletedAt: null,
         Libraries: [],
-      }
-      trackSubmittedJob(optimisticJob)
-      // Keep API key and preview alive for the lifetime of this page (cleared on
-      // unmount or manual clear) so administrators can migrate libraries in batches
-      // without re-pasting credentials each time.
-      const nextSelections = nextSelectionsAfterSubmit(
-        selectedLibraries,
-        libIds,
-        selectedUsers,
-        userIds,
-      )
+      })
+      const nextSelections = nextSelectionsAfterSubmit(selectedLibraries, libIds, selectedUsers, userIds)
       updateSelectedLibraries(nextSelections.selectedLibraries)
       setSelectedUsers(nextSelections.selectedUsers)
       feedback.toast.success('迁移任务已启动，可在下方实时查看进度')
@@ -472,23 +420,367 @@ export default function EmbyMigrationPage() {
     }
   }
 
-  const retentionExceedsWarning =
-    preview &&
-    importPlaybackHistory &&
-    preview.CurrentPlaybackRetentionDays > 0 &&
-    playbackHistoryDays > preview.CurrentPlaybackRetentionDays
+  const retentionExceedsWarning = importPlaybackHistory
+    && preview.CurrentPlaybackRetentionDays > 0
+    && playbackHistoryDays > preview.CurrentPlaybackRetentionDays
+
+  return (
+    <div className="space-y-5">
+      <SectionCard
+        title={`1. 媒体库与合集（已选 ${selectedLibraries.size} / ${supportedLibraries.length}）`}
+        icon={<FolderKanban className="h-4 w-4" />}
+        action={
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={() => updateSelectedLibraries(new Set(supportedLibraries.map(l => l.Id)))}>
+              全选
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => updateSelectedLibraries(new Set())}>
+              全不选
+            </Button>
+          </div>
+        }
+      >
+        <p className="mb-3 text-xs text-ink-muted">
+          可选择全部或部分电影、剧集、合集库导入（含元数据、媒体流、章节、演员与图片）。若已建好媒体库，也可全部取消勾选，仅迁移下方用户与观影数据。
+        </p>
+        {preview.Libraries.length === 0 ? (
+          <EmptyState icon={<FolderKanban className="h-6 w-6" />} title="源服务器没有媒体库" />
+        ) : (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {preview.Libraries.map(lib => {
+              const checked = lib.Supported && selectedLibraries.has(lib.Id)
+              const display = getSourceLibraryDisplayMeta(lib)
+              return (
+                <label
+                  key={lib.Id}
+                  className={cn(
+                    'flex items-center gap-3 rounded-xl border border-line px-3.5 py-2.5 text-sm transition-colors',
+                    lib.Supported
+                      ? 'cursor-pointer hover:bg-subtle'
+                      : display.isPlaylists
+                        ? 'cursor-default bg-subtle/40 opacity-85'
+                        : 'cursor-not-allowed opacity-45',
+                    checked && 'border-accent/60 bg-accent-soft/40',
+                  )}
+                >
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-sky-500"
+                    checked={checked}
+                    disabled={!lib.Supported || submitting}
+                    onChange={() => toggleLibrary(lib.Id)}
+                  />
+                  <SourceLibraryImage library={lib} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-medium text-ink">{lib.Name}</span>
+                      {display.badge && <Badge tone={display.badge.tone} className="shrink-0">{display.badge.label}</Badge>}
+                    </div>
+                    <div className="truncate text-xs text-ink-muted" title={display.subtitle}>{display.subtitle}</div>
+                  </div>
+                </label>
+              )
+            })}
+          </div>
+        )}
+
+        <div className="mt-5 border-t border-line pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink hover:text-accent"
+                  onClick={() => setPathMappingExpanded(open => !open)}
+                >
+                  {pathMappingExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  路径映射（源 Emby 路径 → Linlang 容器路径）
+                </button>
+                {selectedPathStatus.missingLocations.length > 0 ? (
+                  uncoveredMissingLocations.length === 0 ? (
+                    <Badge tone="success">已为缺失路径配置映射</Badge>
+                  ) : (
+                    <Badge tone="warning">检测到 {uncoveredMissingLocations.length} 个源路径在当前容器内不存在</Badge>
+                  )
+                ) : selectedPathStatus.totalLocations > 0 ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-500">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    源路径与当前容器一致，无需映射
+                  </span>
+                ) : (
+                  <span className="text-xs text-ink-faint">未选择带目录的媒体库（纯用户迁移可按需展开配置）</span>
+                )}
+              </div>
+              <div className="text-[11px] text-ink-faint">
+                路径映射仅在 Linlang 容器内挂载路径与源 Emby 不一致时用于路径前缀替换（不会修改 docker-compose.yml 挂载）；路径一致时留空即可。
+              </div>
+            </div>
+            <Button variant="ghost" size="sm" onClick={() => setPathMappingExpanded(open => !open)}>
+              {pathMappingExpanded ? '收起' : '手动配置映射'}
+            </Button>
+          </div>
+
+          {pathMappingExpanded && (
+            <div className="mt-3 space-y-3">
+              {selectedPathStatus.missingLocations.length > 0 && (
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs">
+                  <div className="flex items-start gap-2 font-medium text-amber-500">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>
+                      以下已选媒体库的源路径在当前 Linlang 容器内不存在，请补充路径前缀映射，或调整 docker-compose.yml 挂载后重新读取：
+                    </span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5 pl-6">
+                    {selectedPathStatus.missingLocations.map(loc => {
+                      const covered = isPathCoveredByMappings(loc, pathRows)
+                      return (
+                        <button
+                          key={loc}
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => addMissingPathRow(loc)}
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                            covered
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                              : 'border-amber-500/40 bg-surface text-ink hover:border-accent',
+                          )}
+                          title={covered ? '已匹配下方路径映射' : '点击填入下方映射列表'}
+                        >
+                          <span>{loc}</span>
+                          {covered ? <CheckCircle2 className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0 text-amber-500" />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] text-ink-faint">
+                  示例：源路径 <code className="font-mono">/strm/电影</code> → 目标路径{' '}
+                  <code className="font-mono">/media/电影</code>（支持按父目录前缀批量替换）。
+                </div>
+                <Button variant="secondary" size="sm" disabled={submitting} onClick={() => setPathRows(rows => [...rows, { from: '', to: '' }])}>
+                  <Plus className="h-3.5 w-3.5" />
+                  添加映射
+                </Button>
+              </div>
+
+              {pathRows.length === 0 ? (
+                <div className="text-xs text-ink-faint">
+                  当前未配置路径映射（路径一致时无需添加；如需前缀替换可点击上方「添加映射」或点击缺失路径快速填入）。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {pathRows.map((row, idx) => (
+                    <div key={idx} className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                      <Input
+                        value={row.from}
+                        onChange={e => setPathRows(curr => curr.map((item, i) => (i === idx ? { ...item, from: e.target.value } : item)))}
+                        placeholder="源 Emby 路径，如 /strm/电影"
+                        className="font-mono text-xs"
+                        disabled={submitting}
+                      />
+                      <Input
+                        value={row.to}
+                        onChange={e => setPathRows(curr => curr.map((item, i) => (i === idx ? { ...item, to: e.target.value } : item)))}
+                        placeholder="Linlang 容器路径，如 /media/电影"
+                        className="font-mono text-xs"
+                        disabled={submitting}
+                      />
+                      <Button variant="ghost" size="sm" disabled={submitting} onClick={() => setPathRows(curr => curr.filter((_, i) => i !== idx))}>
+                        <X className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </SectionCard>
+
+      <SectionCard
+        title={`2. 用户与个人数据（已选 ${selectedUsers.size} / ${preview.Users.length}）`}
+        icon={<Users className="h-4 w-4" />}
+        action={
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={() => setSelectedUsers(new Set(preview.Users.map(u => u.Id)))}>
+              全选
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setSelectedUsers(new Set())}>
+              全不选
+            </Button>
+          </div>
+        }
+      >
+        <p className="mb-3 text-xs text-ink-muted">
+          新建账号采用随机不可知密码并默认禁用（重设密码后启用）；关联已有 Linlang 账号时仅同步下方勾选的个人数据，<strong>绝不修改</strong>其密码、启用状态或权限策略。
+        </p>
+        <MigrationUserMappingList
+          preview={preview}
+          selectedUsers={selectedUsers}
+          userMappingMap={userMappingMap}
+          submitting={submitting}
+          onToggleUser={toggleUser}
+          onChangeUserMapping={changeUserMapping}
+        />
+
+        <div className="mt-5 space-y-1 border-t border-line pt-4">
+          <SwitchRow
+            label="同步观影记录、播放进度与收藏"
+            hint="包含已看状态、播放次数、继续观看进度、影片/剧集收藏与合集收藏；采用时间感知非破坏合并，绝不恢复本地主动标记的未看状态或覆盖更新的进度。"
+            checked={importUserData}
+            disabled={selectedUsers.size === 0 || submitting}
+            onCheckedChange={setImportUserData}
+          />
+          <SwitchRow
+            label="同步个人视频播放列表"
+            hint="迁移视频播放列表与精确条目顺序（保留重复项）；跳过纯音频列表。"
+            checked={importPlaylists}
+            disabled={selectedUsers.size === 0 || submitting}
+            onCheckedChange={checked => {
+              setImportPlaylists(checked)
+              if (!checked) setReplaceExistingPlaylists(false)
+            }}
+          />
+          {importPlaylists && (
+            <div className="pl-4">
+              <SwitchRow
+                label="覆盖已导入的播放列表"
+                hint="默认关闭以保护你在 Linlang 中的本地编辑；开启后仅在源列表完整解析成功时才替换成员。"
+                checked={replaceExistingPlaylists}
+                disabled={selectedUsers.size === 0 || submitting}
+                onCheckedChange={setReplaceExistingPlaylists}
+              />
+            </div>
+          )}
+          <SwitchRow
+            label="导入 Playback Reporting 播放统计历史"
+            hint={
+              preview.PlaybackReportingAvailable
+                ? '检测到源 Emby 可用官方 Playback Reporting 只读接口，可按日期分片幂等导入到 Linlang 播放统计。'
+                : '源 Emby 未检测到可用的 Playback Reporting 接口（可能未安装或权限不足）。'
+            }
+            checked={preview.PlaybackReportingAvailable && importPlaybackHistory}
+            disabled={!preview.PlaybackReportingAvailable || selectedUsers.size === 0 || submitting}
+            onCheckedChange={setImportPlaybackHistory}
+          />
+
+          {preview.PlaybackReportingAvailable && importPlaybackHistory && (
+            <div className="mt-3 space-y-3 rounded-xl border border-line bg-subtle/40 p-3.5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-ink">导入历史范围</label>
+                  <select
+                    value={playbackHistoryDays}
+                    disabled={submitting}
+                    onChange={e => setPlaybackHistoryDays(Number(e.target.value))}
+                    className="mt-1.5 h-9 w-full rounded-lg border border-line bg-surface px-3 text-xs text-ink focus:border-accent focus:outline-none"
+                  >
+                    {historyDaysOptions.map(opt => (
+                      <option key={opt.days} value={opt.days}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-ink">
+                    源服务器时区偏移（分钟，如 UTC+8 为 480、UTC-5 为 -300）
+                  </label>
+                  <Input
+                    type="text"
+                    inputMode="numeric"
+                    value={sourceTzInput}
+                    disabled={submitting}
+                    onChange={e => setSourceTzInput(e.target.value)}
+                    onBlur={() => {
+                      const parsed = parseTimezoneOffsetInput(sourceTzInput)
+                      if (parsed !== null) setSourceTzInput(String(parsed))
+                    }}
+                    className="mt-1.5 h-9 text-xs"
+                  />
+                </div>
+              </div>
+              {retentionExceedsWarning && (
+                <AlertBanner tone="info" className="mb-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      当前 Linlang 播放统计保留天数为 {preview.CurrentPlaybackRetentionDays}{' '}
+                      天，超出部分会在下次每日清理任务运行时被清除。
+                    </span>
+                    <Link to="/playback-stats" className="font-medium underline underline-offset-2">
+                      前往「播放统计 → 统计设置」调大保留天数
+                    </Link>
+                  </div>
+                </AlertBanner>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="mt-5 flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
+          <Button
+            variant="primary"
+            disabled={submitting || hasRunningJob || (selectedLibraries.size === 0 && selectedUsers.size === 0)}
+            onClick={() => void handleStartMigration()}
+          >
+            <Download className="h-4 w-4" />
+            {submitting ? '正在提交任务...' : '一键开始迁移'}
+          </Button>
+        </div>
+      </SectionCard>
+    </div>
+  )
+})
+
+export default function EmbyMigrationPage() {
+  const [serverUrl, setServerUrl] = useState('')
+  const [apiKey, setApiKey] = useState('')
+  const [connecting, setConnecting] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+  const [previewState, setPreviewState] = useState<{ session: number; data: EmbyMigrationPreview } | null>(null)
+  const previewSessionRef = useRef(0)
+  const preview = previewState?.data ?? null
+
+  const {
+    jobs, activeJobId, setActiveJobId, hasRunningJob, cancellingJobIds,
+    loadingJobs, jobsError, syncJobs, trackSubmittedJob, handleCancelJob, handleDeleteJob,
+    loadMoreHistory, hasMoreHistory, loadingMoreHistory, historyError,
+  } = useEmbyImportJobs()
+
+  useEffect(() => () => { setApiKey('') }, [])
+
+  const activeJob = useMemo(() => jobs.find(j => j.Id === activeJobId) ?? null, [jobs, activeJobId])
+  const activeJobBadge = useMemo(() => (activeJob ? getMigrationJobBadge(activeJob) : null), [activeJob])
+  const { items: failures, truncated } = useMemo(
+    () => getMigrationFailures(activeJob?.SummaryJson),
+    [activeJob?.SummaryJson],
+  )
+
+  async function handleConnect(event: FormEvent) {
+    event.preventDefault()
+    setConnecting(true)
+    setError('')
+    setPreviewState(null)
+    try {
+      const result = await api.previewEmbyMigration(serverUrl.trim(), apiKey.trim())
+      setPreviewState({ session: ++previewSessionRef.current, data: result })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '无法连接源 Emby 服务器')
+    } finally {
+      setConnecting(false)
+    }
+  }
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Emby 一键迁移"
         actions={
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => syncJobs(true)}
-            disabled={loadingJobs}
-          >
+          <Button variant="secondary" size="sm" onClick={() => syncJobs(true)} disabled={loadingJobs}>
             <RefreshCw className={cn('h-3.5 w-3.5', loadingJobs && 'animate-spin')} />
             刷新任务
           </Button>
@@ -498,7 +790,6 @@ export default function EmbyMigrationPage() {
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
       {jobsError && <AlertBanner tone="error">{jobsError}</AlertBanner>}
 
-      {/* ── Step 0: 源 Emby 连接 ─────────────────────────────── */}
       <SectionCard
         title="连接源 Emby 服务器"
         icon={<Server className="h-4 w-4" />}
@@ -509,9 +800,7 @@ export default function EmbyMigrationPage() {
                 {preview.ServerName}
                 {preview.ServerVersion ? ` · v${preview.ServerVersion}` : ''}
               </Badge>
-              {preview.PlaybackReportingAvailable && (
-                <Badge tone="accent">已检测到 Playback Reporting</Badge>
-              )}
+              {preview.PlaybackReportingAvailable && <Badge tone="accent">已检测到 Playback Reporting</Badge>}
             </div>
           )
         }
@@ -523,7 +812,7 @@ export default function EmbyMigrationPage() {
                 value={serverUrl}
                 onChange={e => {
                   setServerUrl(e.target.value)
-                  if (preview) clearPreviewState()
+                  if (previewState) setPreviewState(null)
                 }}
                 placeholder="http://192.168.1.10:8096"
                 disabled={connecting || submitting}
@@ -536,7 +825,7 @@ export default function EmbyMigrationPage() {
                 value={apiKey}
                 onChange={e => {
                   setApiKey(e.target.value)
-                  if (preview) clearPreviewState()
+                  if (previewState) setPreviewState(null)
                 }}
                 autoComplete="off"
                 disabled={connecting || submitting}
@@ -545,11 +834,7 @@ export default function EmbyMigrationPage() {
             </Field>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <Button
-              type="submit"
-              variant="secondary"
-              disabled={connecting || submitting || !serverUrl.trim() || !apiKey.trim()}
-            >
+            <Button type="submit" variant="secondary" disabled={connecting || submitting || !serverUrl.trim() || !apiKey.trim()}>
               <ArrowRightLeft className="h-4 w-4" />
               {connecting ? '正在连接读取...' : preview ? '重新读取源服务器' : '连接并读取可迁移项'}
             </Button>
@@ -561,7 +846,7 @@ export default function EmbyMigrationPage() {
                 disabled={connecting || submitting}
                 onClick={() => {
                   setApiKey('')
-                  clearPreviewState()
+                  setPreviewState(null)
                 }}
               >
                 <X className="h-3.5 w-3.5" />
@@ -569,462 +854,27 @@ export default function EmbyMigrationPage() {
               </Button>
             )}
             {hasRunningJob && (
-              <span className="text-xs text-amber-500">
-                当前已有运行中的迁移任务，请等待完成后再发起新任务。
-              </span>
+              <span className="text-xs text-amber-500">当前已有运行中的迁移任务，请等待完成后再发起新任务。</span>
             )}
           </div>
         </form>
       </SectionCard>
 
-      {/* ── 配置区（预览成功后展开）─────────────────────────────── */}
-      {preview && (
-        <div className="space-y-5">
-          {/* Step 1: 媒体库与合集 */}
-          <SectionCard
-            title={`1. 媒体库与合集（已选 ${selectedLibraries.size} / ${supportedLibraries.length}）`}
-            icon={<FolderKanban className="h-4 w-4" />}
-            action={
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() =>
-                    updateSelectedLibraries(new Set(supportedLibraries.map(l => l.Id)))
-                  }
-                >
-                  全选
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => updateSelectedLibraries(new Set())}
-                >
-                  全不选
-                </Button>
-              </div>
-            }
-          >
-            <p className="mb-3 text-xs text-ink-muted">
-              可选择全部或部分电影、剧集、合集库导入（含元数据、媒体流、章节、演员与图片）。若已建好媒体库，也可全部取消勾选，仅迁移下方用户与观影数据。
-            </p>
-            {preview.Libraries.length === 0 ? (
-              <EmptyState icon={<FolderKanban className="h-6 w-6" />} title="源服务器没有媒体库" />
-            ) : (
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {preview.Libraries.map(lib => {
-                  const checked = lib.Supported && selectedLibraries.has(lib.Id)
-                  const display = getSourceLibraryDisplayMeta(lib)
-                  return (
-                    <label
-                      key={lib.Id}
-                      className={cn(
-                        'flex items-center gap-3 rounded-xl border border-line px-3.5 py-2.5 text-sm transition-colors',
-                        lib.Supported
-                          ? 'cursor-pointer hover:bg-subtle'
-                          : display.isPlaylists
-                            ? 'cursor-default bg-subtle/40 opacity-85'
-                            : 'cursor-not-allowed opacity-45',
-                        checked && 'border-accent/60 bg-accent-soft/40',
-                      )}
-                    >
-                      <input
-                        type="checkbox"
-                        className="h-4 w-4 accent-sky-500"
-                        checked={checked}
-                        disabled={!lib.Supported || submitting}
-                        onChange={() => toggleLibrary(lib.Id)}
-                      />
-                      <SourceLibraryImage library={lib} />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="truncate font-medium text-ink">{lib.Name}</span>
-                          {display.badge && (
-                            <Badge tone={display.badge.tone} className="shrink-0">
-                              {display.badge.label}
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="truncate text-xs text-ink-muted" title={display.subtitle}>
-                          {display.subtitle}
-                        </div>
-                      </div>
-                    </label>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* 独立路径映射区（按容器路径探测结果智能展开/折叠） */}
-            <div className="mt-5 border-t border-line pt-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink hover:text-accent"
-                      onClick={() => setPathMappingExpanded(open => !open)}
-                    >
-                      {pathMappingExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      )}
-                      路径映射（源 Emby 路径 → Linlang 容器路径）
-                    </button>
-                    {selectedPathStatus.missingLocations.length > 0 ? (
-                      uncoveredMissingLocations.length === 0 ? (
-                        <Badge tone="success">已为缺失路径配置映射</Badge>
-                      ) : (
-                        <Badge tone="warning">
-                          检测到 {uncoveredMissingLocations.length} 个源路径在当前容器内不存在
-                        </Badge>
-                      )
-                    ) : selectedPathStatus.totalLocations > 0 ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-500">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        源路径与当前容器一致，无需映射
-                      </span>
-                    ) : (
-                      <span className="text-xs text-ink-faint">
-                        未选择带目录的媒体库（纯用户迁移可按需展开配置）
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] text-ink-faint">
-                    路径映射仅在 Linlang 容器内挂载路径与源 Emby 不一致时用于路径前缀替换（不会修改 docker-compose.yml 挂载）；路径一致时留空即可。
-                  </div>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setPathMappingExpanded(open => !open)}
-                >
-                  {pathMappingExpanded ? '收起' : '手动配置映射'}
-                </Button>
-              </div>
-
-              {pathMappingExpanded && (
-                <div className="mt-3 space-y-3">
-                  {selectedPathStatus.missingLocations.length > 0 && (
-                    <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs">
-                      <div className="flex items-start gap-2 font-medium text-amber-500">
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                        <span>
-                          以下已选媒体库的源路径在当前 Linlang 容器内不存在，请补充路径前缀映射，或调整 docker-compose.yml 挂载后重新读取：
-                        </span>
-                      </div>
-                      <div className="mt-2 flex flex-wrap gap-1.5 pl-6">
-                        {selectedPathStatus.missingLocations.map(loc => {
-                          const covered = isPathCoveredByMappings(loc, pathRows)
-                          return (
-                            <button
-                              key={loc}
-                              type="button"
-                              disabled={submitting}
-                              onClick={() => addMissingPathRow(loc)}
-                              className={cn(
-                                'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors',
-                                covered
-                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
-                                  : 'border-amber-500/40 bg-surface text-ink hover:border-accent',
-                              )}
-                              title={covered ? '已匹配下方路径映射' : '点击填入下方映射列表'}
-                            >
-                              <span>{loc}</span>
-                              {covered ? (
-                                <CheckCircle2 className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <Plus className="h-3 w-3 shrink-0 text-amber-500" />
-                              )}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-[11px] text-ink-faint">
-                      示例：源路径 <code className="font-mono">/strm/电影</code> → 目标路径{' '}
-                      <code className="font-mono">/media/电影</code>（支持按父目录前缀批量替换）。
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={submitting}
-                      onClick={() => setPathRows(rows => [...rows, { from: '', to: '' }])}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      添加映射
-                    </Button>
-                  </div>
-
-                  {pathRows.length === 0 ? (
-                    <div className="text-xs text-ink-faint">
-                      当前未配置路径映射（路径一致时无需添加；如需前缀替换可点击上方「添加映射」或点击缺失路径快速填入）。
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {pathRows.map((row, idx) => (
-                        <div key={idx} className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_1fr_auto]">
-                          <Input
-                            value={row.from}
-                            onChange={e =>
-                              setPathRows(curr =>
-                                curr.map((item, i) => (i === idx ? { ...item, from: e.target.value } : item)),
-                              )
-                            }
-                            placeholder="源 Emby 路径，如 /strm/电影"
-                            className="font-mono text-xs"
-                            disabled={submitting}
-                          />
-                          <Input
-                            value={row.to}
-                            onChange={e =>
-                              setPathRows(curr =>
-                                curr.map((item, i) => (i === idx ? { ...item, to: e.target.value } : item)),
-                              )
-                            }
-                            placeholder="Linlang 容器路径，如 /media/电影"
-                            className="font-mono text-xs"
-                            disabled={submitting}
-                          />
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={submitting}
-                            onClick={() => setPathRows(curr => curr.filter((_, i) => i !== idx))}
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </SectionCard>
-
-          {/* Step 2: 用户与个人数据 */}
-          <SectionCard
-            title={`2. 用户与个人数据（已选 ${selectedUsers.size} / ${preview.Users.length}）`}
-            icon={<Users className="h-4 w-4" />}
-            action={
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setSelectedUsers(new Set(preview.Users.map(u => u.Id)))}
-                >
-                  全选
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setSelectedUsers(new Set())}
-                >
-                  全不选
-                </Button>
-              </div>
-            }
-          >
-            <p className="mb-3 text-xs text-ink-muted">
-              新建账号采用随机不可知密码并默认禁用（重设密码后启用）；关联已有 Linlang 账号时仅同步下方勾选的个人数据，<strong>绝不修改</strong>其密码、启用状态或权限策略。
-            </p>
-            {preview.Users.length === 0 ? (
-              <EmptyState icon={<Users className="h-6 w-6" />} title="源服务器没有用户" />
-            ) : (
-              <div className="divide-y divide-line rounded-xl border border-line bg-canvas/40">
-                {preview.Users.map(u => {
-                  const checked = selectedUsers.has(u.Id)
-                  const mappedTargetId = userMappingMap[u.Id] || ''
-                  const unmappedSameName = hasUnmappedSameNameWarning(
-                    preview,
-                    u,
-                    checked,
-                    mappedTargetId,
-                  )
-                  return (
-                    <div
-                      key={u.Id}
-                      className="flex flex-col gap-2 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <label className="flex cursor-pointer items-center gap-3 text-sm">
-                        <input
-                          type="checkbox"
-                          className="h-4 w-4 accent-sky-500"
-                          checked={checked}
-                          disabled={submitting}
-                          onChange={() => toggleUser(u.Id)}
-                        />
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2 font-medium text-ink">
-                            <span>{u.Name}</span>
-                            <Badge tone={u.Policy?.IsAdministrator ? 'accent' : 'neutral'}>
-                              {u.Policy?.IsAdministrator ? '源管理员' : '普通用户'}
-                            </Badge>
-                            {unmappedSameName && (
-                              <Badge tone="warning">
-                                本地已有同名用户，未关联将跳过
-                              </Badge>
-                            )}
-                          </div>
-                        </div>
-                      </label>
-
-                      <div className="flex items-center gap-2 pl-7 sm:pl-0">
-                        <span className="shrink-0 text-xs text-ink-faint">目标：</span>
-                        <select
-                          value={mappedTargetId}
-                          disabled={!checked || submitting}
-                          onChange={e =>
-                            setUserMappingMap(curr => ({ ...curr, [u.Id]: e.target.value }))
-                          }
-                          className="h-8 max-w-64 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink disabled:opacity-45 focus:border-accent focus:outline-none"
-                        >
-                          <option value="">新建禁用用户（自动续接同源迁移账号）</option>
-                          {preview.ExistingUsers.map(ex => (
-                            <option key={ex.Id} value={ex.Id}>
-                              关联已有：{ex.Name}
-                              {ex.IsAdministrator ? '（管理员）' : ''}
-                              {ex.SourceServerId === preview.ServerId && ex.SourceUserId === u.Id
-                                ? ' · 曾迁移'
-                                : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* 数据模块开关 */}
-            <div className="mt-5 space-y-1 border-t border-line pt-4">
-              <SwitchRow
-                label="同步观影记录、播放进度与收藏"
-                hint="包含已看状态、播放次数、继续观看进度、影片/剧集收藏与合集收藏；采用时间感知非破坏合并，绝不恢复本地主动标记的未看状态或覆盖更新的进度。"
-                checked={importUserData}
-                disabled={selectedUsers.size === 0 || submitting}
-                onCheckedChange={setImportUserData}
-              />
-              <SwitchRow
-                label="同步个人视频播放列表"
-                hint="迁移视频播放列表与精确条目顺序（保留重复项）；跳过纯音频列表。"
-                checked={importPlaylists}
-                disabled={selectedUsers.size === 0 || submitting}
-                onCheckedChange={checked => {
-                  setImportPlaylists(checked)
-                  if (!checked) setReplaceExistingPlaylists(false)
-                }}
-              />
-              {importPlaylists && (
-                <div className="pl-4">
-                  <SwitchRow
-                    label="覆盖已导入的播放列表"
-                    hint="默认关闭以保护你在 Linlang 中的本地编辑；开启后仅在源列表完整解析成功时才替换成员。"
-                    checked={replaceExistingPlaylists}
-                    disabled={selectedUsers.size === 0 || submitting}
-                    onCheckedChange={setReplaceExistingPlaylists}
-                  />
-                </div>
-              )}
-              <SwitchRow
-                label="导入 Playback Reporting 播放统计历史"
-                hint={
-                  preview.PlaybackReportingAvailable
-                    ? '检测到源 Emby 可用官方 Playback Reporting 只读接口，可按日期分片幂等导入到 Linlang 播放统计。'
-                    : '源 Emby 未检测到可用的 Playback Reporting 接口（可能未安装或权限不足）。'
-                }
-                checked={preview.PlaybackReportingAvailable && importPlaybackHistory}
-                disabled={
-                  !preview.PlaybackReportingAvailable || selectedUsers.size === 0 || submitting
-                }
-                onCheckedChange={setImportPlaybackHistory}
-              />
-
-              {preview.PlaybackReportingAvailable && importPlaybackHistory && (
-                <div className="mt-3 space-y-3 rounded-xl border border-line bg-subtle/40 p-3.5">
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="block text-xs font-medium text-ink">
-                        导入历史范围
-                      </label>
-                      <select
-                        value={playbackHistoryDays}
-                        disabled={submitting}
-                        onChange={e => setPlaybackHistoryDays(Number(e.target.value))}
-                        className="mt-1.5 h-9 w-full rounded-lg border border-line bg-surface px-3 text-xs text-ink focus:border-accent focus:outline-none"
-                      >
-                        {historyDaysOptions.map(opt => (
-                          <option key={opt.days} value={opt.days}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-ink">
-                        源服务器时区偏移（分钟，如 UTC+8 为 480、UTC-5 为 -300）
-                      </label>
-                      <Input
-                        type="text"
-                        inputMode="numeric"
-                        value={sourceTzInput}
-                        disabled={submitting}
-                        onChange={e => setSourceTzInput(e.target.value)}
-                        onBlur={() => {
-                          const parsed = parseTimezoneOffsetInput(sourceTzInput)
-                          if (parsed !== null) setSourceTzInput(String(parsed))
-                        }}
-                        className="mt-1.5 h-9 text-xs"
-                      />
-                    </div>
-                  </div>
-                  {retentionExceedsWarning && (
-                    <AlertBanner tone="info" className="mb-0">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="flex items-center gap-1.5">
-                          <AlertTriangle className="h-4 w-4 shrink-0" />
-                          当前 Linlang 播放统计保留天数为 {preview.CurrentPlaybackRetentionDays}{' '}
-                          天，超出部分会在下次每日清理任务运行时被清除。
-                        </span>
-                        <Link
-                          to="/playback-stats"
-                          className="font-medium underline underline-offset-2"
-                        >
-                          前往「播放统计 → 统计设置」调大保留天数
-                        </Link>
-                      </div>
-                    </AlertBanner>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="mt-5 flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
-              <Button
-                variant="primary"
-                disabled={
-                  submitting ||
-                  hasRunningJob ||
-                  (selectedLibraries.size === 0 && selectedUsers.size === 0)
-                }
-                onClick={() => void handleStartMigration()}
-              >
-                <Download className="h-4 w-4" />
-                {submitting ? '正在提交任务...' : '一键开始迁移'}
-              </Button>
-            </div>
-          </SectionCard>
-        </div>
+      {previewState && (
+        <MigrationPreviewPanel
+          key={previewState.session}
+          preview={previewState.data}
+          serverUrl={serverUrl}
+          apiKey={apiKey}
+          submitting={submitting}
+          hasRunningJob={hasRunningJob}
+          setSubmitting={setSubmitting}
+          setError={setError}
+          onSubmitted={trackSubmittedJob}
+        />
       )}
 
-      {/* ── 当前追踪任务实时进度 ───────────────────────────────── */}
-      {activeJob && (
+      {activeJob && activeJobBadge && (
         <SectionCard
           title="迁移任务详情"
           icon={
@@ -1036,9 +886,7 @@ export default function EmbyMigrationPage() {
           }
           action={
             <div className="flex items-center gap-2">
-              <Badge tone={getMigrationJobBadge(activeJob).tone}>
-                {getMigrationJobBadge(activeJob).label}
-              </Badge>
+              <Badge tone={activeJobBadge.tone}>{activeJobBadge.label}</Badge>
               {isMigrationJobActive(activeJob) && (
                 <Button
                   variant="danger"
@@ -1127,13 +975,9 @@ export default function EmbyMigrationPage() {
         </SectionCard>
       )}
 
-      {/* ── 历史迁移任务 ──────────────────────────────────────── */}
       <SectionCard title="迁移任务历史" icon={<History className="h-4 w-4" />}>
         {jobs.length === 0 && (loadingJobs || jobsError) ? null : jobs.length === 0 ? (
-          <EmptyState
-            icon={<ListVideo className="h-6 w-6" />}
-            title="暂无迁移任务记录"
-          />
+          <EmptyState icon={<ListVideo className="h-6 w-6" />} title="暂无迁移任务记录" />
         ) : (
           <div className="divide-y divide-line rounded-xl border border-line bg-canvas/40">
             {jobs.map(job => {
@@ -1148,25 +992,15 @@ export default function EmbyMigrationPage() {
                     activeJobId === job.Id && 'bg-accent-soft/30',
                   )}
                 >
-                  <button
-                    type="button"
-                    onClick={() => setActiveJobId(job.Id)}
-                    className="min-w-0 flex-1 text-left"
-                  >
+                  <button type="button" onClick={() => setActiveJobId(job.Id)} className="min-w-0 flex-1 text-left">
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge tone={badge.tone}>{badge.label}</Badge>
-                      <span className="truncate font-medium text-ink">
-                        {job.Message || job.Scope}
-                      </span>
-                      <span className="font-mono text-[11px] text-ink-faint">
-                        {job.SourceUrl}
-                      </span>
+                      <span className="truncate font-medium text-ink">{job.Message || job.Scope}</span>
+                      <span className="font-mono text-[11px] text-ink-faint">{job.SourceUrl}</span>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-ink-muted tabular-nums">
                       <span>{formatDateTime(job.CreatedAt)}</span>
-                      <span>
-                        进度 {job.Processed} / {job.Total}
-                      </span>
+                      <span>进度 {job.Processed} / {job.Total}</span>
                       <span>成功 {job.Imported}</span>
                       <span>跳过 {job.Skipped}</span>
                       {job.Failed > 0 && <span className="text-rose-500">失败 {job.Failed}</span>}
@@ -1202,11 +1036,7 @@ export default function EmbyMigrationPage() {
         {historyError && <AlertBanner tone="error">{historyError}</AlertBanner>}
         {hasMoreHistory && (
           <div className="mt-4 flex justify-center">
-            <Button
-              variant="secondary"
-              disabled={loadingMoreHistory}
-              onClick={() => void loadMoreHistory()}
-            >
+            <Button variant="secondary" disabled={loadingMoreHistory} onClick={() => void loadMoreHistory()}>
               {loadingMoreHistory ? '加载中…' : '加载更多历史记录'}
             </Button>
           </div>

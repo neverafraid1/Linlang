@@ -63,6 +63,7 @@ const RANGE_OPTIONS: { label: string; days: number }[] = [
 ]
 
 const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+const HOURS_24 = Array.from({ length: 24 }, (_, i) => i)
 const PAGE_SIZE = 25
 
 function formatWatchDuration(secs: number): string {
@@ -360,6 +361,26 @@ export default function PlaybackStatsPage() {
     return Object.values(summary.HourlyHeatmap).reduce((acc, v) => Math.max(acc, v), 0)
   }, [summary])
 
+  const itemTypeOptions = useMemo(
+    () => Array.from(new Set(['Movie', 'Episode', ...(filterOptions?.ItemTypes ?? [])])),
+    [filterOptions?.ItemTypes],
+  )
+
+  const aggregatedMethods = useMemo(
+    () => (summary?.ByMethod ? aggregatePlaybackMethods(summary.ByMethod) : []),
+    [summary?.ByMethod],
+  )
+
+  const topClients = useMemo(
+    () => (summary?.ByClient ? summary.ByClient.slice(0, 6) : []),
+    [summary?.ByClient],
+  )
+
+  const topDevices = useMemo(
+    () => (summary?.ByDevice ? summary.ByDevice.slice(0, 6) : []),
+    [summary?.ByDevice],
+  )
+
   const totalHistoryPages = Math.max(1, Math.ceil(historyTotal / PAGE_SIZE))
 
   return (
@@ -461,7 +482,7 @@ export default function PlaybackStatsPage() {
             className="h-8 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
           >
             <option value="">全部类型</option>
-            {Array.from(new Set(['Movie', 'Episode', ...(filterOptions?.ItemTypes ?? [])])).map(t => (
+            {itemTypeOptions.map(t => (
               <option key={t} value={t}>
                 {t === 'Movie' ? '电影 (Movie)' : t === 'Episode' ? '剧集 (Episode)' : t}
               </option>
@@ -636,7 +657,7 @@ export default function PlaybackStatsPage() {
                     <div>
                       <div className="mb-2 text-xs font-semibold text-ink-muted">播放方式</div>
                       <BreakdownList
-                        items={aggregatePlaybackMethods(summary.ByMethod)}
+                        items={aggregatedMethods}
                         totalOverride={summary.Totals.TotalPlays}
                         emptyText="暂无数据"
                       />
@@ -644,7 +665,7 @@ export default function PlaybackStatsPage() {
                     <div>
                       <div className="mb-2 text-xs font-semibold text-ink-muted">常用客户端</div>
                       <BreakdownList
-                        items={summary.ByClient.slice(0, 6)}
+                        items={topClients}
                         totalOverride={summary.Totals.TotalPlays}
                         emptyText="暂无数据"
                       />
@@ -654,7 +675,7 @@ export default function PlaybackStatsPage() {
                     <div className="mt-5 border-t border-line pt-4">
                       <div className="mb-2 text-xs font-semibold text-ink-muted">常用设备</div>
                       <BreakdownList
-                        items={summary.ByDevice.slice(0, 6)}
+                        items={topDevices}
                         totalOverride={summary.Totals.TotalPlays}
                         emptyText="暂无数据"
                       />
@@ -1054,8 +1075,6 @@ function HourlyHeatmapGrid({
   heatmap: Record<string, number>
   maxSecs: number
 }) {
-  const hours = Array.from({ length: 24 }, (_, i) => i)
-
   function cellStyle(secs: number): string {
     if (secs <= 0 || maxSecs <= 0) return 'bg-subtle/70'
     const ratio = secs / maxSecs
@@ -1070,7 +1089,7 @@ function HourlyHeatmapGrid({
       <div className="min-w-[600px] space-y-1.5">
         <div className="grid grid-cols-[44px_repeat(24,minmax(0,1fr))] gap-1 text-[10px] font-mono text-ink-faint">
           <div />
-          {hours.map(h => (
+          {HOURS_24.map(h => (
             <div key={h} className="text-center">
               {h % 3 === 0 ? String(h).padStart(2, '0') : ''}
             </div>
@@ -1082,7 +1101,7 @@ function HourlyHeatmapGrid({
             className="grid grid-cols-[44px_repeat(24,minmax(0,1fr))] items-center gap-1"
           >
             <div className="text-[11px] text-ink-muted">{dayLabel}</div>
-            {hours.map(hour => {
+            {HOURS_24.map(hour => {
               const key = `${dayIdx}-${String(hour).padStart(2, '0')}`
               const secs = heatmap[key] ?? 0
               return (

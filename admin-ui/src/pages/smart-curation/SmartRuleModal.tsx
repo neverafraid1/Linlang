@@ -30,7 +30,7 @@ import { useFeedback } from '../../components/Feedback'
 import SafeImage from '../../components/SafeImage'
 import { Button } from '../../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../../components/ui/dialog'
-import { Field, Input, Textarea } from '../../components/ui/input'
+import { Field, Input } from '../../components/ui/input'
 import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { Select } from '../../components/ui/select'
 import { itemImageUrl } from '../../lib/format'
@@ -53,7 +53,15 @@ import {
   type VirtualLibraryFormDraft,
 } from '../virtualLibraryLogic'
 import type { ExternalListAdoptTarget } from '../externalListLogic'
-import { CollectionTypeChoice, SourceLibraryPicker } from './CurationFields'
+import {
+  AdoptCollectionBanner,
+  CollectionOverviewField,
+  CollectionTypeChoice,
+  CurationLimitAndPinsFields,
+  IconChoiceCards,
+  OutputModeChoice,
+  SourceLibraryPicker,
+} from './CurationFields'
 import RuleFilters from './RuleFilters'
 
 function previewItemTypeLabel(type: string): string {
@@ -295,79 +303,19 @@ export default function SmartRuleModal({
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
             {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
-            {adoptTarget && !isEditing && (
-              <AlertBanner tone="info">
-                {`正在原地接管已有合集「${adoptTarget.name}」(#${adoptTarget.id})，保存后将保留原合集 ID 与已有封面并自动按规则同步成员`}
-              </AlertBanner>
-            )}
+            <AdoptCollectionBanner
+              adoptTarget={isEditing ? undefined : adoptTarget}
+              syncBy="规则"
+            />
 
-            {/* 输出形式选择 */}
-            <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-[13px] font-semibold text-ink">输出形式</div>
-                {outputModeLocked && (
-                  <span className="text-xs text-ink-faint">
-                    {isAdopting
-                      ? '原地接管已有合集时固定为智能合集（BoxSet）'
-                      : '输出形式在创建后固定，如需切换请新建规则'}
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  disabled={saving || outputModeLocked}
-                  onClick={() => handleSelectOutputMode('virtual_library')}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
-                    draft.outputMode === 'virtual_library'
-                      ? 'border-accent bg-accent-soft/80 text-ink'
-                      : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                    outputModeLocked && draft.outputMode !== 'virtual_library' && 'opacity-50 cursor-not-allowed',
-                  )}
-                >
-                  <Sparkles
-                    className={cn(
-                      'mt-0.5 h-4 w-4 shrink-0',
-                      draft.outputMode === 'virtual_library' ? 'text-accent' : 'text-ink-faint',
-                    )}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-ink">虚拟媒体库</div>
-                    <div className="mt-0.5 text-xs text-ink-muted leading-snug">
-                      作为客户端首页顶层的一级动态媒体库栏目展示（支持每用户独立未看过滤与「猜你喜欢」推荐）
-                    </div>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={saving || outputModeLocked}
-                  onClick={() => handleSelectOutputMode('collection')}
-                  className={cn(
-                    'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
-                    draft.outputMode === 'collection'
-                      ? 'border-accent bg-accent-soft/80 text-ink'
-                      : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                    outputModeLocked && draft.outputMode !== 'collection' && 'opacity-50 cursor-not-allowed',
-                  )}
-                >
-                  <Layers
-                    className={cn(
-                      'mt-0.5 h-4 w-4 shrink-0',
-                      draft.outputMode === 'collection' ? 'text-accent' : 'text-ink-faint',
-                    )}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-ink">智能合集（BoxSet）</div>
-                    <div className="mt-0.5 text-xs text-ink-muted leading-snug">
-                      按筛选条件自动生成并维护全局 BoxSet 合集（出现在「合集」页与电影/剧集库合集中）
-                    </div>
-                  </div>
-                </button>
-              </div>
-            </div>
+            <OutputModeChoice
+              kind="smart_rule"
+              value={draft.outputMode}
+              disabled={saving}
+              locked={outputModeLocked}
+              isAdopting={isAdopting}
+              onChange={handleSelectOutputMode}
+            />
 
             {/* 一键预设模板 */}
             <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
@@ -450,67 +398,39 @@ export default function SmartRuleModal({
                 />
               </div>
 
-              {isSmartCollection && (
-                <Field label="合集简介（可选）">
-                  <Textarea
-                    value={draft.overview}
-                    onChange={e => updateDraft({ overview: e.target.value })}
-                    placeholder="显示在客户端合集详情页的简介说明"
-                    disabled={saving}
-                  />
-                </Field>
-              )}
+              <CollectionOverviewField
+                visible={isSmartCollection}
+                value={draft.overview}
+                disabled={saving}
+                onChange={overview => updateDraft({ overview })}
+              />
 
               <Field
                 label="筛选模式"
                 hint={isSmartCollection ? SMART_COLLECTION_TASTE_DISABLED_HINT : undefined}
               >
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => updateDraft({ mode: 'rules' })}
-                    className={cn(
-                      'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
-                      draft.mode === 'rules'
-                        ? 'border-accent bg-accent-soft/80 text-ink'
-                        : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                    )}
-                  >
-                    <Filter className={cn('mt-0.5 h-4 w-4 shrink-0', draft.mode === 'rules' ? 'text-accent' : 'text-ink-faint')} />
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-semibold text-ink">规则筛选</div>
-                      <div className="mt-0.5 text-xs text-ink-muted">
-                        按类型、评分、年份、画质与时长等条件自动匹配
-                      </div>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={saving || isSmartCollection}
-                    onClick={() => {
-                      if (!isSmartCollection) updateDraft({ mode: 'taste_recommend' })
-                    }}
-                    className={cn(
-                      'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
-                      draft.mode === 'taste_recommend'
-                        ? 'border-accent bg-accent-soft/80 text-ink'
-                        : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                      isSmartCollection && 'opacity-50 cursor-not-allowed hover:border-line hover:text-ink-muted',
-                    )}
-                  >
-                    <Sparkles className={cn('mt-0.5 h-4 w-4 shrink-0', draft.mode === 'taste_recommend' ? 'text-accent' : 'text-ink-faint')} />
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-semibold text-ink">猜你喜欢（个性化推荐）</div>
-                      <div className="mt-0.5 text-xs text-ink-muted">
-                        {isSmartCollection
-                          ? SMART_COLLECTION_TASTE_DISABLED_HINT
-                          : '根据每位用户近期的观看与收藏记录实时生成千人千面片单'}
-                      </div>
-                    </div>
-                  </button>
-                </div>
+                <IconChoiceCards
+                  value={draft.mode}
+                  disabled={saving}
+                  options={[
+                    {
+                      value: 'rules',
+                      title: '规则筛选',
+                      description: '按类型、评分、年份、画质与时长等条件自动匹配',
+                      icon: Filter,
+                    },
+                    {
+                      value: 'taste_recommend',
+                      title: '猜你喜欢（个性化推荐）',
+                      description: isSmartCollection
+                        ? SMART_COLLECTION_TASTE_DISABLED_HINT
+                        : '根据每位用户近期的观看与收藏记录实时生成千人千面片单',
+                      icon: Sparkles,
+                      disabled: isSmartCollection,
+                    },
+                  ]}
+                  onChange={mode => updateDraft({ mode })}
+                />
               </Field>
 
               <Field
@@ -622,69 +542,48 @@ export default function SmartRuleModal({
             <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-4">
               <div className="text-[13px] font-semibold text-ink">排序、随机抽样与置顶</div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                <Field label="默认排序">
-                  <Select
-                    aria-label="默认排序"
-                    value={draft.defaultSortBy}
-                    onValueChange={value => updateDraft({ defaultSortBy: value })}
-                    options={VIRTUAL_SORT_BY_OPTIONS}
-                    disabled={saving}
-                  />
-                </Field>
+              <CurationLimitAndPinsFields
+                gridClassName="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5"
+                leadingFields={
+                  <>
+                    <Field label="默认排序">
+                      <Select
+                        aria-label="默认排序"
+                        value={draft.defaultSortBy}
+                        onValueChange={value => updateDraft({ defaultSortBy: value })}
+                        options={VIRTUAL_SORT_BY_OPTIONS}
+                        disabled={saving}
+                      />
+                    </Field>
 
-                <Field label="排序方向">
-                  <Select
-                    aria-label="排序方向"
-                    value={draft.defaultSortOrder}
-                    onValueChange={value => updateDraft({ defaultSortOrder: value })}
-                    options={VIRTUAL_SORT_ORDER_OPTIONS}
-                    disabled={saving}
-                  />
-                </Field>
+                    <Field label="排序方向">
+                      <Select
+                        aria-label="排序方向"
+                        value={draft.defaultSortOrder}
+                        onValueChange={value => updateDraft({ defaultSortOrder: value })}
+                        options={VIRTUAL_SORT_ORDER_OPTIONS}
+                        disabled={saving}
+                      />
+                    </Field>
 
-                <Field label="定期随机抽样">
-                  <Select
-                    aria-label="定期随机抽样"
-                    value={draft.randomPickEvery}
-                    onValueChange={value => updateDraft({ randomPickEvery: value as VirtualRandomPickEvery })}
-                    options={VIRTUAL_RANDOM_PICK_OPTIONS}
-                    disabled={saving}
-                  />
-                </Field>
-
-                <Field
-                  label="数量上限"
-                  hint={isSmartCollection ? '留空默认最多 200 条（上限 500）' : undefined}
-                >
-                  <Input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={draft.maxItems}
-                    onChange={e => updateDraft({ maxItems: e.target.value })}
-                    placeholder={
-                      isSmartCollection
-                        ? '留空默认最多 200 条（上限 500）'
-                        : '留空不限，最大 500'
-                    }
-                    disabled={saving}
-                  />
-                </Field>
-              </div>
-
-              <Field
-                label="置顶条目 ID"
-                hint="填写本地媒体正整数 ID，逗号分隔，最多置顶 100 项"
-              >
-                <Input
-                  value={draft.pinnedItemIdsText}
-                  onChange={e => updateDraft({ pinnedItemIdsText: e.target.value })}
-                  placeholder="例如：1024, 2048"
-                  className="font-mono text-xs"
-                  disabled={saving}
-                />
-              </Field>
+                    <Field label="定期随机抽样">
+                      <Select
+                        aria-label="定期随机抽样"
+                        value={draft.randomPickEvery}
+                        onValueChange={value => updateDraft({ randomPickEvery: value as VirtualRandomPickEvery })}
+                        options={VIRTUAL_RANDOM_PICK_OPTIONS}
+                        disabled={saving}
+                      />
+                    </Field>
+                  </>
+                }
+                maxItemsLabel="数量上限"
+                maxItemsHint={isSmartCollection ? '留空默认最多 200 条（上限 500）' : undefined}
+                maxItemsPlaceholder={isSmartCollection ? '留空默认最多 200 条（上限 500）' : '留空不限，最大 500'}
+                draft={draft}
+                disabled={saving}
+                onChange={updateDraft}
+              />
             </div>
 
             {/* 实时预览面板 */}

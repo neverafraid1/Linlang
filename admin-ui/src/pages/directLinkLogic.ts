@@ -5,7 +5,7 @@ import type {
   Library,
   UpdateDirectLinkConfigPayload,
 } from '../api'
-import { validateNumericDraft } from '../lib/numericInput.js'
+import { validateNumericFields } from '../lib/numericInput.js'
 import { parseCustomHeadersText, parseOutboundOrigin } from '../lib/outbound.js'
 
 export const DIRECT_LINK_TIMEOUT_MIN_MS = 500
@@ -43,22 +43,13 @@ const directLinkNumericFields = {
 export type DirectLinkNumericKey = keyof typeof directLinkNumericFields
 
 export function validateDirectLinkNumbers(saved: DirectLinkConfigView, draft: DirectLinkDraft) {
-  const values = {} as Record<DirectLinkNumericKey, string>
-  const patch: Partial<Record<DirectLinkNumericKey, number>> = {}
-  const errors: string[] = []
-  for (const key of Object.keys(directLinkNumericFields) as DirectLinkNumericKey[]) {
-    const { label, min, max } = directLinkNumericFields[key]
-    const raw = draft[key]
-    values[key] = raw ?? String(saved[key])
-    if (raw === undefined) continue
-    const { value, error } = validateNumericDraft(raw, min, max)
-    if (value === null) {
-      errors.push(`${label}：${error}`)
-    } else {
-      patch[key] = value
-    }
-  }
-  return { values, errors, patch: errors.length ? null : patch }
+  const { values, errors, patch } = validateNumericFields(
+    directLinkNumericFields,
+    saved,
+    draft,
+    { sparse: false },
+  )
+  return { values, errors, patch }
 }
 
 export function resolverOriginChanged(savedUrl: string, draftUrl?: string): boolean {

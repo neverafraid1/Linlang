@@ -35,28 +35,25 @@ export default function ItemDetailModal({
   onRefresh,
 }: ItemDetailModalProps) {
   const { isAdmin } = useCurrentUser()
-  const clampTab = useCallback(
-    (tab: DetailTab): DetailTab => (!isAdmin && tab === 'scrape' ? 'info' : tab),
-    [isAdmin],
-  )
-  const [activeTab, setActiveTab] = useState<DetailTab>(() => clampTab(initialTab))
+  const [activeTab, setActiveTab] = useState<DetailTab>(initialTab)
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
   const scrollToTop = useCallback(() => {
     if (tabBodyRef.current) tabBodyRef.current.scrollTop = 0
   }, [])
 
-  useEffect(() => {
-    setActiveTab(clampTab(initialTab))
-  }, [clampTab, initialTab, itemId])
-
-  useEffect(scrollToTop, [activeTab, scrollToTop])
-
   const { item, detailLoading, detailError, notifyRefresh, captureDetail } = useItemDetail(
     itemId, initialItem, initialItemComplete, onRefresh,
   )
+  const isDisallowedEpisodeTab =
+    Boolean(item && item.Type !== 'Series') && episodeTabs.some(tab => tab.value === activeTab)
+  const effectiveTab: DetailTab =
+    (!isAdmin && activeTab === 'scrape') || isDisallowedEpisodeTab ? 'info' : activeTab
+
+  useEffect(scrollToTop, [effectiveTab, scrollToTop])
+
   const identification = useItemIdentification({
-    item, itemId, isAdmin, active: activeTab === 'scrape', detailLoading, initialItemComplete,
+    item, itemId, isAdmin, active: effectiveTab === 'scrape', detailLoading, initialItemComplete,
     captureDetail, notifyRefresh, onRefresh, scrollToTop,
   })
 
@@ -79,7 +76,7 @@ export default function ItemDetailModal({
             <ItemHeader item={item} />
 
             <Tabs
-              value={item.Type !== 'Series' && episodeTabs.some(tab => tab.value === activeTab) ? 'info' : activeTab}
+              value={effectiveTab}
               onValueChange={v => setActiveTab(v as DetailTab)}
               className="flex min-h-0 flex-1 flex-col"
             >

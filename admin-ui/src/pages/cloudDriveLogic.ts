@@ -28,10 +28,7 @@ export function cloudDriveOrigin(raw: string): string | null {
 }
 
 export function validateCloudDrivePrefetch(raw: string) {
-  const result = validateNumericDraft(raw, CLOUD_DRIVE_PREFETCH_MIN_MB, CLOUD_DRIVE_PREFETCH_MAX_MB)
-  return result.value === null
-    ? { value: null, error: `起播预热大小（MB）：${result.error}` }
-    : { value: result.value, error: null }
+  return validateNumericDraft(raw, CLOUD_DRIVE_PREFETCH_MIN_MB, CLOUD_DRIVE_PREFETCH_MAX_MB, '起播预热大小（MB）')
 }
 
 export function withTokenDraft(current: CloudDriveDraft, token: string): CloudDriveDraft {

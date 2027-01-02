@@ -1,5 +1,5 @@
 import type { ServerConfiguration } from '../../api'
-import { validateNumericDraft } from '../../lib/numericInput.js'
+import { validateNumericFields } from '../../lib/numericInput.js'
 
 export const numericSettings = {
   LogFileRetentionDays: { label: '日志保留天数', min: 1, max: 90, initial: 3 },
@@ -17,21 +17,16 @@ export type NumericSettingKey = keyof typeof numericSettings
 export type NumericDraft = Partial<Record<NumericSettingKey, string>>
 
 export function validateServerNumbers(cfg: ServerConfiguration, draft: NumericDraft) {
-  const values = {} as Record<NumericSettingKey, string>
-  const patch: Partial<Record<NumericSettingKey, number>> = {}
-  const errors: string[] = []
-  let ratioDisabled = false
-  for (const key of Object.keys(numericSettings) as NumericSettingKey[]) {
-    const { min, max, initial, label } = numericSettings[key]
-    const baseline = cfg[key] ?? (key === 'DatabaseMaxConnections' ? cfg.ActiveDatabaseMaxConnections : undefined) ?? initial
-    values[key] = draft[key] ?? String(baseline)
-    const { value, error } = validateNumericDraft(values[key], min, max)
-    if (value === null) {
-      errors.push(`${label}：${error}`)
-      continue
-    }
-    if (key === 'ScanDeleteProtectMaxRatioPercent') ratioDisabled = value === 100
-    if (draft[key] !== undefined && value !== baseline) patch[key] = value
-  }
-  return { values, errors, ratioDisabled, patch: errors.length ? null : patch }
+  const { values, errors, fieldErrors, patch } = validateNumericFields(
+    numericSettings,
+    {
+      ...cfg,
+      DatabaseMaxConnections: cfg.DatabaseMaxConnections ?? cfg.ActiveDatabaseMaxConnections,
+    },
+    draft,
+  )
+  const ratioDisabled =
+    !fieldErrors.ScanDeleteProtectMaxRatioPercent &&
+    Number(values.ScanDeleteProtectMaxRatioPercent.trim()) === 100
+  return { values, errors, ratioDisabled, patch }
 }

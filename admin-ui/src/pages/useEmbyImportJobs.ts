@@ -34,12 +34,19 @@ export function useEmbyImportJobs(onLibraryFinished?: () => void) {
       if (finished.some(isLibraryMigrationJob)) onLibraryFinished?.()
     }
     // Only the live first page is shared across views. Historical traversal stays local.
-    setCachedView(JOBS_CACHE_KEY, next.jobs.slice(0, MIGRATION_PAGE_SIZE))
+    setCachedView(
+      JOBS_CACHE_KEY,
+      next.jobs.length <= MIGRATION_PAGE_SIZE ? next.jobs : next.jobs.slice(0, MIGRATION_PAGE_SIZE),
+    )
     setActiveJobId(previous => previous && next.jobs.some(job => job.Id === previous)
       ? previous : next.jobs.find(isMigrationJobActive)?.Id ?? null)
     setCancellingJobIds(previous => {
       if (!previous.size) return previous
-      return new Set(next.jobs.filter(job => previous.has(job.Id) && isMigrationJobActive(job)).map(job => job.Id))
+      const activeCancelling = new Set<string>()
+      for (const job of next.jobs) {
+        if (previous.has(job.Id) && isMigrationJobActive(job)) activeCancelling.add(job.Id)
+      }
+      return activeCancelling.size === previous.size ? previous : activeCancelling
     })
   }, [onLibraryFinished])
 
@@ -127,14 +134,14 @@ export function useEmbyImportJobs(onLibraryFinished?: () => void) {
     }
   }
 
-  function trackSubmittedJob(job: EmbyImportJob) {
+  const trackSubmittedJob = useCallback((job: EmbyImportJob) => {
     if (!mounted.current) return
     firstRead.current = null
     const current = latest.current
     if (!current.jobs.some(entry => entry.Id === job.Id)) publish({ ...current, jobs: [job, ...current.jobs] })
     setActiveJobId(job.Id)
     syncJobs(true)
-  }
+  }, [publish, syncJobs])
 
   async function handleCancelJob(job: EmbyImportJob) {
     const ok = await feedback.confirm({

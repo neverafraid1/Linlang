@@ -10,10 +10,7 @@ export function originOf(raw: string) {
 }
 
 export function validatePosterizarrTimeout(raw: string) {
-  const result = validateNumericDraft(raw, POSTERIZARR_TIMEOUT_MIN_MS, POSTERIZARR_TIMEOUT_MAX_MS)
-  return result.value === null
-    ? { value: null, error: `超时（毫秒）：${result.error}` }
-    : { value: result.value, error: null }
+  return validateNumericDraft(raw, POSTERIZARR_TIMEOUT_MIN_MS, POSTERIZARR_TIMEOUT_MAX_MS, '超时（毫秒）')
 }
 
 export function draftOf(config: PosterizarrConfigView) {

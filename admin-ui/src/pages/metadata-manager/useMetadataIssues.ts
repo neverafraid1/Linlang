@@ -30,8 +30,17 @@ export function useMetadataIssues(pausePolling: boolean) {
     Items: [], TotalRecordCount: 0, PendingQueueCount: 0, FailedCount: 0, NoMatchCount: 0,
   })
   const { Items: items, TotalRecordCount: total } = list
-  const [page, setPage] = useState(0)
+  const [page, setPageState] = useState(0)
   const [selected, setSelected] = useState<Set<string>>(new Set())
+
+  const clearSelection = useCallback(() => {
+    setSelected(current => (current.size > 0 ? new Set() : current))
+  }, [])
+
+  const setPage = useCallback((nextPage: number) => {
+    setPageState(nextPage)
+    clearSelection()
+  }, [clearSelection])
   const [loading, setLoading] = useState(!cachedList)
   const [hasLoaded, setHasLoaded] = useState(Boolean(cachedList))
   const [error, setError] = useState('')
@@ -89,19 +98,12 @@ export function useMetadataIssues(pausePolling: boolean) {
     } finally {
       if (requestId === loadRequest.current) setLoading(false)
     }
-  }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey])
-
-  function clearSelection() {
-    setSelected(new Set())
-  }
+  }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey, setPage])
 
   function updateFilter(change: Partial<IssueFilters>) {
     setFilters(current => ({ ...current, ...change }))
     setPage(0)
-    clearSelection()
   }
-
-  useEffect(() => { setSelected(new Set()) }, [page])
 
   useEffect(() => {
     const delay = search || genre || studio ? 180 : 0

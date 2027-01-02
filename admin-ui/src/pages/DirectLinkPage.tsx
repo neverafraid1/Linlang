@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Check, History, Link2, SlidersHorizontal } from 'lucide-react'
 import { api, ApiError, type DirectLinkConfigView } from '../api'
 import { useFeedback } from '../components/Feedback'
@@ -305,11 +305,24 @@ function TestPanel({ run, saving, onTest, resetResult }: {
   )
 }
 
-function ResolutionLogs({ refreshConfig, busy }: { refreshConfig: () => void; busy: boolean }) {
+const ResolutionLogs = memo(function ResolutionLogs({
+  refreshConfig,
+  busy,
+}: {
+  refreshConfig: () => void
+  busy: boolean
+}) {
   const { items, hasLoaded, loading, load, error } = useCachedList('direct-link:logs', {
     fetchList: api.getDirectLinkLogs,
   })
-  const newestFirst = [...items].sort((a, b) => Date.parse(b.Timestamp) - Date.parse(a.Timestamp))
+  const newestFirst = useMemo(
+    () =>
+      items
+        .map(entry => ({ entry, ts: Date.parse(entry.Timestamp) }))
+        .sort((a, b) => b.ts - a.ts)
+        .map(row => row.entry),
+    [items],
+  )
   return (
     <SectionCard
       title="302 解析记录"
@@ -368,11 +381,13 @@ function ResolutionLogs({ refreshConfig, busy }: { refreshConfig: () => void; bu
       )}
     </SectionCard>
   )
-}
+})
 
 function DirectLinkSettings() {
   const { toast } = useFeedback()
   const [form, setForm] = useState<DirectLinkForm | null>(null)
+  const hasFormRef = useRef(false)
+  hasFormRef.current = form !== null
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const [saving, setSaving] = useState(false)
@@ -390,6 +405,26 @@ function DirectLinkSettings() {
       })
     return () => { cancelled = true }
   }, [attempt])
+
+  const refreshSavedConfig = useCallback(async () => {
+    const refreshed = await api.getDirectLinkConfig()
+    setForm(current => current && refreshDirectLinkConfig(current, refreshed))
+  }, [])
+
+  const refreshCacheCount = useCallback(async () => {
+    if (!hasFormRef.current) {
+      setAttempt(value => value + 1)
+      return
+    }
+    setRefreshing(true)
+    try {
+      await refreshSavedConfig()
+    } catch {
+      toast.error('刷新缓存条目数失败，请重试')
+    } finally {
+      setRefreshing(false)
+    }
+  }, [refreshSavedConfig, toast])
 
   const logs = <ResolutionLogs key="logs" refreshConfig={refreshCacheCount} busy={busy} />
   if (!form) {
@@ -413,26 +448,6 @@ function DirectLinkSettings() {
 
   function updateForm(update: (current: DirectLinkForm) => DirectLinkForm) {
     setForm(current => current && update(current))
-  }
-
-  async function refreshSavedConfig() {
-    const refreshed = await api.getDirectLinkConfig()
-    updateForm(current => refreshDirectLinkConfig(current, refreshed))
-  }
-
-  async function refreshCacheCount() {
-    if (!form) {
-      setAttempt(value => value + 1)
-      return
-    }
-    setRefreshing(true)
-    try {
-      await refreshSavedConfig()
-    } catch {
-      toast.error('刷新缓存条目数失败，请重试')
-    } finally {
-      setRefreshing(false)
-    }
   }
 
   function edit(changes: DirectLinkDraft) {

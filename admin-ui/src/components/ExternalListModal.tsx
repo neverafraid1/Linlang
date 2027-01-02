@@ -1,9 +1,8 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Database, Globe, Layers, Link2, LoaderCircle, Sparkles, WandSparkles } from 'lucide-react'
+import { Database, Globe, Link2, LoaderCircle, Sparkles, WandSparkles } from 'lucide-react'
 import {
   api,
   type ExternalList,
-  type ExternalListOutputMode,
   type ExternalListPreset,
   type ExternalListProvider,
   type Library,
@@ -24,11 +23,20 @@ import {
 import { useFeedback } from './Feedback'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
-import { Field, Input, Textarea } from './ui/input'
-import { AlertBanner, Badge } from './ui/primitives'
+import { Field, Input } from './ui/input'
+import { AlertBanner } from './ui/primitives'
 import { Select } from './ui/select'
 import { SwitchRow } from './ui/switch'
-import { CollectionTypeChoice, SourceLibraryPicker } from '../pages/smart-curation/CurationFields'
+import {
+  AdoptCollectionBanner,
+  CollectionOverviewField,
+  CollectionTypeChoice,
+  CurationLimitAndPinsFields,
+  IconChoiceCards,
+  OutputModeChoice,
+  SourceLibraryPicker,
+  type IconChoiceOption,
+} from '../pages/smart-curation/CurationFields'
 
 interface ExternalListModalProps {
   list?: ExternalList
@@ -144,12 +152,7 @@ export default function ExternalListModal({
     }
   }
 
-  const providerCards: Array<{
-    value: ExternalListProvider
-    title: string
-    description: string
-    icon: typeof Link2
-  }> = [
+  const providerCards: ReadonlyArray<IconChoiceOption<ExternalListProvider>> = [
     {
       value: 'mdblist',
       title: 'MDBList 公开榜单',
@@ -167,26 +170,6 @@ export default function ExternalListModal({
       title: 'Trakt 榜单',
       description: '支持公开片单与热门榜，复用已配置的 Client ID',
       icon: Sparkles,
-    },
-  ]
-
-  const outputModeCards: Array<{
-    value: ExternalListOutputMode
-    title: string
-    description: string
-    icon: typeof Globe
-  }> = [
-    {
-      value: 'virtual_library',
-      title: '虚拟媒体库',
-      description: '在客户端首页作为独立媒体库展示',
-      icon: Globe,
-    },
-    {
-      value: 'collection',
-      title: '智能合集 (BoxSet)',
-      description: '在 Emby 合集里自动维护排序与成员',
-      icon: Layers,
     },
   ]
 
@@ -212,11 +195,10 @@ export default function ExternalListModal({
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
             {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
-            {adoptTarget && !isEditing && (
-              <AlertBanner tone="info">
-                {`正在原地接管已有合集「${adoptTarget.name}」(#${adoptTarget.id})，保存后将保留原合集 ID 与已有封面并自动按外部榜单同步成员`}
-              </AlertBanner>
-            )}
+            <AdoptCollectionBanner
+              adoptTarget={isEditing ? undefined : adoptTarget}
+              syncBy="外部榜单"
+            />
 
             {!isEditing && (
               <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
@@ -266,61 +248,27 @@ export default function ExternalListModal({
                 />
               </Field>
 
-              {draft.outputMode === 'collection' && (
-                <Field label="合集简介（可选）">
-                  <Textarea
-                    value={draft.overview}
-                    onChange={e => updateDraft({ overview: e.target.value })}
-                    placeholder="显示在客户端合集详情页的简介说明"
-                    disabled={saving}
-                  />
-                </Field>
-              )}
+              <CollectionOverviewField
+                visible={draft.outputMode === 'collection'}
+                value={draft.overview}
+                disabled={saving}
+                onChange={overview => updateDraft({ overview })}
+              />
 
               <Field label="数据源">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {providerCards.map(item => {
-                    const Icon = item.icon
-                    const active = draft.provider === item.value
-                    return (
-                      <button
-                        key={item.value}
-                        type="button"
-                        disabled={saving}
-                        onClick={() => {
-                          setError('')
-                          const inferred =
-                            item.value === 'trakt_list'
-                              ? inferTraktChartCollectionType(draft.sourceUrl || draft.sourceListId)
-                              : null
-                          updateDraft({
-                            provider: item.value,
-                            ...(inferred ? { collectionType: inferred } : {}),
-                          })
-                        }}
-                        className={cn(
-                          'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
-                          active
-                            ? 'border-accent bg-accent-soft/80 text-ink'
-                            : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                        )}
-                      >
-                        <Icon
-                          className={cn(
-                            'mt-0.5 h-4 w-4 shrink-0',
-                            active ? 'text-accent' : 'text-ink-faint',
-                          )}
-                        />
-                        <div className="min-w-0">
-                          <div className="text-[13px] font-semibold text-ink">{item.title}</div>
-                          <div className="mt-0.5 text-xs text-ink-muted leading-snug">
-                            {item.description}
-                          </div>
-                        </div>
-                      </button>
-                    )
-                  })}
-                </div>
+                <IconChoiceCards
+                  value={draft.provider}
+                  options={providerCards}
+                  disabled={saving}
+                  gridClassName="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+                  onChange={provider => {
+                    setError('')
+                    const inferred = provider === 'trakt_list'
+                      ? inferTraktChartCollectionType(draft.sourceUrl || draft.sourceListId)
+                      : null
+                    updateDraft({ provider, ...(inferred ? { collectionType: inferred } : {}) })
+                  }}
+                />
               </Field>
 
               {draft.provider === 'mdblist' ? (
@@ -371,52 +319,15 @@ export default function ExternalListModal({
             <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-4">
               <div className="text-[13px] font-semibold text-ink">展示形式与匹配范围</div>
 
-              <Field label="输出形式">
-                {outputModeLocked ? (
-                  <div className="flex items-center gap-2.5 pt-0.5">
-                    <Badge tone="accent">{externalListOutputModeLabel(draft.outputMode)}</Badge>
-                    <span className="text-xs text-ink-faint">
-                      {isAdopting
-                        ? '原地接管已有合集时固定为智能合集（BoxSet）'
-                        : '输出形式在创建后固定，如需切换请新建榜单'}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {outputModeCards.map(item => {
-                      const Icon = item.icon
-                      const active = draft.outputMode === item.value
-                      return (
-                        <button
-                          key={item.value}
-                          type="button"
-                          disabled={saving}
-                          onClick={() => updateDraft({ outputMode: item.value })}
-                          className={cn(
-                            'flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors',
-                            active
-                              ? 'border-accent bg-accent-soft/80 text-ink'
-                              : 'border-line bg-surface text-ink-muted hover:border-line-strong hover:text-ink',
-                          )}
-                        >
-                          <Icon
-                            className={cn(
-                              'mt-0.5 h-4 w-4 shrink-0',
-                              active ? 'text-accent' : 'text-ink-faint',
-                            )}
-                          />
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-semibold text-ink">{item.title}</div>
-                            <div className="mt-0.5 text-xs text-ink-muted leading-snug">
-                              {item.description}
-                            </div>
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-              </Field>
+              <OutputModeChoice
+                kind="external_list"
+                value={draft.outputMode}
+                disabled={saving}
+                locked={outputModeLocked}
+                isAdopting={isAdopting}
+                lockedBadgeLabel={externalListOutputModeLabel(draft.outputMode)}
+                onChange={outputMode => updateDraft({ outputMode })}
+              />
 
               <div className="rounded-lg border border-line bg-surface px-3.5 py-2.5">
                 <SwitchRow
@@ -459,42 +370,24 @@ export default function ExternalListModal({
             <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-4">
               <div className="text-[13px] font-semibold text-ink">同步计划与排序控制</div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <Field label="自动刷新周期">
-                  <Select
-                    aria-label="自动刷新周期"
-                    value={String(draft.autoRefreshHours)}
-                    onValueChange={value => updateDraft({ autoRefreshHours: Number(value) })}
-                    options={REFRESH_SELECT_OPTIONS}
-                    disabled={saving}
-                  />
-                </Field>
-
-                <Field label="最大条目数">
-                  <Input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={draft.maxItems}
-                    onChange={e => updateDraft({ maxItems: e.target.value })}
-                    placeholder="留空不限，最大 500"
-                    disabled={saving}
-                  />
-                </Field>
-              </div>
-
-              <Field
-                label="置顶条目 ID"
-                hint="填写本地媒体正整数 ID，逗号分隔，最多置顶 100 项"
-              >
-                <Input
-                  value={draft.pinnedItemIdsText}
-                  onChange={e => updateDraft({ pinnedItemIdsText: e.target.value })}
-                  placeholder="例如：1024, 2048"
-                  className="font-mono text-xs"
-                  disabled={saving}
-                />
-              </Field>
+              <CurationLimitAndPinsFields
+                gridClassName="grid grid-cols-1 sm:grid-cols-2 gap-3.5"
+                leadingFields={
+                  <Field label="自动刷新周期">
+                    <Select
+                      aria-label="自动刷新周期"
+                      value={String(draft.autoRefreshHours)}
+                      onValueChange={value => updateDraft({ autoRefreshHours: Number(value) })}
+                      options={REFRESH_SELECT_OPTIONS}
+                      disabled={saving}
+                    />
+                  </Field>
+                }
+                maxItemsLabel="最大条目数"
+                draft={draft}
+                disabled={saving}
+                onChange={updateDraft}
+              />
 
               <div className="rounded-lg border border-line bg-surface px-3.5 py-2.5">
                 {isEditing ? (

@@ -65,7 +65,10 @@ function ImportJobsPanel({
   jobs: EmbyImportJob[]
   onDismiss: (job: EmbyImportJob) => void
 }) {
-  const libraryJobs = jobs.filter(isLibraryMigrationJob).slice(0, 10)
+  const libraryJobs = useMemo(
+    () => jobs.filter(isLibraryMigrationJob).slice(0, 10),
+    [jobs],
+  )
   if (libraryJobs.length === 0) return null
 
   return (

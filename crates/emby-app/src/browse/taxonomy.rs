@@ -10,18 +10,19 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
-use crate::browse::access::parse_emby_query_user_id;
+use crate::browse::access::authorized_query_user_id;
 use crate::browse::params::{
     csv_tokens, empty_items_value, favorite_filter, normalize_http_items_limit,
 };
 use crate::resource_ids::{parse_media_id, parse_optional_parent_id};
+use emby_catalog::item_dto::stable_numeric_id;
 use emby_catalog::taxonomy::{
     ResolvedTaxonomyScope, VIDEO_ITEM_TYPES, genre_base_item, genre_detail_item,
     genre_primary_tags, taxonomy_detail_item, taxonomy_id,
 };
 use emby_catalog::{
-    people::{PersonRecord, person_record_from_stored, person_record_to_dto},
-    projection::{ItemProjection, apply_image_options_to_values, item_projector},
+    people::{PersonRecord, person_record_from_stored, person_record_to_dto, person_row_projector},
+    projection::{ItemProjection, apply_image_options_to_values},
     user_data::{attach_user_data, default_user_data_json, default_user_data_with_favorite},
 };
 use uuid::Uuid;
@@ -259,9 +260,152 @@ pub(super) async fn visible_facet_spellings(
     .map_err(Into::into)
 }
 
-/// The two public ID formats hash the spelling, while item filters match the
-/// name case-insensitively. A chip from a different library can therefore use
-/// a spelling absent from this parent. Only unresolved IDs need that lookup.
+const STABLE_NUMERIC_ID_MODULUS: i64 = 2_147_483_647;
+
+fn unresolved_genre_hashes(ids: &[i64], indexed: &[(i64, String)]) -> HashSet<i64> {
+    let resolved: HashSet<_> = indexed.iter().map(|(id, _)| *id).collect();
+    ids.iter()
+        .copied()
+        .filter(|id| (0..STABLE_NUMERIC_ID_MODULUS).contains(id) && !resolved.contains(id))
+        .collect()
+}
+
+fn collect_matching_spellings<K, I, F>(
+    spellings: Vec<String>,
+    pending: &mut HashSet<K>,
+    resolved: &mut Vec<String>,
+    keys_for_name: F,
+) -> bool
+where
+    K: Eq + std::hash::Hash,
+    I: IntoIterator<Item = K>,
+    F: Fn(&str) -> I,
+{
+    // Public numeric hashes have 31 bits; keep every local match in the same
+    // scope batch before retiring matched keys from `pending`.
+    let mut matched = HashSet::new();
+    for name in spellings {
+        let mut hit = false;
+        for key in keys_for_name(&name) {
+            if pending.contains(&key) {
+                matched.insert(key);
+                hit = true;
+            }
+        }
+        if hit && !resolved.contains(&name) {
+            resolved.push(name);
+        }
+    }
+    pending.retain(|key| !matched.contains(key));
+    pending.is_empty()
+}
+
+fn resolve_scoped_libraries_for_facet(
+    visible: &[i64],
+    query: &emby_db::repo::items::ItemQuery,
+) -> Option<Vec<i64>> {
+    match (&query.library_id, &query.library_ids) {
+        (Some(id), _) if visible.contains(id) => Some(vec![*id]),
+        (Some(_), _) => None,
+        (None, Some(ids)) => Some(
+            ids.iter()
+                .copied()
+                .filter(|id| visible.contains(id))
+                .collect(),
+        ),
+        (None, None) => Some(visible.to_vec()),
+    }
+}
+
+/// Two-phase spelling lookup shared by `GenreIds` and `StudioIds`:
+/// 1. Check spellings inside the narrowed item-query sub-scope (`library_id` /
+///    `library_ids`, `parent`, `item_types`).
+/// 2. If any requested IDs remain unresolved and the sub-scope was narrower than
+///    `access.visible_library_ids` (including when the sub-scope itself had empty
+///    `scoped_libraries` or `types`), fall back to all visible libraries so
+///    cross-library chips still resolve their case-variant spelling.
+async fn resolve_scoped_facet_spellings<F>(
+    state: &Browse,
+    access: &emby_catalog::access::UserAccessContext,
+    query: &emby_db::repo::items::ItemQuery,
+    kind: TaxonomyKind,
+    mut match_batch: F,
+) -> AppResult<()>
+where
+    F: FnMut(Vec<String>) -> bool,
+{
+    let visible = access.visible_library_ids.as_slice();
+    let Some(scoped_libraries) = resolve_scoped_libraries_for_facet(visible, query) else {
+        return Ok(());
+    };
+    let parent = query
+        .series_id
+        .or(query.season_id)
+        .map(|id| (id, true))
+        .or_else(|| query.parent_id.map(|id| (id, false)));
+    let include = query
+        .item_types
+        .as_deref()
+        .unwrap_or(query.item_type.as_slice());
+    let types: Vec<&str> = VIDEO_ITEM_TYPES
+        .iter()
+        .copied()
+        .filter(|t| include.is_empty() || include.iter().any(|v| v.as_str() == *t))
+        .collect();
+
+    let mut all_matched = false;
+    if !scoped_libraries.is_empty() && !types.is_empty() {
+        let spellings = emby_db::repo::taxonomy::visible_facet_spellings(
+            &state.db,
+            kind,
+            &types,
+            &scoped_libraries,
+            parent,
+            access.visibility_policy(),
+        )
+        .await?;
+        all_matched = match_batch(spellings);
+    }
+    let scoped = scoped_libraries.as_slice() != visible
+        || parent.is_some()
+        || types.as_slice() != VIDEO_ITEM_TYPES;
+    if scoped && !all_matched && !visible.is_empty() {
+        let all_spellings = visible_facet_spellings(state, access, kind).await?;
+        let _ = match_batch(all_spellings);
+    }
+    Ok(())
+}
+
+pub(super) async fn genre_names_by_ids(
+    state: &Browse,
+    access: &emby_catalog::access::UserAccessContext,
+    query: &emby_db::repo::items::ItemQuery,
+    id_tokens: &[String],
+) -> AppResult<Vec<String>> {
+    let mut parsed_ids: Vec<i64> = id_tokens
+        .iter()
+        .filter_map(|token| parse_media_id(token))
+        .collect();
+    parsed_ids.sort_unstable();
+    parsed_ids.dedup();
+    if parsed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let indexed = emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, &parsed_ids).await?;
+    let mut pending = unresolved_genre_hashes(&parsed_ids, &indexed);
+    let mut resolved: Vec<_> = indexed.into_iter().map(|(_, name)| name).collect();
+    if pending.is_empty() {
+        return Ok(resolved);
+    }
+    resolve_scoped_facet_spellings(state, access, query, TaxonomyKind::Genres, |spellings| {
+        collect_matching_spellings(spellings, &mut pending, &mut resolved, |name| {
+            [stable_numeric_id(&format!("genre:{name}"))]
+        })
+    })
+    .await?;
+    Ok(resolved)
+}
+
 pub(super) async fn studio_names_by_ids(
     state: &Browse,
     access: &emby_catalog::access::UserAccessContext,
@@ -280,76 +424,21 @@ pub(super) async fn studio_names_by_ids(
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    let visible = access.visible_library_ids.as_slice();
-    let libraries = match &query.library_id {
-        Some(id) if visible.contains(id) => std::slice::from_ref(id),
-        Some(_) => return Ok(Vec::new()),
-        None => visible,
-    };
-    let parent = query
-        .series_id
-        .or(query.season_id)
-        .map(|id| (id, true))
-        .or_else(|| query.parent_id.map(|id| (id, false)));
-    let include = query
-        .item_types
-        .as_deref()
-        .unwrap_or(query.item_type.as_slice());
-    let types: Vec<_> = VIDEO_ITEM_TYPES
-        .iter()
-        .copied()
-        .filter(|kind| include.is_empty() || include.iter().any(|value| value.as_str() == *kind))
-        .collect();
-    let candidates = emby_db::repo::taxonomy::visible_facet_spellings(
-        &state.db,
-        TaxonomyKind::Studios,
-        &types,
-        libraries,
-        parent,
-        access.visibility_policy(),
-    )
+    let mut resolved = Vec::new();
+    resolve_scoped_facet_spellings(state, access, query, TaxonomyKind::Studios, |spellings| {
+        collect_matching_spellings(spellings, &mut pending, &mut resolved, |name| {
+            [
+                taxonomy_id("Studio", name),
+                stable_numeric_id(&format!("studio:{name}")).to_string(),
+            ]
+        })
+    })
     .await?;
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut found = matching_studio_names(candidates, &mut pending);
-    let scoped = libraries != visible || parent.is_some() || types != VIDEO_ITEM_TYPES;
-    if scoped && !pending.is_empty() {
-        let other = visible_facet_spellings(state, access, TaxonomyKind::Studios).await?;
-        found.extend(matching_studio_names(other, &mut pending));
-    }
-    Ok(found)
-}
-
-fn matching_studio_names(mut names: Vec<String>, pending: &mut HashSet<String>) -> Vec<String> {
-    // The numeric ID has just 31 bits. Preserve all local matches if two
-    // different names happen to share the same ID.
-    let mut matched = HashSet::new();
-    names.retain(|name| {
-        let hex = taxonomy_id("Studio", name);
-        let numeric =
-            emby_catalog::item_dto::stable_numeric_id(&format!("studio:{name}")).to_string();
-        let mut found = false;
-        for id in [hex, numeric] {
-            if pending.contains(&id) {
-                matched.insert(id);
-                found = true;
-            }
-        }
-        found
-    });
-    pending.retain(|id| !matched.contains(id));
-    names
+    Ok(resolved)
 }
 
 fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
-    let policy_user_id = parse_emby_query_user_id(requested)?.unwrap_or(auth.user_id);
-    if !auth.is_admin && policy_user_id != auth.user_id {
-        return Err(crate::error::AppError::Forbidden(
-            "Cannot access another user's taxonomy".into(),
-        ));
-    }
-    Ok(policy_user_id)
+    authorized_query_user_id(auth, requested, "taxonomy")
 }
 
 fn include_taxonomy_user_data(query: &TaxonomyQuery) -> bool {
@@ -641,7 +730,8 @@ pub async fn list_persons(
     };
     let server_id = Some(state.server_id.as_str());
     let mut items = Vec::with_capacity(rows.len());
-    let mut project = item_projector(
+    let mut project = person_row_projector(
+        server_id,
         ItemProjection::Person,
         q.fields.as_deref(),
         q.enable_images,
@@ -650,8 +740,7 @@ pub async fn list_persons(
     );
     for row in rows {
         let person_id = row.id;
-        let dto = person_record_to_dto(person_record_from_stored(row), server_id);
-        let mut item = project(dto);
+        let mut item = project(row);
         if include_user_data {
             item["UserData"] = default_user_data_with_favorite(
                 favorite.unwrap_or_else(|| favorite_person_ids.contains(&person_id)),
@@ -1103,6 +1192,99 @@ mod tests {
             taxonomy_user_id(&admin_auth, Some("not-a-uuid")),
             Err(AppError::InvalidMediaId)
         ));
+    }
+
+    #[test]
+    fn scoped_facet_spelling_helpers_preserve_subscope_and_fallback_boundaries() {
+        use super::{
+            collect_matching_spellings, resolve_scoped_libraries_for_facet, stable_numeric_id,
+            taxonomy_id, unresolved_genre_hashes,
+        };
+        use emby_db::repo::items::ItemQuery;
+        use std::collections::HashSet;
+
+        let hash = stable_numeric_id("genre:Drama");
+        let indexed = [(42, "Comedy".to_owned())];
+        let mut pending = unresolved_genre_hashes(&[42, hash], &indexed);
+        assert_eq!(pending, HashSet::from([hash]));
+        let mut names = vec!["Comedy".to_owned()];
+        let done =
+            collect_matching_spellings(vec!["Drama".into()], &mut pending, &mut names, |name| {
+                [stable_numeric_id(&format!("genre:{name}"))]
+            });
+        assert!(done);
+        assert!(pending.is_empty());
+        assert_eq!(names, ["Comedy", "Drama"]);
+        assert_eq!(
+            unresolved_genre_hashes(&[42, 99], &indexed),
+            HashSet::from([99])
+        );
+
+        let studio_hex = taxonomy_id("Studio", "Warner Bros.");
+        let studio_num = stable_numeric_id("studio:A24").to_string();
+        let mut studio_pending = HashSet::from([studio_hex, studio_num]);
+        let mut studio_names = Vec::new();
+        assert!(!collect_matching_spellings(
+            vec!["Warner Bros.".into()],
+            &mut studio_pending,
+            &mut studio_names,
+            |name| [
+                taxonomy_id("Studio", name),
+                stable_numeric_id(&format!("studio:{name}")).to_string()
+            ],
+        ));
+        assert_eq!(studio_names, ["Warner Bros."]);
+        assert!(collect_matching_spellings(
+            vec!["A24".into()],
+            &mut studio_pending,
+            &mut studio_names,
+            |name| [
+                taxonomy_id("Studio", name),
+                stable_numeric_id(&format!("studio:{name}")).to_string()
+            ],
+        ));
+        assert_eq!(studio_names, ["Warner Bros.", "A24"]);
+
+        let visible = [10, 20, 30];
+        // Explicit unauthorized library_id must return None (never widen to visible).
+        let unauthorized_lib = ItemQuery {
+            library_id: Some(99),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_scoped_libraries_for_facet(&visible, &unauthorized_lib),
+            None
+        );
+
+        // Authorized library_id narrows to that single library.
+        let single_lib = ItemQuery {
+            library_id: Some(20),
+            library_ids: Some(vec![10, 20]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_scoped_libraries_for_facet(&visible, &single_lib),
+            Some(vec![20])
+        );
+
+        // `query.library_ids` intersects with visible; when intersection is empty,
+        // returns `Some(vec![])` (not `None`) so Phase 2 can still fall back to visible.
+        let subset_libs = ItemQuery {
+            library_ids: Some(vec![20, 99]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_scoped_libraries_for_facet(&visible, &subset_libs),
+            Some(vec![20])
+        );
+        let empty_subscope = ItemQuery {
+            library_ids: Some(vec![99]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_scoped_libraries_for_facet(&visible, &empty_subscope),
+            Some(Vec::new())
+        );
     }
 
     #[tokio::test]

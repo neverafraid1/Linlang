@@ -6,7 +6,8 @@ use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
+    middleware::from_fn,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -14,7 +15,9 @@ use emby_app::metadata::manual::{self, Metadata, RefreshQuery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::access::{emby_guid_format_error, emby_object_ref_error, require_admin};
+use crate::access::{
+    emby_guid_format_error, emby_object_ref_error, require_admin, require_admin_layer,
+};
 
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
@@ -32,7 +35,7 @@ use remote_images::*;
 use search::*;
 
 pub fn router() -> Router<Metadata> {
-    Router::new()
+    let admin = Router::new()
         .route(
             "/Linlang/Metadata/Issues",
             get(governance::list_metadata_issues),
@@ -41,13 +44,7 @@ pub fn router() -> Router<Metadata> {
             "/Linlang/Metadata/RetryFailed",
             post(governance::retry_failed),
         )
-        .route("/Items/{id}/ExternalIdInfos", get(get_external_id_infos))
-        .route("/Items/{id}/MetadataEditor", get(get_metadata_editor))
         .route("/Items/{id}/RemoteImages", get(get_remote_images))
-        .route(
-            "/Items/{id}/RemoteImages/Providers",
-            get(get_remote_image_providers),
-        )
         .route(
             "/Items/{id}/RemoteImages/Download",
             post(download_remote_image),
@@ -78,6 +75,16 @@ pub fn router() -> Router<Metadata> {
         )
         .route("/Items/RemoteSearch/Image", get(get_remote_search_image))
         .route("/Items/RemoteSearch/Apply/{id}", post(apply_search_result))
+        .route_layer(from_fn(require_admin_layer));
+
+    Router::new()
+        .route("/Items/{id}/ExternalIdInfos", get(get_external_id_infos))
+        .route("/Items/{id}/MetadataEditor", get(get_metadata_editor))
+        .route(
+            "/Items/{id}/RemoteImages/Providers",
+            get(get_remote_image_providers),
+        )
+        .merge(admin)
     // NOTE: POST /Items/{id} (update_item) is merged into items.rs to avoid route conflict
 }
 
@@ -245,18 +252,48 @@ pub(super) async fn get_metadata_editor(
     let item_type = resource.item_type();
     let provider_ids = resource.provider_ids();
 
-    Ok(Json(json!({
-        "ParentalRatingOptions": parental_rating_options(),
-        "Countries": localization_payload(crate::localization_data::COUNTRIES_JSON),
-        "Cultures": localization_payload(crate::localization_data::CULTURES_JSON),
-        "ExternalIdInfos": external_id_infos_for_item(item_type, &provider_ids),
-        "PersonExternalIdInfos": external_id_infos_for_item("Person", &provider_ids),
-    }))
-    .into_response())
+    metadata_editor_response(item_type, &provider_ids)
 }
 
-pub(super) fn localization_payload(payload: &str) -> Value {
-    serde_json::from_str(payload).unwrap_or_else(|_| json!([]))
+pub(super) fn metadata_editor_response(
+    item_type: &str,
+    provider_ids: &std::collections::HashMap<String, String>,
+) -> ApiResult<Response> {
+    let countries = crate::localization_data::COUNTRIES_JSON.as_bytes();
+    let cultures = crate::localization_data::CULTURES_JSON.as_bytes();
+    let mut out = Vec::with_capacity(countries.len() + cultures.len() + 4096);
+    out.extend_from_slice(br#"{"ParentalRatingOptions":"#);
+    serde_json::to_writer(&mut out, &parental_rating_options()).map_err(|err| {
+        ApiError::InternalError(format!("Failed to serialize rating options: {err}"))
+    })?;
+    out.extend_from_slice(br#","Countries":"#);
+    out.extend_from_slice(countries);
+    out.extend_from_slice(br#","Cultures":"#);
+    out.extend_from_slice(cultures);
+    out.extend_from_slice(br#","ExternalIdInfos":"#);
+    serde_json::to_writer(
+        &mut out,
+        &external_id_infos_for_item(item_type, provider_ids),
+    )
+    .map_err(|err| ApiError::InternalError(format!("Failed to serialize external IDs: {err}")))?;
+    out.extend_from_slice(br#","PersonExternalIdInfos":"#);
+    serde_json::to_writer(
+        &mut out,
+        &external_id_infos_for_item("Person", provider_ids),
+    )
+    .map_err(|err| {
+        ApiError::InternalError(format!("Failed to serialize person external IDs: {err}"))
+    })?;
+    out.push(b'}');
+
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        out,
+    )
+        .into_response())
 }
 
 use emby_catalog::metadata::MetadataReadResource;
@@ -308,4 +345,40 @@ pub(super) fn parse_metadata_download_resource_id(id: &str) -> ApiResult<i64> {
 
 pub(super) fn parse_metadata_apply_resource_id(id: &str) -> ApiResult<i64> {
     parse_metadata_read_resource_id(id)?.ok_or_else(emby_object_ref_error)
+}
+
+#[cfg(test)]
+mod static_editor_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn metadata_editor_emits_static_localization_json_without_ast_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider_ids = std::collections::HashMap::from([("Tmdb".into(), "301175".into())]);
+        let response = metadata_editor_response("Series", &provider_ids)?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        let bytes = to_bytes(response.into_body(), usize::MAX).await?;
+        let parsed: Value = serde_json::from_slice(&bytes)?;
+        let expected_countries: Value =
+            serde_json::from_str(crate::localization_data::COUNTRIES_JSON)?;
+        let expected_cultures: Value =
+            serde_json::from_str(crate::localization_data::CULTURES_JSON)?;
+        assert_eq!(parsed["ParentalRatingOptions"], parental_rating_options());
+        assert_eq!(parsed["Countries"], expected_countries);
+        assert_eq!(parsed["Cultures"], expected_cultures);
+        assert_eq!(
+            parsed["ExternalIdInfos"],
+            json!(external_id_infos_for_item("Series", &provider_ids))
+        );
+        assert_eq!(
+            parsed["PersonExternalIdInfos"],
+            json!(external_id_infos_for_item("Person", &provider_ids))
+        );
+        Ok(())
+    }
 }

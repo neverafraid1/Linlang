@@ -73,18 +73,9 @@ pub(super) fn validate_font_id(raw: &str, field_name: &str) -> AppResult<String>
             "{field_name} must not be empty"
         )));
     }
-    if let Some(custom_res) = parse_custom_font_id(trimmed) {
-        let clean = custom_res.map_err(AppError::ValidationError)?;
-        return Ok(format!("{CUSTOM_FONT_PREFIX}{clean}"));
+    if let Some(Err(msg)) = parse_custom_font_id(trimmed) {
+        return Err(AppError::ValidationError(msg));
     }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        Ok(trimmed.to_ascii_lowercase())
-    } else {
-        Err(AppError::ValidationError(format!(
-            "Invalid {field_name} '{raw}'"
-        )))
-    }
+    valid_non_empty_font_id(trimmed)
+        .ok_or_else(|| AppError::ValidationError(format!("Invalid {field_name} '{raw}'")))
 }

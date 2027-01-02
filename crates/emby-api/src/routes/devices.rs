@@ -11,7 +11,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::num::IntErrorKind;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
@@ -81,45 +80,11 @@ fn validate_legacy_user_id(value: Option<&str>) -> ApiResult<()> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(());
     };
-    match value.parse::<i64>() {
-        Ok(_) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
-            ) =>
-        {
-            Err(ApiError::PlainText {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message: "Value was either too large or too small for an Int64.".into(),
-            })
-        }
-        Err(_) => Err(ApiError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("The input string '{value}' was not in a correct format."),
-        }),
-    }
+    crate::query::parse_dotnet_i64(value).map(|_| ())
 }
 
 fn parse_device_page_value(value: Option<&str>) -> ApiResult<Option<i32>> {
-    value
-        .map(|value| {
-            value.parse::<i32>().map_err(|error| {
-                let message = if matches!(
-                    error.kind(),
-                    IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
-                ) {
-                    "Value was either too large or too small for an Int32.".into()
-                } else {
-                    format!("The input string '{value}' was not in a correct format.")
-                };
-                ApiError::PlainText {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message,
-                }
-            })
-        })
-        .transpose()
+    crate::query::parse_dotnet_optional_i32(value)
 }
 
 async fn list_devices(

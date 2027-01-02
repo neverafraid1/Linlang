@@ -12,6 +12,7 @@ async-trait.workspace = true
 butu-markers = "0.1"
 rusty-chromaprint = "0.3"
 emby-core = { path = "../emby-core" }
+libc = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 notify = { workspace = true }

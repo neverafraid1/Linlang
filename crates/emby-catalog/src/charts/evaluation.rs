@@ -56,84 +56,86 @@ fn entry_sort_key(entry: &ChartEntry, enable_pinyin_sort: bool) -> String {
     }
 }
 
-fn entry_matches_prefix_bounds(
-    entry: &ChartEntry,
-    filters: &ExternalListEvalFilters<'_>,
-    enable_pinyin_sort: bool,
-) -> bool {
+enum PrecomputedPrefix {
+    NonAsciiAlpha,
+    Prefix {
+        lower: String,
+        pinyin: Option<String>,
+    },
+}
+
+fn build_prefix_filter(raw: Option<&str>, enable_pinyin_sort: bool) -> Option<PrecomputedPrefix> {
+    let prefix = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if enable_pinyin_sort && prefix == "#" {
+        return Some(PrecomputedPrefix::NonAsciiAlpha);
+    }
+    let lower = prefix.to_lowercase();
+    let pinyin = if enable_pinyin_sort && !emby_core::chinese::contains_hanzi(prefix) {
+        let norm = emby_core::chinese::pinyin_sort_key(prefix, None);
+        (!norm.is_empty()).then_some(norm)
+    } else {
+        None
+    };
+    Some(PrecomputedPrefix::Prefix { lower, pinyin })
+}
+
+fn normalize_sort_bound(raw: Option<&str>, enable_pinyin_sort: bool) -> Option<String> {
+    let bound = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(if enable_pinyin_sort {
+        let key = emby_core::chinese::pinyin_sort_key(bound, None);
+        if key.is_empty() {
+            bound.to_lowercase()
+        } else {
+            key
+        }
+    } else {
+        bound.to_lowercase()
+    })
+}
+
+fn entry_matches_prefix_bounds(entry: &ChartEntry, ctx: &StaticFilterContext<'_>) -> bool {
+    if ctx.prefix_filter.is_none() && ctx.lower_bound.is_none() && ctx.upper_bound.is_none() {
+        return true;
+    }
     let (name, sort_name) = match entry {
         ChartEntry::Local(row) => (row.name.as_str(), row.sort_name.as_deref()),
         ChartEntry::Virtual(item) => (item.title.as_str(), None),
     };
-    if let Some(prefix) = filters
-        .name_starts_with
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let sort_key = entry_sort_key(entry, enable_pinyin_sort);
-        let matched = if enable_pinyin_sort && prefix == "#" {
-            !sort_key
+    let cached_sort_key = std::cell::OnceCell::new();
+    let get_sort_key = || {
+        cached_sort_key
+            .get_or_init(|| entry_sort_key(entry, ctx.enable_pinyin_sort))
+            .as_str()
+    };
+
+    if let Some(ref prefix) = ctx.prefix_filter {
+        let matched = match prefix {
+            PrecomputedPrefix::NonAsciiAlpha => !get_sort_key()
                 .chars()
                 .next()
-                .is_some_and(|ch| ch.is_ascii_alphabetic())
-        } else {
-            let prefix_lower = prefix.to_lowercase();
-            let direct = name.to_lowercase().starts_with(&prefix_lower)
-                || sort_name
-                    .map(|s| s.to_lowercase().starts_with(&prefix_lower))
-                    .unwrap_or(false);
-            if direct {
-                true
-            } else if enable_pinyin_sort && !emby_core::chinese::contains_hanzi(prefix) {
-                let norm = emby_core::chinese::pinyin_sort_key(prefix, None);
-                !norm.is_empty() && sort_key.starts_with(&norm)
-            } else {
-                false
+                .is_some_and(|ch| ch.is_ascii_alphabetic()),
+            PrecomputedPrefix::Prefix { lower, pinyin } => {
+                let direct = name.to_lowercase().starts_with(lower.as_str())
+                    || sort_name.is_some_and(|s| s.to_lowercase().starts_with(lower.as_str()));
+                direct
+                    || pinyin
+                        .as_deref()
+                        .is_some_and(|norm| get_sort_key().starts_with(norm))
             }
         };
         if !matched {
             return false;
         }
     }
-    if let Some(bound) = filters
-        .name_starts_with_or_greater
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(ref norm_bound) = ctx.lower_bound
+        && get_sort_key() < norm_bound.as_str()
     {
-        let sort_key = entry_sort_key(entry, enable_pinyin_sort);
-        let norm_bound = if enable_pinyin_sort {
-            let key = emby_core::chinese::pinyin_sort_key(bound, None);
-            if key.is_empty() {
-                bound.to_lowercase()
-            } else {
-                key
-            }
-        } else {
-            bound.to_lowercase()
-        };
-        if sort_key < norm_bound {
-            return false;
-        }
+        return false;
     }
-    if let Some(bound) = filters
-        .name_less_than
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(ref norm_bound) = ctx.upper_bound
+        && get_sort_key() >= norm_bound.as_str()
     {
-        let sort_key = entry_sort_key(entry, enable_pinyin_sort);
-        let norm_bound = if enable_pinyin_sort {
-            let key = emby_core::chinese::pinyin_sort_key(bound, None);
-            if key.is_empty() {
-                bound.to_lowercase()
-            } else {
-                key
-            }
-        } else {
-            bound.to_lowercase()
-        };
-        if sort_key >= norm_bound {
-            return false;
-        }
+        return false;
     }
     true
 }
@@ -145,6 +147,9 @@ struct StaticFilterContext<'a> {
     enable_pinyin_sort: bool,
     lowered_genres: Vec<String>,
     lowered_studios: Vec<String>,
+    prefix_filter: Option<PrecomputedPrefix>,
+    lower_bound: Option<String>,
+    upper_bound: Option<String>,
 }
 
 impl ExternalListEvalFilters<'_> {
@@ -426,7 +431,7 @@ fn entry_matches_static_filters(entry: &ChartEntry, ctx: &StaticFilterContext<'_
             ChartEntry::Virtual(_) => return false,
         }
     }
-    if !entry_matches_prefix_bounds(entry, filters, ctx.enable_pinyin_sort) {
+    if !entry_matches_prefix_bounds(entry, ctx) {
         return false;
     }
     ctx.search_needle
@@ -552,6 +557,7 @@ fn cmp_opt_f32_nulls_last(a: Option<f32>, b: Option<f32>, descending: bool) -> s
 struct IndexedChartEntry {
     orig_idx: usize,
     sort_key: String,
+    name_key: String,
     rand_key: u64,
     entry: ChartEntry,
 }
@@ -589,13 +595,7 @@ fn compare_chart_entry_sort_key(
         SortKey::SortName | SortKey::SeriesSortName | SortKey::SeriesPresentation => {
             apply_direction(a.sort_key.cmp(&b.sort_key), desc)
         }
-        SortKey::Name => {
-            let name = |entry: &ChartEntry| match entry {
-                ChartEntry::Local(r) => r.name.to_lowercase(),
-                ChartEntry::Virtual(v) => v.title.to_lowercase(),
-            };
-            apply_direction(name(&a.entry).cmp(&name(&b.entry)), desc)
-        }
+        SortKey::Name => apply_direction(a.name_key.cmp(&b.name_key), desc),
         SortKey::ProductionYear => {
             let year = |entry: &ChartEntry| match entry {
                 ChartEntry::Local(r) => r.production_year,
@@ -712,11 +712,31 @@ fn sort_chart_entries_with_seed(
     enable_pinyin_sort: bool,
     random_seed: Option<u64>,
 ) {
+    let needs_sort_name_key = sort_spec.clauses.iter().any(|c| {
+        matches!(
+            c.key,
+            SortKey::SortName | SortKey::SeriesSortName | SortKey::SeriesPresentation
+        )
+    });
+    let needs_name_key = sort_spec.clauses.iter().any(|c| c.key == SortKey::Name);
+
     let mut indexed: Vec<IndexedChartEntry> = entries
         .drain(..)
         .enumerate()
         .map(|(orig_idx, entry)| {
-            let sort_key = entry_sort_key(&entry, enable_pinyin_sort);
+            let sort_key = if needs_sort_name_key {
+                entry_sort_key(&entry, enable_pinyin_sort)
+            } else {
+                String::new()
+            };
+            let name_key = if needs_name_key {
+                match &entry {
+                    ChartEntry::Local(r) => r.name.to_lowercase(),
+                    ChartEntry::Virtual(v) => v.title.to_lowercase(),
+                }
+            } else {
+                String::new()
+            };
             let rand_key = if let Some(seed) = random_seed {
                 let id = match &entry {
                     ChartEntry::Local(r) => r.id,
@@ -732,6 +752,7 @@ fn sort_chart_entries_with_seed(
             IndexedChartEntry {
                 orig_idx,
                 sort_key,
+                name_key,
                 rand_key,
                 entry,
             }
@@ -946,6 +967,9 @@ pub async fn select_chart_page(
         enable_pinyin_sort,
         lowered_genres,
         lowered_studios,
+        prefix_filter: build_prefix_filter(filters.name_starts_with, enable_pinyin_sort),
+        lower_bound: normalize_sort_bound(filters.name_starts_with_or_greater, enable_pinyin_sort),
+        upper_bound: normalize_sort_bound(filters.name_less_than, enable_pinyin_sort),
     };
     entries.retain(|entry| entry_matches_static_filters(entry, &filter_ctx));
 
@@ -1355,5 +1379,67 @@ mod extended_filter_and_sort_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(&first), ids(&second));
+    }
+
+    #[test]
+    fn precomputed_prefix_bounds_and_name_sort_preserve_exact_order() {
+        let entries_fn = || {
+            vec![
+                ChartEntry::Virtual(Box::new(sample_virtual(
+                    1,
+                    "Charlie",
+                    Some(2021),
+                    None,
+                    None,
+                ))),
+                ChartEntry::Virtual(Box::new(sample_virtual(2, "alpha", Some(2023), None, None))),
+                ChartEntry::Virtual(Box::new(sample_virtual(3, "Bravo", Some(2022), None, None))),
+                ChartEntry::Virtual(Box::new(sample_virtual(4, "1917", Some(2019), None, None))),
+            ]
+        };
+
+        let filters = ExternalListEvalFilters {
+            name_starts_with_or_greater: Some("B"),
+            name_less_than: Some("D"),
+            ..Default::default()
+        };
+        let ctx = StaticFilterContext {
+            filters: &filters,
+            search_needle: None,
+            enable_chinese: false,
+            enable_pinyin_sort: true,
+            lowered_genres: Vec::new(),
+            lowered_studios: Vec::new(),
+            prefix_filter: build_prefix_filter(filters.name_starts_with, true),
+            lower_bound: normalize_sort_bound(filters.name_starts_with_or_greater, true),
+            upper_bound: normalize_sort_bound(filters.name_less_than, true),
+        };
+        let kept: Vec<i64> = entries_fn()
+            .into_iter()
+            .filter(|e| entry_matches_prefix_bounds(e, &ctx))
+            .map(|e| match e {
+                ChartEntry::Virtual(v) => v.id,
+                ChartEntry::Local(l) => l.id,
+            })
+            .collect();
+        assert_eq!(kept, vec![1, 3]);
+
+        // SortKey::Name (case-insensitive) and SortKey::ProductionYear (no name key needed).
+        let mut by_name = entries_fn();
+        sort_chart_entries_with_seed(
+            &mut by_name,
+            &SortSpec::parse(Some("Name"), Some("Ascending")),
+            &HashMap::new(),
+            false,
+            None,
+        );
+        let name_ids: Vec<i64> = by_name
+            .iter()
+            .map(|e| match e {
+                ChartEntry::Virtual(v) => v.id,
+                ChartEntry::Local(l) => l.id,
+            })
+            .collect();
+        assert_eq!(name_ids, vec![4, 2, 3, 1]);
     }
 }

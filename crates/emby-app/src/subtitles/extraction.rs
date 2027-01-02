@@ -56,11 +56,7 @@ pub async fn open_resolved_subtitle(
             "Unsupported embedded subtitle codec".into(),
         ));
     }
-    let path = extract_embedded_subtitle_to_cache(state, row, index, requested_format).await?;
-    state
-        .delivery
-        .open_item_subtitle(row.library_id, row.id, &path.to_string_lossy())
-        .await
+    open_embedded_subtitle_from_cache(state, row, index, requested_format).await
 }
 
 pub async fn resolve_subtitle_path(
@@ -80,6 +76,28 @@ pub async fn extract_embedded_subtitle_to_cache(
     index: i32,
     requested_format: &str,
 ) -> AppResult<std::path::PathBuf> {
+    open_or_extract_embedded_subtitle(state, row, index, requested_format)
+        .await
+        .map(|(path, _)| path)
+}
+
+async fn open_embedded_subtitle_from_cache(
+    state: &SubtitleState,
+    row: &DeliverySource,
+    index: i32,
+    requested_format: &str,
+) -> AppResult<VerifiedLocalFile> {
+    open_or_extract_embedded_subtitle(state, row, index, requested_format)
+        .await
+        .map(|(_, verified)| verified)
+}
+
+async fn open_or_extract_embedded_subtitle(
+    state: &SubtitleState,
+    row: &DeliverySource,
+    index: i32,
+    requested_format: &str,
+) -> AppResult<(std::path::PathBuf, VerifiedLocalFile)> {
     if !state.runtime_config.read().await.enable_subtitle_extraction {
         return Err(AppError::NotFound(
             "On-the-fly embedded subtitle extraction is disabled".into(),
@@ -88,7 +106,7 @@ pub async fn extract_embedded_subtitle_to_cache(
     let format = subtitle_output_format(requested_format)?;
     let extension = format.ffmpeg_output().0;
     let ffmpeg_path = state.config.ffmpeg_path.clone();
-    cached_extraction(
+    open_or_extract_cached(
         state,
         row,
         "subtitles",
@@ -117,6 +135,22 @@ pub fn subtitle_output_format(format: &str) -> AppResult<SubtitleFormat> {
         .ok_or_else(|| AppError::ValidationError(format!("Unsupported subtitle format: {format}")))
 }
 
+async fn try_open_nonempty_cached_file(
+    delivery: &crate::delivery::Delivery,
+    folder: &str,
+    item_id: i64,
+    output_path: &std::path::Path,
+) -> AppResult<Option<VerifiedLocalFile>> {
+    match delivery
+        .open_cached_item_file(folder, item_id, output_path)
+        .await
+    {
+        Ok(verified) if verified.metadata.len() > 0 => Ok(Some(verified)),
+        Ok(_) | Err(AppError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'static>(
     state: &SubtitleState,
     row: &DeliverySource,
@@ -124,6 +158,18 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
     filename: String,
     extract: impl FnOnce(String, PathBuf) -> F + Send + 'static,
 ) -> AppResult<PathBuf> {
+    open_or_extract_cached(state, row, folder, filename, extract)
+        .await
+        .map(|(path, _)| path)
+}
+
+pub(super) async fn open_or_extract_cached<F: Future<Output = AppResult<()>> + Send + 'static>(
+    state: &SubtitleState,
+    row: &DeliverySource,
+    folder: &str,
+    filename: String,
+    extract: impl FnOnce(String, PathBuf) -> F + Send + 'static,
+) -> AppResult<(PathBuf, VerifiedLocalFile)> {
     let subtitle = folder == "subtitles";
     let input = row
         .play_path()
@@ -141,13 +187,17 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
     let dir = state.config.cache_dir.join(folder).join(row.id.to_string());
     // A replacement at the same path may reuse the same stream index.
     let output_path = dir.join(format!("{}-{filename}", row.content_revision));
+    if let Some(verified) =
+        try_open_nonempty_cached_file(&state.delivery, folder, row.id, &output_path).await?
+    {
+        return Ok((output_path, verified));
+    }
     let cache_lock = state.media_extraction_lock(output_path.to_string_lossy().into_owned());
     let cache_guard = cache_lock.lock_owned().await;
-    match tokio::fs::metadata(&output_path).await {
-        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => return Ok(output_path),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(AppError::IoError(error)),
+    if let Some(verified) =
+        try_open_nonempty_cached_file(&state.delivery, folder, row.id, &output_path).await?
+    {
+        return Ok((output_path, verified));
     }
 
     // Both embedded subtitles and embedded attachments share CloudDrive2/302
@@ -161,17 +211,17 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
         .authorize_local_media_path(row, input)
         .await?;
     let verified_path = verified_input.to_string_lossy().into_owned();
-    state
-        .delivery
-        .check_subtitle_extraction(row.library_id, &verified_path)
-        .await?;
-    if !tokio::fs::try_exists(&verified_input).await? {
-        return Err(AppError::NotFound(
-            "Extraction source file not found".into(),
-        ));
+    if verified_path != input {
+        state
+            .delivery
+            .check_subtitle_extraction(row.library_id, &verified_path)
+            .await?;
     }
     let permit = state.acquire_media_extraction_permit().await?;
     let input = verified_path;
+    let folder_owned = folder.to_owned();
+    let item_id = row.id;
+    let delivery = state.delivery.clone();
     // A disconnected client must not release the per-output lock while FFmpeg
     // or the blocking rename is still mutating files.
     state
@@ -194,7 +244,10 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
                 return Err(error.into());
             }
             guard.disarm();
-            Ok(output_path)
+            let verified = delivery
+                .open_cached_item_file(&folder_owned, item_id, &output_path)
+                .await?;
+            Ok((output_path, verified))
         })
         .await
 }

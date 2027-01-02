@@ -17,15 +17,12 @@ use uuid::Uuid;
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
 use crate::browse::access::{
-    UserAccessContext, parse_emby_query_user_id, require_admin,
+    UserAccessContext, authorized_query_user_id, require_admin,
     require_item_row_access_with_context,
 };
 use crate::browse::{
     ItemListOptions,
-    params::{
-        catalog_cache_key_fragment, empty_items_value, favorite_filter, normalize_http_items_limit,
-        played_filter,
-    },
+    params::{empty_items_value, favorite_filter, normalize_http_items_limit, played_filter},
 };
 use crate::resource_ids::{
     NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id, parse_optional_parent_id,
@@ -298,13 +295,7 @@ fn normalize_multipart_key(value: &str) -> String {
 }
 
 fn user_id_from_query(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
-    let user_id = parse_emby_query_user_id(requested)?.unwrap_or(auth.user_id);
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(crate::error::AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
-    Ok(user_id)
+    authorized_query_user_id(auth, requested, "items")
 }
 
 fn parse_browse_resource_id(id: &str, message: &str) -> AppResult<i64> {

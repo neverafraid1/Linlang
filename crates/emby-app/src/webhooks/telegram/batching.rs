@@ -213,25 +213,18 @@ pub enum BulkDigestUnit {
     },
 }
 
+impl BulkDigestUnit {
+    pub(in crate::webhooks) fn version_heap_bytes(&self) -> usize {
+        match self {
+            Self::SeriesBatch { version_ids, .. } => size_of_val(version_ids.as_slice()),
+            Self::Movie { .. } | Self::SingleEpisode { .. } => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadyTelegramJob {
-    Movie {
-        library_id: i64,
-        entity_id: i64,
-        version_id: i64,
-    },
-    SingleEpisode {
-        library_id: i64,
-        entity_id: i64,
-        version_id: i64,
-        series_entity_id: Option<i64>,
-    },
-    SeriesBatch {
-        library_id: i64,
-        series_entity_id: i64,
-        version_ids: Vec<i64>,
-        overflow_count: usize,
-    },
+    Unit(BulkDigestUnit),
     BulkDigest {
         units: Vec<BulkDigestUnit>,
         overflow_count: usize,
@@ -241,39 +234,7 @@ pub enum ReadyTelegramJob {
 
 impl From<BulkDigestUnit> for ReadyTelegramJob {
     fn from(unit: BulkDigestUnit) -> Self {
-        match unit {
-            BulkDigestUnit::Movie {
-                library_id,
-                entity_id,
-                version_id,
-            } => Self::Movie {
-                library_id,
-                entity_id,
-                version_id,
-            },
-            BulkDigestUnit::SingleEpisode {
-                library_id,
-                entity_id,
-                version_id,
-                series_entity_id,
-            } => Self::SingleEpisode {
-                library_id,
-                entity_id,
-                version_id,
-                series_entity_id,
-            },
-            BulkDigestUnit::SeriesBatch {
-                library_id,
-                series_entity_id,
-                version_ids,
-                overflow_count,
-            } => Self::SeriesBatch {
-                library_id,
-                series_entity_id,
-                version_ids,
-                overflow_count,
-            },
-        }
+        Self::Unit(unit)
     }
 }
 
@@ -1227,12 +1188,12 @@ mod tests {
         advance(STAGE_B_DEBOUNCE).await;
         assert_eq!(
             flush(&mut batches),
-            [ReadyTelegramJob::SeriesBatch {
+            [ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                 library_id: 1,
                 series_entity_id: 9,
                 version_ids: vec![1, 2, 3],
                 overflow_count: 0,
-            }]
+            })]
         );
         assert_eq!(batches.next_deadline(), None);
         assert_eq!(batches.pending_units(), 0);
@@ -1261,12 +1222,12 @@ mod tests {
         advance(STAGE_B_DEBOUNCE).await;
         assert_eq!(
             flush(&mut batches),
-            [ReadyTelegramJob::SeriesBatch {
+            [ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                 library_id: 1,
                 series_entity_id: 9,
                 version_ids: (1..=500).collect(),
                 overflow_count: 12,
-            }]
+            })]
         );
     }
 
@@ -1318,16 +1279,18 @@ mod tests {
         enqueue_mixed(&mut batches, &ep);
         batches.record_sent_series(edit_key(&ep, 9), message(99));
         advance(STAGE_B_DEBOUNCE).await;
-        let mut expected = vec![ReadyTelegramJob::SeriesBatch {
+        let mut expected = vec![ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
             library_id: 1,
             series_entity_id: 9,
             version_ids: vec![10],
             overflow_count: 0,
-        }];
-        expected.extend((1..=4).map(|id| ReadyTelegramJob::Movie {
-            library_id: 1,
-            entity_id: id,
-            version_id: id,
+        })];
+        expected.extend((1..=4).map(|id| {
+            ReadyTelegramJob::Unit(BulkDigestUnit::Movie {
+                library_id: 1,
+                entity_id: id,
+                version_id: id,
+            })
         }));
         assert_eq!(flush(&mut batches), expected);
         assert_eq!(batches.pending_units(), 0);
@@ -1356,24 +1319,24 @@ mod tests {
         assert_eq!(
             flush(&mut batches),
             [
-                ReadyTelegramJob::SeriesBatch {
+                ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                     library_id: 1,
                     series_entity_id: 9,
                     version_ids: vec![1, 2],
                     overflow_count: 0,
-                },
-                ReadyTelegramJob::SingleEpisode {
+                }),
+                ReadyTelegramJob::Unit(BulkDigestUnit::SingleEpisode {
                     library_id: 1,
                     entity_id: 3,
                     version_id: 30,
                     series_entity_id: None,
-                },
-                ReadyTelegramJob::SingleEpisode {
+                }),
+                ReadyTelegramJob::Unit(BulkDigestUnit::SingleEpisode {
                     library_id: 1,
                     entity_id: 4,
                     version_id: 4,
                     series_entity_id: Some(9),
-                },
+                }),
             ]
         );
     }
@@ -1393,12 +1356,12 @@ mod tests {
         advance(STAGE_B_DEBOUNCE).await;
         assert_eq!(
             flush(&mut batches),
-            [ReadyTelegramJob::SeriesBatch {
+            [ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                 library_id: 1,
                 series_entity_id: 9,
                 version_ids: (1..=500).collect(),
                 overflow_count: 500,
-            }]
+            })]
         );
     }
 
@@ -1419,16 +1382,16 @@ mod tests {
         assert_eq!(jobs.len(), 5);
         assert!(
             jobs.iter()
-                .all(|job| matches!(job, ReadyTelegramJob::Movie { .. }))
+                .all(|job| matches!(job, ReadyTelegramJob::Unit(BulkDigestUnit::Movie { .. })))
         );
         assert_eq!(batches.pending_units(), 1);
         advance(Duration::from_secs(5)).await;
         assert!(matches!(
             flush(&mut batches).as_slice(),
-            [ReadyTelegramJob::SeriesBatch {
+            [ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                 series_entity_id: 9,
                 ..
-            }]
+            })]
         ));
         assert_eq!(batches.pending_units(), 0);
     }
@@ -1636,21 +1599,21 @@ mod tests {
             );
             assert!(matches!(
                 group[0].2,
-                ReadyTelegramJob::Movie { entity_id: 8, .. }
+                ReadyTelegramJob::Unit(BulkDigestUnit::Movie { entity_id: 8, .. })
             ));
             assert!(matches!(
                 group[1].2,
-                ReadyTelegramJob::SeriesBatch {
+                ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                     series_entity_id: 6,
                     ..
-                }
+                })
             ));
             assert!(matches!(
                 group[2].2,
-                ReadyTelegramJob::SeriesBatch {
+                ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                     series_entity_id: 7,
                     ..
-                }
+                })
             ));
         }
         assert_eq!(batches.pending_units(), 0);

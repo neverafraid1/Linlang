@@ -857,17 +857,5 @@ pub(super) fn plain_image_error_response(
     message: String,
     include_body: bool,
 ) -> Response {
-    let builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain")
-        .header(header::CONTENT_LENGTH, message.len().to_string());
-    if include_body {
-        builder
-            .body(Body::from(message))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    } else {
-        builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    }
+    crate::router::plain_text_response(status, message, include_body)
 }

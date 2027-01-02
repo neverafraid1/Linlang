@@ -1017,22 +1017,6 @@ async fn imported_image_fields(
     editable_image_fields(locked, fields)
 }
 
-/// Adopt the source lock only after every advertised image has been saved.
-pub async fn lock_imported_images(pool: &PgPool, entity_id: i64) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if let Some(mut fields) = imported_image_fields(&tx, entity_id).await? {
-        fields.push("Images".into());
-        let mut update = Query::update();
-        update
-            .table(MediaEntities)
-            .value(EntCol::LockedFields, serde_json::json!(fields))
-            .value(EntCol::DateModified, Expr::current_timestamp())
-            .and_where(EntCol::Id.eq(entity_id));
-        tx.execute(&update).await.map_err(orm_err)?;
-    }
-    tx.commit().await.map_err(orm_err)
-}
-
 pub async fn publish_imported_entity_image(
     pool: &PgPool,
     entity_id: i64,
@@ -2175,12 +2159,7 @@ pub struct BackupSnapshot {
 
 impl BackupSnapshot {
     pub async fn export(pool: &PgPool) -> DbResult<Self> {
-        let tx = crate::begin_tx(pool).await?;
-        // arch-guard: allow-raw-sql(PostgreSQL snapshot must remain stable across pg_dump and reference queries)
-        tx.conn()
-            .execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .await
-            .map_err(orm_err)?;
+        let tx = crate::DbTransaction::begin_repeatable_read_read_only(pool).await?;
         let name = crate::orm::fetch_optional_value(
             tx.conn(),
             Query::select().expr(Expr::cust("pg_export_snapshot()")),
@@ -2199,19 +2178,6 @@ impl BackupSnapshot {
         self.tx.commit().await?;
         Ok(paths)
     }
-}
-
-/// List every live `media_versions.id` for daily orphaned cache-directory
-/// reconciliation (`cache/{subtitles,attachments,chapters,bif}/<version_id>`).
-pub async fn list_all_version_ids(pool: &PgPool) -> DbResult<HashSet<i64>> {
-    let ids = MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .into_tuple::<i64>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(ids.into_iter().collect())
 }
 
 #[cfg(test)]

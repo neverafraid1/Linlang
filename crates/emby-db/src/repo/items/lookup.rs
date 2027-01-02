@@ -1763,7 +1763,7 @@ const RESUMABLE_CONTENT_FILTER_SQL: &str = "user_item_data.playback_position_tic
 
 pub(super) fn playable_scope_for_virtual_query_select(
     rule_query: &ItemQuery,
-    resumable_user_id: Option<Uuid>,
+    resumable_user_id: Uuid,
     visible_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> SelectStatement {
@@ -1771,21 +1771,18 @@ pub(super) fn playable_scope_for_virtual_query_select(
         .table_name("matched")
         .query(rule_query.unbounded_virtual_entity_subquery())
         .to_owned();
+    let resumable = Query::select()
+        .column(UserDataCol::ContentId)
+        .from(UserItemData)
+        .and_where(Expr::col((UserItemData, UserDataCol::UserId)).eq(resumable_user_id))
+        .and_where(Expr::cust(RESUMABLE_CONTENT_FILTER_SQL))
+        .take();
+    let resumable_cte = CommonTableExpression::new()
+        .table_name("resumable_contents")
+        .query(resumable)
+        .to_owned();
     let mut with_clause = WithClause::new();
-    with_clause.cte(matched_cte);
-    if let Some(uid) = resumable_user_id {
-        let resumable = Query::select()
-            .column(UserDataCol::ContentId)
-            .from(UserItemData)
-            .and_where(Expr::col((UserItemData, UserDataCol::UserId)).eq(uid))
-            .and_where(Expr::cust(RESUMABLE_CONTENT_FILTER_SQL))
-            .take();
-        let resumable_cte = CommonTableExpression::new()
-            .table_name("resumable_contents")
-            .query(resumable)
-            .to_owned();
-        with_clause.cte(resumable_cte);
-    }
+    with_clause.cte(matched_cte).cte(resumable_cte);
 
     let matched_ids = || {
         Query::select()
@@ -1811,10 +1808,8 @@ pub(super) fn playable_scope_for_virtual_query_select(
         .and_where(
             Expr::col(("e", EntCol::LibraryId)).eq(PgFunc::any(visible_library_ids.to_vec())),
         )
-        .cond_where(seaorm_visibility_condition("e", policy));
-    if resumable_user_id.is_some() {
-        direct.and_where(Expr::col(("e", EntCol::ContentId)).in_subquery(resumable_ids()));
-    }
+        .cond_where(seaorm_visibility_condition("e", policy))
+        .and_where(Expr::col(("e", EntCol::ContentId)).in_subquery(resumable_ids()));
 
     let seasons = Query::select()
         .column(("sn", EntCol::Id))
@@ -1837,27 +1832,11 @@ pub(super) fn playable_scope_for_virtual_query_select(
                 .add(Expr::col(("ep", EntCol::TvParentId)).in_subquery(matched_ids()))
                 .add(Expr::col(("ep", EntCol::TvParentId)).in_subquery(seasons)),
         )
-        .cond_where(seaorm_visibility_condition("ep", policy));
-    if resumable_user_id.is_some() {
-        episodes.and_where(Expr::col(("ep", EntCol::ContentId)).in_subquery(resumable_ids()));
-    }
+        .cond_where(seaorm_visibility_condition("ep", policy))
+        .and_where(Expr::col(("ep", EntCol::ContentId)).in_subquery(resumable_ids()));
 
     direct.union(UnionType::Distinct, episodes);
     direct
-}
-
-pub(super) async fn expand_playable_scope_for_virtual_query(
-    pool: &PgPool,
-    rule_query: &ItemQuery,
-    visible_library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<Vec<i64>> {
-    if rule_query.force_empty || visible_library_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let select =
-        playable_scope_for_virtual_query_select(rule_query, None, visible_library_ids, policy);
-    fetch_values(&orm_db(pool), &select).await
 }
 
 pub(super) async fn expand_resumable_playable_scope_for_virtual_query(
@@ -1870,12 +1849,8 @@ pub(super) async fn expand_resumable_playable_scope_for_virtual_query(
     if rule_query.force_empty || visible_library_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let select = playable_scope_for_virtual_query_select(
-        rule_query,
-        Some(user_id),
-        visible_library_ids,
-        policy,
-    );
+    let select =
+        playable_scope_for_virtual_query_select(rule_query, user_id, visible_library_ids, policy);
     fetch_values(&orm_db(pool), &select).await
 }
 
@@ -1920,33 +1895,6 @@ pub(super) async fn matching_collection_member_entity_ids_for_virtual_query(
     fetch_values(&orm_db(pool), &select).await
 }
 
-/// Find non-folder items of the same type sharing at least one genre with `item_id`,
-/// ordered by community rating and creation date.
-#[allow(clippy::too_many_arguments)]
-pub async fn get_similar_items(
-    pool: &PgPool,
-    item_id: i64,
-    item_type: &str,
-    visible_libraries: &[i64],
-    rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    limit: i64,
-) -> DbResult<Vec<MediaItemRow>> {
-    get_similar_items_projected(
-        pool,
-        item_id,
-        item_type,
-        visible_libraries,
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
-        limit,
-        Default::default(),
-    )
-    .await
-}
-
 /// Read the persisted official rating of a canonical series entity directly by
 /// its internal `media_entities.id`, independent of whether the series has a
 /// public `primary_version_id`.
@@ -1967,36 +1915,6 @@ pub async fn get_entity_official_rating(pool: &PgPool, entity_id: i64) -> DbResu
         .as_deref()
         .and_then(|value| crate::repo::non_empty_official_rating(Some(value)))
         .map(str::to_owned))
-}
-
-/// Read only the requested payload columns for [`get_similar_items`].
-#[allow(clippy::too_many_arguments)]
-pub async fn get_similar_items_projected(
-    pool: &PgPool,
-    item_id: i64,
-    item_type: &str,
-    visible_libraries: &[i64],
-    rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    limit: i64,
-    fields: crate::repo::items::MediaItemFields,
-) -> DbResult<Vec<MediaItemRow>> {
-    get_similar_items_with_policy(
-        pool,
-        item_id,
-        item_type,
-        visible_libraries,
-        VisibilityPolicy {
-            parental_rating_limit: rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        limit,
-        fields,
-    )
-    .await
 }
 
 pub(super) fn similar_items_sql(item_type: &str, select_cols: &str, policy_filter: &str) -> String {
@@ -2054,8 +1972,9 @@ pub(super) fn similar_items_sql(item_type: &str, select_cols: &str, policy_filte
     )
 }
 
-/// Policy-aware variant of [`get_similar_items_projected`], enforcing
-/// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
+/// Find non-folder items of the same type sharing at least one genre with `item_id`,
+/// ordered by community rating and creation date, enforcing `MaxParentalRating`,
+/// `BlockedTags`, and `BlockUnratedItems`.
 pub async fn get_similar_items_with_policy(
     pool: &PgPool,
     item_id: i64,

@@ -14,11 +14,14 @@ use emby_core::{
     concurrency::{InflightClaimSet, InflightGuard, KeyedAsyncLocks},
     config::{MAX_IMAGE_RENDER_CONCURRENCY, default_image_render_concurrency},
 };
-use futures_util::StreamExt;
+pub use emby_metadata::has_raster_image_signature;
+use emby_metadata::{
+    MAX_ARTWORK_REDIRECTS, OutboundHttpError, OutboundPolicy, configure_outbound_client_builder,
+    read_outbound_bytes, send_readonly_outbound_request, validate_outbound_url,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -27,7 +30,6 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const MAX_REMOTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_REMOTE_IMAGE_REDIRECTS: usize = 5;
 pub const EXTERNAL_ARTWORK_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const EXTERNAL_ARTWORK_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const EXTERNAL_ARTWORK_CACHE_MAX_ENTRIES: usize = 2048;
@@ -238,16 +240,13 @@ impl RemoteImages {
         // disables implicit environment proxies and installs a validating DNS
         // resolver so connection establishment uses the exact validated IPs.
         self.image_http_client
-            .get_or_build_snapshot(&self.runtime_config, |mut builder, has_proxy| {
-                builder = builder
-                    .timeout(Duration::from_secs(60))
-                    .redirect(reqwest::redirect::Policy::none());
-                if !has_proxy {
-                    builder = builder
-                        .no_proxy()
-                        .dns_resolver(Arc::new(ValidatingDnsResolver));
-                }
-                builder
+            .get_or_build_snapshot(&self.runtime_config, |builder, has_proxy| {
+                configure_outbound_client_builder(
+                    builder,
+                    has_proxy,
+                    Duration::from_secs(60),
+                    OutboundPolicy::PublicOnly,
+                )
             })
             .await
             .map_err(crate::AppError::from)
@@ -409,193 +408,67 @@ async fn save_remote_image(
     .map(|_| ())
 }
 
-#[derive(Debug)]
-pub(super) struct DisallowedRemoteAddressError(String);
-
-impl std::fmt::Display for DisallowedRemoteAddressError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for DisallowedRemoteAddressError {}
-
-fn find_disallowed_remote_address_error<'a>(
-    error: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a DisallowedRemoteAddressError> {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(err) = current {
-        if let Some(found) = err.downcast_ref::<DisallowedRemoteAddressError>() {
-            return Some(found);
+fn map_outbound_image_error(error: OutboundHttpError) -> AppError {
+    match error {
+        OutboundHttpError::Validation(msg) => {
+            let msg = match msg.strip_prefix("Invalid outbound URL: ") {
+                Some(reason) => format!("Invalid image URL: {reason}"),
+                None => msg,
+            };
+            AppError::ValidationError(msg)
         }
-        current = err.source();
-    }
-    None
-}
-
-fn strip_ipv6_brackets(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
-fn validate_remote_hostname(bare_host: &str) -> Result<(), DisallowedRemoteAddressError> {
-    let synthetic_url = if bare_host.contains(':') {
-        format!("http://[{bare_host}]/")
-    } else {
-        format!("http://{bare_host}/")
-    };
-    emby_core::outbound::validate_public_http_url(&synthetic_url).map_err(|_| {
-        DisallowedRemoteAddressError("Image URL resolves to a private or reserved address".into())
-    })?;
-    Ok(())
-}
-
-pub(super) fn validate_resolved_addrs(
-    addrs: impl IntoIterator<Item = SocketAddr>,
-) -> Result<Vec<SocketAddr>, DisallowedRemoteAddressError> {
-    let mut validated = Vec::new();
-    for addr in addrs {
-        if !is_public_ip(addr.ip()) {
-            return Err(DisallowedRemoteAddressError(
-                "Image URL resolves to a private or reserved address".into(),
-            ));
+        OutboundHttpError::InvalidRedirectLocation(_) => {
+            AppError::ValidationError("Remote image redirect has no valid Location".into())
         }
-        validated.push(addr);
-    }
-    if validated.is_empty() {
-        return Err(DisallowedRemoteAddressError(
-            "Image host resolved to no addresses".into(),
-        ));
-    }
-    Ok(validated)
-}
-
-async fn resolve_and_validate_host(
-    host: &str,
-) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
-    let bare_host = strip_ipv6_brackets(host);
-    validate_remote_hostname(bare_host)
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
-    if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        return validate_resolved_addrs([SocketAddr::new(ip, 0)])
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
-    }
-    let resolved = tokio::net::lookup_host((bare_host, 0)).await?;
-    validate_resolved_addrs(resolved)
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-}
-
-struct ValidatingDnsResolver;
-
-impl reqwest::dns::Resolve for ValidatingDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let validated = resolve_and_validate_host(&host).await?;
-            let addrs: reqwest::dns::Addrs = Box::new(validated.into_iter());
-            Ok(addrs)
-        })
+        OutboundHttpError::ResponseTooLarge { max_bytes, .. } => {
+            AppError::ValidationError(format!("Remote image exceeds the {max_bytes}-byte limit"))
+        }
+        OutboundHttpError::Timeout(_) => AppError::RemoteImageTimeout,
+        OutboundHttpError::Connect { .. } => {
+            AppError::RemoteImageGateway("无法连接远程图片服务器".into())
+        }
+        OutboundHttpError::Transport { .. } => {
+            AppError::RemoteImageGateway("远程图片传输失败".into())
+        }
+        OutboundHttpError::Cancelled(msg) => AppError::RemoteImageGateway(msg),
     }
 }
 
-fn remote_image_request_error(error: reqwest::Error) -> AppError {
-    if let Some(disallowed) = find_disallowed_remote_address_error(&error) {
-        return AppError::ValidationError(disallowed.0.clone());
-    }
-    let reason = if error.is_timeout() {
-        AppError::RemoteImageTimeout
-    } else if error.is_connect() {
-        AppError::RemoteImageGateway("无法连接远程图片服务器".into())
-    } else {
-        AppError::RemoteImageGateway("远程图片传输失败".into())
-    };
-    tracing::warn!(error = %error.without_url(), "Remote image request failed");
-    reason
+fn validate_remote_image_url_str(url: &str) -> AppResult<()> {
+    reqwest::Url::parse(url)
+        .map_err(|error| AppError::ValidationError(format!("Invalid image URL: {error}")))?;
+    validate_outbound_url(url, OutboundPolicy::PublicOnly)
+        .map(|_| ())
+        .map_err(map_outbound_image_error)
 }
+
 pub async fn read_remote_image_bytes(resp: reqwest::Response) -> AppResult<Vec<u8>> {
-    if resp
-        .content_length()
-        .is_some_and(|length| length > MAX_REMOTE_IMAGE_BYTES as u64)
-    {
-        return Err(AppError::ValidationError(format!(
-            "Remote image exceeds the {MAX_REMOTE_IMAGE_BYTES}-byte limit"
-        )));
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(remote_image_request_error)?;
-        if body.len().saturating_add(chunk.len()) > MAX_REMOTE_IMAGE_BYTES {
-            return Err(AppError::ValidationError(format!(
-                "Remote image exceeds the {MAX_REMOTE_IMAGE_BYTES}-byte limit"
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    read_outbound_bytes(resp, MAX_REMOTE_IMAGE_BYTES, None)
+        .await
+        .map_err(map_outbound_image_error)
 }
 
 /// Fetch remote artwork without allowing it to become a tunnel into the
 /// server's loopback, LAN, container network, or cloud metadata endpoints.
-/// Redirects are deliberately handled here so every hop is revalidated.
+/// Redirects are validated hop-by-hop via [`send_readonly_outbound_request`].
 pub async fn send_remote_image_request(
     state: &RemoteImages,
     method: reqwest::Method,
     url: &str,
 ) -> AppResult<reqwest::Response> {
+    validate_remote_image_url_str(url)?;
     let snapshot = state.image_http_client_snapshot().await?;
-    let mut current = reqwest::Url::parse(url)
-        .map_err(|error| AppError::ValidationError(format!("Invalid image URL: {error}")))?;
-    for redirect_count in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
-        validate_remote_image_url(&current, snapshot.has_proxy)?;
-        let response = snapshot
-            .client
-            .request(method.clone(), current.clone())
-            .send()
-            .await
-            .map_err(remote_image_request_error)?;
-        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            return Ok(response);
-        }
-        if redirect_count == MAX_REMOTE_IMAGE_REDIRECTS {
-            return Err(AppError::ValidationError(
-                "Remote image has too many redirects".into(),
-            ));
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| {
-                AppError::ValidationError("Remote image redirect has no valid Location".into())
-            })?;
-        current = current.join(location).map_err(|error| {
-            AppError::ValidationError(format!("Invalid remote image redirect: {error}"))
-        })?;
-    }
-    unreachable!("redirect loop has a bounded return path")
-}
-
-pub(super) fn validate_remote_image_url(url: &reqwest::Url, _has_proxy: bool) -> AppResult<()> {
-    emby_core::outbound::validate_public_http_url(url.as_str())
-        .map_err(|reason| AppError::ValidationError(format!("Image URL {reason}")))?;
-    // In explicit proxy mode, domain DNS happens on the proxy side while all
-    // literal private/metadata IPs, cloud IMDS hostnames, single-label internal
-    // hosts, and local domains are blocked above.
-    // In direct mode, `ValidatingDnsResolver` performs the single DNS lookup
-    // at connect time and returns only validated `SocketAddr`s, eliminating
-    // DNS-rebinding TOCTOU between check and connect.
-    Ok(())
-}
-
-pub fn has_raster_image_signature(body: &[u8]) -> bool {
-    body.starts_with(&[0xff, 0xd8, 0xff])
-        || body.starts_with(&[0x89, b'P', b'N', b'G'])
-        || body.starts_with(b"GIF8")
-        || (body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP"))
-        || body.starts_with(b"BM")
+    send_readonly_outbound_request(
+        &snapshot.client,
+        method,
+        url,
+        reqwest::header::HeaderMap::new(),
+        OutboundPolicy::PublicOnly,
+        MAX_ARTWORK_REDIRECTS,
+        None,
+    )
+    .await
+    .map_err(map_outbound_image_error)
 }
 
 pub fn external_artwork_cache_dir(cache_dir: &Path) -> PathBuf {
@@ -1016,9 +889,7 @@ impl RemoteImages {
         policy: ExternalArtworkCachePolicy,
         now: SystemTime,
     ) -> AppResult<ExternalArtworkFetchOutcome> {
-        let parsed = reqwest::Url::parse(url)
-            .map_err(|error| AppError::ValidationError(format!("Invalid image URL: {error}")))?;
-        validate_remote_image_url(&parsed, false)?;
+        validate_remote_image_url_str(url)?;
 
         let url_hash = external_artwork_url_hash(url);
         if let Some(hit) = self.indexed_external_artwork(cache_dir, &url_hash, policy, now) {
@@ -1088,24 +959,24 @@ impl RemoteImages {
     }
 }
 
-pub(super) fn is_public_ip(address: IpAddr) -> bool {
-    emby_core::outbound::is_public_ip(address)
-}
-
-#[cfg(test)]
-pub(super) fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
-    if is_public_ip(address) {
-        Ok(())
-    } else {
-        Err(AppError::ValidationError(
-            "Image URL resolves to a private or reserved address".into(),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod remote_tests {
     use super::*;
+    use emby_metadata::{
+        filter_resolved_outbound_addrs, find_disallowed_outbound_address_error,
+        resolve_and_validate_outbound_host,
+    };
+    use std::net::{IpAddr, SocketAddr};
+
+    fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
+        if emby_core::outbound::is_public_ip(address) {
+            Ok(())
+        } else {
+            Err(AppError::ValidationError(
+                "Image URL resolves to a private or reserved address".into(),
+            ))
+        }
+    }
 
     fn cached_file(outcome: ExternalArtworkFetchOutcome) -> CachedExternalArtwork {
         let ExternalArtworkFetchOutcome::Ready(ExternalArtworkSource::File(file)) = outcome else {
@@ -1281,14 +1152,9 @@ mod remote_tests {
             "http://postgres:5432/poster.jpg",
             "http://localhost.localdomain/poster.jpg",
         ] {
-            let url = reqwest::Url::parse(raw)?;
             assert!(
-                validate_remote_image_url(&url, true).is_err(),
-                "{raw} must be rejected even when HTTP proxy is configured"
-            );
-            assert!(
-                validate_remote_image_url(&url, false).is_err(),
-                "{raw} must be rejected without HTTP proxy"
+                validate_remote_image_url_str(raw).is_err(),
+                "{raw} must be rejected"
             );
         }
         Ok(())
@@ -1297,15 +1163,20 @@ mod remote_tests {
     #[test]
     fn validating_dns_resolver_accepts_public_and_fake_ip_and_blocks_private_or_mixed()
     -> Result<(), Box<dyn std::error::Error>> {
-        let allowed = validate_resolved_addrs([
-            SocketAddr::new("1.1.1.1".parse()?, 0),
-            SocketAddr::new("198.18.0.1".parse()?, 0),
-            SocketAddr::new("2606:4700:4700::1111".parse()?, 0),
-        ])?;
+        let allowed = filter_resolved_outbound_addrs(
+            [
+                SocketAddr::new("1.1.1.1".parse()?, 0),
+                SocketAddr::new("198.18.0.1".parse()?, 0),
+                SocketAddr::new("2606:4700:4700::1111".parse()?, 0),
+            ],
+            OutboundPolicy::PublicOnly,
+        )?;
         assert_eq!(allowed.len(), 3);
 
         // Empty resolution is fail-closed.
-        assert!(validate_resolved_addrs(std::iter::empty()).is_err());
+        assert!(
+            filter_resolved_outbound_addrs(std::iter::empty(), OutboundPolicy::PublicOnly).is_err()
+        );
 
         // Every private/mapped/compat/NAT64/metadata IP is rejected, including
         // when mixed alongside a valid public IP.
@@ -1324,11 +1195,11 @@ mod remote_tests {
         ] {
             let bad = SocketAddr::new(blocked.parse()?, 0);
             assert!(
-                validate_resolved_addrs([bad]).is_err(),
+                filter_resolved_outbound_addrs([bad], OutboundPolicy::PublicOnly).is_err(),
                 "{blocked} must be rejected"
             );
             assert!(
-                validate_resolved_addrs([public, bad]).is_err(),
+                filter_resolved_outbound_addrs([public, bad], OutboundPolicy::PublicOnly).is_err(),
                 "mixed public + {blocked} must be rejected fail-closed"
             );
         }
@@ -1351,10 +1222,12 @@ mod remote_tests {
             "[::1]",
             "127.0.0.1",
         ] {
-            let err = resolve_and_validate_host(host).await.unwrap_err();
+            let err = resolve_and_validate_outbound_host(host, OutboundPolicy::PublicOnly)
+                .await
+                .unwrap_err();
             assert!(
-                find_disallowed_remote_address_error(err.as_ref()).is_some(),
-                "{host} must fail with DisallowedRemoteAddressError"
+                find_disallowed_outbound_address_error(&err).is_some(),
+                "{host} must fail with DisallowedOutboundAddressError"
             );
         }
 
@@ -1366,5 +1239,42 @@ mod remote_tests {
         app.runtime_config.write().await.http_proxy = None;
         assert!(!images.image_http_client_snapshot().await?.has_proxy);
         Ok(())
+    }
+
+    #[test]
+    fn outbound_image_error_mapping_preserves_app_error_semantics() {
+        assert!(matches!(
+            map_outbound_image_error(OutboundHttpError::Validation("bad".into())),
+            AppError::ValidationError(_)
+        ));
+        assert!(matches!(
+            map_outbound_image_error(OutboundHttpError::InvalidRedirectLocation("missing".into())),
+            AppError::ValidationError(_)
+        ));
+        assert!(matches!(
+            map_outbound_image_error(OutboundHttpError::ResponseTooLarge {
+                max_bytes: MAX_REMOTE_IMAGE_BYTES,
+                message: "too large".into(),
+            }),
+            AppError::ValidationError(_)
+        ));
+        assert!(matches!(
+            map_outbound_image_error(OutboundHttpError::Timeout("timeout".into())),
+            AppError::RemoteImageTimeout
+        ));
+        assert!(matches!(
+            map_outbound_image_error(OutboundHttpError::Connect {
+                message: "connect".into(),
+                transient: true,
+            }),
+            AppError::RemoteImageGateway(_)
+        ));
+        assert!(matches!(
+            map_outbound_image_error(OutboundHttpError::Transport {
+                message: "body".into(),
+                transient: false,
+            }),
+            AppError::RemoteImageGateway(_)
+        ));
     }
 }

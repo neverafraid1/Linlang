@@ -8,11 +8,10 @@ use super::{
     *,
 };
 use chrono::Utc;
-use emby_core::{library_options::physical_library_roots, webhook::ArchiveWashNotification};
+use emby_core::webhook::ArchiveWashNotification;
 use emby_db::repo::{
     archive::{self as db, JobPatch},
     items::{self, archive::is_path_referenced_elsewhere},
-    libraries,
 };
 use emby_db::{models::MediaItemRow, repo::items::archive::ArchiveWashCommitOutcome};
 use serde::{Deserialize, Serialize};
@@ -152,12 +151,11 @@ fn owner(job: &ArchiveJobRow) -> AppResult<Uuid> {
         .ok_or_else(|| conflict("Missing execution ID"))
 }
 fn from_job(job: &ArchiveJobRow) -> AppResult<Plan> {
-    let plan: Plan = serde_json::from_value(
-        job.operation_plan
-            .clone()
-            .ok_or_else(|| conflict("Missing operation plan"))?,
-    )
-    .map_err(invalid)?;
+    let raw = job
+        .operation_plan
+        .as_ref()
+        .ok_or_else(|| conflict("Missing operation plan"))?;
+    let plan = <Plan as Deserialize>::deserialize(raw).map_err(invalid)?;
     if plan.execution_id != owner(job)? || Some(plan.task_id) != job.task_id {
         return Err(conflict("Wrong archive execution"));
     }
@@ -307,46 +305,32 @@ impl Plan {
     ) -> AppResult<()> {
         let primary = self.primary()?;
         let reject = job.status == "rejecting_source";
+        let source = store.locate(&self.source_root).await?;
         if primary.src_path != Path::new(&job.source_path)
             || primary.expected_fingerprint != job.source_fingerprint
             || primary.expected_size != job.source_size
             || !primary.src_path.starts_with(&self.source_root)
             || !storage::standalone_video(&primary.src_path)
-            || store.locate(&self.source_root).await?.backend != self.backend
+            || source.backend != self.backend
         {
             return Err(conflict("Plan does not match the observed source"));
         }
         if let Some(policy) = &self.policy {
             policy.validate().map_err(invalid)?
         }
-        let libs = libraries::get_all(&service.db).await?;
-        let mut roots = vec![];
-        let source = store.locate(&self.source_root).await?;
-        let bin = match &self.policy {
-            Some(DisposalPolicy::RecycleDir { path, .. }) => {
-                let recycle = store.locate(Path::new(path)).await?;
-                source.same_backend(&recycle)?;
-                if recycle.overlaps(&source) {
-                    return Err(conflict("Unsafe recycle root"));
-                }
-                Some(recycle)
-            }
+        let recycle_bin = match &self.policy {
+            Some(DisposalPolicy::RecycleDir { path, .. }) => Some(Path::new(path.as_str())),
             _ => None,
         };
-        for lib in libs.iter().filter(|l| !l.is_virtual()) {
-            for path in physical_library_roots(&lib.paths).map_err(invalid)? {
-                let location = store.library_root(&path).await?;
-                if location.overlaps(&source) {
-                    return Err(conflict("Source now overlaps library"));
-                }
-                if Some(lib.id) == job.target_library_id {
-                    roots.push(path)
-                }
-                if bin.as_ref().is_some_and(|b| b.overlaps(&location)) {
-                    return Err(conflict("Unsafe recycle root"));
-                }
-            }
-        }
+        let validated = service
+            .validate_isolated_roots(store, &source, recycle_bin, conflict)
+            .await?;
+        let roots: Vec<PathBuf> = validated
+            .library_roots
+            .into_iter()
+            .filter(|(id, _, _)| Some(*id) == job.target_library_id)
+            .map(|(_, path, _)| path)
+            .collect();
         let incumbent = self.files.iter().find(|f| f.role == Role::Incumbent);
         if incumbent.is_some() != self.version_id.is_some()
             || incumbent.is_some() != self.expected_content_revision.is_some()
@@ -431,36 +415,6 @@ enum DisposalClassification {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RejectionDecision {
-    CompleteWithoutWinnerCheck,
-    ProceedDisposal,
-    ReturnToConfirmation,
-    RollbackRecycledThenConfirm,
-    QuarantineFailedReview,
-}
-
-fn decide_rejection_step(
-    pending_empty: bool,
-    any_disposed: bool,
-    winner_valid: bool,
-    policy: Option<&DisposalPolicy>,
-) -> RejectionDecision {
-    if pending_empty {
-        return RejectionDecision::CompleteWithoutWinnerCheck;
-    }
-    if winner_valid {
-        return RejectionDecision::ProceedDisposal;
-    }
-    if !any_disposed {
-        return RejectionDecision::ReturnToConfirmation;
-    }
-    match policy {
-        Some(DisposalPolicy::RecycleDir { .. }) => RejectionDecision::RollbackRecycledThenConfirm,
-        _ => RejectionDecision::QuarantineFailedReview,
-    }
-}
-
 async fn classify_disposal_with<F, Fut>(
     plan: &mut Plan,
     old: bool,
@@ -515,6 +469,94 @@ where
     }
 }
 
+async fn ensure_unreferenced_for_rollback<F, Fut>(
+    current: &Path,
+    src_path: &Path,
+    mut is_referenced: F,
+) -> AppResult<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = AppResult<bool>>,
+{
+    if is_referenced(text(current)?.to_owned()).await?
+        || (current != src_path && is_referenced(text(src_path)?.to_owned()).await?)
+    {
+        return Err(conflict("Cannot roll back a catalogued file"));
+    }
+    Ok(())
+}
+
+async fn restore_file_to_source(
+    f: &FileOp,
+    current: &Path,
+    backend: &Backend,
+    store: &Storage,
+    lease: &Lease,
+) -> AppResult<()> {
+    let mut path = current;
+    if let Some(via) = f.via.as_deref()
+        && f.dst_path.as_deref() == Some(path)
+    {
+        store
+            .change(lease, path, Some(via), &f.expected_fingerprint, backend)
+            .await?;
+        path = via;
+    }
+    if path != f.src_path {
+        store
+            .change(
+                lease,
+                path,
+                Some(&f.src_path),
+                &f.expected_fingerprint,
+                backend,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn rollback_in_reverse<F, Fut>(
+    files: &[FileOp],
+    backend: &Backend,
+    targets: Vec<(usize, PathBuf)>,
+    store: &Storage,
+    lease: &Lease,
+    mut on_restored: F,
+) -> (Vec<usize>, AppResult<()>)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut restored = Vec::with_capacity(targets.len());
+    let mut first_err: Option<AppError> = None;
+    let mut extra_errors = Vec::new();
+    for (idx, current) in targets.into_iter().rev() {
+        match restore_file_to_source(&files[idx], &current, backend, store, lease).await {
+            Ok(()) => {
+                on_restored(idx).await;
+                restored.push(idx);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                } else {
+                    extra_errors.push(err.to_string());
+                }
+            }
+        }
+    }
+    let result = match first_err {
+        None => Ok(()),
+        Some(err) if extra_errors.is_empty() => Err(err),
+        Some(err) => Err(conflict(format!(
+            "{err}; additional rollback errors: {}",
+            extra_errors.join("; ")
+        ))),
+    };
+    (restored, result)
+}
+
 async fn rollback_recycled_files<F, Fut>(
     plan: &mut Plan,
     disposed: &[usize],
@@ -530,11 +572,12 @@ where
         return Err(conflict("Irreversible disposal cannot be rolled back"));
     };
     let recycle_root = bucket(plan.task_id, Path::new(bin));
+    let mut targets = Vec::with_capacity(disposed.len());
     for &idx in disposed {
         let f = &plan.files[idx];
         let dst = f
             .dst_path
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| conflict("Missing recycle destination for rollback"))?;
         if store.stat(&f.src_path).await?.is_some() {
             return Err(conflict(
@@ -542,52 +585,34 @@ where
             ));
         }
         store.verify(dst, &f.expected_fingerprint).await?;
-        if is_referenced(text(dst)?.to_owned()).await?
-            || is_referenced(text(&f.src_path)?.to_owned()).await?
-        {
-            return Err(conflict("Cannot roll back a catalogued file"));
-        }
+        ensure_unreferenced_for_rollback(dst, &f.src_path, &mut is_referenced).await?;
+        targets.push((idx, dst.clone()));
     }
-    for &idx in disposed.iter().rev() {
-        let f = &plan.files[idx];
-        let dst = f
-            .dst_path
-            .as_deref()
-            .ok_or_else(|| conflict("Missing recycle destination for rollback"))?;
-        let mut current = dst;
-        if let Some(via) = f.via.as_deref() {
-            store
-                .change(
-                    lease,
-                    current,
-                    Some(via),
-                    &f.expected_fingerprint,
-                    &plan.backend,
-                )
-                .await?;
-            current = via;
-        }
-        store
-            .change(
-                lease,
-                current,
-                Some(&f.src_path),
-                &f.expected_fingerprint,
-                &plan.backend,
-            )
-            .await?;
-        if let Some(dir) = dst.parent()
-            && let Err(error) = store.cleanup(lease, dir, &recycle_root).await
-        {
-            warn!(
-                %error,
-                dir = %dir.display(),
-                "Failed to remove empty recycle directory after rejection rollback"
-            );
-        }
+    let (restored, result) =
+        rollback_in_reverse(&plan.files, &plan.backend, targets, store, lease, |idx| {
+            let dir = plan.files[idx]
+                .dst_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_owned);
+            let recycle_root = &recycle_root;
+            async move {
+                if let Some(dir) = dir
+                    && let Err(error) = store.cleanup(lease, &dir, recycle_root).await
+                {
+                    warn!(
+                        %error,
+                        dir = %dir.display(),
+                        "Failed to remove empty recycle directory after rejection rollback"
+                    );
+                }
+            }
+        })
+        .await;
+    for idx in restored {
         plan.files[idx].done = false;
     }
-    Ok(())
+    result
 }
 
 impl ArchiveService {
@@ -736,46 +761,25 @@ impl ArchiveService {
     }
 
     async fn rollback_moves(&self, plan: &Plan, store: &Storage, lease: &Lease) -> AppResult<()> {
-        let mut restore = vec![];
-        for file in plan.files.iter().filter(|f| !f.role.old()) {
+        let mut targets = Vec::new();
+        for (idx, file) in plan.files.iter().enumerate().filter(|(_, f)| !f.role.old()) {
             let path = locate_move(file, store).await?;
-            if is_path_referenced_elsewhere(&self.db, None, text(path)?).await?
-                || (path != &file.src_path
-                    && is_path_referenced_elsewhere(&self.db, None, text(&file.src_path)?).await?)
-            {
-                return Err(conflict("Cannot roll back a catalogued file"));
-            }
-            restore.push((file, path));
+            ensure_unreferenced_for_rollback(path, &file.src_path, |p| async move {
+                Ok(is_path_referenced_elsewhere(&self.db, None, &p).await?)
+            })
+            .await?;
+            targets.push((idx, path.clone()));
         }
-        for (f, current) in restore.into_iter().rev() {
-            let mut path = current;
-            if let Some(via) = &f.via
-                && Some(path) == f.dst_path.as_ref()
-            {
-                store
-                    .change(
-                        lease,
-                        path,
-                        Some(via),
-                        &f.expected_fingerprint,
-                        &plan.backend,
-                    )
-                    .await?;
-                path = via;
-            }
-            if path != &f.src_path {
-                store
-                    .change(
-                        lease,
-                        path,
-                        Some(&f.src_path),
-                        &f.expected_fingerprint,
-                        &plan.backend,
-                    )
-                    .await?
-            }
-        }
-        Ok(())
+        let (_, result) = rollback_in_reverse(
+            &plan.files,
+            &plan.backend,
+            targets,
+            store,
+            lease,
+            |_| async {},
+        )
+        .await;
+        result
     }
 
     pub(super) async fn operate(
@@ -889,8 +893,8 @@ impl ArchiveService {
             published_revision: None,
             manual: job
                 .operation_plan
-                .clone()
-                .map(serde_json::from_value)
+                .as_ref()
+                .map(<ResolveRequest as Deserialize>::deserialize)
                 .transpose()
                 .map_err(invalid)?,
             defer_for_playback: false,
@@ -1083,18 +1087,14 @@ impl ArchiveService {
         let id = plan
             .version_id
             .ok_or_else(|| conflict("No incumbent version"))?;
-        let row = items::get_by_id(&self.db, id)
-            .await?
-            .ok_or_else(|| conflict("Missing committed version"))?;
-        if job.target_version_id != Some(id)
-            || job.target_entity_id != Some(row.entity_id)
-            || job.target_library_id != Some(row.library_id)
-            || job.target_path != row.path
-            || job.committed_content_revision != Some(row.content_revision)
-            || plan
-                .expected_content_revision
-                .and_then(|r| r.checked_add(1))
-                != Some(row.content_revision)
+        if job.target_version_id != Some(id) {
+            return Err(conflict("Catalog no longer matches committed wash"));
+        }
+        let row = self.verified_committed_item(job).await?;
+        if plan
+            .expected_content_revision
+            .and_then(|r| r.checked_add(1))
+            != Some(row.content_revision)
         {
             return Err(conflict("Catalog no longer matches committed wash"));
         }
@@ -1149,31 +1149,28 @@ impl ArchiveService {
         lease: &Lease,
         error: AppError,
     ) -> AppResult<()> {
-        match decide_rejection_step(false, !disposed.is_empty(), false, plan.policy.as_ref()) {
-            RejectionDecision::ReturnToConfirmation => {
-                self.return_rejection_to_confirmation(job, plan, &error)
-                    .await
-            }
-            RejectionDecision::RollbackRecycledThenConfirm => {
-                let db = &self.db;
-                rollback_recycled_files(plan, disposed, store, lease, |path| async move {
-                    Ok(is_path_referenced_elsewhere(db, None, &path).await?)
-                })
-                .await
-                .map_err(|rollback_err| {
-                    conflict(format!(
-                        "Winning version changed after partial disposal ({error}); rollback failed: {rollback_err}"
-                    ))
-                })?;
-                self.return_rejection_to_confirmation(job, plan, &error)
-                    .await
-            }
-            RejectionDecision::QuarantineFailedReview
-            | RejectionDecision::CompleteWithoutWinnerCheck
-            | RejectionDecision::ProceedDisposal => Err(conflict(format!(
-                "Winning version changed after partial irreversible disposal: {error}"
-            ))),
+        if disposed.is_empty() {
+            return self
+                .return_rejection_to_confirmation(job, plan, &error)
+                .await;
         }
+        if !matches!(plan.policy, Some(DisposalPolicy::RecycleDir { .. })) {
+            return Err(conflict(format!(
+                "Winning version changed after partial irreversible disposal: {error}"
+            )));
+        }
+        let db = &self.db;
+        rollback_recycled_files(plan, disposed, store, lease, |path| async move {
+            Ok(is_path_referenced_elsewhere(db, None, &path).await?)
+        })
+        .await
+        .map_err(|rollback_err| {
+            conflict(format!(
+                "Winning version changed after partial disposal ({error}); rollback failed: {rollback_err}"
+            ))
+        })?;
+        self.return_rejection_to_confirmation(job, plan, &error)
+            .await
     }
 
     async fn complete_disposal(
@@ -1221,20 +1218,16 @@ impl ArchiveService {
                 }
                 DisposalClassification::Pending { pending, disposed } => (pending, disposed),
             };
-        if !old && let Err(error) = self.verify_rejection_evidence(job, plan, store).await {
-            return self
-                .handle_rejection_winner_loss(job, plan, &disposed, store, lease, error)
-                .await;
-        }
         for index in pending {
-            let src_path = plan.files[index].src_path.clone();
-            if is_path_referenced_elsewhere(&self.db, None, text(&src_path)?).await? {
-                return Err(conflict("Disposal target acquired a reference"));
-            }
             if !old && let Err(error) = self.verify_rejection_evidence(job, plan, store).await {
                 return self
                     .handle_rejection_winner_loss(job, plan, &disposed, store, lease, error)
                     .await;
+            }
+            if is_path_referenced_elsewhere(&self.db, None, text(&plan.files[index].src_path)?)
+                .await?
+            {
+                return Err(conflict("Disposal target acquired a reference"));
             }
             let f = &plan.files[index];
             store
@@ -1289,9 +1282,8 @@ impl ArchiveService {
     pub(super) async fn sweep(&self) -> AppResult<()> {
         let store = self.storage();
         for row in db::list_tasks(&self.db).await? {
-            let task = Task::decode(row.id, row.config)?;
-            let bins: std::collections::BTreeSet<_> =
-                task.bins().into_iter().map(|(p, _)| p).collect();
+            let task = Task::decode(row.id, &row.config)?;
+            let bins = task.bins();
             if bins.is_empty() {
                 continue;
             }
@@ -1525,10 +1517,6 @@ mod tests {
             classify_disposal_with(&mut plan, false, &store, |_| async { Ok(false) }).await?;
         assert_eq!(classified, DisposalClassification::AlreadyComplete);
         assert!(plan.files.iter().all(|f| f.done));
-        assert_eq!(
-            decide_rejection_step(true, true, false, plan.policy.as_ref()),
-            RejectionDecision::CompleteWithoutWinnerCheck
-        );
         Ok(())
     }
 
@@ -1599,10 +1587,6 @@ mod tests {
         };
         assert_eq!(pending, vec![1]);
         assert_eq!(disposed, vec![0]);
-        assert_eq!(
-            decide_rejection_step(false, true, false, plan.policy.as_ref()),
-            RejectionDecision::RollbackRecycledThenConfirm
-        );
 
         rollback_recycled_files(&mut plan, &disposed, &store, &lease, |_| async {
             Ok(false)
@@ -1634,10 +1618,6 @@ mod tests {
 
         // Irreversible Delete policy with partial disposal must quarantine into failed_needs_review.
         plan.policy = Some(DisposalPolicy::Delete);
-        assert_eq!(
-            decide_rejection_step(false, true, false, plan.policy.as_ref()),
-            RejectionDecision::QuarantineFailedReview
-        );
         assert!(matches!(
             rollback_recycled_files(&mut plan, &disposed, &store, &lease, |_| async {
                 Ok(false)

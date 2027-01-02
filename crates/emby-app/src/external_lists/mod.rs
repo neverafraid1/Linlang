@@ -14,6 +14,7 @@ pub use service::{ListAction, ListInput, execute};
 mod sync;
 pub use sync::*;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -22,7 +23,6 @@ use std::time::Duration;
 use crate::error::{AppError, AppResult};
 use crate::http_client::{HttpClientSnapshot, ProxyHttpClientCache};
 use crate::library_admin::LibraryAdmin;
-use crate::runtime::non_empty_config_value;
 use chrono::Utc;
 use emby_core::concurrency::{KeyedAsyncLocks, until_cancelled};
 use emby_db::models::{ExternalListItemRow, ExternalListRow};
@@ -139,12 +139,41 @@ fn matches_collection_type(media_type: &str, collection_type: &str) -> bool {
     }
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn non_empty_owned(value: Option<&str>) -> Option<String> {
+    non_empty_trimmed(value).map(str::to_owned)
+}
+
+#[derive(Debug)]
+enum ProviderParseError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl ProviderParseError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Transient(msg) | Self::Permanent(msg) => msg,
+        }
+    }
+
+    fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
+        match self {
+            Self::Transient(msg) => {
+                SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
+            }
+            Self::Permanent(msg) => {
+                SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
+            }
+        }
+    }
+}
+
 fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    non_empty_owned(value.and_then(Value::as_str))
 }
 
 fn value_as_f64(value: Option<&Value>) -> Option<f64> {
@@ -290,11 +319,46 @@ fn parse_genres_from_object(obj: &Map<String, Value>) -> Value {
     Value::Array(out)
 }
 
+fn lowercase_ascii_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn lowercase_unicode_cow(s: &str) -> Cow<'_, str> {
+    let already_lower = if s.is_ascii() {
+        !s.bytes().any(|b| b.is_ascii_uppercase())
+    } else {
+        s.chars().all(|c| c.to_lowercase().eq([c]))
+    };
+    if already_lower {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+fn has_seen_key(map: &HashMap<String, HashSet<String>>, media_type: &str, key: &str) -> bool {
+    map.get(media_type).is_some_and(|set| set.contains(key))
+}
+
+fn insert_seen_key(map: &mut HashMap<String, HashSet<String>>, media_type: &str, key: String) {
+    if let Some(set) = map.get_mut(media_type) {
+        set.insert(key);
+    } else {
+        let mut set = HashSet::new();
+        set.insert(key);
+        map.insert(media_type.to_owned(), set);
+    }
+}
+
 struct DedupItemCollector {
     cap: usize,
-    seen_tmdb: HashSet<(String, String)>,
-    seen_imdb: HashSet<(String, String)>,
-    seen_title: HashSet<(String, String)>,
+    seen_tmdb: HashMap<String, HashSet<String>>,
+    seen_imdb: HashMap<String, HashSet<String>>,
+    seen_title: HashMap<String, HashSet<String>>,
     items: Vec<UpsertExternalListItem>,
 }
 
@@ -303,9 +367,9 @@ impl DedupItemCollector {
         let cap = external_lists::fetch_cap(max_items)?;
         Ok(Self {
             cap,
-            seen_tmdb: HashSet::new(),
-            seen_imdb: HashSet::new(),
-            seen_title: HashSet::new(),
+            seen_tmdb: HashMap::new(),
+            seen_imdb: HashMap::new(),
+            seen_title: HashMap::new(),
             items: Vec::new(),
         })
     }
@@ -336,33 +400,36 @@ impl DedupItemCollector {
             if self.is_full() {
                 break;
             }
-            let is_dup_tmdb = item.tmdb_id.as_deref().is_some_and(|id| {
-                self.seen_tmdb
-                    .contains(&(item.media_type.clone(), id.to_owned()))
-            });
-            let is_dup_imdb = item.imdb_id.as_deref().is_some_and(|id| {
-                self.seen_imdb
-                    .contains(&(item.media_type.clone(), id.to_ascii_lowercase()))
-            });
-            let is_dup_title = item.tmdb_id.is_none()
-                && item.imdb_id.is_none()
-                && self
-                    .seen_title
-                    .contains(&(item.media_type.clone(), item.title.to_lowercase()));
-            if is_dup_tmdb || is_dup_imdb || is_dup_title {
+            if item
+                .tmdb_id
+                .as_deref()
+                .is_some_and(|id| has_seen_key(&self.seen_tmdb, &item.media_type, id))
+            {
                 continue;
             }
-            if let Some(tmdb) = item.tmdb_id.as_ref() {
-                self.seen_tmdb
-                    .insert((item.media_type.clone(), tmdb.clone()));
+            let imdb_key = item.imdb_id.as_deref().map(lowercase_ascii_cow);
+            if imdb_key
+                .as_deref()
+                .is_some_and(|id| has_seen_key(&self.seen_imdb, &item.media_type, id))
+            {
+                continue;
             }
-            if let Some(imdb) = item.imdb_id.as_ref() {
-                self.seen_imdb
-                    .insert((item.media_type.clone(), imdb.to_ascii_lowercase()));
+            let title_key = (item.tmdb_id.is_none() && imdb_key.is_none())
+                .then(|| lowercase_unicode_cow(&item.title));
+            if title_key
+                .as_deref()
+                .is_some_and(|title| has_seen_key(&self.seen_title, &item.media_type, title))
+            {
+                continue;
             }
-            if item.tmdb_id.is_none() && item.imdb_id.is_none() {
-                self.seen_title
-                    .insert((item.media_type.clone(), item.title.to_lowercase()));
+            if let Some(tmdb) = item.tmdb_id.as_deref() {
+                insert_seen_key(&mut self.seen_tmdb, &item.media_type, tmdb.to_owned());
+            }
+            if let Some(imdb) = imdb_key {
+                insert_seen_key(&mut self.seen_imdb, &item.media_type, imdb.into_owned());
+            }
+            if let Some(title) = title_key {
+                insert_seen_key(&mut self.seen_title, &item.media_type, title.into_owned());
             }
             item.position = (self.items.len() + 1) as i32;
             self.items.push(item);

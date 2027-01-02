@@ -340,16 +340,61 @@ pub fn image_content_tag(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Borrowed or owned byte buffers accepted by [`store_image_blob`].
+/// Owned buffers (`Vec<u8>`, `Box<[u8]>`, `Arc<[u8]>`, `String`) move directly
+/// into SHA-256 hashing and atomic blob publication without copying, while
+/// borrowed references (`&[u8]`, `&[u8; N]`, `&Vec<u8>`, `&bytes::Bytes`, etc.)
+/// allocate once as before.
+pub trait IntoImageBytes {
+    type Buffer: AsRef<[u8]> + Send + 'static;
+    fn into_image_bytes(self) -> Self::Buffer;
+}
+
+impl IntoImageBytes for Vec<u8> {
+    type Buffer = Vec<u8>;
+    fn into_image_bytes(self) -> Vec<u8> {
+        self
+    }
+}
+
+impl IntoImageBytes for Box<[u8]> {
+    type Buffer = Box<[u8]>;
+    fn into_image_bytes(self) -> Box<[u8]> {
+        self
+    }
+}
+
+impl IntoImageBytes for Arc<[u8]> {
+    type Buffer = Arc<[u8]>;
+    fn into_image_bytes(self) -> Arc<[u8]> {
+        self
+    }
+}
+
+impl IntoImageBytes for String {
+    type Buffer = Vec<u8>;
+    fn into_image_bytes(self) -> Vec<u8> {
+        self.into_bytes()
+    }
+}
+
+impl<T: AsRef<[u8]> + ?Sized> IntoImageBytes for &T {
+    type Buffer = Vec<u8>;
+    fn into_image_bytes(self) -> Vec<u8> {
+        self.as_ref().to_vec()
+    }
+}
+
 /// Store original image bytes once for the whole installation. Database rows
 /// remain the source of ownership; the blob path is deliberately independent
 /// of an item/person ID so identical artwork can be shared safely.
 pub async fn store_image_blob(
     cache_dir: &Path,
-    bytes: &[u8],
+    data: impl IntoImageBytes,
     content_type: Option<&str>,
     format_hint: Option<&str>,
 ) -> ProviderResult<StoredImageBlob> {
-    TaggedImage::from_bytes_async(bytes.to_vec())
+    TaggedImage::from_bytes_async(data.into_image_bytes())
         .await?
         .store(cache_dir, content_type, format_hint)
         .await
@@ -692,6 +737,29 @@ fn image_extension(url: &str) -> &'static str {
     }
 }
 
+/// Detect common raster image magic signatures (`PNG`, `JPEG`, `WEBP`, `GIF`,
+/// `BMP`) and return `(canonical_extension, mime_type)`.
+pub fn detect_raster_image_signature(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("png", "image/png"))
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(("jpg", "image/jpeg"))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some(("webp", "image/webp"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("gif", "image/gif"))
+    } else if bytes.starts_with(b"BM") {
+        Some(("bmp", "image/bmp"))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `bytes` starts with a recognized raster image signature.
+pub fn has_raster_image_signature(bytes: &[u8]) -> bool {
+    detect_raster_image_signature(bytes).is_some()
+}
+
 fn normalized_image_format(
     content_type: Option<&str>,
     format_hint: Option<&str>,
@@ -699,20 +767,8 @@ fn normalized_image_format(
 ) -> &'static str {
     // Prefer file signatures so inconsistent upstream Content-Type headers do
     // not create two physical paths for identical bytes.
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "png";
-    }
-    if bytes.starts_with(b"\xff\xd8\xff") {
-        return "jpg";
-    }
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return "webp";
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "gif";
-    }
-    if bytes.starts_with(b"BM") {
-        return "bmp";
+    if let Some((ext, _)) = detect_raster_image_signature(bytes) {
+        return ext;
     }
     let content_type = content_type.unwrap_or_default().to_ascii_lowercase();
     if content_type.contains("png") {
@@ -778,6 +834,39 @@ mod tests {
             image_extension("https://example.test/image.exe?name=poster.jpg"),
             "jpg"
         );
+    }
+
+    #[test]
+    fn raster_signature_detection_covers_supported_magic_headers() {
+        use super::{detect_raster_image_signature, has_raster_image_signature};
+
+        assert_eq!(
+            detect_raster_image_signature(b"\xff\xd8\xff\xe0"),
+            Some(("jpg", "image/jpeg"))
+        );
+        assert_eq!(
+            detect_raster_image_signature(b"\x89PNG\r\n\x1a\npayload"),
+            Some(("png", "image/png"))
+        );
+        assert_eq!(
+            detect_raster_image_signature(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some(("webp", "image/webp"))
+        );
+        assert_eq!(
+            detect_raster_image_signature(b"GIF87a"),
+            Some(("gif", "image/gif"))
+        );
+        assert_eq!(
+            detect_raster_image_signature(b"GIF89a"),
+            Some(("gif", "image/gif"))
+        );
+        assert_eq!(
+            detect_raster_image_signature(b"BM\x36\x00"),
+            Some(("bmp", "image/bmp"))
+        );
+        assert!(has_raster_image_signature(b"\xff\xd8\xff"));
+        assert!(!has_raster_image_signature(b"<html>not an image</html>"));
+        assert!(!has_raster_image_signature(b"RIFF\x00\x00\x00\x00WAVE"));
     }
 
     #[tokio::test]

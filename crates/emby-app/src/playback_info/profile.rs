@@ -8,6 +8,7 @@ use emby_media::playback::plan::{
     BitrateBudget, BitrateBudgetError, SourceBitrateFacts, TrackPlan,
     hls_mpegts_supports_audio_copy,
 };
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirectPlayProfile {
@@ -339,7 +340,7 @@ impl SourceTrackFacts {
             // Treat an unprobed source (no streams recorded yet) as potentially
             // having audio so fallback URLs remain consistent with `TrackInventory::Unknown`.
             has_audio: has_known_audio || source.media_streams.is_empty(),
-            container: canonical_container(direct_stream_container(source)),
+            container: canonical_container(direct_stream_container(source)).into_owned(),
             video_codec: video_stream.and_then(stream_canonical_codec),
             audio_codec: audio_stream.and_then(stream_canonical_codec),
             bitrates: SourceBitrateFacts {
@@ -353,7 +354,7 @@ impl SourceTrackFacts {
 
 fn stream_canonical_codec(stream: &MediaStream) -> Option<String> {
     let raw = stream.codec.as_deref()?.trim();
-    (!raw.is_empty()).then(|| canonical_profile_codec(raw))
+    (!raw.is_empty()).then(|| canonical_profile_codec(raw).into_owned())
 }
 
 pub(super) fn evaluate_direct_play_profiles(
@@ -396,15 +397,14 @@ pub(super) fn evaluate_direct_play_profiles(
     let mut any_audio = false;
 
     for profile in relevant {
-        let container_ok = container_list_matches(&profile.containers, &facts.container);
-        let video_ok = facts
-            .video_codec
-            .as_deref()
-            .is_none_or(|codec| codec_list_matches(&profile.video_codecs, codec));
-        let audio_ok = facts
-            .audio_codec
-            .as_deref()
-            .is_none_or(|codec| codec_list_matches(&profile.audio_codecs, codec));
+        let container_ok =
+            profile_list_matches(&profile.containers, &facts.container, canonical_container);
+        let video_ok = facts.video_codec.as_deref().is_none_or(|codec| {
+            profile_list_matches(&profile.video_codecs, codec, canonical_profile_codec)
+        });
+        let audio_ok = facts.audio_codec.as_deref().is_none_or(|codec| {
+            profile_list_matches(&profile.audio_codecs, codec, canonical_profile_codec)
+        });
 
         if container_ok && video_ok && audio_ok {
             return DirectPlayCompatibility {
@@ -424,11 +424,14 @@ pub(super) fn evaluate_direct_play_profiles(
     }
 }
 
-fn container_list_matches(allowed: &[String], actual: &str) -> bool {
+fn profile_list_matches<F>(allowed: &[String], actual: &str, mut normalize: F) -> bool
+where
+    F: for<'a> FnMut(&'a str) -> Cow<'a, str>,
+{
     if allowed.is_empty() {
         return true;
     }
-    let actual = canonical_container(actual);
+    let actual = normalize(actual);
     let mut has_positive = false;
     let mut matched_positive = false;
     for entry in allowed {
@@ -437,12 +440,12 @@ fn container_list_matches(allowed: &[String], actual: &str) -> bool {
             continue;
         }
         if let Some(excluded) = trimmed.strip_prefix('-') {
-            if canonical_container(excluded) == actual {
+            if normalize(excluded) == actual {
                 return false;
             }
         } else {
             has_positive = true;
-            if canonical_container(trimmed) == actual {
+            if normalize(trimmed) == actual {
                 matched_positive = true;
             }
         }
@@ -450,57 +453,95 @@ fn container_list_matches(allowed: &[String], actual: &str) -> bool {
     !has_positive || matched_positive
 }
 
-fn codec_list_matches(allowed: &[String], actual: &str) -> bool {
-    if allowed.is_empty() {
-        return true;
+fn ascii_lowercase_cow(raw: &str) -> Cow<'_, str> {
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(raw.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(raw)
     }
-    let actual = canonical_profile_codec(actual);
-    let mut has_positive = false;
-    let mut matched_positive = false;
-    for entry in allowed {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(excluded) = trimmed.strip_prefix('-') {
-            if canonical_profile_codec(excluded) == actual {
-                return false;
-            }
-        } else {
-            has_positive = true;
-            if canonical_profile_codec(trimmed) == actual {
-                matched_positive = true;
-            }
-        }
-    }
-    !has_positive || matched_positive
 }
 
-fn canonical_container(raw: &str) -> String {
-    match raw
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase()
-        .as_str()
+fn canonical_container(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.eq_ignore_ascii_case("matroska") || trimmed.eq_ignore_ascii_case("mkv") {
+        Cow::Borrowed("mkv")
+    } else if ["mpegts", "ts", "m2ts", "mts"]
+        .iter()
+        .any(|alias| trimmed.eq_ignore_ascii_case(alias))
     {
-        "matroska" | "mkv" => "mkv".to_string(),
-        "mpegts" | "ts" | "m2ts" | "mts" => "ts".to_string(),
-        other => other.to_string(),
+        Cow::Borrowed("ts")
+    } else {
+        ascii_lowercase_cow(trimmed)
     }
 }
 
-fn canonical_profile_codec(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "avc" | "x264" | "h264" | "libx264" => "h264".to_string(),
-        "h265" | "x265" | "hevc" | "libx265" => "hevc".to_string(),
-        "av01" | "av1" | "libaom-av1" => "av1".to_string(),
-        "mp4a" | "aac" => "aac".to_string(),
-        "ec3" | "eac3" => "eac3".to_string(),
-        "a52" | "ac3" => "ac3".to_string(),
-        "dca" | "dts" => "dts".to_string(),
-        "libopus" | "opus" => "opus".to_string(),
-        "libvorbis" | "vorbis" => "vorbis".to_string(),
-        "libmp3lame" | "mp3" => "mp3".to_string(),
-        other => other.to_string(),
+const PROFILE_CODEC_ALIASES: &[(&[&str], &str)] = &[
+    (&["avc", "x264", "h264", "libx264"], "h264"),
+    (&["h265", "x265", "hevc", "libx265"], "hevc"),
+    (&["av01", "av1", "libaom-av1"], "av1"),
+    (&["mp4a", "aac"], "aac"),
+    (&["ec3", "eac3"], "eac3"),
+    (&["a52", "ac3"], "ac3"),
+    (&["dca", "dts"], "dts"),
+    (&["libopus", "opus"], "opus"),
+    (&["libvorbis", "vorbis"], "vorbis"),
+    (&["libmp3lame", "mp3"], "mp3"),
+];
+
+fn canonical_profile_codec(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    for &(aliases, canonical) in PROFILE_CODEC_ALIASES {
+        if aliases
+            .iter()
+            .any(|alias| trimmed.eq_ignore_ascii_case(alias))
+        {
+            return Cow::Borrowed(canonical);
+        }
+    }
+    ascii_lowercase_cow(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_list_matches_borrows_canonical_aliases_and_respects_exclusions() {
+        assert!(matches!(
+            canonical_container(" .MKV "),
+            Cow::Borrowed("mkv")
+        ));
+        assert!(matches!(canonical_container("mp4"), Cow::Borrowed("mp4")));
+        assert!(matches!(canonical_container("MP4"), Cow::Owned(ref s) if s == "mp4"));
+        assert!(matches!(
+            canonical_profile_codec("LIBX265"),
+            Cow::Borrowed("hevc")
+        ));
+        assert!(matches!(
+            canonical_profile_codec("flac"),
+            Cow::Borrowed("flac")
+        ));
+
+        let codecs = vec!["AVC".into(), "HEVC".into(), "-h265".into()];
+        assert!(profile_list_matches(
+            &codecs,
+            "x264",
+            canonical_profile_codec
+        ));
+        assert!(!profile_list_matches(
+            &codecs,
+            "hevc",
+            canonical_profile_codec
+        ));
+        assert!(profile_list_matches(
+            &["-avi".into()],
+            "Matroska",
+            canonical_container
+        ));
+        assert!(!profile_list_matches(
+            &["-avi".into()],
+            "AVI",
+            canonical_container
+        ));
     }
 }

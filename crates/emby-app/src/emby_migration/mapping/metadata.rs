@@ -1,37 +1,35 @@
 use super::*;
 use emby_library::source::{SourceChange, source_type_switched};
 
-fn build_item_extra_data(source_item: &Value, source_server_id: &str) -> Map<String, Value> {
+fn build_item_extra_data(source_item: &mut Value, source_server_id: &str) -> Map<String, Value> {
     let mut extra_data = Map::new();
     if let Some(series_name) = string_field(source_item, "SeriesName") {
-        extra_data.insert("SeriesName".into(), json!(series_name));
+        extra_data.insert("SeriesName".into(), Value::String(series_name));
     }
     if let Some(season_name) = string_field(source_item, "SeasonName") {
-        extra_data.insert("SeasonName".into(), json!(season_name));
+        extra_data.insert("SeasonName".into(), Value::String(season_name));
     }
-    if let Some(forced_sort_name) = string_field(source_item, "ForcedSortName") {
-        extra_data.insert("ForcedSortName".into(), json!(forced_sort_name));
+    if let Some(forced_sort_name) = take_string_field(source_item, "ForcedSortName") {
+        extra_data.insert("ForcedSortName".into(), Value::String(forced_sort_name));
     }
-    if let Some(locations) = source_item
-        .get("ProductionLocations")
+    if let Some(locations) = take_field(source_item, "ProductionLocations")
         .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
     {
-        extra_data.insert("ProductionLocations".into(), locations.clone());
+        extra_data.insert("ProductionLocations".into(), locations);
     }
     if let Some(critic_rating) = f32_field(source_item, "CriticRating") {
         extra_data.insert("CriticRating".into(), json!(critic_rating));
     }
-    if let Some(status) = string_field(source_item, "Status") {
-        extra_data.insert("Status".into(), json!(status));
+    if let Some(status) = take_string_field(source_item, "Status") {
+        extra_data.insert("Status".into(), Value::String(status));
     }
-    if let Some(air_days) = source_item
-        .get("AirDays")
+    if let Some(air_days) = take_field(source_item, "AirDays")
         .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
     {
-        extra_data.insert("AirDays".into(), air_days.clone());
+        extra_data.insert("AirDays".into(), air_days);
     }
-    if let Some(air_time) = string_field(source_item, "AirTime") {
-        extra_data.insert("AirTime".into(), json!(air_time));
+    if let Some(air_time) = take_string_field(source_item, "AirTime") {
+        extra_data.insert("AirTime".into(), Value::String(air_time));
     }
     extra_data.insert(
         "LinlangEmbyImport".into(),
@@ -43,20 +41,21 @@ fn build_item_extra_data(source_item: &Value, source_server_id: &str) -> Map<Str
     extra_data
 }
 
-fn extract_tagline(source_item: &Value) -> Option<String> {
-    source_item
-        .get("Taglines")
-        .and_then(Value::as_array)
-        .and_then(|values| values.first())
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| string_field(source_item, "Tagline"))
+fn extract_tagline(source_item: &mut Value) -> Option<String> {
+    let from_array = take_field(source_item, "Taglines").and_then(|value| match value {
+        Value::Array(values) => match values.into_iter().next() {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    });
+    from_array.or_else(|| take_string_field(source_item, "Tagline"))
 }
 
 // A source lock belongs to the value we actually received. An explicit
 // empty cast is a value. Missing or unresolved credits must remain retryable.
-fn metadata_fields(source_item: &Value, people: Option<Value>) -> MediaItemUpdate {
-    let mut locked_fields = source_item.get("LockedFields").cloned();
+fn metadata_fields(source_item: &mut Value, people: Option<Value>) -> MediaItemUpdate {
+    let mut locked_fields = take_field(source_item, "LockedFields");
     if let Some(Value::Array(fields)) = &mut locked_fields
         && !fields.is_empty()
     {
@@ -71,21 +70,21 @@ fn metadata_fields(source_item: &Value, people: Option<Value>) -> MediaItemUpdat
         });
     }
     MediaItemUpdate {
-        original_title: string_field(source_item, "OriginalTitle"),
-        sort_name: string_field(source_item, "SortName"),
-        overview: string_field(source_item, "Overview"),
+        original_title: take_string_field(source_item, "OriginalTitle"),
+        sort_name: take_string_field(source_item, "SortName"),
+        overview: take_string_field(source_item, "Overview"),
         tagline: extract_tagline(source_item),
         production_year: i32_field(source_item, "ProductionYear"),
         community_rating: f32_field(source_item, "CommunityRating"),
-        official_rating: string_field(source_item, "OfficialRating"),
+        official_rating: take_string_field(source_item, "OfficialRating"),
         premiere_date: date_field(source_item, "PremiereDate"),
         end_date: date_field(source_item, "EndDate"),
-        provider_ids: source_item.get("ProviderIds").cloned(),
-        genres: source_item.get("Genres").cloned(),
-        studios: source_item.get("Studios").cloned(),
-        tags: source_item.get("Tags").cloned(),
-        external_urls: source_item.get("ExternalUrls").cloned(),
-        remote_trailers: source_item.get("RemoteTrailers").cloned(),
+        provider_ids: take_field(source_item, "ProviderIds"),
+        genres: take_field(source_item, "Genres"),
+        studios: take_field(source_item, "Studios"),
+        tags: take_field(source_item, "Tags"),
+        external_urls: take_field(source_item, "ExternalUrls"),
+        remote_trailers: take_field(source_item, "RemoteTrailers"),
         people,
         locked_fields,
         ..Default::default()
@@ -93,7 +92,7 @@ fn metadata_fields(source_item: &Value, people: Option<Value>) -> MediaItemUpdat
 }
 
 pub(super) fn build_migrated_metadata(
-    source_item: &Value,
+    source_item: &mut Value,
     source_server_id: &str,
     name: String,
     people: Option<Value>,
@@ -207,13 +206,14 @@ pub(in crate::emby_migration) struct MetadataTarget<'a> {
 
 pub(in crate::emby_migration) async fn import_source_item(
     state: &MigrationService,
-    source_item: &Value,
+    source_item: &mut Value,
     target: MetadataTarget<'_>,
     mappings: &[PathMapping],
     source_server_id: &str,
     people_cache: &PersonImportCache,
 ) -> AppResult<items::MigrationOutcome> {
     let (people, credits) = import_credits(source_item, source_server_id, people_cache)?;
+    take_field(source_item, "People");
     let extra_data = build_item_extra_data(source_item, source_server_id);
     let item_type = string_field(source_item, "Type");
     let (index_number, index_number_end, clear_index_number_end) = import_span(
@@ -222,7 +222,7 @@ pub(in crate::emby_migration) async fn import_source_item(
         Some(&target.observed),
     )?;
     let update = MediaItemUpdate {
-        name: string_field(source_item, "Name"),
+        name: take_string_field(source_item, "Name"),
         run_time_ticks: i64_field(source_item, "RunTimeTicks"),
         index_number,
         index_number_end,
@@ -377,8 +377,8 @@ mod tests {
 
     #[test]
     fn import_defaults_missing_locks_but_never_erases_invalid_values_before_validation() {
-        let locks = |json: Value| {
-            build_migrated_metadata(&json, "server", "Movie".into(), None).locked_fields
+        let locks = |mut json: Value| {
+            build_migrated_metadata(&mut json, "server", "Movie".into(), None).locked_fields
         };
         assert_eq!(locks(json!({})), json!([]));
         for value in [

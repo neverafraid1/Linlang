@@ -1096,25 +1096,27 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         (None, Some(tags.as_slice()), false, vec![(e2, v2)]),
         (Some(5), Some(tags.as_slice()), false, vec![]),
     ] {
-        let page = playlists::get_visible_items_page(
+        let vis_policy = emby_db::repo::VisibilityPolicy {
+            parental_rating_limit: rating,
+            blocked_tags: policy,
+            tag_blocking_mode_inclusive: inclusive,
+            ..Default::default()
+        };
+        let page = playlists::get_visible_items_page_with_policy(
             &pool,
             playlist_id,
             &[library],
-            rating,
-            policy,
-            inclusive,
+            vis_policy,
             0,
             10,
         )
         .await
         .unwrap();
-        let total = playlists::get_visible_item_count(
+        let total = playlists::get_visible_item_count_with_policy(
             &pool,
             playlist_id,
             &[library],
-            rating,
-            policy,
-            inclusive,
+            vis_policy,
         )
         .await
         .unwrap();

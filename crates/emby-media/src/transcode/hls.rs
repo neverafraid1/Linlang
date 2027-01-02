@@ -152,19 +152,7 @@ impl TranscodeManager {
         if existing.access.user_id != user_id || !existing.access.matches(request_meta) {
             return None;
         }
-        let mut normalized = candidate_params.clone();
-        normalized.input = existing.params.input.clone();
-        normalized.logical_input = existing.params.logical_input.clone();
-        normalized.content_revision = existing.params.content_revision;
-        normalized.source_video_codec = existing.params.source_video_codec.clone();
-        normalized.source_video_bit_depth = existing.params.source_video_bit_depth;
-        normalized.source_video_profile = existing.params.source_video_profile.clone();
-        normalized.tracks = existing.params.tracks;
-        if normalized.tracks == crate::playback::plan::TrackInventory::AudioOnly {
-            normalized.hw_accel = None;
-            normalized.hw_gpu_scale = None;
-        }
-        if !existing.matches_params(normalized) {
+        if !existing.matches_params(candidate_params, HlsParamsMatchMode::FastReuse) {
             return None;
         }
         let output = self.hls_outputs.get(&existing.storage_id)?;
@@ -192,9 +180,7 @@ impl TranscodeManager {
         if existing.access.item_id != item_id || existing.access.user_id != user_id {
             return None;
         }
-        let mut normalized = params.clone();
-        normalized.play_session_id = existing.params.play_session_id.clone();
-        if !existing.matches_params(normalized) {
+        if !existing.matches_params(params, HlsParamsMatchMode::IgnorePlaySessionId) {
             return None;
         }
         let output = self.hls_outputs.get(&existing.storage_id)?;
@@ -257,7 +243,7 @@ impl TranscodeManager {
             && existing.access.user_id == user_id
             && existing.access.requested_item_id == request_meta.requested_item_id
             && existing.access.media_source_id == request_meta.media_source_id
-            && existing.matches_params(params.clone())
+            && existing.matches_params(&params, HlsParamsMatchMode::Full)
             && let Some(output) = self.hls_outputs.get(&existing.storage_id)
             && output.access.device_id == device_id
         {

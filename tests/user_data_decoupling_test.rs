@@ -156,15 +156,14 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
 
     // While offline, resume/collection/playlist queries cleanly omit absent items (no errors).
     assert_eq!(
-        emby_db::repo::playstate::count_resume_items(
+        emby_db::repo::playstate::count_resume_items_with_policy(
             &pool,
             user_id,
             &[lib_id],
             None,
             None,
             None,
-            None,
-            false
+            Default::default(),
         )
         .await
         .unwrap(),
@@ -177,13 +176,11 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
             .is_empty()
     );
     assert_eq!(
-        emby_db::repo::playlists::get_visible_item_count(
+        emby_db::repo::playlists::get_visible_item_count_with_policy(
             &pool,
             pl_id,
             &[lib_id],
-            None,
-            None,
-            false
+            Default::default(),
         )
         .await
         .unwrap(),
@@ -262,50 +259,48 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
     assert_eq!(restored_ep2.playback_position_ticks, 15_000_000_000);
 
     // Continue Watching & NextUp immediately reflect restored state!
-    let resume_rows = emby_db::repo::playstate::get_resume_item_page(
+    let resume_rows = emby_db::repo::playstate::get_resume_item_page_with_policy(
         &pool,
         user_id,
         &[lib_id],
         None,
         None,
         None,
-        None,
-        false,
+        Default::default(),
         0,
         10,
+        Default::default(),
     )
     .await
     .unwrap();
     assert_eq!(resume_rows.len(), 1);
     assert_eq!(resume_rows[0].id, ep2_ids[1]);
 
-    let (next_up, _) = emby_db::repo::items::get_next_up_for_series(
+    let (next_up, _) = emby_db::repo::items::get_next_up_for_series_with_policy(
         &pool,
         user_id,
         series2_id,
         &[lib_id],
-        None,
-        false,
-        None,
+        Default::default(),
         0,
         10,
         true,
+        Default::default(),
     )
     .await
     .unwrap();
     assert_eq!(next_up.first().map(|r| r.id), Some(ep2_ids[1]));
 
-    let (without_total, total) = emby_db::repo::items::get_next_up_for_series(
+    let (without_total, total) = emby_db::repo::items::get_next_up_for_series_with_policy(
         &pool,
         user_id,
         series2_id,
         &[lib_id],
-        None,
-        false,
-        None,
+        Default::default(),
         0,
         10,
         false,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -332,13 +327,11 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
             .unwrap(),
         vec![series2_id]
     );
-    let restored_pl = emby_db::repo::playlists::get_visible_items_page(
+    let restored_pl = emby_db::repo::playlists::get_visible_items_page_with_policy(
         &pool,
         pl_id,
         &[lib_id],
-        None,
-        None,
-        false,
+        Default::default(),
         0,
         10,
     )
@@ -472,13 +465,11 @@ async fn movie_quality_upgrade_and_cross_library_preserve_user_state_collections
     assert_eq!(col_query.total_count, 1);
     assert_eq!(col_query.items[0].id, id_4k);
 
-    let pl_rows = emby_db::repo::playlists::get_visible_items_page(
+    let pl_rows = emby_db::repo::playlists::get_visible_items_page_with_policy(
         &pool,
         pl_id,
         &[lib_1080, lib_4k],
-        None,
-        None,
-        false,
+        Default::default(),
         0,
         10,
     )
@@ -2074,9 +2065,14 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
         "Series A collection membership must NOT migrate onto Series B"
     );
     assert_eq!(
-        emby_db::repo::playlists::get_visible_item_count(&pool, pl_id, &[lib_a], None, None, false)
-            .await
-            .unwrap(),
+        emby_db::repo::playlists::get_visible_item_count_with_policy(
+            &pool,
+            pl_id,
+            &[lib_a],
+            Default::default(),
+        )
+        .await
+        .unwrap(),
         0,
         "Series A playlist entry must NOT migrate onto Series B"
     );
@@ -2299,39 +2295,38 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     .await
     .unwrap();
     assert_eq!(
-        emby_db::repo::playstate::count_resume_items(
+        emby_db::repo::playstate::count_resume_items_with_policy(
             &pool,
             user_all,
             &[lib_a, lib_b],
             None,
             None,
             None,
-            None,
-            false
+            Default::default(),
         )
         .await
         .unwrap(),
         1,
-        "count_resume_items must deduplicate same work across libraries"
+        "count_resume_items_with_policy must deduplicate same work across libraries"
     );
-    let resume_page = emby_db::repo::playstate::get_resume_item_page(
+    let resume_page = emby_db::repo::playstate::get_resume_item_page_with_policy(
         &pool,
         user_all,
         &[lib_a, lib_b],
         None,
         None,
         None,
-        None,
-        false,
+        Default::default(),
         0,
         10,
+        Default::default(),
     )
     .await
     .unwrap();
     assert_eq!(
         resume_page.len(),
         1,
-        "get_resume_item_page must return 1 card per logical work across libraries"
+        "get_resume_item_page_with_policy must return 1 card per logical work across libraries"
     );
 
     // 2. Visibility pushed inside recently played LATERAL (#23)
@@ -2421,15 +2416,16 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     emby_db::repo::playstate::mark_played(&pool, user_all, ep1_ids[0], Utc::now())
         .await
         .unwrap();
-    let (next_up, next_up_total) = emby_db::repo::items::get_next_up_global(
+    let (next_up, next_up_total) = emby_db::repo::items::get_next_up_global_with_policy(
         &pool,
         user_all,
         &[lib_a, lib_b],
         None,
-        false,
-        None,
+        Default::default(),
         0,
         10,
+        true,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -2503,13 +2499,11 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     .unwrap();
     // Take Offline X offline so visible order is [Visible A, Visible B]
     emby_db::repo::items::delete(&pool, off_id).await.unwrap();
-    let visible_before = emby_db::repo::playlists::get_visible_items_page(
+    let visible_before = emby_db::repo::playlists::get_visible_items_page_with_policy(
         &pool,
         pl_id,
         &[lib_a],
-        None,
-        None,
-        false,
+        Default::default(),
         0,
         10,
     )
@@ -2544,13 +2538,11 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
         .await
         .unwrap();
 
-    let visible_after = emby_db::repo::playlists::get_visible_items_page(
+    let visible_after = emby_db::repo::playlists::get_visible_items_page_with_policy(
         &pool,
         pl_id,
         &[lib_a],
-        None,
-        None,
-        false,
+        Default::default(),
         0,
         10,
     )
@@ -3452,13 +3444,11 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
         "Collection membership must survive IMDb entity absorption into TMDB target"
     );
     assert_eq!(
-        emby_db::repo::playlists::get_visible_item_count(
+        emby_db::repo::playlists::get_visible_item_count_with_policy(
             &pool,
             absorb_pl,
             &[lib_movies],
-            None,
-            None,
-            false
+            Default::default(),
         )
         .await
         .unwrap(),

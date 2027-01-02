@@ -8,10 +8,7 @@
 //! `build.rs` / `NormalizeEmbyPath` automatically handles `/emby` prefix and
 //! case-insensitive matching.
 
-use crate::{
-    ApiResult,
-    access::{AdminUser, require_admin_layer},
-};
+use crate::{ApiResult, access::require_admin_layer};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -73,21 +70,18 @@ pub fn router() -> Router<Reports> {
 
 async fn emby_play_activity(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<EmbyPlayActivityQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_play_activity(&state, q).await?))
 }
 async fn emby_hourly_report(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_hourly_report(&state, q).await?))
 }
 async fn emby_breakdown_report(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Path(breakdown_type): Path<String>,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -97,14 +91,12 @@ async fn emby_breakdown_report(
 }
 async fn emby_movies_report(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_top_media_report(&state, q, true).await?))
 }
 async fn emby_tv_shows_report(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
@@ -113,21 +105,18 @@ async fn emby_tv_shows_report(
 }
 async fn emby_user_activity(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<EmbyFilteredWindowQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_user_activity(&state, q).await?))
 }
 async fn emby_user_playlist(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<EmbyUserPlaylistQuery>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_user_playlist(&state, q).await?))
 }
 async fn emby_user_day_items(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Path((user_id_raw, date_str)): Path<(String, String)>,
     Query(q): Query<EmbyDayItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -135,48 +124,35 @@ async fn emby_user_day_items(
         reports::emby_user_day_items(&state, (user_id_raw, date_str), q).await?,
     ))
 }
-async fn emby_user_list(
-    State(state): State<Reports>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn emby_user_list(State(state): State<Reports>) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_user_list(&state).await?))
 }
 async fn emby_user_manage(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Path((action, id)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_user_manage(&state, (action, id)).await?))
 }
-async fn emby_type_filter_list(
-    State(state): State<Reports>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn emby_type_filter_list(State(state): State<Reports>) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_type_filter_list(&state).await?))
 }
-async fn emby_session_list(
-    State(state): State<Reports>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn emby_session_list(State(state): State<Reports>) -> ApiResult<impl IntoResponse> {
     Ok(Json(reports::emby_session_list(&state).await?))
 }
 async fn admin_summary(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<PlaybackStatsSummaryQuery>,
 ) -> ApiResult<Json<PlaybackStatsSummary>> {
     Ok(Json(reports::admin_summary(&state, q).await?))
 }
 async fn admin_history(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Query(q): Query<PlaybackHistoryQuery>,
 ) -> ApiResult<Json<PlaybackHistoryPage>> {
     Ok(Json(reports::admin_history(&state, q).await?))
 }
 async fn admin_delete_history_item(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
     reports::admin_delete_history_item(&state, id).await?;
@@ -184,20 +160,17 @@ async fn admin_delete_history_item(
 }
 async fn admin_get_settings(
     State(state): State<Reports>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<PlaybackStatsSettings>> {
     Ok(Json(reports::admin_get_settings(&state).await?))
 }
 async fn admin_update_settings(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Json(body): Json<UpdatePlaybackStatsSettingsPayload>,
 ) -> ApiResult<Json<PlaybackStatsSettings>> {
     Ok(Json(reports::admin_update_settings(&state, body).await?))
 }
 async fn admin_cleanup(
     State(state): State<Reports>,
-    _admin: AdminUser,
     Json(body): Json<PlaybackStatsCleanupRequest>,
 ) -> ApiResult<Json<PlaybackStatsCleanupResult>> {
     Ok(Json(reports::admin_cleanup(&state, body).await?))

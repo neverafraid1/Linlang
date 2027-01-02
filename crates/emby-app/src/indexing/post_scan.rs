@@ -21,7 +21,6 @@ use tracing::{debug, info, warn};
 use super::scan::{LibraryScan, scan_is_cancelled};
 use super::source::media_info_requires_background_probe;
 use crate::analysis::{intro as intro_detection, previews as video_previews};
-use emby_core::library_options::library_option_bool;
 use emby_library::mount::{check_probe_mount, path_backed_off};
 use emby_library::reconcile::ScanChanges;
 use emby_scraping::queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
@@ -111,7 +110,7 @@ fn media_phase_cancelled(cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>)
 
 async fn run_media_phase<O: MediaPhaseOps>(
     ops: &Arc<O>,
-    media_items: &[QueuedMetadataItem],
+    media_items: Vec<QueuedMetadataItem>,
     spool: Option<&mut tokio::fs::File>,
     concurrency: usize,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -142,7 +141,7 @@ async fn run_media_phase<O: MediaPhaseOps>(
 
 async fn schedule_media_phase<O: MediaPhaseOps>(
     ops: &Arc<O>,
-    media_items: &[QueuedMetadataItem],
+    media_items: Vec<QueuedMetadataItem>,
     spool: Option<&mut tokio::fs::File>,
     concurrency: usize,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -152,13 +151,13 @@ async fn schedule_media_phase<O: MediaPhaseOps>(
     let limit = concurrency.clamp(1, 16);
     let mut pending_batch: Vec<QueuedMetadataItem> = Vec::with_capacity(POST_SCAN_LOAD_CHUNK);
     let mut spool_lines = spool.map(|file| BufReader::new(file).lines());
-    // Filter before cloning and loading rows. A probe-only rescan must
-    // never schedule a provider call or a durable scrape retry.
+    // Filter before loading rows. A probe-only rescan must never schedule a
+    // provider call or a durable scrape retry.
     let scheduled = |item: &QueuedMetadataItem| match phase {
         MediaPhase::Metadata => item.metadata != MetadataPlan::Skip,
         MediaPhase::Probe => item.probe != ProbePlan::Skip,
     };
-    let mut media_iter = media_items.iter().filter(|item| scheduled(item));
+    let mut media_iter = media_items.into_iter().filter(|item| scheduled(item));
     let mut source_exhausted = false;
 
     while !source_exhausted && !media_phase_cancelled(cancel_rx) {
@@ -174,7 +173,7 @@ async fn schedule_media_phase<O: MediaPhaseOps>(
                 spool_lines = None;
             }
             if let Some(queued) = media_iter.next() {
-                pending_batch.push(queued.clone());
+                pending_batch.push(queued);
             } else {
                 source_exhausted = true;
                 break;
@@ -214,23 +213,17 @@ async fn schedule_media_phase<O: MediaPhaseOps>(
 /// and then scrape all `Season` items concurrently up to `concurrency`.
 async fn run_hierarchy_phases<O: MediaPhaseOps>(
     ops: &Arc<O>,
-    hierarchy_items: &[QueuedMetadataItem],
+    hierarchy_items: Vec<QueuedMetadataItem>,
     concurrency: usize,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<()> {
-    let mut series_items = Vec::new();
-    let mut season_items = Vec::new();
-    for item in hierarchy_items {
-        if item.item_type.eq_ignore_ascii_case("Series") {
-            series_items.push(item.clone());
-        } else {
-            season_items.push(item.clone());
-        }
-    }
+    let (series_items, season_items): (Vec<_>, Vec<_>) = hierarchy_items
+        .into_iter()
+        .partition(|item| item.item_type.eq_ignore_ascii_case("Series"));
     if !series_items.is_empty() && !media_phase_cancelled(cancel_rx) {
         run_media_phase(
             ops,
-            &series_items,
+            series_items,
             None,
             concurrency,
             cancel_rx,
@@ -241,7 +234,7 @@ async fn run_hierarchy_phases<O: MediaPhaseOps>(
     if !season_items.is_empty() && !media_phase_cancelled(cancel_rx) {
         run_media_phase(
             ops,
-            &season_items,
+            season_items,
             None,
             concurrency,
             cancel_rx,
@@ -252,20 +245,65 @@ async fn run_hierarchy_phases<O: MediaPhaseOps>(
     Ok(())
 }
 
+fn probe_only_item(item: &QueuedMetadataItem) -> QueuedMetadataItem {
+    QueuedMetadataItem {
+        id: item.id,
+        name: item.name.clone(),
+        year: item.year,
+        item_type: item.item_type.clone(),
+        mediainfo_sidecar_path: item.mediainfo_sidecar_path.clone(),
+        sibling_sidecar_checked: item.sibling_sidecar_checked,
+        probe: item.probe,
+        is_new: item.is_new,
+        metadata: MetadataPlan::Skip,
+        ..Default::default()
+    }
+}
+
+fn split_media_for_phases(
+    media_items: Vec<QueuedMetadataItem>,
+    refresh_metadata: bool,
+) -> (Vec<QueuedMetadataItem>, Vec<QueuedMetadataItem>) {
+    if !refresh_metadata {
+        let phase2 = media_items
+            .into_iter()
+            .filter(|item| item.probe != ProbePlan::Skip)
+            .collect();
+        return (Vec::new(), phase2);
+    }
+    let mut phase1 = Vec::with_capacity(media_items.len());
+    let mut phase2 = Vec::new();
+    for item in media_items {
+        let needs_meta = item.metadata != MetadataPlan::Skip;
+        let needs_probe = item.probe != ProbePlan::Skip;
+        match (needs_meta, needs_probe) {
+            (true, false) => phase1.push(item),
+            (false, true) => phase2.push(item),
+            (true, true) => {
+                phase2.push(probe_only_item(&item));
+                phase1.push(item);
+            }
+            (false, false) => {}
+        }
+    }
+    (phase1, phase2)
+}
+
 /// Decouple metadata scraping (Phase 1) from slow background `ffprobe` work
 /// (Phase 2) so cloud mounts with `media_info_concurrency = 1` never block
 /// concurrent metadata enrichment or delay publishing scraped titles/artwork.
 async fn run_two_phase_media<O: MediaPhaseOps>(
     ops: &Arc<O>,
-    media_items: &[QueuedMetadataItem],
+    media_items: Vec<QueuedMetadataItem>,
     mut spool: Option<tokio::fs::File>,
     cfg: MediaPipelineConfig,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> anyhow::Result<()> {
+    let (phase1_items, phase2_items) = split_media_for_phases(media_items, cfg.refresh_metadata);
     if cfg.refresh_metadata && !media_phase_cancelled(cancel_rx) {
         run_media_phase(
             ops,
-            media_items,
+            phase1_items,
             spool.as_mut(),
             cfg.metadata_scrape_concurrency,
             cancel_rx,
@@ -282,7 +320,7 @@ async fn run_two_phase_media<O: MediaPhaseOps>(
     if !media_phase_cancelled(cancel_rx) {
         run_media_phase(
             ops,
-            media_items,
+            phase2_items,
             spool.as_mut(),
             cfg.media_info_concurrency,
             cancel_rx,
@@ -315,65 +353,6 @@ impl PostScanState {
     }
 }
 
-struct BaseScrapeOptions {
-    movie: emby_scraping::scraper::ScrapeOptions,
-    series: emby_scraping::scraper::ScrapeOptions,
-    season: emby_scraping::scraper::ScrapeOptions,
-    episode: emby_scraping::scraper::ScrapeOptions,
-    video: emby_scraping::scraper::ScrapeOptions,
-}
-
-impl BaseScrapeOptions {
-    fn for_scan(
-        lib_opts: &serde_json::Value,
-        library_name: &str,
-        defer_movie_collection_sync: bool,
-    ) -> Self {
-        let build = |item_type: &str| {
-            let mut opts =
-                emby_scraping::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
-            opts.library_name = Some(library_name.to_owned());
-            opts.defer_collection_sync =
-                defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
-            opts
-        };
-        Self {
-            movie: build("Movie"),
-            series: build("Series"),
-            season: build("Season"),
-            episode: build("Episode"),
-            video: build("Video"),
-        }
-    }
-
-    fn options_for(
-        &self,
-        lib_opts: &serde_json::Value,
-        library_name: &str,
-        defer_movie_collection_sync: bool,
-        item_type: &str,
-    ) -> emby_scraping::scraper::ScrapeOptions {
-        if item_type.eq_ignore_ascii_case("Movie") {
-            self.movie.clone()
-        } else if item_type.eq_ignore_ascii_case("Series") {
-            self.series.clone()
-        } else if item_type.eq_ignore_ascii_case("Season") {
-            self.season.clone()
-        } else if item_type.eq_ignore_ascii_case("Episode") {
-            self.episode.clone()
-        } else if item_type.eq_ignore_ascii_case("Video") {
-            self.video.clone()
-        } else {
-            let mut opts =
-                emby_scraping::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
-            opts.library_name = Some(library_name.to_owned());
-            opts.defer_collection_sync =
-                defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
-            opts
-        }
-    }
-}
-
 fn apply_item_scrape_flags(
     scrape_opts: &mut emby_scraping::scraper::ScrapeOptions,
     automatic: bool,
@@ -397,8 +376,6 @@ fn apply_item_scrape_flags(
 
 struct PostScan {
     scan: LibraryScan,
-    defer_movie_collection_sync: bool,
-    base_scrape_options: BaseScrapeOptions,
     touched_tmdb_collections: tokio::sync::Mutex<HashMap<String, Option<String>>>,
     metadata_updated: AtomicBool,
     tracking: std::sync::Mutex<PostScanState>,
@@ -419,15 +396,8 @@ impl LibraryScan {
             }
             return Ok(HashSet::new());
         };
-        let defer_movie_collection_sync =
-            emby_core::library_options::is_movie_collection_type(&self.lib.r#type)
-                && library_option_bool(&self.opts, "ImportCollections", false);
-        let base_scrape_options =
-            BaseScrapeOptions::for_scan(&self.opts, &self.lib.name, defer_movie_collection_sync);
         let post = Arc::new(PostScan {
             scan: self,
-            defer_movie_collection_sync,
-            base_scrape_options,
             touched_tmdb_collections: Default::default(),
             metadata_updated: AtomicBool::new(false),
             tracking: PostScanState::shared(changes.new_entity_ids),
@@ -622,10 +592,11 @@ impl PostScan {
         let media_result = async {
             if self.scan.refresh_metadata {
                 let local_edits = self.persist_work(&mut work).await?;
+                let hierarchy_items = std::mem::take(&mut work.hierarchy_items);
                 lock_unpoisoned(&self.tracking).deferred_edits = local_edits;
                 run_hierarchy_phases(
                     self,
-                    &work.hierarchy_items,
+                    hierarchy_items,
                     self.scan.enhancements.metadata_scrape_concurrency,
                     cancel_rx.as_ref(),
                 )
@@ -663,7 +634,7 @@ impl PostScan {
         let enhancements = &self.scan.enhancements;
         run_two_phase_media(
             self,
-            &media_items,
+            media_items,
             spool,
             MediaPipelineConfig {
                 refresh_metadata: self.scan.refresh_metadata,
@@ -851,13 +822,8 @@ impl PostScan {
         let item_id = queued.id;
         let name = &queued.name;
         let item_type = &queued.item_type;
-        let defer_movie_collection_sync = self.defer_movie_collection_sync;
-        let mut scrape_opts = self.base_scrape_options.options_for(
-            &self.scan.opts,
-            &self.scan.lib.name,
-            defer_movie_collection_sync,
-            item_type,
-        );
+        let defer_movie_collection_sync = self.scan.defer_movie_collection_sync;
+        let mut scrape_opts = self.scan.scrape_plan.for_item_type(item_type);
 
         // Explicit edits must be read even if the canonical work is complete.
         // A due scrape reads them once alongside any missing metadata. During
@@ -999,7 +965,7 @@ impl PostScan {
     }
 
     async fn sync_collections(&self) {
-        if !self.defer_movie_collection_sync || scan_is_cancelled(&self.scan.cancel_rx) {
+        if !self.scan.defer_movie_collection_sync || scan_is_cancelled(&self.scan.cancel_rx) {
             return;
         }
         let lib = &self.scan.lib;
@@ -1284,7 +1250,7 @@ mod tests {
             .collect();
         let result = run_two_phase_media(
             &ops,
-            &items,
+            items,
             None,
             MediaPipelineConfig {
                 refresh_metadata: true,
@@ -1313,7 +1279,7 @@ mod tests {
         let ops = Arc::new(MockPostScan::new(true, &[(1, 100), (2, 200)], &[]));
         run_two_phase_media(
             &ops,
-            &[probe, local],
+            vec![probe, local],
             None,
             MediaPipelineConfig {
                 refresh_metadata: true,
@@ -1341,7 +1307,7 @@ mod tests {
             Duration::from_secs(5),
             run_two_phase_media(
                 &ops,
-                &items,
+                items,
                 None,
                 MediaPipelineConfig {
                     refresh_metadata: true,
@@ -1389,7 +1355,7 @@ mod tests {
         let ops = Arc::new(MockPostScan::new(true, &entities, &[]));
         run_two_phase_media(
             &ops,
-            &work.media_items,
+            work.media_items,
             work.spool,
             MediaPipelineConfig {
                 refresh_metadata: true,
@@ -1435,7 +1401,7 @@ mod tests {
             ));
             run_two_phase_media(
                 &ops,
-                &items,
+                items.clone(),
                 None,
                 MediaPipelineConfig {
                     refresh_metadata,
@@ -1470,7 +1436,7 @@ mod tests {
 
         run_two_phase_media(
             &ops,
-            &items,
+            items,
             None,
             MediaPipelineConfig {
                 refresh_metadata: true,
@@ -1535,7 +1501,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(5),
-            run_hierarchy_phases(&ops, &interleaved, 3, None),
+            run_hierarchy_phases(&ops, interleaved, 3, None),
         )
         .await??;
 
@@ -1585,7 +1551,7 @@ mod tests {
         ];
         run_two_phase_media(
             &ops,
-            &items,
+            items,
             None,
             MediaPipelineConfig {
                 refresh_metadata: true,
@@ -1608,7 +1574,8 @@ mod tests {
     }
 
     #[test]
-    fn precomputed_base_scrape_options_match_library_options_and_apply_dynamic_flags() {
+    fn precomputed_scrape_plan_matches_library_options_and_applies_dynamic_flags()
+    -> anyhow::Result<()> {
         let lib_opts = serde_json::json!({
             "ImportCollections": true,
             "SaveLocalMetadata": true,
@@ -1625,7 +1592,8 @@ mod tests {
                 }
             ]
         });
-        let cache = BaseScrapeOptions::for_scan(&lib_opts, "Movies", true);
+        let plan = emby_scraping::LibraryScrapePlan::from_library_options(&lib_opts)?
+            .with_scan_context("Movies", true);
 
         for item_type in [
             "Movie",
@@ -1635,7 +1603,7 @@ mod tests {
             "Video",
             "MusicVideo",
         ] {
-            let precomputed = cache.options_for(&lib_opts, "Movies", true, item_type);
+            let precomputed = plan.for_item_type(item_type);
             let mut expected =
                 emby_scraping::scraper::ScrapeOptions::from_library_options(&lib_opts, item_type);
             expected.library_name = Some("Movies".to_owned());
@@ -1664,7 +1632,7 @@ mod tests {
             );
         }
 
-        let mut auto_opts = cache.options_for(&lib_opts, "Movies", true, "Movie");
+        let mut auto_opts = plan.for_item_type("Movie");
         let replaced = vec![PathBuf::from("/movies/A/poster.jpg")];
         apply_item_scrape_flags(&mut auto_opts, true, true, true, false, &replaced);
         assert!(auto_opts.defer_collection_sync);
@@ -1673,12 +1641,13 @@ mod tests {
         assert!(auto_opts.save_local_metadata);
         assert!(auto_opts.replace_local_image_paths.is_empty());
 
-        let mut local_only = cache.options_for(&lib_opts, "Movies", true, "Series");
+        let mut local_only = plan.for_item_type("Series");
         apply_item_scrape_flags(&mut local_only, false, true, true, false, &replaced);
         assert!(!local_only.defer_collection_sync);
         assert!(!local_only.force_title_search);
         assert!(!local_only.save_local_metadata);
         assert!(!local_only.read_local_metadata);
         assert_eq!(local_only.replace_local_image_paths, replaced);
+        Ok(())
     }
 }

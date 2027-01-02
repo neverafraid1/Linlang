@@ -253,14 +253,12 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         items::list_library_paths_under_prefix(&pool, library, &dir, 1).await?,
         [path]
     );
-    let similar = items::get_similar_items_projected(
+    let similar = items::get_similar_items_with_policy(
         &pool,
         first,
         "Movie",
         &[library],
-        None,
-        None,
-        false,
+        VisibilityPolicy::default(),
         5,
         items::MediaItemFields::BASIC,
     )
@@ -285,15 +283,14 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         .execute(&pool)
         .await?;
     }
-    let copies = items::get_similar_items(
+    let copies = items::get_similar_items_with_policy(
         &pool,
         first,
         "Movie",
         &[library, other_library],
-        None,
-        None,
-        false,
+        VisibilityPolicy::default(),
         5,
+        Default::default(),
     )
     .await?;
     assert_eq!(copies.len(), 1);
@@ -787,21 +784,34 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
 
     // The same one-connection pool captures both SQL paths. A zero-size page
     // needs the count statement only, without preparing a payload query.
-    let single = items::get_next_up_for_series(
+    let tag_policy = VisibilityPolicy {
+        blocked_tags: Some(&tags),
+        ..Default::default()
+    };
+    let single = items::get_next_up_for_series_with_policy(
         &pool,
         user,
         a.series,
         &[library],
-        Some(&tags),
-        false,
-        None,
+        tag_policy,
         0,
         0,
         true,
+        Default::default(),
     )
     .await?;
-    let global =
-        items::get_next_up_global(&pool, user, &[library], Some(&tags), false, None, 0, 0).await?;
+    let global = items::get_next_up_global_with_policy(
+        &pool,
+        user,
+        &[library],
+        None,
+        tag_policy,
+        0,
+        0,
+        true,
+        Default::default(),
+    )
+    .await?;
     for (page, total) in [single, global] {
         assert!(page.is_empty());
         assert_eq!(total, 1);
@@ -816,40 +826,33 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
 
     for lite in [true, false] {
         for (include_total, start) in [(true, 0), (false, 0), (true, 10)] {
-            let single = items::get_next_up_for_series_projected(
+            let fields = if lite {
+                items::MediaItemFields::BASIC
+            } else {
+                Default::default()
+            };
+            let single = items::get_next_up_for_series_with_policy(
                 &pool,
                 user,
                 a.series,
                 &[library],
-                Some(&tags),
-                false,
-                None,
+                tag_policy,
                 start,
                 10,
                 include_total,
-                if lite {
-                    items::MediaItemFields::BASIC
-                } else {
-                    Default::default()
-                },
+                fields,
             )
             .await?;
-            let global = items::get_next_up_global_scoped_projected(
+            let global = items::get_next_up_global_with_policy(
                 &pool,
                 user,
                 &[library],
                 Some(&series),
-                Some(&tags),
-                false,
-                None,
+                tag_policy,
                 start,
                 10,
                 include_total,
-                if lite {
-                    items::MediaItemFields::BASIC
-                } else {
-                    Default::default()
-                },
+                fields,
             )
             .await?;
             for (page, count) in [single, global] {
@@ -917,21 +920,34 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
     )
     .await?;
     for (rating, expected) in [(None, None), (Some(5), Some(a.episodes[1]))] {
-        let single = items::get_next_up_for_series(
+        let rating_policy = VisibilityPolicy {
+            parental_rating_limit: rating,
+            ..Default::default()
+        };
+        let single = items::get_next_up_for_series_with_policy(
             &pool,
             user,
             a.series,
             &[library],
-            None,
-            false,
-            rating,
+            rating_policy,
             0,
             10,
             true,
+            Default::default(),
         )
         .await?;
-        let global =
-            items::get_next_up_global(&pool, user, &[library], None, false, rating, 0, 10).await?;
+        let global = items::get_next_up_global_with_policy(
+            &pool,
+            user,
+            &[library],
+            None,
+            rating_policy,
+            0,
+            10,
+            true,
+            Default::default(),
+        )
+        .await?;
         for (page, total) in [single, global] {
             assert_eq!(page.first().map(|row| row.id), expected);
             assert_eq!(total, i32::from(expected.is_some()));

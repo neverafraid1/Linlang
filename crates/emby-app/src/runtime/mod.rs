@@ -25,7 +25,10 @@ use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 mod settings;
-pub use settings::{RuntimeConfigStore, ScanDeleteSettings};
+pub use settings::{
+    ClientNetworkPolicy, ParsedNetwork, RuntimeConfigStore, ScanDeleteSettings,
+    is_endpoint_ip_in_networks, is_local_ip_in_networks, is_local_network_address,
+};
 pub(crate) use settings::{network_policy_key, validate_proxy};
 mod sessions;
 pub use sessions::*;
@@ -64,13 +67,26 @@ pub struct WsSessionConnection {
 
 pub const ENHANCEMENTS_SETTING_KEY: &str = "linlang_enhancements_v1";
 /// Trust forwarding headers, classify LAN clients and filter WAN addresses as one policy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ClientNetworkConfig {
     pub is_behind_proxy: bool,
-    pub local_networks: Vec<String>,
-    pub remote_ip_filter: Vec<String>,
+    pub local_networks: Vec<ParsedNetwork>,
+    pub remote_ip_filter: Vec<ParsedNetwork>,
     pub is_remote_ip_filter_blacklist: bool,
+    #[doc(hidden)]
+    pub cached_policy: Option<ClientNetworkPolicy>,
 }
+
+impl PartialEq for ClientNetworkConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_behind_proxy == other.is_behind_proxy
+            && self.local_networks == other.local_networks
+            && self.remote_ip_filter == other.remote_ip_filter
+            && self.is_remote_ip_filter_blacklist == other.is_remote_ip_filter_blacklist
+    }
+}
+
+impl Eq for ClientNetworkConfig {}
 
 /// 运行时可修改的配置（通过 API 写入数据库，热更新无需重启）
 #[derive(Debug, Clone)]

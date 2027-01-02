@@ -6,11 +6,12 @@ use crate::config::{
     validate_number_tokens,
 };
 use crate::parser::resource_type_names;
+use regex::Regex;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
 };
-use std::{collections::HashSet, fmt, marker::PhantomData};
+use std::{collections::HashSet, fmt, marker::PhantomData, sync::LazyLock};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -770,13 +771,17 @@ fn offset_rule(
 }
 
 fn capture_offset(left: &str, right: &str) -> Result<Option<RewriteRule>, ArchiveConfigError> {
+    static SOURCE_RE: LazyLock<Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"^(.+?)[ _-]+[Ss]([0-9]{1,4})[Ee]\((?:\\d|\[0-9\])\+\)$"));
+    static DEST_RE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\{\[tmdbid=([0-9]+);type=tv;s=([0-9]{1,4});e=\\1@([+-][0-9]+)\]\}$")
+    });
+
     // Validate the original regex before recognizing the supported subset.
     // A numeric episode span retains neither digit width nor other constraints.
     compile_pattern(left)?;
-    let source = compile_pattern(r"^(.+?)[ _-]+[Ss]([0-9]{1,4})[Ee]\((?:\\d|\[0-9\])\+\)$")?;
-    let destination = compile_pattern(
-        r"(?i)^\{\[tmdbid=([0-9]+);type=tv;s=([0-9]{1,4});e=\\1@([+-][0-9]+)\]\}$",
-    )?;
+    let source = SOURCE_RE.as_ref().map_err(Clone::clone)?;
+    let destination = DEST_RE.as_ref().map_err(Clone::clone)?;
     let (Some(s), Some(t)) = (source.captures(left), destination.captures(right)) else {
         return Ok(None);
     };
@@ -784,8 +789,14 @@ fn capture_offset(left: &str, right: &str) -> Result<Option<RewriteRule>, Archiv
 }
 
 fn locator_offset(line: &str) -> Result<Option<RewriteRule>, ArchiveConfigError> {
-    let locator =
-        compile_pattern(r"(?i)^(?:(.+?)[ _-]+)?S([0-9]{1,4})E\s*<>\s*>>\s*(?:EP)?([+-][0-9]+)$")?;
+    static LOCATOR_RE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(.+?)[ _-]+)?S([0-9]{1,4})E\s*<>\s*>>\s*(?:EP)?([+-][0-9]+)$")
+    });
+    static RENAME_RE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(.+?)[ _-]+S([0-9]{1,4})\s*=>\s*(.+?)[ _-]+S([0-9]{1,4})$")
+    });
+
+    let locator = LOCATOR_RE.as_ref().map_err(Clone::clone)?;
     let (change, location) = line
         .split_once("&&")
         .map_or((None, line), |(a, b)| (Some(a.trim()), b.trim()));
@@ -796,8 +807,7 @@ fn locator_offset(line: &str) -> Result<Option<RewriteRule>, ArchiveConfigError>
     let Some(change) = change else {
         return Ok(title.and_then(|name| offset_rule(name, &loc[2], &loc[2], &loc[3], None)));
     };
-    let rename =
-        compile_pattern(r"(?i)^(.+?)[ _-]+S([0-9]{1,4})\s*=>\s*(.+?)[ _-]+S([0-9]{1,4})$")?;
+    let rename = RENAME_RE.as_ref().map_err(Clone::clone)?;
     let Some(parts) = rename.captures(change) else {
         return Ok(None);
     };

@@ -516,15 +516,19 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     let types = [String::from("movie")];
     let basic = items::MediaItemFields::BASIC;
     let page = async |fields, rating, tags: Option<&[String]>| {
-        playstate::get_resume_item_page_projected(
+        playstate::get_resume_item_page_with_policy(
             &pool,
             user,
             &libraries,
             None,
+            None,
             Some(&types),
-            rating,
-            tags,
-            true,
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: rating,
+                blocked_tags: tags,
+                tag_blocking_mode_inclusive: true,
+                ..Default::default()
+            },
             0,
             10,
             fields,
@@ -556,15 +560,17 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     assert_eq!(row.backdrop_image_tags, json!(["backdrop"]));
     assert_eq!(row.extra_data, json!({"entity": true, "version": true}));
     assert_eq!(
-        playstate::count_resume_items(
+        playstate::count_resume_items_with_policy(
             &pool,
             user,
             &libraries,
             None,
+            None,
             Some(&types),
-            None,
-            None,
-            true,
+            emby_db::repo::VisibilityPolicy {
+                tag_blocking_mode_inclusive: true,
+                ..Default::default()
+            },
         )
         .await
         .unwrap(),
@@ -659,15 +665,19 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     ] {
         let rows = page(basic, rating, tags).await;
         assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
-        let total = playstate::count_resume_items(
+        let total = playstate::count_resume_items_with_policy(
             &pool,
             user,
             &libraries,
             None,
+            None,
             Some(&types),
-            rating,
-            tags,
-            true,
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: rating,
+                blocked_tags: tags,
+                tag_blocking_mode_inclusive: true,
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -694,17 +704,17 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
         rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         [next_id, movie]
     );
-    let second_page = playstate::get_resume_item_page(
+    let second_page = playstate::get_resume_item_page_with_policy(
         &pool,
         user,
         &libraries,
         Some(second),
         None,
         None,
-        None,
-        false,
+        Default::default(),
         0,
         1,
+        Default::default(),
     )
     .await
     .unwrap();

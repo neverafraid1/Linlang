@@ -1371,15 +1371,13 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
         let b_5 = Arc::clone(&barrier);
         let t_count_1 = tokio::spawn(async move {
             b_5.wait().await;
-            items::count_by_type_for_user_in_libraries(
+            items::count_by_type_for_user_in_libraries_with_policy(
                 &p5,
                 Some(library_id),
                 None,
                 None,
                 None,
-                None,
-                None,
-                false,
+                Default::default(),
             )
             .await
             .map(|_| ())
@@ -1389,15 +1387,13 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
         let b_6 = Arc::clone(&barrier);
         let t_count_2 = tokio::spawn(async move {
             b_6.wait().await;
-            items::count_by_type_for_user_in_libraries(
+            items::count_by_type_for_user_in_libraries_with_policy(
                 &p6,
                 Some(library_id),
                 None,
                 None,
                 None,
-                None,
-                None,
-                false,
+                Default::default(),
             )
             .await
             .map(|_| ())

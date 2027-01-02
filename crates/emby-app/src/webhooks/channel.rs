@@ -8,11 +8,17 @@ use std::{
 use chrono::{DateTime, Utc};
 use emby_core::outbound::OutboundPolicy;
 use emby_db::models::UserNotificationRow;
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
+use serde_json::Value;
 use uuid::Uuid;
 
+use super::dispatcher::build_header_map;
 use super::telegram::config::{StoredTelegramOptions, TelegramTarget, telegram_outbound_policy};
-use super::{NOTIFIER_KEY, TELEGRAM_NOTIFIER_KEY, WebhookConfig, redact_webhook_url};
+use super::{
+    NOTIFIER_KEY, TELEGRAM_NOTIFIER_KEY, redact_webhook_url, validate_custom_headers,
+    validate_webhook_url,
+};
 use crate::{AppError, AppResult};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +26,7 @@ pub struct WebhookTarget {
     pub url: String,
     pub enable_multipart_form_data: bool,
     pub custom_headers: HashMap<String, String>,
+    pub(super) header_map: HeaderMap,
 }
 
 impl fmt::Debug for WebhookTarget {
@@ -87,28 +94,24 @@ pub struct NotificationEndpoint {
     pub target: EndpointTarget,
 }
 
-// Keep a single decoder for existing Webhook rows, including legacy option aliases.
-impl From<WebhookConfig> for NotificationEndpoint {
-    fn from(config: WebhookConfig) -> Self {
-        Self {
-            id: config.id,
-            updated_at: config.updated_at,
-            friendly_name: config.friendly_name,
-            enabled: config.enabled,
-            user_id: config.user_id,
-            user_ids: config.user_ids,
-            device_ids: config.device_ids,
-            library_ids: config.library_ids,
-            event_ids: config.event_ids,
-            is_self_notification: config.is_self_notification,
-            group_items: config.group_items,
-            target: EndpointTarget::Webhook(WebhookTarget {
-                url: config.url,
-                enable_multipart_form_data: config.enable_multipart_form_data,
-                custom_headers: config.custom_headers,
-            }),
-        }
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct StoredWebhookOptions {
+    #[serde(alias = "url")]
+    url: String,
+    #[serde(alias = "enableMultipartFormData", default = "default_multipart")]
+    enable_multipart_form_data: Value,
+}
+
+fn default_multipart() -> Value {
+    Value::Bool(true)
+}
+
+fn has_blank_filter_ids(row: &UserNotificationRow) -> bool {
+    row.device_ids
+        .iter()
+        .chain(&row.event_ids)
+        .any(|id| id.trim().is_empty())
 }
 
 impl NotificationEndpoint {
@@ -121,7 +124,7 @@ impl NotificationEndpoint {
         telegram_policy: OutboundPolicy,
     ) -> AppResult<Self> {
         match row.notifier_key.as_str() {
-            NOTIFIER_KEY => WebhookConfig::from_row(row).map(Self::from),
+            NOTIFIER_KEY => Self::from_webhook_row(row),
             TELEGRAM_NOTIFIER_KEY => Self::from_telegram_row(row, telegram_policy),
             _ => Err(AppError::InternalError(format!(
                 "Unsupported stored notification channel for {}",
@@ -130,27 +133,9 @@ impl NotificationEndpoint {
         }
     }
 
-    fn from_telegram_row(row: &UserNotificationRow, policy: OutboundPolicy) -> AppResult<Self> {
-        let invalid =
-            || AppError::InternalError(format!("Invalid stored Telegram endpoint {}", row.id));
-        let Some(headers) = row.custom_headers.as_object() else {
-            return Err(invalid());
-        };
-        if !row.options.is_object()
-            || !headers.is_empty()
-            || row
-                .device_ids
-                .iter()
-                .chain(&row.event_ids)
-                .any(|id| id.trim().is_empty())
-        {
-            return Err(invalid());
-        }
-        // Serde errors may include the value that failed to decode.
-        let stored = StoredTelegramOptions::deserialize(&row.options).map_err(|_| invalid())?;
-        let target = stored.into_target(policy).map_err(|_| invalid())?;
+    fn with_target(row: &UserNotificationRow, target: EndpointTarget) -> Self {
         let normalize = |id: &String| id.trim().to_ascii_lowercase();
-        Ok(Self {
+        Self {
             id: row.id,
             updated_at: row.updated_at,
             friendly_name: row.friendly_name.clone(),
@@ -162,8 +147,61 @@ impl NotificationEndpoint {
             event_ids: row.event_ids.iter().map(normalize).collect(),
             is_self_notification: row.is_self_notification,
             group_items: row.group_items,
-            target: EndpointTarget::Telegram(target),
-        })
+            target,
+        }
+    }
+
+    /// Validate one complete persisted webhook endpoint before displaying it,
+    /// copying secrets on an edit, or publishing it to the delivery workers.
+    fn from_webhook_row(row: &UserNotificationRow) -> AppResult<Self> {
+        let invalid = || AppError::InternalError(format!("Invalid stored webhook {}", row.id));
+        if !row.options.is_object() || has_blank_filter_ids(row) {
+            return Err(invalid());
+        }
+        let options = StoredWebhookOptions::deserialize(&row.options).map_err(|_| invalid())?;
+        let url = options.url;
+        if row.notifier_key != NOTIFIER_KEY
+            || url.trim() != url
+            || validate_webhook_url(&url).is_err()
+        {
+            return Err(invalid());
+        }
+        let enable_multipart_form_data = match options.enable_multipart_form_data {
+            Value::Bool(value) => value,
+            Value::String(value) if value.eq_ignore_ascii_case("false") => false,
+            Value::String(value) if value.eq_ignore_ascii_case("true") => true,
+            _ => return Err(invalid()),
+        };
+        let custom_headers =
+            HashMap::<String, String>::deserialize(&row.custom_headers).map_err(|_| invalid())?;
+        if validate_custom_headers(&custom_headers).map_err(|_| invalid())? != custom_headers {
+            return Err(invalid());
+        }
+        let header_map = build_header_map(&custom_headers).map_err(|_| invalid())?;
+        Ok(Self::with_target(
+            row,
+            EndpointTarget::Webhook(WebhookTarget {
+                url,
+                enable_multipart_form_data,
+                custom_headers,
+                header_map,
+            }),
+        ))
+    }
+
+    fn from_telegram_row(row: &UserNotificationRow, policy: OutboundPolicy) -> AppResult<Self> {
+        let invalid =
+            || AppError::InternalError(format!("Invalid stored Telegram endpoint {}", row.id));
+        let Some(headers) = row.custom_headers.as_object() else {
+            return Err(invalid());
+        };
+        if !row.options.is_object() || !headers.is_empty() || has_blank_filter_ids(row) {
+            return Err(invalid());
+        }
+        // Serde errors may include the value that failed to decode.
+        let stored = StoredTelegramOptions::deserialize(&row.options).map_err(|_| invalid())?;
+        let target = stored.into_target(policy).map_err(|_| invalid())?;
+        Ok(Self::with_target(row, EndpointTarget::Telegram(target)))
     }
 
     pub fn matches_library(&self, library_id: i64) -> bool {
@@ -298,6 +336,7 @@ mod tests {
         assert!(endpoint.target.as_webhook().is_some_and(|target| {
             !target.enable_multipart_form_data
                 && target.custom_headers["X-Test"] == "private-header"
+                && target.header_map["x-test"].is_sensitive()
         }));
         let debug = format!("{endpoint:?}");
         assert!(debug.contains("http://192.168.1.10:1234/***"));
@@ -357,6 +396,30 @@ mod tests {
             let mut corrupt = row;
             corrupt.device_ids.push(" ".into());
             assert!(NotificationEndpoint::from_row(&corrupt).is_err());
+        }
+        for bad_webhook in [
+            {
+                let mut r = webhook_row();
+                r.options["url"] = json!(" http://192.168.1.10:1234/hook ");
+                r
+            },
+            {
+                let mut r = webhook_row();
+                r.options["enableMultipartFormData"] = json!("maybe");
+                r
+            },
+            {
+                let mut r = webhook_row();
+                r.custom_headers = json!({" X-Untrimmed ": "v"});
+                r
+            },
+            {
+                let mut r = webhook_row();
+                r.custom_headers = json!({"Host": "evil.example"});
+                r
+            },
+        ] {
+            assert!(NotificationEndpoint::from_row(&bad_webhook).is_err());
         }
     }
 

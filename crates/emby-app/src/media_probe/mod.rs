@@ -103,8 +103,12 @@ impl ProbeResult {
             .find(|stream| stream.stream_type == Some(MediaStreamType::Audio))
             .and_then(|stream| stream.codec.clone());
         let has_av_stream = self.has_av_stream();
-        let media_streams = serde_json::to_value(&source_info.media_streams)?;
-        let media_sources = Value::Array(vec![serde_json::to_value(source_info)?]);
+        let source_value = serde_json::to_value(source_info)?;
+        let media_streams = source_value
+            .get("MediaStreams")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let media_sources = Value::Array(vec![source_value]);
         Ok(emby_core::media_info::ProbedMediaFields {
             media_sources,
             media_streams,

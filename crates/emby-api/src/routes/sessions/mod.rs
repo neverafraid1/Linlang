@@ -89,6 +89,14 @@ pub fn router() -> Router<SessionRoutes> {
         )
         .layer(DefaultBodyLimit::max(SESSION_WRITE_BODY_LIMIT));
 
+    let admin_auth_keys = Router::new()
+        .route("/Auth/Keys", get(list_api_keys).post(create_api_key))
+        .route("/Auth/Keys/{key}", delete(delete_api_key))
+        .route("/Auth/Keys/{key}/Delete", post(delete_api_key))
+        .route_layer(axum::middleware::from_fn(
+            crate::access::require_admin_layer,
+        ));
+
     Router::new()
         // Sessions — 符合 openapi.json
         .route("/Sessions", get(get_sessions))
@@ -103,10 +111,8 @@ pub fn router() -> Router<SessionRoutes> {
             "/Sessions/{id}/Users/{user_id}/Delete",
             post(remove_session_user),
         )
-        // Auth/Keys
-        .route("/Auth/Keys", get(list_api_keys).post(create_api_key))
-        .route("/Auth/Keys/{key}", delete(delete_api_key))
-        .route("/Auth/Keys/{key}/Delete", post(delete_api_key))
+        // Auth/Keys (admin-guarded via require_admin_layer; Auth/Providers remains accessible to all users)
+        .merge(admin_auth_keys)
         .route("/Auth/Providers", get(list_auth_providers))
         // PlaystateService
         .route("/Sessions/Playing/Ping", post(ping_playback))

@@ -2,9 +2,7 @@ use super::*;
 
 pub(super) async fn get_tone_map_options(
     State(state): State<CodecState>,
-    Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let defaults = tone_map_options_defaults();
     let options = saved_encoding_options(&state, "encoding_tone_map_options", &defaults).await?;
     Ok(Json(tone_map_options_with_visibility(
@@ -15,9 +13,7 @@ pub(super) async fn get_tone_map_options(
 
 pub(super) async fn get_full_tone_map_options(
     State(state): State<CodecState>,
-    Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     tone_map_options_container(&state).await
 }
 
@@ -30,13 +26,12 @@ pub(super) async fn get_public_tone_map_options(
 
 pub(super) async fn update_tone_map_options(
     State(state): State<CodecState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    _admin: AdminUser,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
     let defaults = tone_map_options_defaults();
-    save_encoding_options(
+    persist_encoding_options(
         &state,
-        &auth,
         "encoding_tone_map_options",
         &defaults,
         "ToneMapOptions",

@@ -251,13 +251,21 @@ impl Stamp {
 // runtime-guard: allow-blocking(spawn_blocking-archive-fingerprint)
 fn local_stat(p: &Path) -> AppResult<Option<Stamp>> {
     #[cfg(unix)]
-    existing_local(p)?;
+    let m = {
+        let (ancestor, meta) = existing_local(p)?;
+        if ancestor != p {
+            return Ok(None);
+        }
+        meta
+    };
     #[cfg(not(unix))]
-    local_location(p)?;
-    let m = match std::fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let m = {
+        local_location(p)?;
+        match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
     };
     if !m.is_file() && !m.is_dir() {
         return Err(invalid("Expected a regular file or directory"));
@@ -280,6 +288,22 @@ fn local_stat(p: &Path) -> AppResult<Option<Stamp>> {
             source_fingerprint: format!("local:{id}:{}:{}", m.len(), modified.to_rfc3339()),
         },
     }))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-archive-listing)
+fn local_list(p: &Path) -> AppResult<Vec<PathBuf>> {
+    #[cfg(unix)]
+    existing_local(p)?;
+    #[cfg(not(unix))]
+    local_location(p)?;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(p)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_symlink() {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
 }
 fn cloud_stamp(path: &Path, f: CloudDriveFile) -> AppResult<Stamp> {
     if f.size < 0 || (f.id.is_empty() && f.write_time_unix_secs.is_none()) {
@@ -490,31 +514,40 @@ impl Storage {
     pub async fn locate(&self, p: &Path) -> AppResult<Location> {
         self.resolve(p, Access::Writable).await
     }
-    async fn resolve(&self, p: &Path, access: Access) -> AppResult<Location> {
+    async fn cloud_route(&self, p: &Path, access: Access) -> AppResult<Option<Location>> {
         if !valid_library_path(p) || text(p)?.contains('\\') {
             return Err(invalid("Invalid absolute archive path"));
         }
-        if let Some(session) = &self.session {
-            let route = session.try_classify_route(p).await.map_err(remote_error)?;
-            if let Some(location) = cloud_location(p, route, access)? {
-                return Ok(location);
-            }
+        let Some(session) = &self.session else {
+            return Ok(None);
+        };
+        let route = session.try_classify_route(p).await.map_err(remote_error)?;
+        cloud_location(p, route, access)
+    }
+    async fn cloud_path(&self, p: &Path) -> AppResult<Option<PathBuf>> {
+        Ok(self
+            .cloud_route(p, Access::Writable)
+            .await?
+            .map(|loc| loc.path))
+    }
+    async fn resolve(&self, p: &Path, access: Access) -> AppResult<Location> {
+        if let Some(location) = self.cloud_route(p, access).await? {
+            return Ok(location);
         }
         let p = p.to_owned();
         read_local(move || local_location(&p)).await
     }
     pub async fn stat(&self, p: &Path) -> AppResult<Option<Stamp>> {
-        let route = self.locate(p).await?;
-        if route.local() {
-            let p = p.to_owned();
-            return read_local(move || local_stat(&p)).await;
+        if let Some(cloud_path) = self.cloud_path(p).await? {
+            let file = self
+                .cloud()?
+                .stat_cloud_file(text(&cloud_path)?)
+                .await
+                .map_err(remote_error)?;
+            return file.map(|f| cloud_stamp(p, f)).transpose();
         }
-        let file = self
-            .cloud()?
-            .stat_cloud_file(text(&route.path)?)
-            .await
-            .map_err(remote_error)?;
-        file.map(|f| cloud_stamp(p, f)).transpose()
+        let p = p.to_owned();
+        read_local(move || local_stat(&p)).await
     }
     pub async fn require(&self, p: &Path) -> AppResult<Stamp> {
         self.stat(p)
@@ -528,35 +561,24 @@ impl Storage {
         Ok(())
     }
     pub async fn list(&self, p: &Path, refresh: bool) -> AppResult<Vec<PathBuf>> {
-        let route = self.locate(p).await?;
-        if route.local() {
-            let p = p.to_owned();
-            return read_local(move || {
-                let mut files = Vec::new();
-                // runtime-guard: allow-blocking(spawn_blocking-archive-listing)
-                for entry in std::fs::read_dir(p)? {
-                    let entry = entry?;
-                    if !entry.file_type()?.is_symlink() {
-                        files.push(entry.path())
+        if let Some(cloud_path) = self.cloud_path(p).await? {
+            return self
+                .cloud()?
+                .list_sub_files(text(&cloud_path)?, refresh)
+                .await
+                .map_err(remote_error)?
+                .into_iter()
+                .map(|f| {
+                    let n = relative(&f.name)?;
+                    if n.components().count() != 1 {
+                        return Err(invalid("Bad cloud listing"));
                     }
-                }
-                Ok(files)
-            })
-            .await;
+                    Ok(p.join(n))
+                })
+                .collect();
         }
-        self.cloud()?
-            .list_sub_files(text(&route.path)?, refresh)
-            .await
-            .map_err(remote_error)?
-            .into_iter()
-            .map(|f| {
-                let n = relative(&f.name)?;
-                if n.components().count() != 1 {
-                    return Err(invalid("Bad cloud listing"));
-                }
-                Ok(p.join(n))
-            })
-            .collect()
+        let p = p.to_owned();
+        read_local(move || local_list(&p)).await
     }
 
     pub async fn cleanup(&self, lease: &Lease, dir: &Path, root: &Path) -> AppResult<()> {
@@ -737,7 +759,11 @@ mod tests {
             let alias = tmp.path().join("alias");
             std::os::unix::fs::symlink(&source, &alias)?;
             assert!(local_location(&alias.join("child")).is_err());
+            assert!(local_stat(&alias).is_err());
+            assert!(local_stat(&alias.join("child")).is_err());
+            assert!(local_list(&alias).is_err());
         }
+        assert!(local_stat(&source.join("missing.mkv"))?.is_none());
         let a = local_location(&source)?;
         assert!(a.overlaps(&local_location(&source.join("sub"))?));
         assert!(!a.overlaps(&local_location(&tmp.path().join("input"))?));

@@ -122,36 +122,101 @@ fn configure_latest_physical_query(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn latest_external_list_items(
+pub(crate) struct LatestLibraryRequest<'a> {
+    pub library: &'a emby_db::models::LibraryRow,
+    pub access: &'a UserAccessContext,
+    pub user_id: Uuid,
+    pub include_item_types: Option<&'a str>,
+    pub is_played: Option<bool>,
+    pub group_items: bool,
+    pub start_index: i64,
+    pub limit: i64,
+    pub skip_total_count: bool,
+    pub options: ItemListOptions<'a>,
+}
+
+/// Shared single-library Latest orchestration for both `/Users/{Id}/Items/Latest`
+/// and Home section `latestmedia:{library_id}` (TV show folding, physical
+/// libraries, smart/rule virtual libraries, and external-list virtual libraries).
+pub(crate) async fn latest_library_items(
     state: &Browse,
-    library_id: i64,
-    external_list_id: Option<i64>,
-    access: &UserAccessContext,
-    user_id: Uuid,
-    q: &LatestQuery,
-    group_items: bool,
-    limit: i64,
-) -> AppResult<Vec<Value>> {
-    let mapped_types = latest_virtual_types(q.include_item_types.as_deref(), group_items);
-    let filters = emby_catalog::charts::ExternalListEvalFilters {
-        include_item_types: mapped_types,
-        is_played: q.is_played,
-        start_index: 0,
-        limit: Some(limit),
+    req: LatestLibraryRequest<'_>,
+) -> AppResult<(Vec<Value>, i32)> {
+    let pool = &state.db;
+    if emby_db::repo::libraries::is_boxsets_library(req.library) {
+        return Ok((Vec::new(), 0));
+    }
+    let virtual_config = req.library.virtual_library_config()?;
+    if let Some(ref vcfg) = virtual_config
+        && vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
+    {
+        let filters = emby_catalog::charts::ExternalListEvalFilters {
+            include_item_types: latest_virtual_types(req.include_item_types, req.group_items),
+            is_played: req.is_played,
+            start_index: req.start_index,
+            limit: Some(req.limit),
+            ..Default::default()
+        };
+        return crate::browse::charts::evaluate_external_list_for_library(
+            state,
+            req.library.id,
+            vcfg.external_list_id,
+            req.access,
+            req.user_id,
+            &filters,
+            req.options,
+        )
+        .await;
+    }
+
+    let mut query = ItemQuery {
+        enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
+        user_id: Some(req.user_id),
+        sort_by: Some("DateCreated".into()),
+        sort_order: Some("Descending".into()),
+        start_index: req.start_index,
+        limit: Some(req.limit),
+        collapse_media_versions: true,
+        skip_total_count: req.skip_total_count,
+        is_played: req.is_played,
         ..Default::default()
     };
-    let (items, _) = crate::browse::charts::evaluate_external_list_for_library(
-        state,
-        library_id,
-        external_list_id,
-        access,
-        user_id,
-        &filters,
-        q.list_options(),
-    )
-    .await?;
-    Ok(items)
+    req.access.apply_to_item_query(&mut query);
+    if let Some(ref vcfg) = virtual_config {
+        configure_latest_virtual_library_query(
+            pool,
+            req.library,
+            vcfg,
+            req.access,
+            req.user_id,
+            req.include_item_types,
+            req.group_items,
+            &mut query,
+        )
+        .await?;
+    } else {
+        if !req.access.visible_library_ids.contains(&req.library.id) {
+            return Ok((Vec::new(), 0));
+        }
+        query.library_id = Some(req.library.id);
+        query.library_ids = None;
+        if !configure_latest_physical_query(
+            Some(&req.library.r#type),
+            None,
+            req.include_item_types,
+            req.group_items,
+            &mut query,
+        ) {
+            return Ok((Vec::new(), 0));
+        }
+    }
+    query.fields = req.options.media_fields(Some(&query));
+    let result = emby_db::repo::items::query_items(pool, &query).await?;
+    let items = req
+        .options
+        .finalize_rows(state, result.items, req.user_id, &[], req.access, None)
+        .await?;
+    Ok((items, result.total_count as i32))
 }
 
 pub async fn get_latest_items(
@@ -166,73 +231,35 @@ pub async fn get_latest_items(
         .limit
         .unwrap_or(LATEST_MAX_LIMIT)
         .clamp(0, LATEST_MAX_LIMIT);
-    let mut query = ItemQuery {
-        enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
-        user_id: Some(user_id),
-        sort_by: Some("DateCreated".into()),
-        sort_order: Some("Descending".into()),
-        limit: Some(limit),
-        collapse_media_versions: true,
-        skip_total_count: true,
-        is_played: q.is_played,
-        ..Default::default()
-    };
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    access.apply_to_item_query(&mut query);
-    let mut library_type = None;
-    let mut virtual_library = None;
-    let mut tv_parent_id = None;
-    if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
-        if let Some(library) = emby_db::repo::libraries::get_by_id(pool, parent_id).await? {
-            if emby_db::repo::libraries::is_boxsets_library(&library) {
-                return Ok(Value::Array(Vec::new()));
-            }
-            if let Some(config) = library.virtual_library_config()? {
-                virtual_library = Some((library, config));
-            } else {
-                library_type = Some(library.r#type);
-                query.library_id = Some(parent_id);
-            }
-        } else {
-            tv_parent_id = Some(parent_id);
-        }
-    }
     let group_items = q.group_items.unwrap_or(true);
-    let is_virtual = virtual_library.is_some();
-    if let Some((ref vlib, ref vcfg)) = virtual_library {
-        if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
-            let items = latest_external_list_items(
-                &state,
-                vlib.id,
-                vcfg.external_list_id,
-                &access,
-                user_id,
-                &q,
-                group_items,
-                limit,
-            )
-            .await?;
-            return Ok(Value::Array(items));
-        }
-        configure_latest_virtual_library_query(
-            pool,
-            vlib,
-            vcfg,
-            &access,
-            user_id,
-            q.include_item_types.as_deref(),
-            group_items,
-            &mut query,
-        )
-        .await?;
-    }
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let options = q.list_options();
-    // Grouped requests return the series and never inherit parent images.
-    let tv_folder = match tv_parent_id {
-        Some(id) => {
+
+    let tv_folder = match parse_optional_parent_id(q.parent_id.as_deref())? {
+        Some(parent_id) => {
+            if let Some(library) = emby_db::repo::libraries::get_by_id(pool, parent_id).await? {
+                let (items, _) = latest_library_items(
+                    &state,
+                    LatestLibraryRequest {
+                        library: &library,
+                        access: &access,
+                        user_id,
+                        include_item_types: q.include_item_types.as_deref(),
+                        is_played: q.is_played,
+                        group_items,
+                        start_index: 0,
+                        limit,
+                        skip_total_count: true,
+                        options,
+                    },
+                )
+                .await?;
+                return Ok(Value::Array(items));
+            }
+            // Grouped requests return the series and never inherit parent images.
             let Some(folder) = crate::browse::parent::visible_tv_folder(
                 &state,
-                id,
+                parent_id,
                 &access,
                 !group_items && options.load_images(),
             )
@@ -244,20 +271,30 @@ pub async fn get_latest_items(
         }
         None => None,
     };
-    if !is_virtual
-        && !configure_latest_physical_query(
-            library_type.as_deref(),
-            tv_folder.as_deref(),
-            q.include_item_types.as_deref(),
-            group_items,
-            &mut query,
-        )
-    {
+
+    let mut query = ItemQuery {
+        enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
+        user_id: Some(user_id),
+        sort_by: Some("DateCreated".into()),
+        sort_order: Some("Descending".into()),
+        limit: Some(limit),
+        collapse_media_versions: true,
+        skip_total_count: true,
+        is_played: q.is_played,
+        ..Default::default()
+    };
+    access.apply_to_item_query(&mut query);
+    if !configure_latest_physical_query(
+        None,
+        tv_folder.as_deref(),
+        q.include_item_types.as_deref(),
+        group_items,
+        &mut query,
+    ) {
         return Ok(Value::Array(Vec::new()));
     }
-    let mut page_query = query;
-    page_query.fields = options.media_fields(Some(&page_query));
-    let result = emby_db::repo::items::query_items(pool, &page_query).await?;
+    query.fields = options.media_fields(Some(&query));
+    let result = emby_db::repo::items::query_items(pool, &query).await?;
     let items = options
         .finalize_rows(
             &state,

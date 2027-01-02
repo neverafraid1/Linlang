@@ -168,6 +168,12 @@ fn merge_source_user_item_states(
     }
 }
 
+fn batch_group_key(
+    entry: &ImportedUserItemData,
+) -> emby_db::repo::user_data_key::BatchGroupKey<'_> {
+    entry.media_ref.batch_group_key()
+}
+
 /// Imports watched status, resume positions, play counts, and favorites
 /// (including favorite BoxSets) for one resolved user.
 pub(super) async fn sync_user_data_for_user(
@@ -194,10 +200,11 @@ pub(super) async fn sync_user_data_for_user(
             return Ok(());
         };
         for item in items {
-            by_source_id
-                .entry(item.media.source_item_id.clone())
-                .and_modify(|existing| merge_source_user_item_states(existing, item.clone()))
-                .or_insert(item);
+            if let Some(existing) = by_source_id.get_mut(&item.media.source_item_id) {
+                merge_source_user_item_states(existing, item);
+            } else {
+                by_source_id.insert(item.media.source_item_id.clone(), item);
+            }
         }
     }
 
@@ -208,14 +215,12 @@ pub(super) async fn sync_user_data_for_user(
     // identity before slicing write batches so multiple versions of the same
     // work always aggregate inside one transaction instead of splitting across
     // arbitrary 200-item boundaries.
-    let mut resolved_entries: Vec<(String, ImportedUserItemData)> =
-        Vec::with_capacity(states.len());
+    let mut resolved_entries: Vec<ImportedUserItemData> = Vec::with_capacity(states.len());
     for chunk in states.chunks(USER_DATA_BATCH_SIZE) {
         if is_cancelled(cancel_rx) {
             return Ok(());
         }
-        let descriptors: Vec<_> = chunk.iter().map(|item| item.media.clone()).collect();
-        let Some(resolved) = resolver.resolve(&descriptors, cancel_rx).await? else {
+        let Some(resolved) = resolver.resolve(chunk, cancel_rx).await? else {
             return Ok(());
         };
         for (item, maybe_ref) in chunk.iter().zip(resolved) {
@@ -223,41 +228,36 @@ pub(super) async fn sync_user_data_for_user(
                 stats.record_skipped(1);
                 continue;
             };
-            // Group by the same identity that the write transaction will verify.
-            let group_key = media_ref.batch_group_key();
             // Emby Series/Season played flags are derived from child episodes;
             // only carry favorite/rating for container rows to avoid bogus playstate.
             let watch = &item.watch;
             let is_container = matches!(item.media.item_type.as_str(), "Series" | "Season");
-            resolved_entries.push((
-                group_key,
-                ImportedUserItemData {
-                    media_ref,
-                    played: if is_container { false } else { watch.played },
-                    play_count: if is_container { 0 } else { watch.play_count },
-                    playback_position_ticks: if is_container {
-                        0
-                    } else {
-                        watch.playback_position_ticks
-                    },
-                    is_favorite: watch.is_favorite,
-                    last_played_date: if is_container {
-                        None
-                    } else {
-                        watch.last_played_date
-                    },
-                    rating: watch.rating,
-                    hide_from_resume: if is_container {
-                        None
-                    } else {
-                        watch.hide_from_resume
-                    },
+            resolved_entries.push(ImportedUserItemData {
+                media_ref,
+                played: if is_container { false } else { watch.played },
+                play_count: if is_container { 0 } else { watch.play_count },
+                playback_position_ticks: if is_container {
+                    0
+                } else {
+                    watch.playback_position_ticks
                 },
-            ));
+                is_favorite: watch.is_favorite,
+                last_played_date: if is_container {
+                    None
+                } else {
+                    watch.last_played_date
+                },
+                rating: watch.rating,
+                hide_from_resume: if is_container {
+                    None
+                } else {
+                    watch.hide_from_resume
+                },
+            });
         }
     }
 
-    resolved_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    resolved_entries.sort_by(|a, b| batch_group_key(a).cmp(&batch_group_key(b)));
 
     let mut idx = 0usize;
     while idx < resolved_entries.len() {
@@ -269,17 +269,18 @@ pub(super) async fn sync_user_data_for_user(
             return Ok(());
         }
         let mut end = (idx + USER_DATA_BATCH_SIZE).min(resolved_entries.len());
-        while end < resolved_entries.len() && resolved_entries[end].0 == resolved_entries[end - 1].0
+        while end < resolved_entries.len()
+            && batch_group_key(&resolved_entries[end])
+                == batch_group_key(&resolved_entries[end - 1])
         {
             end += 1;
         }
-        let batch: Vec<ImportedUserItemData> = resolved_entries[idx..end]
-            .iter()
-            .map(|(_, entry)| entry.clone())
-            .collect();
-        let batch_stats =
-            playstate::merge_imported_user_data_batch(&state.db, user.target_user_id, &batch)
-                .await?;
+        let batch_stats = playstate::merge_imported_user_data_batch(
+            &state.db,
+            user.target_user_id,
+            &resolved_entries[idx..end],
+        )
+        .await?;
         stats.record_imported(batch_stats.merged);
         stats.record_deferred(batch_stats.deferred);
         stats.record_skipped(batch_stats.skipped);
@@ -669,12 +670,14 @@ async fn persist_playback_history_subwindow(
         return Ok(true);
     }
 
-    // Sort deterministically (including duration as stable tie-breaker for
-    // identical same-second events) before assigning occurrence indices so
-    // reversed response ordering on re-runs never inflates durations.
+    // Sort deterministically (including raw `(date, time)` and duration as stable
+    // tie-breakers for identical same-second events) before assigning occurrence
+    // indices so equal `(item_id, date, time)` rows stay strictly adjacent.
     valid_rows.sort_by(|(a, ta), (b, tb)| {
         ta.cmp(tb)
             .then_with(|| a.item_id.cmp(&b.item_id))
+            .then_with(|| a.date.cmp(&b.date))
+            .then_with(|| a.time.cmp(&b.time))
             .then_with(|| a.item_name.cmp(&b.item_name))
             .then_with(|| a.item_type.cmp(&b.item_type))
             .then_with(|| a.remote_address.cmp(&b.remote_address))
@@ -683,30 +686,40 @@ async fn persist_playback_history_subwindow(
 
     let targets = playback_history_targets(resolver, &valid_rows).await?;
 
-    // Closed date sub-windows do not overlap, so `(item_id, date, time)` counts
-    // are complete within each sub-window and memory can be freed immediately.
-    let mut occ_counter: HashMap<(String, String, String), usize> = HashMap::new();
+    // Closed date sub-windows do not overlap, and sorting keeps identical
+    // `(item_id, date, time)` rows contiguous for O(1) cursor occurrence counting.
+    let mut prev_key: Option<(String, String, String)> = None;
+    let mut occ = 0usize;
     let mut entries = Vec::with_capacity(valid_rows.len());
     for (row, started_at) in valid_rows {
-        let occ_key = (row.item_id.clone(), row.date.clone(), row.time.clone());
-        let occ = occ_counter
-            .entry(occ_key)
-            .and_modify(|c| *c += 1)
-            .or_insert(0);
+        let same_group = prev_key.as_ref().is_some_and(|(id, date, time)| {
+            id == &row.item_id && date == &row.date && time == &row.time
+        });
+        if same_group {
+            occ += 1;
+        } else {
+            occ = 0;
+        }
         let import_key = compute_playback_import_key(
             source_server_id,
             target.norm_source_uid,
             &row.item_id,
             &row.date,
             &row.time,
-            *occ,
+            occ,
         );
         let local_meta = targets.get(&row.item_id);
+        let local_item_id = local_meta.map(|m| m.item_id);
+        let local_entity_id = local_meta.map(|m| m.entity_id);
+        let local_series_id = local_meta.and_then(|m| m.series_id);
         let play_secs = row.duration_secs.max(0);
         let updated_at = started_at + ChronoDuration::seconds(i64::from(play_secs));
         let series_name = local_meta
             .and_then(|m| m.series_name.clone())
             .or_else(|| extract_episode_series_name_fallback(&row.item_type, &row.item_name));
+        if !same_group {
+            prev_key = Some((row.item_id, row.date, row.time));
+        }
 
         entries.push(ImportedPlaybackActivity {
             source_import_key: import_key,
@@ -715,9 +728,9 @@ async fn persist_playback_history_subwindow(
             user_id: target.user.target_user_id,
             user_id_raw: target.target_uid_raw.to_owned(),
             user_name_snapshot: target.user.target_name.clone(),
-            item_id: local_meta.map(|m| m.item_id),
-            entity_id: local_meta.map(|m| m.entity_id),
-            series_id: local_meta.and_then(|m| m.series_id),
+            item_id: local_item_id,
+            entity_id: local_entity_id,
+            series_id: local_series_id,
             series_name,
             item_type: row.item_type,
             item_name: row.item_name,

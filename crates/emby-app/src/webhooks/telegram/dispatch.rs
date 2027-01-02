@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use emby_core::{
     concurrency::lock_unpoisoned,
     outbound::{OutboundPolicy, is_allowed_outbound_ip},
@@ -24,16 +25,17 @@ use tokio::{
 };
 
 use super::batching::{
-    ArchiveBatch, BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, RecentSeriesMessage,
-    span_episode_count,
+    ArchiveBatch, BulkDigestUnit, EditCacheKey, MAX_RECENT_MERGED_ENTITY_IDS, ReadyTelegramJob,
+    RecentSeriesMessage, span_episode_count,
 };
 use super::config::{TelegramImageMode, TelegramTarget, normalize_telegram_api_base_url};
 use super::format::{
     BulkDigestEntry, DEFAULT_MAX_EPISODE_SEGMENTS, EpisodeSpan, GenericEventContext,
-    MediaSpecSummary, RenderedTelegramMessage, SeriesBatchCardInput, TELEGRAM_CAPTION_UTF16_LIMIT,
+    MediaSpecSummary, PreparedTelegramCard, RenderedTelegramMessage, SeriesBatchCardInput,
     TELEGRAM_TEXT_UTF16_LIMIT, TelegramEffect, compress_episode_spans, format_episode_spans,
-    render_bulk_digest, render_generic_event, render_movie_card, render_series_batch_card,
-    render_single_episode_card, render_test_card, render_wash_card,
+    prepare_movie_card, prepare_series_batch_card, prepare_single_episode_card,
+    prepare_single_episode_card_with_spec, prepare_wash_card, render_bulk_digest,
+    render_generic_event, render_test_card,
 };
 use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg_with_abort};
 use super::rate_limit::{ChatThrottle, reserve_chat_for_test};
@@ -235,7 +237,7 @@ impl TelegramDispatchDeps<'_> {
         endpoint: &NotificationEndpoint,
         target: TelegramPhotoTarget,
         mode: TelegramImageMode,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Bytes> {
         if mode == TelegramImageMode::TextOnly {
             return None;
         }
@@ -248,6 +250,7 @@ impl TelegramDispatchDeps<'_> {
             || async { self.is_shutting_down() || !self.live(endpoint).await },
         )
         .await
+        .map(Bytes::from)
     }
 }
 
@@ -354,20 +357,19 @@ impl Prepared {
         })
     }
 
-    fn card(jpeg: Option<Vec<u8>>, render: impl Fn(usize) -> RenderedTelegramMessage) -> Self {
-        let text = render(TELEGRAM_TEXT_UTF16_LIMIT);
+    fn card(jpeg: Option<Bytes>, card: PreparedTelegramCard<'_>) -> Self {
         match jpeg {
             Some(jpeg_bytes) => {
-                let caption = render(TELEGRAM_CAPTION_UTF16_LIMIT);
+                let (caption_html, fallback_text_html) = card.render_photo_and_text_html();
                 Self::new(TelegramApiAction::SendPhoto {
-                    caption_html: caption.text,
-                    fallback_text_html: text.text,
+                    caption_html,
+                    fallback_text_html,
                     jpeg_bytes,
-                    inline_buttons: caption.buttons,
-                    effect_id: caption.effect.map(TelegramEffect::as_effect_id),
+                    inline_buttons: card.buttons,
+                    effect_id: Some(card.effect.as_effect_id()),
                 })
             }
-            None => Self::text(text),
+            None => Self::text(card.into_rendered(TELEGRAM_TEXT_UTF16_LIMIT)),
         }
     }
 }
@@ -528,12 +530,37 @@ async fn prepare(
         TelegramDeliveryJob::Archive(batch) => {
             archive(deps, endpoint, mode, batch, recent, server_name).await
         }
-        TelegramDeliveryJob::Movie {
+        TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(unit)) => {
+            prepare_unit(deps, endpoint, mode, unit, recent).await
+        }
+        TelegramDeliveryJob::Library(ReadyTelegramJob::BulkDigest {
+            units,
+            overflow_count,
+            distinct_units,
+        }) => {
+            debug_assert_eq!(*distinct_units, units.len().saturating_add(*overflow_count));
+            digest(deps.db, units, *overflow_count).await
+        }
+        TelegramDeliveryJob::GenericEvent { event } => {
+            generic_event(deps.db, endpoint, event, server_name).await
+        }
+    }
+}
+
+async fn prepare_unit(
+    deps: &TelegramDispatchDeps<'_>,
+    endpoint: &NotificationEndpoint,
+    mode: TelegramImageMode,
+    unit: &BulkDigestUnit,
+    recent: Option<RecentSeriesMessage>,
+) -> DbResult<Option<Prepared>> {
+    match unit {
+        BulkDigestUnit::Movie {
             library_id,
             entity_id,
             version_id,
         } => movie(deps, endpoint, mode, *library_id, *entity_id, *version_id).await,
-        TelegramDeliveryJob::SingleEpisode {
+        BulkDigestUnit::SingleEpisode {
             library_id,
             entity_id,
             version_id,
@@ -550,7 +577,7 @@ async fn prepare(
             )
             .await
         }
-        TelegramDeliveryJob::SeriesBatch {
+        BulkDigestUnit::SeriesBatch {
             library_id,
             series_entity_id,
             version_ids,
@@ -569,17 +596,6 @@ async fn prepare(
                 recent,
             )
             .await
-        }
-        TelegramDeliveryJob::BulkDigest {
-            units,
-            overflow_count,
-            distinct_units,
-        } => {
-            debug_assert_eq!(*distinct_units, units.len().saturating_add(*overflow_count));
-            digest(deps.db, units, *overflow_count).await
-        }
-        TelegramDeliveryJob::GenericEvent { event } => {
-            generic_event(deps.db, endpoint, event, server_name).await
         }
     }
 }
@@ -607,14 +623,12 @@ async fn archive(
     let message = batch
         .edit_key()
         .map(|_| batch.series_message(recent, Deadline::now()));
-    let render = |limit| {
-        let coverage = message
-            .as_ref()
-            .map(|msg| (msg.merged_spans.as_slice(), msg.total_count));
-        render_wash_card(summary, coverage, limit)
-    };
+    let coverage = message
+        .as_ref()
+        .map(|msg| (msg.merged_spans.as_slice(), msg.total_count));
+    let card = prepare_wash_card(summary, coverage);
     let mut prepared = if let Some(previous) = message.as_ref().filter(|msg| msg.message_id > 0) {
-        Prepared::new(edit_card(previous, render))
+        Prepared::new(edit_card(previous, card))
     } else {
         // Public version IDs are not artwork entity IDs. Resolve them only for
         // fresh image sends, and never take artwork from another library.
@@ -635,7 +649,7 @@ async fn archive(
         } else {
             None
         };
-        Prepared::card(jpeg, render)
+        Prepared::card(jpeg, card)
     };
     prepared.series = message;
     Ok(Some(prepared))
@@ -677,9 +691,10 @@ async fn movie(
     let jpeg = deps
         .photo(endpoint, TelegramPhotoTarget::Movie { entity_id }, mode)
         .await;
-    Ok(Some(Prepared::card(jpeg, |limit| {
-        render_movie_card(&row, name.as_deref(), limit)
-    })))
+    Ok(Some(Prepared::card(
+        jpeg,
+        prepare_movie_card(&row, name.as_deref()),
+    )))
 }
 
 async fn parent_series(db: &PgPool, episode: &MediaItemRow) -> DbResult<Option<MediaItemRow>> {
@@ -718,9 +733,10 @@ async fn single_episode(
     }
     let name = library_name(deps.db, library_id).await?;
     let jpeg = deps.photo(endpoint, episode_photo(&row), mode).await;
-    Ok(Some(Prepared::card(jpeg, |limit| {
-        render_single_episode_card(&row, series.as_ref(), name.as_deref(), limit)
-    })))
+    Ok(Some(Prepared::card(
+        jpeg,
+        prepare_single_episode_card(&row, series.as_ref(), name.as_deref()),
+    )))
 }
 
 type MediaRows = HashMap<i64, MediaItemRow>;
@@ -766,7 +782,7 @@ fn episode_spans(episodes: &[&MediaItemRow]) -> Vec<EpisodeSpan> {
 
 fn episode_bytes<'a>(episodes: impl Iterator<Item = &'a MediaItemRow>) -> u64 {
     episodes
-        .map(|row| MediaSpecSummary::from_item(row).size_bytes.unwrap_or(0))
+        .map(|row| MediaSpecSummary::size_bytes_of(row).unwrap_or(0))
         .fold(0, u64::saturating_add)
 }
 
@@ -817,28 +833,25 @@ fn edit_series(
     message: &RecentSeriesMessage,
     input: &SeriesBatchCardInput<'_>,
 ) -> TelegramApiAction {
-    edit_card(message, |limit| render_series_batch_card(input, limit))
+    edit_card(message, prepare_series_batch_card(input))
 }
 
-fn edit_card(
-    message: &RecentSeriesMessage,
-    render: impl Fn(usize) -> RenderedTelegramMessage,
-) -> TelegramApiAction {
-    let text = render(TELEGRAM_TEXT_UTF16_LIMIT);
+fn edit_card(message: &RecentSeriesMessage, card: PreparedTelegramCard<'_>) -> TelegramApiAction {
     if message.has_photo {
-        let caption = render(TELEGRAM_CAPTION_UTF16_LIMIT);
+        let (caption_html, fallback_fresh_text_html) = card.render_photo_and_text_html();
         TelegramApiAction::EditMessageCaption {
             message_id: message.message_id,
-            caption_html: caption.text,
-            inline_buttons: caption.buttons,
+            caption_html,
+            inline_buttons: card.buttons,
             fallback_fresh_photo: None,
-            fallback_fresh_text_html: text.text,
+            fallback_fresh_text_html,
         }
     } else {
+        let rendered = card.into_rendered(TELEGRAM_TEXT_UTF16_LIMIT);
         TelegramApiAction::EditMessageText {
             message_id: message.message_id,
-            text_html: text.text,
-            inline_buttons: text.buttons,
+            text_html: rendered.text,
+            inline_buttons: rendered.buttons,
         }
     }
 }
@@ -885,15 +898,16 @@ async fn series_batch(
         Prepared::new(edit_series(&message, &input))
     } else if episodes.len() == 1 && work.overflow == 0 {
         let jpeg = deps.photo(endpoint, episode_photo(first), mode).await;
-        Prepared::card(jpeg, |limit| {
-            render_single_episode_card(first, Some(&series), name.as_deref(), limit)
-        })
+        Prepared::card(
+            jpeg,
+            prepare_single_episode_card_with_spec(first, Some(&series), &spec, name.as_deref()),
+        )
     } else {
         let photo = TelegramPhotoTarget::SeriesBatch {
             series_entity_id: work.series_entity_id,
         };
         let jpeg = deps.photo(endpoint, photo, mode).await;
-        Prepared::card(jpeg, |limit| render_series_batch_card(&input, limit))
+        Prepared::card(jpeg, prepare_series_batch_card(&input))
     };
     prepared.series = Some(message);
     Ok(Some(prepared))
@@ -963,7 +977,7 @@ impl DigestWork<'_> {
                 year: self.first.production_year,
                 is_series: false,
                 episode_summary: None,
-                size_bytes: MediaSpecSummary::from_item(self.first).size_bytes,
+                size_bytes: MediaSpecSummary::size_bytes_of(self.first),
             });
         }
         let (title, year) = match self.first.series_id {
@@ -1152,6 +1166,7 @@ async fn generic_event(
 
 #[cfg(test)]
 mod tests {
+    use super::super::format::{TELEGRAM_CAPTION_UTF16_LIMIT, render_series_batch_card};
     use super::*;
     use crate::webhooks::dispatcher::telegram_endpoint;
     use chrono::Utc;
@@ -1259,11 +1274,12 @@ mod tests {
         let Some(target) = endpoint.target.as_telegram() else {
             panic!("expected a Telegram endpoint");
         };
-        let job = TelegramDeliveryJob::Movie {
+        let job = ReadyTelegramJob::Unit(BulkDigestUnit::Movie {
             library_id: 1,
             entity_id: 2,
             version_id: 3,
-        };
+        })
+        .into();
         let run = || execute_telegram_job(&deps, &endpoint, target, &job, false, None, "Test");
         let retired = run().await;
         assert!(retired.record.is_none());
@@ -1287,12 +1303,13 @@ mod tests {
         let Some(target) = endpoint.target.as_telegram() else {
             panic!("expected a Telegram endpoint");
         };
-        let job = TelegramDeliveryJob::SeriesBatch {
+        let job = ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
             library_id: 1,
             series_entity_id: 90,
             version_ids: vec![1],
             overflow_count: 0,
-        };
+        })
+        .into();
         let message = merge_series(&[&episode(1, 10, 100)], 0, None);
         let outcome = TelegramSendOutcome {
             calls_sent: 1,

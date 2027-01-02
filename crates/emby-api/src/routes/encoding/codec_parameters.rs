@@ -2,10 +2,8 @@ use super::*;
 
 pub(super) async fn get_codec_parameters(
     State(state): State<CodecState>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
     let mut object = editor_object(&state.read(&definition).await?);
     object["SupportedPresets"] = json!(definition.supported_presets);
@@ -23,11 +21,9 @@ pub(super) async fn get_codec_parameters(
 
 pub(super) async fn update_codec_parameters(
     State(state): State<CodecState>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<CodecParametersQuery>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let definition = resolve_codec_parameter_definition(&state, &query).await?;
     save_codec_parameters(&state, &definition, &body).await?;
     Ok(StatusCode::NO_CONTENT)

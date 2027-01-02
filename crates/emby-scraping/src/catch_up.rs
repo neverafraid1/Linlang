@@ -41,14 +41,7 @@ pub fn episode_needs_catch_up_refresh(
     needs_primary_image: bool,
     refresh_non_chinese_titles: bool,
 ) -> bool {
-    let locked: Vec<String> = row
-        .locked_fields
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value.as_str().map(str::to_owned))
-        .collect();
-    let is_locked = |field: &str| emby_core::metadata_fields::field_locked(&locked, field);
+    let is_locked = |field: &str| crate::scraper::json_has_locked_field(&row.locked_fields, field);
 
     let missing_overview = row
         .overview
@@ -87,11 +80,23 @@ pub fn episode_needs_catch_up_refresh(
     false
 }
 
+/// Library-scoped scraping context shared via [`Arc`] across all queued
+/// catch-up episodes in a TV library (up to 1,000 candidates per library).
+pub struct LibraryCatchUpContext {
+    pub providers: ProviderBundle,
+    pub lang: String,
+    pub scrape_opts: ScrapeOptions,
+}
+
+impl LibraryCatchUpContext {
+    pub fn scrape_sources(&self) -> Vec<crate::scraper::ScrapeSource<'_>> {
+        self.providers.scrape_sources()
+    }
+}
+
 struct CatchUpWorkItem {
     row: CatchUpEpisodeRow,
-    providers: ProviderBundle,
-    lang: String,
-    scrape_opts: ScrapeOptions,
+    context: Arc<LibraryCatchUpContext>,
 }
 
 /// Run the built-in `RefreshRecentEpisodes` task across enabled TV libraries.
@@ -148,14 +153,17 @@ pub async fn refresh_recent_episodes(
             continue;
         }
 
+        let library_ctx = Arc::new(LibraryCatchUpContext {
+            providers,
+            lang,
+            scrape_opts,
+        });
         inspected += collect_library_catch_up_work(
             service,
             lib.id,
             lookback_days,
-            &lang,
             refresh_non_chinese,
-            &providers,
-            &scrape_opts,
+            &library_ctx,
             &cancel_rx,
             &mut work,
         )
@@ -195,19 +203,16 @@ pub async fn refresh_recent_episodes(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn collect_library_catch_up_work(
     service: &ScrapeService,
     library_id: i64,
     lookback_days: i32,
-    lang: &str,
     refresh_non_chinese: bool,
-    providers: &ProviderBundle,
-    scrape_opts: &ScrapeOptions,
+    context: &Arc<LibraryCatchUpContext>,
     cancel_rx: &tokio::sync::watch::Receiver<bool>,
     work: &mut Vec<CatchUpWorkItem>,
 ) -> Result<usize> {
-    let needs_primary_image = scrape_opts.image_limit("Primary") > 0;
+    let needs_primary_image = context.scrape_opts.image_limit("Primary") > 0;
     let mut inspected = 0usize;
     let mut cursor = None;
     let mut library_queued = 0usize;
@@ -234,13 +239,15 @@ async fn collect_library_catch_up_work(
             if library_queued >= MAX_WORK_ITEMS_PER_LIBRARY {
                 break;
             }
-            if episode_needs_catch_up_refresh(&row, lang, needs_primary_image, refresh_non_chinese)
-            {
+            if episode_needs_catch_up_refresh(
+                &row,
+                &context.lang,
+                needs_primary_image,
+                refresh_non_chinese,
+            ) {
                 work.push(CatchUpWorkItem {
                     row,
-                    providers: providers.clone(),
-                    lang: lang.to_owned(),
-                    scrape_opts: scrape_opts.clone(),
+                    context: Arc::clone(context),
                 });
                 library_queued += 1;
             }
@@ -273,6 +280,8 @@ async fn refresh_queued_episodes(
     let failed = Arc::new(AtomicUsize::new(0));
     let progress_throttle = ProgressThrottle::new();
     let pool = service.db.clone();
+    let task_key: Arc<str> = Arc::from(task_key);
+    let proxy_url: Option<Arc<str>> = proxy_url.map(Arc::from);
 
     stream::iter(work)
         .map(|item| {
@@ -286,18 +295,12 @@ async fn refresh_queued_episodes(
             let skipped_locked = Arc::clone(&skipped_locked);
             let failed = Arc::clone(&failed);
             let progress_throttle = &progress_throttle;
-            let task_key = task_key.to_string();
+            let task_key = Arc::clone(&task_key);
             async move {
                 if *cancel_rx.borrow() {
                     return;
                 }
-                if !item
-                    .providers
-                    .has_effective_sources_for_options(&item.scrape_opts)
-                {
-                    return;
-                }
-                let sources = item.providers.scrape_sources();
+                let sources = item.context.scrape_sources();
                 let media_path = item.row.path.as_deref().map(PathBuf::from);
                 let request = ScrapeRequest {
                     item_id: item.row.id,
@@ -308,9 +311,9 @@ async fn refresh_queued_episodes(
                     media_path: media_path.as_deref(),
                     nfo_path: None,
                     image_paths: &[],
-                    language: &item.lang,
+                    language: &item.context.lang,
                     proxy_url: proxy_url.as_deref(),
-                    options: &item.scrape_opts,
+                    options: &item.context.scrape_opts,
                 };
                 match service
                     .run(request, ScrapeMode::CatchUp, Some(&cancel_rx))
@@ -377,7 +380,7 @@ async fn refresh_queued_episodes(
     if failed_count > 0 && updated_count == 0 && no_match_count == 0 {
         bail!("Catch-up episode refresh failed for all {failed_count} attempted episodes");
     }
-    tasks::set_progress_by_key(&service.db, task_key, 100.0).await?;
+    tasks::set_progress_by_key(&service.db, &task_key, 100.0).await?;
     Ok(())
 }
 
@@ -537,6 +540,59 @@ mod tests {
             "zh-CN",
             true,
             true
+        ));
+    }
+
+    #[test]
+    fn json_has_locked_field_matches_field_locked_aliases_without_allocation() {
+        for (api, alias) in [
+            ("Name", "Title"),
+            ("SortName", "SortTitle"),
+            ("SortName", "ForcedSortName"),
+            ("Tagline", "Taglines"),
+            ("Runtime", "RunTimeTicks"),
+            ("Overview", "Plot"),
+            ("Overview", "outline"),
+            ("Overview", "description"),
+            ("ProductionYear", "Year"),
+            ("PremiereDate", "Aired"),
+            ("PremiereDate", "releasedate"),
+            ("PremiereDate", "Premiered"),
+            ("CommunityRating", "Rating"),
+            ("OfficialRating", "MPAA"),
+            ("OfficialRating", "certification"),
+            ("OfficialRating", "contentrating"),
+            ("Genres", "Genre"),
+            ("Studios", "Studio"),
+            ("Tags", "Tag"),
+            ("ProductionLocations", "Country"),
+            ("Cast", "Actor"),
+            ("Cast", "Director"),
+            ("Cast", "Credits"),
+            ("Cast", "People"),
+            ("Cast", "Actors"),
+            ("Cast", "writer"),
+            ("ProviderIds", "uniqueid"),
+            ("ProviderIds", "tmdbid"),
+            ("ProviderIds", "tvdb"),
+            ("Collection", "Set"),
+            ("IndexNumber", "Episode"),
+            ("Images", "images"),
+        ] {
+            assert!(
+                crate::scraper::json_has_locked_field(&json!([format!(" {api} ")]), alias),
+                "{api} -> {alias}"
+            );
+            assert!(
+                crate::scraper::json_has_locked_field(&json!([alias.to_ascii_uppercase()]), api),
+                "{alias} -> {api}"
+            );
+        }
+        assert!(!crate::scraper::json_has_locked_field(&json!(null), "Name"));
+        assert!(!crate::scraper::json_has_locked_field(&json!([]), "Name"));
+        assert!(!crate::scraper::json_has_locked_field(
+            &json!(["Overview"]),
+            "Name"
         ));
     }
 }

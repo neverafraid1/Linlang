@@ -1638,17 +1638,17 @@ fn postgres_dump_restore_and_automatic_rollback() {
             settings::get(&pool, key).await.unwrap().as_deref(),
             Some("archived")
         );
-        let resumed = playstate::get_resume_item_page(
+        let resumed = playstate::get_resume_item_page_with_policy(
             &pool,
             user,
             &[library],
             None,
             None,
             None,
-            None,
-            false,
+            Default::default(),
             0,
             10,
+            Default::default(),
         )
         .await
         .unwrap();

@@ -104,9 +104,66 @@ fn trusted_provider_ids(value: &JsonValue) -> impl Iterator<Item = (&'static str
     })
 }
 
-fn push_unique(candidates: &mut Vec<String>, seen: &mut HashSet<String>, key: String) {
-    if seen.insert(key.clone()) {
+fn push_unique(candidates: &mut Vec<String>, key: String) {
+    if !candidates.contains(&key) {
         candidates.push(key);
+    }
+}
+
+fn tv_child_coord_suffix(
+    item_type: &str,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    episode_span: Option<emby_core::episode_range::EpisodeSpan>,
+) -> (&'static str, Option<String>) {
+    if item_type == "Season" {
+        return ("season", index_number.map(|season| format!("s{season}")));
+    }
+    let suffix = parent_index_number
+        .zip(episode_span)
+        .map(|(season, span)| format!("s{season}:{}", span.format_segment()));
+    ("episode", suffix)
+}
+
+fn push_tv_child_keys(
+    candidates: &mut Vec<String>,
+    item_type: &str,
+    provider_ids: &JsonValue,
+    series_provider_ids: Option<&JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    index_number_end: Option<i32>,
+) {
+    let episode_span = emby_core::episode_range::EpisodeSpan::from_options(
+        item_type,
+        index_number,
+        index_number_end,
+    );
+    let (prefix, suffix) =
+        tv_child_coord_suffix(item_type, parent_index_number, index_number, episode_span);
+    if let Some(suffix) = suffix {
+        for (provider, series_id) in series_provider_ids
+            .into_iter()
+            .flat_map(trusted_provider_ids)
+        {
+            push_unique(
+                candidates,
+                format!("{prefix}:{provider}:{series_id}:{suffix}"),
+            );
+        }
+        if candidates.is_empty()
+            && let Some(series_tmdb) = normalized_provider_id(provider_ids, "TmdbSeries")
+        {
+            push_unique(candidates, format!("{prefix}:tmdb:{series_tmdb}:{suffix}"));
+        }
+    }
+    if episode_span.is_some_and(emby_core::episode_range::EpisodeSpan::is_multi_episode) {
+        return;
+    }
+    for (provider, id) in trusted_provider_ids(provider_ids) {
+        if crate::repo::items::is_unique_binding(item_type, provider, &id) {
+            push_unique(candidates, format!("{prefix}:{provider}_id:{id}"));
+        }
     }
 }
 
@@ -150,85 +207,32 @@ pub fn derive_entity_user_data_keys_with_range(
     index_number_end: Option<i32>,
 ) -> EntityUserDataKeys {
     let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
 
     match item_type {
         "Series" => {
             for (provider, id) in trusted_provider_ids(provider_ids) {
-                push_unique(
-                    &mut candidates,
-                    &mut seen,
-                    format!("series:{provider}:{id}"),
-                );
+                push_unique(&mut candidates, format!("series:{provider}:{id}"));
             }
         }
-        "Season" | "Episode" => {
-            let valid_end = (item_type == "Episode")
-                .then(|| index_number.zip(index_number_end).filter(|(s, e)| e > s))
-                .flatten()
-                .map(|(_, e)| e);
-            let (prefix, suffix) = if item_type == "Season" {
-                ("season", index_number.map(|season| format!("s{season}")))
-            } else {
-                (
-                    "episode",
-                    parent_index_number
-                        .zip(index_number)
-                        .map(|(season, episode)| {
-                            if let Some(end) = valid_end {
-                                format!("s{season}:e{episode}-e{end}")
-                            } else {
-                                format!("s{season}:e{episode}")
-                            }
-                        }),
-                )
-            };
-            if let Some(suffix) = suffix {
-                for (provider, series_id) in series_provider_ids
-                    .into_iter()
-                    .flat_map(trusted_provider_ids)
-                {
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("{prefix}:{provider}:{series_id}:{suffix}"),
-                    );
-                }
-                if candidates.is_empty()
-                    && let Some(series_tmdb) = normalized_provider_id(provider_ids, "TmdbSeries")
-                {
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("{prefix}:tmdb:{series_tmdb}:{suffix}"),
-                    );
-                }
-            }
-            if valid_end.is_none() {
-                for (provider, id) in trusted_provider_ids(provider_ids) {
-                    if !crate::repo::items::is_unique_binding(item_type, provider, &id) {
-                        continue;
-                    }
-                    push_unique(
-                        &mut candidates,
-                        &mut seen,
-                        format!("{prefix}:{provider}_id:{id}"),
-                    );
-                }
-            }
-        }
+        "Season" | "Episode" => push_tv_child_keys(
+            &mut candidates,
+            item_type,
+            provider_ids,
+            series_provider_ids,
+            parent_index_number,
+            index_number,
+            index_number_end,
+        ),
         other => {
             // Movies and other non-TV items prefer IMDb over TVDB, with Bangumi lowest priority.
             let prefix = other.trim().to_ascii_lowercase();
-            if !prefix.is_empty() {
-                for provider in ["tmdb", "imdb", "tvdb", "bangumi"] {
-                    if let Some(id) = normalized_provider_id(provider_ids, provider) {
-                        push_unique(
-                            &mut candidates,
-                            &mut seen,
-                            format!("{prefix}:{provider}:{id}"),
-                        );
-                    }
+            for provider in (!prefix.is_empty())
+                .then_some(["tmdb", "imdb", "tvdb", "bangumi"])
+                .into_iter()
+                .flatten()
+            {
+                if let Some(id) = normalized_provider_id(provider_ids, provider) {
+                    push_unique(&mut candidates, format!("{prefix}:{provider}:{id}"));
                 }
             }
         }
@@ -731,9 +735,9 @@ impl ResolvedMediaRef {
         }
     }
 
-    /// Stable deterministic grouping key so callers can keep source records
-    /// targeting the same logical media in the same write batch.
-    pub fn batch_group_key(&self) -> String {
+    /// Stable zero-allocation deterministic grouping key so callers can keep
+    /// source records targeting the same logical media in the same write batch.
+    pub fn batch_group_key(&self) -> BatchGroupKey<'_> {
         match self {
             Self::LocalVersion {
                 version_id,
@@ -741,11 +745,21 @@ impl ResolvedMediaRef {
             } => expected
                 .as_ref()
                 .and_then(|identity| identity.target.as_ref())
-                .map(|target| format!("k:{}", target.content_id))
-                .unwrap_or_else(|| format!("v:{version_id}")),
-            Self::DeferredProviderKey { canonical_key, .. } => format!("k:{canonical_key}"),
+                .map_or(BatchGroupKey::Version(*version_id), |target| {
+                    BatchGroupKey::Content(target.content_id)
+                }),
+            Self::DeferredProviderKey { canonical_key, .. } => {
+                BatchGroupKey::Deferred(canonical_key)
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BatchGroupKey<'a> {
+    Content(i64),
+    Deferred(&'a str),
+    Version(i64),
 }
 
 /// Outcome of selecting a single unambiguous canonical work from filtered

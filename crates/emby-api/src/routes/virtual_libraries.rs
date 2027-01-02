@@ -1,12 +1,9 @@
 //! Admin CRUD, preview, templates, and shared query evaluation for dynamic
 //! virtual smart libraries (`/Linlang/VirtualLibraries/*`).
-use crate::{
-    access::{AdminUser, require_admin_layer},
-    error::ApiResult,
-};
+use crate::{access::require_admin_layer, error::ApiResult, middleware::auth::AuthenticatedUser};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::StatusCode,
     middleware::from_fn,
     response::IntoResponse,
@@ -39,13 +36,11 @@ pub fn router() -> Router<LibraryAdmin> {
 }
 async fn list_virtual_libraries(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<VirtualLibraryListResponse>> {
     Ok(Json(admin::list_virtual_libraries(&state).await?))
 }
 async fn create_virtual_library(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<UpsertVirtualLibraryRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let (output_mode, dto) = admin::create_virtual_library(&state, body).await?;
@@ -57,7 +52,6 @@ async fn create_virtual_library(
 }
 async fn update_virtual_library(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Path(id_str): Path<String>,
     Json(body): Json<UpsertVirtualLibraryRequest>,
 ) -> ApiResult<Json<VirtualLibraryDto>> {
@@ -67,7 +61,6 @@ async fn update_virtual_library(
 }
 async fn delete_virtual_library(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Path(id_str): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     admin::delete_virtual_library(&state, id_str).await?;
@@ -75,21 +68,18 @@ async fn delete_virtual_library(
 }
 async fn sync_smart_collection_handler(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Path(id_str): Path<String>,
 ) -> ApiResult<Json<SmartCollectionSyncResponse>> {
     Ok(Json(
         admin::sync_smart_collection_handler(&state, id_str).await?,
     ))
 }
-async fn get_virtual_library_templates(
-    _admin: AdminUser,
-) -> ApiResult<Json<VirtualLibraryTemplatesResponse>> {
+async fn get_virtual_library_templates() -> ApiResult<Json<VirtualLibraryTemplatesResponse>> {
     Ok(Json(admin::get_virtual_library_templates()?))
 }
 async fn preview_virtual_library(
     State(state): State<LibraryAdmin>,
-    AdminUser(auth): AdminUser,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<VirtualLibraryPreviewRequest>,
 ) -> ApiResult<Json<VirtualLibraryPreviewResponse>> {
     Ok(Json(

@@ -1,7 +1,7 @@
 //! Emby-compatible `/Notifications/*`, `/Webhooks/*`, and Linlang admin
 //! `/Linlang/Webhooks/*` route handlers.
 
-use crate::access::{AdminUser, require_admin_layer};
+use crate::access::require_admin_layer;
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
@@ -92,7 +92,6 @@ struct ConfiguredQuery {
 
 async fn list_configured_notifications(
     State(state): State<Arc<WebhookService>>,
-    _admin: AdminUser,
     Query(query): Query<ConfiguredQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let user = query
@@ -109,7 +108,7 @@ async fn list_configured_notifications(
 
 async fn save_configured_notification(
     State(state): State<Arc<WebhookService>>,
-    AdminUser(auth): AdminUser,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UserNotificationInfo>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(state.save(auth.user_id, &body).await?))
@@ -123,7 +122,6 @@ struct DeleteConfiguredQuery {
 
 async fn delete_configured_notification(
     State(state): State<Arc<WebhookService>>,
-    _admin: AdminUser,
     Query(query): Query<DeleteConfiguredQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let raw_id = query
@@ -140,7 +138,7 @@ async fn delete_configured_notification(
 
 async fn test_notification_service(
     State(state): State<Arc<WebhookService>>,
-    AdminUser(auth): AdminUser,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UserNotificationInfo>,
 ) -> ApiResult<impl IntoResponse> {
     let result = state.test(auth.user_id, &body).await?;
@@ -157,7 +155,7 @@ async fn test_notification_service(
 
 async fn admin_test_webhook(
     State(state): State<Arc<WebhookService>>,
-    AdminUser(auth): AdminUser,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UserNotificationInfo>,
 ) -> ApiResult<Json<WebhookTestResult>> {
     let result = state.test(auth.user_id, &body).await?;
@@ -179,7 +177,6 @@ struct AdminNotificationInput {
 
 async fn send_admin_notification(
     State(state): State<Arc<WebhookService>>,
-    _admin: AdminUser,
     Query(query): Query<AdminNotificationInput>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
@@ -227,28 +224,25 @@ struct WebhookSampleQuery {
 
 async fn get_webhook_sample(
     State(state): State<Arc<WebhookService>>,
-    _admin: AdminUser,
     Query(query): Query<WebhookSampleQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let enable_multipart = query.enable_multipart_form_data.unwrap_or(true);
     Ok(Json(state.sample(enable_multipart).await))
 }
 
-async fn receive_webhook_test(_admin: AdminUser, body: Bytes) -> impl IntoResponse {
+async fn receive_webhook_test(body: Bytes) -> impl IntoResponse {
     tracing::info!(bytes = body.len(), "Received webhook test request");
     StatusCode::NO_CONTENT
 }
 
 async fn list_webhook_deliveries(
     State(state): State<Arc<WebhookService>>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<Vec<WebhookDeliveryRecord>>> {
     Ok(Json(state.deliveries()))
 }
 
 async fn clear_webhook_deliveries(
     State(state): State<Arc<WebhookService>>,
-    _admin: AdminUser,
 ) -> ApiResult<impl IntoResponse> {
     state.clear_deliveries();
     Ok(StatusCode::NO_CONTENT)

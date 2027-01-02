@@ -494,7 +494,10 @@ async fn staged_network(
 }
 
 fn same_network(old: &ClientNetworkConfig, next: &ClientNetworkConfig) -> bool {
-    fn same_ranges(left: &[String], right: &[String]) -> bool {
+    fn same_ranges(
+        left: &[crate::runtime::ParsedNetwork],
+        right: &[crate::runtime::ParsedNetwork],
+    ) -> bool {
         use std::collections::BTreeSet;
         left.iter().collect::<BTreeSet<_>>() == right.iter().collect::<BTreeSet<_>>()
     }

@@ -201,7 +201,7 @@ fn match_credits(primary: &[PersonInfo], incoming: &[PersonInfo]) -> Vec<Option<
     matches
 }
 
-fn backfill_text(primary: &mut Option<String>, other: &Option<String>) {
+fn backfill_text(primary: &mut Option<String>, other: Option<String>) {
     if primary
         .as_deref()
         .is_none_or(|value| value.trim().is_empty())
@@ -209,25 +209,21 @@ fn backfill_text(primary: &mut Option<String>, other: &Option<String>) {
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
     {
-        primary.clone_from(other);
+        *primary = other;
     }
 }
 
-fn merge_people(primary: &mut Vec<PersonInfo>, incoming: &[PersonInfo]) {
+fn merge_people(primary: &mut Vec<PersonInfo>, mut incoming: Vec<PersonInfo>) {
     if incoming.is_empty() {
         return;
     }
     if primary.is_empty() {
-        primary.extend(
-            incoming
-                .iter()
-                .filter(|p| !p.name.trim().is_empty())
-                .cloned(),
-        );
+        incoming.retain(|p| !p.name.trim().is_empty());
+        *primary = incoming;
         return;
     }
-    let matches = match_credits(primary, incoming);
-    for (person, index) in incoming.iter().zip(matches) {
+    let matches = match_credits(primary, &incoming);
+    for (person, index) in incoming.into_iter().zip(matches) {
         if person.name.trim().is_empty() {
             continue;
         }
@@ -235,19 +231,19 @@ fn merge_people(primary: &mut Vec<PersonInfo>, incoming: &[PersonInfo]) {
             let target = &mut primary[index];
             target.provider_ids.retain(|_, id| !id.trim().is_empty());
             merge_provider_ids(&mut target.provider_ids, &person.provider_ids);
-            backfill_text(&mut target.image_url, &person.image_url);
-            backfill_text(&mut target.role, &person.role);
+            backfill_text(&mut target.image_url, person.image_url);
+            backfill_text(&mut target.role, person.role);
         } else if primary.len() < PEOPLE_CAP {
-            primary.push(person.clone());
+            primary.push(person);
         }
     }
 }
 
-fn merge_strings(result: &mut MetadataResult, src: &MetadataResult) {
+fn merge_strings(result: &mut MetadataResult, src: &mut MetadataResult) {
     macro_rules! text {
         ($field:ident, $lock:literal) => {
             if !field_locked(&result.locked_fields, $lock) {
-                backfill_text(&mut result.$field, &src.$field);
+                backfill_text(&mut result.$field, src.$field.take());
             }
         };
     }
@@ -265,16 +261,13 @@ fn merge_strings(result: &mut MetadataResult, src: &MetadataResult) {
     text!(collection_name, "Collection");
 }
 
-fn merge_lists(result: &mut MetadataResult, src: &MetadataResult) {
+fn merge_lists(result: &mut MetadataResult, src: &mut MetadataResult) {
     macro_rules! list {
         ($field:ident, $lock:literal) => {
             if result.$field.is_empty() && !field_locked(&result.locked_fields, $lock) {
-                result.$field = src
-                    .$field
-                    .iter()
-                    .filter(|value| !value.trim().is_empty())
-                    .cloned()
-                    .collect();
+                let mut values = std::mem::take(&mut src.$field);
+                values.retain(|value| !value.trim().is_empty());
+                result.$field = values;
             }
         };
     }
@@ -283,21 +276,20 @@ fn merge_lists(result: &mut MetadataResult, src: &MetadataResult) {
     list!(studios, "Studios");
     list!(production_locations, "ProductionLocations");
     if !field_locked(&result.locked_fields, "Cast") {
-        merge_people(&mut result.directors, &src.directors);
-        merge_people(&mut result.writers, &src.writers);
-        merge_people(&mut result.actors, &src.actors);
+        merge_people(&mut result.directors, std::mem::take(&mut src.directors));
+        merge_people(&mut result.writers, std::mem::take(&mut src.writers));
+        merge_people(&mut result.actors, std::mem::take(&mut src.actors));
     }
 }
 
-/// Merge in priority order. A local lock protects even an intentionally blank
-/// value from lower-priority backfill.
-pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
-    let mut sorted: Vec<_> = sources.iter().collect();
-    sorted.sort_by_key(|(priority, _)| *priority);
+/// Merge in priority order, moving winning fields and cast lists by ownership.
+/// A local lock protects even an intentionally blank value from lower-priority backfill.
+pub fn merge(mut results: Vec<(u32, MetadataResult)>) -> MetadataResult {
+    results.sort_by_key(|(priority, _)| *priority);
     let mut result = MetadataResult::default();
-    for (_, src) in sorted {
-        merge_strings(&mut result, src);
-        merge_lists(&mut result, src);
+    for (_, mut src) in results {
+        merge_strings(&mut result, &mut src);
+        merge_lists(&mut result, &mut src);
         macro_rules! number {
             ($field:ident, $lock:literal) => {
                 if result.$field.is_none() && !field_locked(&result.locked_fields, $lock) {
@@ -313,7 +305,7 @@ pub fn merge(sources: &[(u32, MetadataResult)]) -> MetadataResult {
         if !field_locked(&result.locked_fields, "ProviderIds") {
             merge_provider_ids(&mut result.provider_ids, &src.provider_ids);
         }
-        result.locked_fields.extend_from_slice(&src.locked_fields);
+        result.locked_fields.append(&mut src.locked_fields);
         if src.lock_data {
             result.lock_data = true;
             break;
@@ -389,7 +381,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let merged = merge(&[(1, remote), (0, local), (2, third)]);
+        let merged = merge(vec![(1, remote), (0, local), (2, third)]);
         assert_eq!(merged.actors.len(), 3);
         let jose = &merged.actors[0];
         assert_eq!(jose.name, "José");
@@ -426,7 +418,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let merged = merge(&[(1, primary), (2, secondary)]);
+        let merged = merge(vec![(1, primary), (2, secondary)]);
         assert_eq!(merged.actors.len(), PEOPLE_CAP);
         assert_eq!(merged.actors[0].role.as_deref(), Some("Right"));
     }
@@ -438,7 +430,7 @@ mod tests {
             image_url: Some("unknown.jpg".into()),
             ..actor("PAT", "Tvdb", "3")
         };
-        merge_people(&mut cast, &[unknown]);
+        merge_people(&mut cast, vec![unknown]);
         assert_eq!(cast.len(), 3);
         assert!(cast[..2].iter().all(|person| person.image_url.is_none()));
         assert!(cast[..2].iter().all(|p| p.provider_ids.len() == 1));
@@ -448,7 +440,7 @@ mod tests {
             image_url: Some("second.jpg".into()),
             ..actor("Pat", "Tmdb", "2")
         };
-        merge_people(&mut cast, &[exact]);
+        merge_people(&mut cast, vec![exact]);
         assert_eq!(cast.len(), 3);
         assert_eq!(cast[1].image_url.as_deref(), Some("second.jpg"));
     }
@@ -463,7 +455,7 @@ mod tests {
             role: Some(role.into()),
             ..actor("Pat", "Tmdb", "2")
         });
-        merge_people(&mut cast, &roles);
+        merge_people(&mut cast, Vec::from(roles));
         assert_eq!(cast.len(), 3);
         assert!(cast[0].provider_ids.is_empty());
         assert_eq!(cast[1].role.as_deref(), Some("Host"));
@@ -478,7 +470,7 @@ mod tests {
             role: Some("Host".into()),
             ..actor("Patrick", "Tmdb", "2")
         };
-        merge_people(&mut cast, &[other, renamed]);
+        merge_people(&mut cast, vec![other, renamed]);
         assert_eq!(cast.len(), 2);
         assert_eq!(cast[0].role.as_deref(), Some("Host"));
         assert_eq!(cast[0].provider_ids.len(), 1);
@@ -491,7 +483,7 @@ mod tests {
             make_result(3, "TVDB Title", None, vec![]),
             make_result(2, "TMDB Title", None, vec![]),
         ];
-        let merged = merge(&sources);
+        let merged = merge(sources);
         assert_eq!(merged.title.as_deref(), Some("TMDB Title"));
     }
 
@@ -501,7 +493,7 @@ mod tests {
             make_result(2, "TMDB Title", None, vec![]),
             make_result(3, "TVDB Title", Some("TVDB overview"), vec!["Drama"]),
         ];
-        let merged = merge(&sources);
+        let merged = merge(sources);
         assert_eq!(merged.title.as_deref(), Some("TMDB Title"));
         assert_eq!(merged.overview.as_deref(), Some("TVDB overview"));
         assert_eq!(merged.genres, vec!["Drama"]);
@@ -513,7 +505,7 @@ mod tests {
         blank.1.provider_ids.insert("Tmdb".into(), "".into());
         let fallback = make_result(3, "中文标题", Some("中文简介"), vec!["剧情"]);
 
-        let merged = merge(&[blank, fallback]);
+        let merged = merge(vec![blank, fallback]);
 
         assert_eq!(merged.title.as_deref(), Some("中文标题"));
         assert_eq!(merged.overview.as_deref(), Some("中文简介"));
@@ -530,7 +522,7 @@ mod tests {
         r2.provider_ids.insert("Tmdb".into(), "999".into()); // should not overwrite
 
         let sources = vec![(2, r1), (3, r2)];
-        let merged = merge(&sources);
+        let merged = merge(sources);
         assert_eq!(
             merged.provider_ids.get("Tmdb").map(String::as_str),
             Some("123")
@@ -615,7 +607,7 @@ mod tests {
 
     #[test]
     fn empty_sources_returns_default() {
-        let merged = merge(&[]);
+        let merged = merge(Vec::new());
         assert!(merged.title.is_none());
         assert!(merged.genres.is_empty());
     }
@@ -623,7 +615,7 @@ mod tests {
     #[test]
     fn single_source_passes_through() {
         let sources = vec![make_result(2, "Movie", Some("Plot"), vec!["Action"])];
-        let merged = merge(&sources);
+        let merged = merge(sources);
         assert_eq!(merged.title.as_deref(), Some("Movie"));
         assert_eq!(merged.overview.as_deref(), Some("Plot"));
         assert_eq!(merged.genres, vec!["Action"]);

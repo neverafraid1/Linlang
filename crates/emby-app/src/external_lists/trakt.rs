@@ -206,10 +206,6 @@ pub(super) struct TraktRuntimeCredentials {
     pub(super) api_base: String,
 }
 
-fn non_empty_trimmed_string(value: Option<String>) -> Option<String> {
-    value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
-}
-
 pub(super) async fn resolve_trakt_credentials(
     state: &LibraryAdmin,
 ) -> emby_db::DbResult<Option<TraktRuntimeCredentials>> {
@@ -228,21 +224,22 @@ pub(super) async fn resolve_trakt_credentials(
 }
 
 pub(super) fn trakt_credentials_from_sources(
-    mut settings: HashMap<String, String>,
+    settings: HashMap<String, String>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<TraktRuntimeCredentials> {
-    let db_client_id = non_empty_trimmed_string(settings.remove("trakt_client_id"))
-        .or_else(|| non_empty_trimmed_string(settings.remove("scrobble_trakt_client_id")));
-    let env_client_id = non_empty_trimmed_string(env("LINLANG_TRAKT_CLIENT_ID"))
-        .or_else(|| non_empty_trimmed_string(env("TRAKT_CLIENT_ID")));
+    let setting = |key: &str| non_empty_owned(settings.get(key).map(String::as_str));
+    let env_var = |key: &str| non_empty_owned(env(key).as_deref());
+
+    let db_client_id = setting("trakt_client_id").or_else(|| setting("scrobble_trakt_client_id"));
+    let env_client_id = env_var("LINLANG_TRAKT_CLIENT_ID").or_else(|| env_var("TRAKT_CLIENT_ID"));
     let builtin_client_id = crate::scrobble::ScrobbleProvider::Trakt
         .builtin_client_id()
         .map(str::to_owned);
 
     let client_id = db_client_id.or(env_client_id).or(builtin_client_id)?;
 
-    let api_base = non_empty_trimmed_string(env("LINLANG_TRAKT_API_BASE"))
-        .or_else(|| non_empty_trimmed_string(settings.remove("trakt_api_base")))
+    let api_base = env_var("LINLANG_TRAKT_API_BASE")
+        .or_else(|| setting("trakt_api_base"))
         .unwrap_or_else(|| {
             crate::scrobble::ScrobbleProvider::Trakt
                 .default_api_base_url()
@@ -414,47 +411,23 @@ fn parse_trakt_media_object(
     })
 }
 
-enum TraktParseError {
-    Temporary(String),
-    Permanent(String),
-}
-
-impl TraktParseError {
-    fn into_string(self) -> String {
-        match self {
-            Self::Temporary(msg) | Self::Permanent(msg) => msg,
-        }
-    }
-
-    fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
-        match self {
-            Self::Temporary(msg) => {
-                SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
-            }
-            Self::Permanent(msg) => {
-                SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
-            }
-        }
-    }
-}
-
 fn parse_trakt_list_page_classified(
     body: &str,
     kind: TraktEndpointKind,
     collection_type: &str,
-) -> Result<(Vec<UpsertExternalListItem>, usize), TraktParseError> {
+) -> Result<(Vec<UpsertExternalListItem>, usize), ProviderParseError> {
     let root: Value = serde_json::from_str(body)
-        .map_err(|err| TraktParseError::Permanent(format!("Trakt 榜单 JSON 解析失败: {err}")))?;
+        .map_err(|err| ProviderParseError::Permanent(format!("Trakt 榜单 JSON 解析失败: {err}")))?;
     let Some(arr) = root.as_array() else {
         if let Some(err_msg) = root.get("error").and_then(Value::as_str) {
             let message = format!("Trakt 返回错误: {err_msg}");
             return Err(if transient_provider_message(err_msg) {
-                TraktParseError::Temporary(message)
+                ProviderParseError::Transient(message)
             } else {
-                TraktParseError::Permanent(message)
+                ProviderParseError::Permanent(message)
             });
         }
-        return Err(TraktParseError::Permanent(
+        return Err(ProviderParseError::Permanent(
             "Trakt 榜单 JSON 顶层结构不是数组".into(),
         ));
     };
@@ -473,7 +446,7 @@ fn parse_trakt_list_page_classified(
         let item = extract_trakt_media_object(elem, kind)
             .and_then(|(media_type, obj)| parse_trakt_media_object(media_type, obj))
             .ok_or_else(|| {
-                TraktParseError::Permanent(format!("Trakt 榜单第 {} 条记录无效", index + 1))
+                ProviderParseError::Permanent(format!("Trakt 榜单第 {} 条记录无效", index + 1))
             })?;
         if matches_collection_type(&item.media_type, collection_type) {
             parsed.push(item);
@@ -488,7 +461,7 @@ pub fn parse_trakt_list_page(
     collection_type: &str,
 ) -> Result<(Vec<UpsertExternalListItem>, usize), String> {
     parse_trakt_list_page_classified(body, kind, collection_type)
-        .map_err(TraktParseError::into_string)
+        .map_err(ProviderParseError::into_string)
 }
 
 #[cfg(test)]

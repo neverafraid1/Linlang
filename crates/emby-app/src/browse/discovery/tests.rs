@@ -466,6 +466,7 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
         ("season_id", |q| q.season_id = Some("99".into())),
         ("season", |q| q.season = Some("2".into())),
         ("sort_by", |q| q.sort_by = Some("DateCreated".into())),
+        ("sort_order", |q| q.sort_order = Some("Descending".into())),
         ("start_index", |q| q.start_index = Some(10)),
         ("limit", |q| q.limit = Some(20)),
         ("fields", |q| q.fields = Some("People".into())),
@@ -494,6 +495,53 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
             "cache key must vary when {label} changes"
         );
     }
+
+    // Length-prefixed streaming prevents adjacent string fields from colliding.
+    let split_a = BrowseQuery {
+        season_id: Some("12".into()),
+        season: Some("3".into()),
+        ..base_query.clone()
+    };
+    let split_b = BrowseQuery {
+        season_id: Some("1".into()),
+        season: Some("23".into()),
+        ..base_query.clone()
+    };
+    assert_ne!(
+        show_episodes_cache_key(user_a, 67257, &split_a, false, &base_access).unwrap(),
+        show_episodes_cache_key(user_a, 67257, &split_b, false, &base_access).unwrap(),
+    );
+
+    // Unsorted visible_library_ids share the same key; distinct sets differ.
+    let mut reordered_access = base_access.clone();
+    reordered_access.visible_library_ids = vec![20, 10];
+    assert_eq!(
+        show_episodes_cache_key(user_a, 67257, &base_query, false, &reordered_access).unwrap(),
+        base_key
+    );
+    let mut different_libs_access = base_access.clone();
+    different_libs_access.visible_library_ids = vec![10, 30];
+    assert_ne!(
+        show_episodes_cache_key(user_a, 67257, &base_query, false, &different_libs_access).unwrap(),
+        base_key
+    );
+
+    // Excluded / unrelated BrowseQuery fields and whitespace-only bypassed fields do not alter key.
+    let mut excluded_q = base_query.clone();
+    excluded_q.user_id = Some(user_a.to_string());
+    excluded_q.series_id = Some("999".into());
+    excluded_q.category_limit = Some("5".into());
+    excluded_q.item_limit = Some("8".into());
+    excluded_q.inherit_from_parent = Some(true);
+    excluded_q.search_term = Some("   ".into());
+    excluded_q.parent_id = Some("  ".into());
+    excluded_q.ids = Some(" , ".into());
+    excluded_q.exclude_item_ids = Some(" ".into());
+    excluded_q.filters = Some("   ".into());
+    assert_eq!(
+        show_episodes_cache_key(user_a, 67257, &excluded_q, false, &base_access).unwrap(),
+        base_key
+    );
 
     // Omitted and oversized limits converge to MAX_HTTP_ITEMS_LIMIT, and negative
     // limits converge to 0 so the episodes cache key matches the effective SQL bound.

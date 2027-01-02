@@ -442,14 +442,18 @@ async fn enqueue_event(
     let Some(user_id) = event.user_id() else {
         return;
     };
-    let policies = scrobble_state.user_policies(user_id).await;
-    if policies.is_empty() {
-        return;
-    }
-    for (generation, policy) in policies {
-        if !policy_allows_event(&policy, &event) {
-            continue;
-        }
+    let mut policies = scrobble_state.user_policies(user_id).await;
+    policies.retain(|(_, policy)| policy_allows_event(policy, &event));
+    let mut iter = policies.into_iter().peekable();
+    let mut event = Some(event);
+    while let Some((generation, policy)) = iter.next() {
+        let Some(item_event) = (if iter.peek().is_some() {
+            event.clone()
+        } else {
+            event.take()
+        }) else {
+            break;
+        };
         let key = (user_id, policy.provider);
         let queue = queues.entry(key).or_insert_with(|| {
             schedule.queued(key);
@@ -458,7 +462,7 @@ async fn enqueue_event(
         let work = QueuedWork {
             generation,
             policy,
-            event: event.clone(),
+            event: item_event,
         };
         if let Some(dropped_critical) = enqueue_with_coalescing(queue, work, MAX_QUEUE_PER_ACCOUNT)
         {
@@ -512,37 +516,21 @@ fn enqueue_with_coalescing(
     incoming: QueuedWork,
     max_len: usize,
 ) -> Option<QueuedWork> {
-    if let Some((item_id, sess, play_sess)) = incoming.playback_session_key() {
-        let target_session = (item_id, sess.to_string(), play_sess.map(str::to_string));
-        let same_session = |existing: &QueuedWork| {
-            existing.playback_session_key()
-                == Some((
-                    target_session.0,
-                    target_session.1.as_str(),
-                    target_session.2.as_deref(),
-                ))
+    if let ScrobbleEvent::Playback { kind, .. } = &incoming.event
+        && let Some(target_session) = incoming.playback_session_key()
+    {
+        let supersede: Option<fn(&QueuedWork) -> bool> = match kind {
+            ScrobblePlaybackKind::Progress => Some(QueuedWork::is_coalescible_progress),
+            ScrobblePlaybackKind::Pause
+            | ScrobblePlaybackKind::Unpause
+            | ScrobblePlaybackKind::Stop => Some(QueuedWork::is_coalescible_transient_playback),
+            ScrobblePlaybackKind::Start => None,
         };
-        match &incoming.event {
-            ScrobbleEvent::Playback {
-                kind: ScrobblePlaybackKind::Progress,
-                ..
-            } => {
-                queue.retain(|existing| {
-                    !(existing.is_coalescible_progress() && same_session(existing))
-                });
-            }
-            ScrobbleEvent::Playback {
-                kind:
-                    ScrobblePlaybackKind::Pause
-                    | ScrobblePlaybackKind::Unpause
-                    | ScrobblePlaybackKind::Stop,
-                ..
-            } => {
-                queue.retain(|existing| {
-                    !(existing.is_coalescible_transient_playback() && same_session(existing))
-                });
-            }
-            _ => {}
+        if let Some(should_supersede) = supersede {
+            queue.retain(|existing| {
+                !(should_supersede(existing)
+                    && existing.playback_session_key() == Some(target_session))
+            });
         }
     }
 
@@ -555,34 +543,21 @@ fn enqueue_with_coalescing(
 }
 
 fn evict_when_full(queue: &mut VecDeque<QueuedWork>, incoming: QueuedWork) -> Option<QueuedWork> {
-    if let Some(progress_pos) = queue.iter().position(QueuedWork::is_coalescible_progress) {
-        queue.remove(progress_pos);
-        queue.push_back(incoming);
-        return None;
-    }
-    if incoming.is_coalescible_progress() {
-        return None;
-    }
-    if let Some(pause_pos) = queue
-        .iter()
-        .position(QueuedWork::is_coalescible_pause_unpause)
-    {
-        queue.remove(pause_pos);
-        queue.push_back(incoming);
-        return None;
-    }
-    if incoming.is_coalescible_pause_unpause() {
-        return None;
-    }
-    if let Some(start_pos) = queue.iter().position(QueuedWork::is_non_critical_start) {
-        queue.remove(start_pos);
-        queue.push_back(incoming);
-        return None;
-    }
-    if incoming.is_non_critical_start() {
-        // Do not evict a critical Stop / PlaystateChanged / FavoriteChanged
-        // in order to enqueue a lower-priority Start.
-        return Some(incoming);
+    for tier in [
+        QueuedWork::is_coalescible_progress,
+        QueuedWork::is_coalescible_pause_unpause,
+        QueuedWork::is_non_critical_start,
+    ] {
+        if let Some(pos) = queue.iter().position(tier) {
+            queue.remove(pos);
+            queue.push_back(incoming);
+            return None;
+        }
+        if tier(&incoming) {
+            // Do not evict a critical Stop / PlaystateChanged / FavoriteChanged
+            // in order to enqueue a lower-priority Start.
+            return incoming.is_non_critical_start().then_some(incoming);
+        }
     }
     let dropped = queue.pop_front();
     queue.push_back(incoming);
@@ -624,93 +599,94 @@ fn take_for_drain(queue: &mut VecDeque<QueuedWork>) -> Option<QueuedWork> {
     Some(next)
 }
 
+fn coalesce_adjacent<T>(
+    queue: &mut VecDeque<QueuedWork>,
+    generation: u64,
+    merged: &mut Vec<T>,
+    can_merge: impl Fn(&ScrobbleEvent) -> bool,
+    mut extend: impl FnMut(ScrobbleEvent, &mut Vec<T>),
+) {
+    while merged.len() < SYNC_BATCH_CHUNK_SIZE
+        && queue
+            .front()
+            .is_some_and(|next| next.generation == generation && can_merge(&next.event))
+    {
+        if let Some(next) = queue.pop_front() {
+            extend(next.event, merged);
+        }
+    }
+}
+
 fn pop_next_batch(
     queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
     key: AccountKey,
     shutting_down: bool,
 ) -> Option<WorkBatch> {
     let queue = queues.get_mut(&key)?;
-    let first = if shutting_down {
+    let QueuedWork {
+        generation,
+        policy,
+        event,
+    } = if shutting_down {
         take_for_drain(queue)?
     } else {
         queue.pop_front()?
     };
-    let generation = first.generation;
-    let events = match &first.event {
+    let events = match event {
         ScrobbleEvent::PlaystateChanged {
             played,
             occurred_at,
             item_ids,
             ..
         } => {
-            let target_played = *played;
-            let mut merged: Vec<(i64, DateTime<Utc>)> =
-                item_ids.iter().map(|id| (*id, *occurred_at)).collect();
-
-            while merged.len() < SYNC_BATCH_CHUNK_SIZE {
-                let can_merge = queue.front().is_some_and(|next| {
-                    next.generation == generation
-                        && matches!(
-                            &next.event,
-                            ScrobbleEvent::PlaystateChanged { played: p, .. } if *p == target_played
-                        )
-                });
-                if !can_merge {
-                    break;
-                }
-                if let Some(next) = queue.pop_front()
-                    && let ScrobbleEvent::PlaystateChanged {
-                        item_ids: next_ids,
-                        occurred_at: next_at,
+            let mut items: Vec<(i64, DateTime<Utc>)> =
+                item_ids.into_iter().map(|id| (id, occurred_at)).collect();
+            coalesce_adjacent(
+                queue,
+                generation,
+                &mut items,
+                |next| matches!(next, ScrobbleEvent::PlaystateChanged { played: p, .. } if *p == played),
+                |next, items| {
+                    if let ScrobbleEvent::PlaystateChanged {
+                        item_ids,
+                        occurred_at,
                         ..
-                    } = next.event
-                {
-                    merged.extend(next_ids.into_iter().map(|id| (id, next_at)));
-                }
-            }
-            BatchEvents::PlaystateMerged {
-                played: target_played,
-                items: merged,
-            }
+                    } = next
+                    {
+                        items.extend(item_ids.into_iter().map(|id| (id, occurred_at)));
+                    }
+                },
+            );
+            BatchEvents::PlaystateMerged { played, items }
         }
         ScrobbleEvent::FavoriteChanged {
             is_favorite,
             item_id,
             ..
         } => {
-            let target_fav = *is_favorite;
-            let mut merged_ids = vec![*item_id];
-
-            while merged_ids.len() < SYNC_BATCH_CHUNK_SIZE {
-                let can_merge = queue.front().is_some_and(|next| {
-                    next.generation == generation
-                        && matches!(
-                            &next.event,
-                            ScrobbleEvent::FavoriteChanged { is_favorite: f, .. } if *f == target_fav
-                        )
-                });
-                if !can_merge {
-                    break;
-                }
-                if let Some(next) = queue.pop_front()
-                    && let ScrobbleEvent::FavoriteChanged {
-                        item_id: next_id, ..
-                    } = next.event
-                {
-                    merged_ids.push(next_id);
-                }
-            }
+            let mut item_ids = vec![item_id];
+            coalesce_adjacent(
+                queue,
+                generation,
+                &mut item_ids,
+                |next| matches!(next, ScrobbleEvent::FavoriteChanged { is_favorite: f, .. } if *f == is_favorite),
+                |next, item_ids| {
+                    if let ScrobbleEvent::FavoriteChanged { item_id, .. } = next {
+                        item_ids.push(item_id);
+                    }
+                },
+            );
             BatchEvents::FavoritesMerged {
-                is_favorite: target_fav,
-                item_ids: merged_ids,
+                is_favorite,
+                item_ids,
             }
         }
-        ScrobbleEvent::Playback { .. } => BatchEvents::Single(first.event),
+        ScrobbleEvent::Playback { .. } => BatchEvents::Single(event),
         ScrobbleEvent::LibraryItemsIdentified { .. } => return None,
     };
     Some(WorkBatch {
         generation,
-        policy: first.policy,
+        policy,
         events,
     })
 }

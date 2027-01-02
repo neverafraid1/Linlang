@@ -56,18 +56,24 @@ impl ScrapeSession<'_> {
         .await
     }
 
-    async fn library_roots(&self) -> anyhow::Result<Vec<PathBuf>> {
-        let library = emby_db::repo::libraries::get_by_id(self.pool, self.row.library_id)
-            .await?
-            .ok_or_else(|| emby_db::DbError::NotFound("Artwork library".into()))?;
-        let paths: Vec<PathBuf> = serde_json::from_value(library.paths)?;
-        if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
-            anyhow::bail!(
-                "Invalid artwork library roots for library {}",
-                self.row.library_id
-            );
-        }
-        Ok(paths)
+    async fn library_roots(&self) -> anyhow::Result<Arc<[PathBuf]>> {
+        let roots = self
+            .library_roots
+            .get_or_try_init(|| async {
+                let library = emby_db::repo::libraries::get_by_id(self.pool, self.row.library_id)
+                    .await?
+                    .ok_or_else(|| emby_db::DbError::NotFound("Artwork library".into()))?;
+                let paths: Vec<PathBuf> = serde_json::from_value(library.paths)?;
+                if paths.is_empty() || paths.iter().any(|path| !path.is_absolute()) {
+                    anyhow::bail!(
+                        "Invalid artwork library roots for library {}",
+                        self.row.library_id
+                    );
+                }
+                Ok::<Arc<[PathBuf]>, anyhow::Error>(Arc::from(paths))
+            })
+            .await?;
+        Ok(Arc::clone(roots))
     }
 }
 
@@ -155,7 +161,7 @@ pub(super) async fn apply_local_images(
     let mut staged = Vec::with_capacity(candidates.len());
     for (image_type, path) in candidates {
         let source = path.clone();
-        let allowed = roots.clone();
+        let allowed = Arc::clone(&roots);
         let (tag, size) = match session
             .read_artwork(move || compute_tag_blocking(&source, &allowed))
             .await
@@ -332,7 +338,7 @@ struct CopyRequest {
     overwrite: bool,
     blob: PathBuf,
     cache: PathBuf,
-    roots: Vec<PathBuf>,
+    roots: Arc<[PathBuf]>,
 }
 
 impl CopyRequest {
@@ -412,7 +418,7 @@ pub(super) async fn save_local_artwork_copy(
     if let Some((dest, bytes)) = session.read_artwork(move || request.prepare()).await? {
         // Atomic publication retains the scanner's path lock and temp guard
         // until the OS completes. It is never part of the read deadline.
-        write_artwork_copy(&dest, &bytes, overwrite)
+        write_artwork_copy(&dest, bytes, overwrite)
             .await
             .map_err(MetadataError::IoError)?;
     }
@@ -421,7 +427,7 @@ pub(super) async fn save_local_artwork_copy(
 
 pub(super) async fn write_artwork_copy(
     dest: &Path,
-    bytes: &[u8],
+    bytes: impl Into<Vec<u8>>,
     overwrite: bool,
 ) -> std::io::Result<()> {
     if overwrite {
@@ -518,7 +524,7 @@ mod tests {
                 overwrite: true,
                 blob: source.to_owned(),
                 cache: cache.path().to_owned(),
-                roots: vec![library.path().to_owned()],
+                roots: Arc::from([library.path().to_owned()]),
             };
             bounded_read(LOCAL_READS.clone(), READ_DEADLINE, None, None, move || {
                 request.prepare()

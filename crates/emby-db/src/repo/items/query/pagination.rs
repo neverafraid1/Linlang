@@ -441,53 +441,61 @@ impl QueryPlan<'_> {
         select
             .with_cte(WithClause::new().cte(cte).to_owned())
             .from("page");
-        match self.projection {
-            Projection::Targets => {
-                select.columns([("page", ENTITY), ("page", VERSION)]);
-            }
-            Projection::VersionIds => {
-                select.column(("page", VERSION));
-            }
-            Projection::CoverArtwork => {
-                select.column(("page", ENTITY)).expr(Expr::cust(
-                    super::super::lookup::has_cover_artwork("page._selected_entity_id"),
-                ));
-            }
-            Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
-            Projection::Rows => {
-                // Entity pages choose their representative through the owner's
-                // FK. Version pages must retain the explicitly selected source.
-                let version = if self.entity {
-                    ("media_items", "primary_version_id")
-                } else {
-                    ("page", VERSION)
-                };
-                select
-                    .join_as(
-                        JoinType::InnerJoin,
-                        Catalog::Table,
-                        "media_items",
-                        Expr::col(("media_items", "id")).equals(("page", ENTITY)),
-                    )
-                    .join_as(
-                        JoinType::InnerJoin,
-                        MediaVersions,
-                        "version",
-                        Expr::col(("version", "id")).equals(version),
-                    );
-                apply_media_item_projection(
-                    &mut select,
-                    Alias::new("media_items"),
-                    Alias::new("version"),
-                    self.q.fields,
-                );
-                if self.window {
-                    select.column(("page", WINDOW_COL));
-                }
-            }
-        }
+        apply_page_cte_projection(&mut select, self, self.entity);
         self.sort_projected(&mut select, "page");
         select
+    }
+}
+
+fn apply_page_cte_projection(
+    select: &mut SelectStatement,
+    plan: &QueryPlan<'_>,
+    use_entity_primary_version: bool,
+) {
+    match plan.projection {
+        Projection::Targets => {
+            select.columns([("page", ENTITY), ("page", VERSION)]);
+        }
+        Projection::VersionIds => {
+            select.column(("page", VERSION));
+        }
+        Projection::CoverArtwork => {
+            select.column(("page", ENTITY)).expr(Expr::cust(
+                super::super::lookup::has_cover_artwork("page._selected_entity_id"),
+            ));
+        }
+        Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
+        Projection::Rows => {
+            // Entity pages choose their representative through the owner's
+            // FK. Version pages must retain the explicitly selected source.
+            let version = if use_entity_primary_version {
+                ("media_items", "primary_version_id")
+            } else {
+                ("page", VERSION)
+            };
+            select
+                .join_as(
+                    JoinType::InnerJoin,
+                    Catalog::Table,
+                    "media_items",
+                    Expr::col(("media_items", "id")).equals(("page", ENTITY)),
+                )
+                .join_as(
+                    JoinType::InnerJoin,
+                    MediaVersions,
+                    "version",
+                    Expr::col(("version", "id")).equals(version),
+                );
+            apply_media_item_projection(
+                select,
+                Alias::new("media_items"),
+                Alias::new("version"),
+                plan.q.fields,
+            );
+            if plan.window {
+                select.column(("page", WINDOW_COL));
+            }
+        }
     }
 }
 
@@ -901,44 +909,7 @@ fn bounded_pool_page_select(plan: &QueryPlan<'_>, vr: &VirtualLibraryQuery) -> S
     select
         .with_cte(WithClause::new().cte(bounded_cte).cte(page_cte).to_owned())
         .from("page");
-    match plan.projection {
-        Projection::Targets => {
-            select.columns([("page", ENTITY), ("page", VERSION)]);
-        }
-        Projection::VersionIds => {
-            select.column(("page", VERSION));
-        }
-        Projection::CoverArtwork => {
-            select.column(("page", ENTITY)).expr(Expr::cust(
-                super::super::lookup::has_cover_artwork("page._selected_entity_id"),
-            ));
-        }
-        Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
-        Projection::Rows => {
-            select
-                .join_as(
-                    JoinType::InnerJoin,
-                    Catalog::Table,
-                    "media_items",
-                    Expr::col(("media_items", "id")).equals(("page", ENTITY)),
-                )
-                .join_as(
-                    JoinType::InnerJoin,
-                    MediaVersions,
-                    "version",
-                    Expr::col(("version", "id")).equals(("page", VERSION)),
-                );
-            apply_media_item_projection(
-                &mut select,
-                Alias::new("media_items"),
-                Alias::new("version"),
-                plan.q.fields,
-            );
-            if plan.window {
-                select.column(("page", WINDOW_COL));
-            }
-        }
-    }
+    apply_page_cte_projection(&mut select, plan, false);
     if reorder_by_ids {
         select.order_by(("page", "_requested_pos"), sea_orm::Order::Asc);
     } else if use_client_sort {

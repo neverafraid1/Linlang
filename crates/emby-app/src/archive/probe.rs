@@ -21,7 +21,7 @@ use emby_dto::{
 use emby_scraping::pre_identify::IdentifiedWork;
 use std::path::{Path, PathBuf};
 pub(super) fn streams(value: &Value) -> AppResult<Vec<MediaStream>> {
-    serde_json::from_value(value.clone()).map_err(invalid)
+    <Vec<MediaStream> as serde::Deserialize>::deserialize(value).map_err(invalid)
 }
 pub(super) fn subtitle_streams(video: &Path, paths: &[PathBuf]) -> AppResult<Vec<Value>> {
     let stem = video
@@ -256,8 +256,7 @@ pub(super) fn incumbents(
             let saved = row
                 .extra_data
                 .get("archive_spec")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(<PersistedArchiveSpec as serde::Deserialize>::deserialize)
                 .transpose()
                 .map_err(invalid)?;
             let mut old = parse_media_name(name(path)?, &[], &naming.custom_release_groups)
@@ -413,18 +412,22 @@ impl ArchiveService {
 }
 
 pub(super) fn cached_probe(value: &Value, fp: &str, path: &Path) -> AppResult<ProbedMediaFields> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Saved {
-        fingerprint: String,
-        source: Value,
-    }
-    let saved: Saved = serde_json::from_value(value.clone()).map_err(invalid)?;
-    if saved.fingerprint != fp {
+    let obj = value
+        .as_object()
+        .filter(|map| map.len() == 2)
+        .ok_or_else(|| invalid("Invalid cached probe payload"))?;
+    let saved_fp = obj
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("Invalid cached probe fingerprint"))?;
+    let source = obj
+        .get("source")
+        .ok_or_else(|| invalid("Missing cached probe source"))?;
+    if saved_fp != fp {
         return Err(conflict("Stale probe fingerprint"));
     }
     crate::media_probe::parse_mediainfo_sidecar(
-        &serde_json::to_vec(&saved.source).map_err(internal)?,
+        &serde_json::to_vec(source).map_err(internal)?,
         text(path)?,
     )
     .map_err(invalid)?

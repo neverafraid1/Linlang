@@ -4,22 +4,17 @@ use emby_dto::admin::{
 };
 pub(super) async fn list_metadata_issues(
     State(state): State<Metadata>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<MetadataIssueQuery>,
 ) -> ApiResult<Json<MetadataIssuePage>> {
-    require_admin(&auth)?;
-
     Ok(Json(
         emby_app::metadata::issues(&state.service, q, state.search_sort_flags().await).await?,
     ))
 }
 pub(super) async fn retry_failed(
     State(state): State<Metadata>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<MetadataRetryRequest>,
     body: Option<Json<MetadataRetryRequest>>,
 ) -> ApiResult<Json<MetadataRetryResult>> {
-    require_admin(&auth)?;
     let request = body.map(|Json(value)| value).unwrap_or_default();
 
     Ok(Json(

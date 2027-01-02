@@ -130,17 +130,20 @@ fn validate_display_preferences_subtree(display_prefs: &Map<String, Value>) -> D
             "DisplayPreferences cannot exceed {MAX_DISPLAY_PREF_RECORDS} records"
         )));
     }
-    let serialized_bytes = serde_json::to_vec(display_prefs)
-        .map_err(|err| {
-            DbError::InternalError(format!("Failed to serialize DisplayPreferences: {err}"))
-        })?
-        .len();
-    if serialized_bytes > MAX_DISPLAY_PREF_SUBTREE_BYTES {
-        return Err(DbError::ValidationError(format!(
-            "DisplayPreferences exceeds maximum size of {MAX_DISPLAY_PREF_SUBTREE_BYTES} bytes"
-        )));
+    match crate::user_helpers::ensure_serialized_len_within(
+        display_prefs,
+        MAX_DISPLAY_PREF_SUBTREE_BYTES,
+    ) {
+        Ok(_) => Ok(()),
+        Err(crate::user_helpers::SerializedLenError::LimitExceeded) => {
+            Err(DbError::ValidationError(format!(
+                "DisplayPreferences exceeds maximum size of {MAX_DISPLAY_PREF_SUBTREE_BYTES} bytes"
+            )))
+        }
+        Err(crate::user_helpers::SerializedLenError::Serialize(err)) => Err(
+            DbError::InternalError(format!("Failed to serialize DisplayPreferences: {err}")),
+        ),
     }
-    Ok(())
 }
 
 // Resolve the stored spelling on reads and writes, including legacy keys.

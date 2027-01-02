@@ -314,15 +314,22 @@ pub struct ScanIngestion<S> {
 
 fn pending_batch_items<'a>(
     batch: &'a mut Vec<DiscoveredItem>,
-    paths: &'a [String],
+    paths: Vec<String>,
     cancel_rx: &'a Option<watch::Receiver<bool>>,
-) -> impl Iterator<Item = (DiscoveredItem, &'a String)> {
-    let mut seen = HashSet::with_capacity(batch.len());
+) -> impl Iterator<Item = (DiscoveredItem, String)> + 'a {
+    let keep: Vec<bool> = {
+        let mut seen = HashSet::with_capacity(paths.len());
+        paths
+            .iter()
+            .map(|path| seen.insert(path.as_str()))
+            .collect()
+    };
     batch
         .drain(..)
         .zip(paths)
+        .zip(keep)
         .take_while(move |_| !scan_is_cancelled(cancel_rx))
-        .filter(move |(_, path)| seen.insert(*path))
+        .filter_map(|((item, path), unique)| unique.then_some((item, path)))
 }
 
 impl<S: IndexBatchSink> ScanIngestion<S> {
@@ -375,16 +382,16 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 .into_iter()
                 .map(|item| (item.path.clone(), item))
                 .collect::<HashMap<_, _>>();
-        let work: Vec<_> = pending_batch_items(discovered_batch, &batch_paths, scan.cancel_rx)
+        let work: Vec<_> = pending_batch_items(discovered_batch, batch_paths, scan.cancel_rx)
             .map(|(discovered, path_str)| {
-                let existing = existing_by_path.remove(path_str);
+                let existing = existing_by_path.remove(&path_str);
                 let plan = prefetch_plan_for_item(
                     scan,
                     &discovered.media_path,
                     existing.as_ref(),
                     &self.skipped_roots,
                 );
-                (discovered, path_str.clone(), existing, plan)
+                (discovered, path_str, existing, plan)
             })
             .collect();
         let prefetched = if work
@@ -443,20 +450,32 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 self.scanned_paths.push(path_str);
                 continue;
             }
-            self.scanned_paths.push(path_str.clone());
             if existing
                 .as_ref()
                 .is_some_and(|row| is_directory_container(&row.r#type))
             {
                 self.errors
                     .push(format!("Media path conflicts with a container: {path_str}"));
+                self.scanned_paths.push(path_str);
                 continue;
             }
-            if existing.is_some() {
+            let new_row_path = if existing.is_some() {
+                self.scanned_paths.push(path_str);
                 Box::pin(self.flush_new(scan, &mut pending)).await?;
-            }
+                None
+            } else {
+                self.scanned_paths.push(path_str.clone());
+                Some(path_str)
+            };
             if let Err(error) = self
-                .ingest_item(scan, discovered, existing, prefetched_io, &mut pending)
+                .ingest_item(
+                    scan,
+                    discovered,
+                    new_row_path,
+                    existing,
+                    prefetched_io,
+                    &mut pending,
+                )
                 .await
             {
                 let Some(failure) = error.downcast_ref::<ScanReadError>() else {
@@ -471,6 +490,23 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             }
         }
         Box::pin(self.flush_new(scan, &mut pending)).await
+    }
+
+    fn evict_stale_tv_parent(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        error: &emby_db::DbError,
+        series_id: Option<i64>,
+        season_id: Option<i64>,
+    ) -> bool {
+        let Some(stale_id) = is_tv_collection_type(&scan.lib.r#type)
+            .then(|| missing_tv_parent_id(error, series_id, season_id))
+            .flatten()
+        else {
+            return false;
+        };
+        self.tv_cache.evict_parent(stale_id);
+        true
     }
 
     async fn refresh_new_file_tv_hierarchy(
@@ -499,32 +535,67 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         Ok(())
     }
 
-    async fn insert_single_new_file(
+    async fn write_new_file_with_tv_retry(
         &mut self,
         scan: &LibraryIndexer<'_>,
         mut file: NewFile,
+        replacing: Option<&ScannerMediaItemRow>,
     ) -> anyhow::Result<()> {
-        if !file.prepare_for_write(&scan.pending_renames(), None) {
+        let replacing_streams = replacing.map(|observed| &observed.media_streams);
+        if !file.prepare_for_write(&scan.pending_renames(), replacing_streams) {
             return Ok(());
         }
-        let result = match items::insert_with_status(scan.db, &file.row).await {
-            Ok(result) => result,
-            Err(error) => {
-                let stale_id = is_tv_collection_type(&scan.lib.r#type)
-                    .then(|| missing_tv_parent_id(&error, file.row.series_id, file.row.season_id))
-                    .flatten();
-                let Some(stale_id) = stale_id else {
-                    return Err(error.into());
-                };
-                self.tv_cache.evict_parent(stale_id);
-                self.refresh_new_file_tv_hierarchy(scan, &mut file).await?;
-                if !file.prepare_for_write(&scan.pending_renames(), None) {
-                    return Ok(());
-                }
-                items::insert_with_status(scan.db, &file.row).await?
+        let first_attempt = match replacing {
+            None => items::insert_with_status(scan.db, &file.row)
+                .await
+                .map(|(id, entity, created)| (id, entity, created, None)),
+            Some(observed) => {
+                items::replace_scanned_version(scan.db, scan.lib, observed, &file.row)
+                    .await
+                    .map(|(id, entity, created, cleanup)| (id, entity, created, Some(cleanup)))
             }
         };
-        self.record_insert(scan, file, result).await
+        let (id, entity, created, cleanup) = match first_attempt {
+            Ok(output) => output,
+            Err(error)
+                if self.evict_stale_tv_parent(
+                    scan,
+                    &error,
+                    file.row.series_id,
+                    file.row.season_id,
+                ) =>
+            {
+                self.refresh_new_file_tv_hierarchy(scan, &mut file).await?;
+                if !file.prepare_for_write(&scan.pending_renames(), replacing_streams) {
+                    return Ok(());
+                }
+                match replacing {
+                    None => items::insert_with_status(scan.db, &file.row)
+                        .await
+                        .map(|(id, entity, created)| (id, entity, created, None))?,
+                    Some(observed) => {
+                        items::replace_scanned_version(scan.db, scan.lib, observed, &file.row)
+                            .await
+                            .map(|(id, entity, created, cleanup)| {
+                                (id, entity, created, Some(cleanup))
+                            })?
+                    }
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(ref cleanup) = cleanup {
+            self.sink.replaced(cleanup).await;
+        }
+        self.record_insert(scan, file, (id, entity, created)).await
+    }
+
+    async fn insert_single_new_file(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        file: NewFile,
+    ) -> anyhow::Result<()> {
+        self.write_new_file_with_tv_retry(scan, file, None).await
     }
 
     async fn try_insert_pending_batch(
@@ -536,31 +607,25 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             let rows = pending.iter().map(|file| &file.row).collect::<Vec<_>>();
             items::insert_scan_files_partitioned(scan.db, &rows).await
         };
-        match batch_result {
-            Ok(outcomes) => Ok(outcomes),
-            Err(error) => {
-                let stale_id = is_tv_collection_type(&scan.lib.r#type)
-                    .then(|| {
-                        pending.first().and_then(|first| {
-                            missing_tv_parent_id(&error, first.row.series_id, first.row.season_id)
-                        })
-                    })
-                    .flatten();
-                let Some(stale_id) = stale_id else {
-                    return Err(error.into());
-                };
-                self.tv_cache.evict_parent(stale_id);
-                for file in pending.iter_mut() {
-                    self.refresh_new_file_tv_hierarchy(scan, file).await?;
-                }
-                retain_unprotected_pending_files(pending, &scan.pending_renames());
-                if pending.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let rows = pending.iter().map(|file| &file.row).collect::<Vec<_>>();
-                Ok(items::insert_scan_files_partitioned(scan.db, &rows).await?)
-            }
+        let error = match batch_result {
+            Ok(outcomes) => return Ok(outcomes),
+            Err(error) => error,
+        };
+        let (series_id, season_id) = pending.first().map_or((None, None), |first| {
+            (first.row.series_id, first.row.season_id)
+        });
+        if !self.evict_stale_tv_parent(scan, &error, series_id, season_id) {
+            return Err(error.into());
         }
+        for file in pending.iter_mut() {
+            self.refresh_new_file_tv_hierarchy(scan, file).await?;
+        }
+        retain_unprotected_pending_files(pending, &scan.pending_renames());
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = pending.iter().map(|file| &file.row).collect::<Vec<_>>();
+        Ok(items::insert_scan_files_partitioned(scan.db, &rows).await?)
     }
 
     async fn flush_new(
@@ -598,35 +663,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         &mut self,
         scan: &LibraryIndexer<'_>,
         observed: &ScannerMediaItemRow,
-        mut file: NewFile,
+        file: NewFile,
     ) -> anyhow::Result<()> {
-        if !file.prepare_for_write(&scan.pending_renames(), Some(&observed.media_streams)) {
-            return Ok(());
-        }
-        let (id, entity, created, cleanup) =
-            match items::replace_scanned_version(scan.db, scan.lib, observed, &file.row).await {
-                Ok(result) => result,
-                Err(error) => {
-                    let stale_id = is_tv_collection_type(&scan.lib.r#type)
-                        .then(|| {
-                            missing_tv_parent_id(&error, file.row.series_id, file.row.season_id)
-                        })
-                        .flatten();
-                    let Some(stale_id) = stale_id else {
-                        return Err(error.into());
-                    };
-                    self.tv_cache.evict_parent(stale_id);
-                    self.refresh_new_file_tv_hierarchy(scan, &mut file).await?;
-                    if !file
-                        .prepare_for_write(&scan.pending_renames(), Some(&observed.media_streams))
-                    {
-                        return Ok(());
-                    }
-                    items::replace_scanned_version(scan.db, scan.lib, observed, &file.row).await?
-                }
-            };
-        self.sink.replaced(&cleanup).await;
-        self.record_insert(scan, file, (id, entity, created)).await
+        self.write_new_file_with_tv_retry(scan, file, Some(observed))
+            .await
     }
 
     async fn resolve_hierarchy(
@@ -663,6 +703,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         &mut self,
         scan: &LibraryIndexer<'_>,
         discovered: DiscoveredItem,
+        new_row_path: Option<String>,
         existing: Option<ScannerMediaItemRow>,
         prefetched: PrefetchedIo,
         pending: &mut Vec<NewFile>,
@@ -734,6 +775,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             self.enable_multi_version_by_files,
             scan,
             &discovered,
+            new_row_path,
             &file_stem,
             tv,
             resolved_strm_target,
@@ -812,30 +854,15 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         {
             Ok(outcome) => outcome,
             Err(error) => {
-                let stale_id = tv.as_ref().and_then(|current_tv| {
-                    missing_tv_parent_id(
-                        &error,
-                        Some(current_tv.series.id),
-                        Some(current_tv.season.id),
-                    )
+                let (series_id, season_id) = tv.as_ref().map_or((None, None), |current_tv| {
+                    (Some(current_tv.series.id), Some(current_tv.season.id))
                 });
-                let Some(stale_id) = stale_id else {
+                if !self.evict_stale_tv_parent(scan, &error, series_id, season_id) {
                     return Err(error.into());
-                };
-                self.tv_cache.evict_parent(stale_id);
-                let refreshed = resolve_tv_episode_hierarchy(
-                    scan,
-                    file_stem,
-                    &discovered.media_path,
-                    scan.refresh_metadata,
-                    true,
-                    &mut self.tv_cache,
-                    &mut self.sink,
-                )
-                .await?;
-                self.changes.hierarchy_changed |=
-                    refreshed.series.catalog_changed || refreshed.season.catalog_changed;
-                *tv = Some(refreshed);
+                }
+                *tv = self
+                    .resolve_hierarchy(scan, file_stem, &discovered.media_path, Some(existing))
+                    .await?;
                 let Some(siblings) = prepare(existing) else {
                     return Ok(ExistingScanOutcome::Deferred);
                 };
@@ -979,10 +1006,12 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn new_row(
         enable_multi_version_by_files: bool,
         scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
+        media_path_str: Option<String>,
         file_stem: &str,
         tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
@@ -1059,7 +1088,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             parent_index_number,
             // path 始终存文件系统路径（strm 文件路径 / 普通媒体文件路径）
             // 用于去重检测和删除检测，保证与 scanned_paths 一致
-            path: Some(discovered.media_path.to_string_lossy().into_owned()),
+            path: Some(
+                media_path_str
+                    .unwrap_or_else(|| discovered.media_path.to_string_lossy().into_owned()),
+            ),
             production_year: year,
             date_created: chrono::Utc::now(),
             container,
@@ -1504,9 +1536,9 @@ mod tests {
                 mediainfo_sidecar_path: None,
             })
             .collect();
-        let mut pending = pending_batch_items(&mut batch, &paths, &cancel);
-        assert_eq!(pending.next().map(|(_, path)| path.as_str()), Some("a"));
-        assert_eq!(pending.next().map(|(_, path)| path.as_str()), Some("b"));
+        let mut pending = pending_batch_items(&mut batch, Vec::from(paths), &cancel);
+        assert_eq!(pending.next().map(|(_, path)| path).as_deref(), Some("a"));
+        assert_eq!(pending.next().map(|(_, path)| path).as_deref(), Some("b"));
         tx.send_replace(true);
         assert!(pending.next().is_none());
     }

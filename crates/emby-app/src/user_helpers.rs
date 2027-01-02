@@ -202,16 +202,65 @@ fn validate_json_depth_and_keys(
     Ok(())
 }
 
-pub(crate) fn validate_total_configuration_bytes(config: &Value) -> DbResult<()> {
-    let serialized_bytes = serde_json::to_vec(config)
-        .map_err(|err| DbError::InternalError(format!("Failed to serialize configuration: {err}")))?
-        .len();
-    if serialized_bytes > MAX_USER_CONFIGURATION_BYTES {
-        return Err(DbError::ValidationError(format!(
-            "User configuration exceeds maximum size of {MAX_USER_CONFIGURATION_BYTES} bytes"
-        )));
+#[derive(Debug)]
+pub(crate) enum SerializedLenError {
+    LimitExceeded,
+    Serialize(serde_json::Error),
+}
+
+struct BoundedJsonByteCounter {
+    written: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedJsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "serialized JSON byte limit exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
     }
-    Ok(())
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Counts serialized UTF-8 JSON bytes without heap buffer allocation, aborting
+/// immediately once `max_bytes` is exceeded.
+pub(crate) fn ensure_serialized_len_within<T: serde::Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<usize, SerializedLenError> {
+    let mut counter = BoundedJsonByteCounter {
+        written: 0,
+        max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(counter.written),
+        Err(_) if counter.exceeded => Err(SerializedLenError::LimitExceeded),
+        Err(err) => Err(SerializedLenError::Serialize(err)),
+    }
+}
+
+pub(crate) fn validate_total_configuration_bytes(config: &Value) -> DbResult<()> {
+    match ensure_serialized_len_within(config, MAX_USER_CONFIGURATION_BYTES) {
+        Ok(_) => Ok(()),
+        Err(SerializedLenError::LimitExceeded) => Err(DbError::ValidationError(format!(
+            "User configuration exceeds maximum size of {MAX_USER_CONFIGURATION_BYTES} bytes"
+        ))),
+        Err(SerializedLenError::Serialize(err)) => Err(DbError::InternalError(format!(
+            "Failed to serialize configuration: {err}"
+        ))),
+    }
 }
 
 fn validate_typed_setting_entry_db(key: &str, value: &Value) -> DbResult<()> {
@@ -227,15 +276,15 @@ fn validate_typed_setting_entry_db(key: &str, value: &Value) -> DbResult<()> {
         MAX_TYPED_SETTING_KEY_BYTES,
         "TypedSetting",
     )?;
-    let value_bytes = serde_json::to_vec(value)
-        .map_err(|err| DbError::InternalError(format!("Failed to serialize TypedSetting: {err}")))?
-        .len();
-    if value_bytes > MAX_TYPED_SETTING_VALUE_BYTES {
-        return Err(DbError::ValidationError(format!(
+    match ensure_serialized_len_within(value, MAX_TYPED_SETTING_VALUE_BYTES) {
+        Ok(_) => Ok(()),
+        Err(SerializedLenError::LimitExceeded) => Err(DbError::ValidationError(format!(
             "TypedSetting value cannot exceed {MAX_TYPED_SETTING_VALUE_BYTES} bytes"
-        )));
+        ))),
+        Err(SerializedLenError::Serialize(err)) => Err(DbError::InternalError(format!(
+            "Failed to serialize TypedSetting: {err}"
+        ))),
     }
-    Ok(())
 }
 
 pub fn validate_typed_setting_entry(key: &str, value: &Value) -> AppResult<()> {
@@ -262,13 +311,15 @@ pub(crate) fn apply_typed_setting(config: &mut Value, key: &str, value: Value) -
             "TypedSettings cannot exceed {MAX_TYPED_SETTINGS_KEYS} keys"
         )));
     }
-    let subtree_bytes = serde_json::to_vec(&candidate)
-        .map_err(|err| DbError::InternalError(format!("Failed to serialize TypedSettings: {err}")))?
-        .len();
-    if subtree_bytes > MAX_TYPED_SETTINGS_SUBTREE_BYTES {
-        return Err(DbError::ValidationError(format!(
-            "TypedSettings exceeds maximum size of {MAX_TYPED_SETTINGS_SUBTREE_BYTES} bytes"
-        )));
+    if let Err(err) = ensure_serialized_len_within(&candidate, MAX_TYPED_SETTINGS_SUBTREE_BYTES) {
+        return Err(match err {
+            SerializedLenError::LimitExceeded => DbError::ValidationError(format!(
+                "TypedSettings exceeds maximum size of {MAX_TYPED_SETTINGS_SUBTREE_BYTES} bytes"
+            )),
+            SerializedLenError::Serialize(err) => {
+                DbError::InternalError(format!("Failed to serialize TypedSettings: {err}"))
+            }
+        });
     }
     let mut next_config = config_obj.clone();
     next_config.insert("TypedSettings".into(), Value::Object(candidate));
@@ -908,5 +959,22 @@ mod tests {
             hit_total_cap,
             "merged users.configuration must cap at 128 KiB"
         );
+    }
+
+    #[test]
+    fn streaming_json_byte_counter_matches_exact_len_and_short_circuits_on_overflow() {
+        let payload = json!({
+            "alpha": [1, 2, 3],
+            "beta": "hello",
+        });
+        let exact = payload.to_string().len();
+        assert_eq!(
+            ensure_serialized_len_within(&payload, exact).ok(),
+            Some(exact)
+        );
+        assert!(matches!(
+            ensure_serialized_len_within(&payload, exact - 1),
+            Err(SerializedLenError::LimitExceeded)
+        ));
     }
 }

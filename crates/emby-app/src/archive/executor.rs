@@ -180,13 +180,16 @@ impl ArchiveService {
         };
         let manual: Option<ResolveRequest> = job
             .operation_plan
-            .clone()
-            .map(serde_json::from_value)
+            .as_ref()
+            .map(<ResolveRequest as serde::Deserialize>::deserialize)
             .transpose()
             .map_err(invalid)?;
         if let Some(req) = &manual {
             req.validate()?;
         }
+        let manual_discard = manual
+            .as_ref()
+            .is_some_and(|r| r.action == ResolveAction::DiscardSource);
         let Evaluation { action, mut patch } = Candidate {
             service: self,
             task: &task,
@@ -205,15 +208,13 @@ impl ArchiveService {
                     .decision
                     .clone()
                     .ok_or_else(|| internal("Missing confirmation reason"))?;
-                let library = patch
-                    .target_library_id
-                    .unwrap_or(task.config.default_library_id);
+                let library = patch.target_library_id.unwrap_or(task.default_library_id);
                 self.transition(job, "needs_confirmation", patch).await?;
                 review(pending, job, library, reason)
             }
             Action::Defer => self.transition(job, "deferred_in_use", patch).await,
             Action::Operate(op) => {
-                if matches!(op, Operation::Reject { .. }) {
+                if manual_discard && matches!(op, Operation::Reject { .. }) {
                     self.validate_paths(&task, &storage).await?;
                 }
                 self.operate(job, &task, &storage, &mut patch, op, lease)
@@ -252,7 +253,7 @@ impl ArchiveService {
                 review(
                     pending,
                     job,
-                    task.config.default_library_id,
+                    task.default_library_id,
                     "evaluation_error".into(),
                 )
             }
@@ -536,7 +537,7 @@ impl Candidate<'_> {
         }
         let naming = self
             .service
-            .load_naming_rule_config(self.task.config.naming_rule_id)
+            .load_naming_rule_config(self.task.naming_rule_id)
             .await?;
         let mut parsed = parse_media_name(
             self.task.relative(self.path())?,
@@ -622,11 +623,10 @@ impl Candidate<'_> {
     ) -> AppResult<Evaluation> {
         let task = self.task;
         let tv = parsed.episode.is_some();
-        let cfg = &task.config;
         let profile_id = if tv {
-            cfg.tv_profile_id
+            task.tv_profile_id
         } else {
-            cfg.movie_profile_id
+            task.movie_profile_id
         };
         let profile = if let Some(id) = profile_id {
             self.service.load_quality_profile_config(id).await?
@@ -803,7 +803,6 @@ impl Candidate<'_> {
         patch: &JobPatch,
     ) -> AppResult<Option<Evaluation>> {
         let task = self.task;
-        let mut patch = patch.clone();
         let before = spec_for(
             parsed,
             self.path(),
@@ -831,7 +830,7 @@ impl Candidate<'_> {
             .as_ref()
             .is_some_and(|l| !l.overlapping_spans.is_empty())
         {
-            return handle_episode_overlap(self.manual.as_ref(), patch).map(Some);
+            return handle_episode_overlap(self.manual.as_ref(), patch.clone()).map(Some);
         }
         let forced = self.manual.as_ref().is_some_and(|r| {
             matches!(
@@ -840,6 +839,7 @@ impl Candidate<'_> {
             )
         });
         if hard && !forced {
+            let mut patch = patch.clone();
             patch.score_report = Some(json(scoring::evaluate_decision(
                 &before,
                 &[],
@@ -858,6 +858,7 @@ impl Candidate<'_> {
             let old = incumbents(&lookup.exact_matches, parsed, naming)?;
             match scoring::evaluate_decision(&before, &old, &task.wash, &task.disposal, profile) {
                 d @ ArchiveDecision::SkipExisting { .. } => {
+                    let mut patch = patch.clone();
                     patch.score_report = Some(json(d)?);
                     return Ok(Some(Evaluation::new(Action::Skip, "skip_existing", patch)));
                 }
@@ -868,7 +869,7 @@ impl Candidate<'_> {
                     return Ok(Some(Evaluation::new(
                         Action::Confirm,
                         "multiple_incumbents",
-                        patch,
+                        patch.clone(),
                     )));
                 }
                 _ => {}

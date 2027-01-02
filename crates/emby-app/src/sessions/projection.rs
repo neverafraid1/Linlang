@@ -2,8 +2,8 @@
 use super::{
     CURRENT_PLAYLIST_ITEM_ID_KEY, MAX_PLAY_QUEUE_ID_LEN, MAX_PLAY_QUEUE_ITEMS,
     PLAY_QUEUE_STATE_KEY, SESSION_STATE_KEY, SessionAction, SessionActor, SessionDetails,
-    SessionUpdates, additional_user_ids, additional_users_contains, session_player_state,
-    session_state_object, stable_numeric_id,
+    SessionUpdates, additional_user_ids, additional_users_contains, default_session_player_state,
+    session_player_state, session_state_object, stable_numeric_id,
 };
 use crate::{
     AppError, AppResult,
@@ -175,7 +175,7 @@ impl Sessions {
             retain_sessions_controllable_by(&mut rows, *target, policy);
         }
 
-        session_rows_to_emby_json(self, rows, Some(actor)).await
+        session_rows_to_emby_json(self, &rows, Some(actor)).await
     }
     pub async fn queue(
         &self,
@@ -391,7 +391,7 @@ async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     if messages.receiver_count() == 0 {
         return Ok(());
     }
-    let sessions = session_rows_to_emby_json(state, rows, None).await?;
+    let sessions = session_rows_to_emby_json(state, &rows, None).await?;
     if messages.receiver_count() == 0 {
         return Ok(());
     }
@@ -494,12 +494,35 @@ pub(crate) fn build_sessions_snapshot_message(
 /// Callers supply only the item visible to the viewer.
 pub(crate) fn session_row_to_emby_json(
     server_id: &str,
-    mut row: emby_db::models::SessionRow,
+    row: &emby_db::models::SessionRow,
     user_name: &str,
     member_names: &std::collections::HashMap<Uuid, String>,
     internal_device_id: Option<i64>,
     now_playing_item: Option<&BaseItemDto>,
     has_active_ws: bool,
+) -> Value {
+    session_row_to_emby_json_for_viewer(
+        server_id,
+        row,
+        user_name,
+        member_names,
+        internal_device_id,
+        now_playing_item,
+        has_active_ws,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn session_row_to_emby_json_for_viewer(
+    server_id: &str,
+    row: &emby_db::models::SessionRow,
+    user_name: &str,
+    member_names: &std::collections::HashMap<Uuid, String>,
+    internal_device_id: Option<i64>,
+    now_playing_item: Option<&BaseItemDto>,
+    has_active_ws: bool,
+    include_endpoint: bool,
 ) -> Value {
     // Only the UUID is authoritative. Older documents also contain names,
     // which can outlive a rename or deletion.
@@ -511,33 +534,41 @@ pub(crate) fn session_row_to_emby_json(
         })
         .collect::<Vec<_>>();
     // Session access can outlive library access. Never expose source or queue
-    // identifiers from the stored playback state of a hidden item.
-    if row.now_playing_item_id.is_some() && now_playing_item.is_none() {
-        row.now_playing_item_id = None;
-        row.now_playing_position_ticks = None;
-        if let Some(capabilities) = row.capabilities.as_object_mut() {
-            capabilities.remove(SESSION_STATE_KEY);
-        }
-    }
-    let (playlist_index, playlist_length) = queue_summary(
-        &row.capabilities[SESSION_STATE_KEY][PLAY_QUEUE_STATE_KEY],
-        row.now_playing_item_id,
-    );
+    // identifiers from the stored playback state of a hidden item, while
+    // keeping `row` borrowed without cloning `row.capabilities`.
+    let hide_playback_state = row.now_playing_item_id.is_some() && now_playing_item.is_none();
+    let (playlist_index, playlist_length) = if hide_playback_state {
+        (0, 0)
+    } else {
+        queue_summary(
+            &row.capabilities[SESSION_STATE_KEY][PLAY_QUEUE_STATE_KEY],
+            row.now_playing_item_id,
+        )
+    };
     let playable_media_types = session_capability_strings(&row.capabilities, "PlayableMediaTypes");
     let supported_commands = session_capability_strings(&row.capabilities, "SupportedCommands");
     let internal_device_id =
         internal_device_id.unwrap_or_else(|| stable_numeric_id(&row.device_id));
-    let play_state = session_player_state(&row);
+    let play_state = if hide_playback_state {
+        default_session_player_state()
+    } else {
+        session_player_state(row)
+    };
     let supports_remote_control = row
         .capabilities
         .get("SupportsMediaControl")
         .or_else(|| row.capabilities.get("supportsMediaControl"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let remote_end_point = if include_endpoint {
+        row.remote_end_point.as_deref().unwrap_or_default()
+    } else {
+        ""
+    };
     let mut session = json!({
         "PlayState": play_state,
         "AdditionalUsers": additional_users,
-        "RemoteEndPoint": row.remote_end_point.as_deref().unwrap_or_default(),
+        "RemoteEndPoint": remote_end_point,
         "Protocol": "HTTP/1.1",
         "PlayableMediaTypes": playable_media_types,
         "PlaylistIndex": playlist_index,
@@ -561,10 +592,11 @@ pub(crate) fn session_row_to_emby_json(
         session["UserId"] = json!(user_id.simple().to_string());
         session["UserName"] = json!(user_name);
     }
-    if let Some(playlist_item_id) = session_state_object(&row.capabilities)
-        .and_then(|state| state.get(CURRENT_PLAYLIST_ITEM_ID_KEY))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+    if !hide_playback_state
+        && let Some(playlist_item_id) = session_state_object(&row.capabilities)
+            .and_then(|state| state.get(CURRENT_PLAYLIST_ITEM_ID_KEY))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
     {
         session["PlaylistItemId"] = json!(playlist_item_id);
     }
@@ -604,6 +636,7 @@ fn retain_sessions_controllable_by(
     });
 }
 
+#[cfg(test)]
 pub(crate) fn redact_session_for_viewer(
     actor: &SessionActor<'_>,
     row: &mut emby_db::models::SessionRow,
@@ -615,22 +648,21 @@ pub(crate) fn redact_session_for_viewer(
 
 async fn session_rows_to_emby_json(
     state: &Sessions,
-    rows: Vec<emby_db::models::SessionRow>,
+    rows: &[emby_db::models::SessionRow],
     viewer: Option<SessionActor<'_>>,
 ) -> AppResult<Vec<Value>> {
     let details = SessionDetails::load(
         &state.db,
-        &rows,
+        rows,
         viewer.map(|actor| (&state.authorization, actor.user_id)),
         &state.server_id,
     )
     .await?;
+    let live_ws_ids = state.session_cache.live_ws_session_ids();
     Ok(rows
-        .into_iter()
-        .map(|mut row| {
-            if let Some(actor) = viewer {
-                redact_session_for_viewer(&actor, &mut row);
-            }
+        .iter()
+        .map(|row| {
+            let include_endpoint = viewer.is_none_or(|actor| actor.can_view_endpoint(row));
             let user_name = row
                 .user_id
                 .and_then(|id| details.user_names.get(&id))
@@ -640,8 +672,8 @@ async fn session_rows_to_emby_json(
             let item = row
                 .now_playing_item_id
                 .and_then(|id| details.now_playing_items.get(&id));
-            let has_active_ws = state.session_cache.has_live_session_ws(&row.id);
-            session_row_to_emby_json(
+            let has_active_ws = live_ws_ids.contains(row.id.as_str());
+            session_row_to_emby_json_for_viewer(
                 &state.server_id,
                 row,
                 user_name,
@@ -649,6 +681,7 @@ async fn session_rows_to_emby_json(
                 device_id,
                 item,
                 has_active_ws,
+                include_endpoint,
             )
         })
         .collect())
@@ -812,7 +845,7 @@ mod tests {
         redact_session_for_viewer(&guest_actor, &mut guest_row);
         let guest_json = session_row_to_emby_json(
             "srv",
-            guest_row,
+            &guest_row,
             "owner",
             &std::collections::HashMap::new(),
             None,
@@ -823,6 +856,19 @@ mod tests {
         assert_eq!(guest_json["HasActiveWebSocket"], false);
         assert!(!guest_json.to_string().contains("PlaybackActivityAtMs"));
         assert_eq!(guest_json["RemoteEndPoint"], "");
+        assert_eq!(
+            session_row_to_emby_json_for_viewer(
+                "srv",
+                &base_row,
+                "owner",
+                &std::collections::HashMap::new(),
+                None,
+                None,
+                false,
+                guest_actor.can_view_endpoint(&base_row),
+            )["RemoteEndPoint"],
+            ""
+        );
 
         let owner_actor = SessionActor {
             user_id: owner,

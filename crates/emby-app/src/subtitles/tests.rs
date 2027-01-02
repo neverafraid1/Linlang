@@ -616,3 +616,68 @@ async fn cached_extraction_rejects_symlink_library_pointing_to_cd2_or_302_prefix
     .unwrap();
     assert_eq!(tokio::fs::read(extracted).await.unwrap(), b"WEBVTT\n\n");
 }
+
+#[tokio::test]
+async fn cached_embedded_subtitle_and_attachment_bypass_db_and_library_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = emby_core::config::AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
+        ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
+        transcode_dir: dir.path().join("transcodes"),
+        cache_dir: dir.path().join("cache"),
+        config_dir: dir.path().join("config"),
+        data_dir: dir.path().join("data"),
+        server_id: "s4-3-cache-fastpath".into(),
+        web_dir: None,
+    };
+    let app = crate::runtime::ServiceFactory::isolated(config).unwrap();
+    app.db.close().await;
+    // Deliberately leave `test_library_roots = None` with closed DB so any library
+    // policy DB lookup fails immediately.
+    let services = app.isolated_wiring().finish();
+    {
+        let mut rt = services.subtitles.runtime_config.write().await;
+        rt.enable_subtitle_extraction = true;
+        rt.enable_on_the_fly_attachment_extraction = true;
+    }
+
+    let cached_sub = dir.path().join("cache/subtitles/42/0-embedded-2.vtt");
+    let cached_att = dir.path().join("cache/attachments/42/0-3_font.ttf");
+    tokio::fs::create_dir_all(cached_sub.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(cached_att.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(
+        &cached_sub,
+        b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nok\n",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(&cached_att, b"TTF-DATA").await.unwrap();
+
+    let mut row = test_media_row("/mnt/wedged_fuse/movie.mkv", None);
+    row.media_streams = serde_json::json!([
+        {"Type": "Subtitle", "Index": 2, "Codec": "subrip", "IsExternal": false},
+        {"Type": "Attachment", "Index": 3, "Title": "font.ttf", "IsExternal": false}
+    ]);
+
+    let opened_sub = open_resolved_subtitle(&services.subtitles, &row, None, 2, "vtt")
+        .await
+        .unwrap();
+    assert_eq!(
+        opened_sub.canonical_path,
+        tokio::fs::canonicalize(&cached_sub).await.unwrap()
+    );
+    let (opened_att, filename) = open_attachment(&services.subtitles, &row, 3).await.unwrap();
+    assert_eq!(filename, "font.ttf");
+    assert_eq!(
+        opened_att.canonical_path,
+        tokio::fs::canonicalize(&cached_att).await.unwrap()
+    );
+}

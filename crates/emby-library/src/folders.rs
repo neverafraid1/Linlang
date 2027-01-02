@@ -5,14 +5,45 @@ use crate::{
     reconcile::LibraryIndexer,
 };
 use emby_scanner::naming::*;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
 type FolderLocalAssets = (Option<PathBuf>, Vec<PathBuf>);
-type FolderLocalAssetCache = std::collections::HashMap<(PathBuf, &'static str), FolderLocalAssets>;
+
+#[derive(Default, Clone)]
+struct DirCachedAssets {
+    series: Option<FolderLocalAssets>,
+    season: Option<FolderLocalAssets>,
+}
+
+impl DirCachedAssets {
+    fn slot(&self, kind: &str) -> Option<&FolderLocalAssets> {
+        if kind.eq_ignore_ascii_case("Series") {
+            self.series.as_ref()
+        } else if kind.eq_ignore_ascii_case("Season") {
+            self.season.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn set_slot(&mut self, kind: &str, assets: FolderLocalAssets) {
+        if kind.eq_ignore_ascii_case("Series") {
+            self.series = Some(assets);
+        } else if kind.eq_ignore_ascii_case("Season") {
+            self.season = Some(assets);
+        }
+    }
+}
+
+type FolderLocalAssetCache = std::collections::HashMap<PathBuf, DirCachedAssets>;
 
 #[derive(Default)]
 pub(super) struct TvScanHierarchyCache {
-    series: std::collections::HashMap<SeriesScanKey, HierarchyItem>,
-    seasons: std::collections::HashMap<(i64, Option<i32>), HierarchyItem>,
+    series: std::collections::HashMap<SeriesScanKey, Arc<HierarchyItem>>,
+    seasons: std::collections::HashMap<(i64, Option<i32>), Arc<HierarchyItem>>,
     attempted_season_dirs: std::collections::HashSet<(i64, Option<i32>, PathBuf)>,
     folder_local: FolderLocalAssetCache,
     submitted_folders: std::collections::HashSet<(i64, &'static str, Option<PathBuf>)>,
@@ -23,12 +54,11 @@ impl TvScanHierarchyCache {
     /// directory listing so Series/Season resolution avoids a second `read_dir`.
     pub(super) fn record_dir_assets(&mut self, assets: emby_scanner::scanner::ScannedDirAssets) {
         self.folder_local.insert(
-            (assets.dir.clone(), "Series"),
-            (assets.series_nfo, assets.series_images),
-        );
-        self.folder_local.insert(
-            (assets.dir, "Season"),
-            (assets.season_nfo, assets.season_images),
+            assets.dir,
+            DirCachedAssets {
+                series: Some((assets.series_nfo, assets.series_images)),
+                season: Some((assets.season_nfo, assets.season_images)),
+            },
         );
     }
 
@@ -100,8 +130,8 @@ impl TvScanHierarchyCache {
 
 pub(super) struct ResolvedTvHierarchy {
     pub(super) episode: ParsedEpisodeName,
-    pub(super) series: HierarchyItem,
-    pub(super) season: HierarchyItem,
+    pub(super) series: Arc<HierarchyItem>,
+    pub(super) season: Arc<HierarchyItem>,
     pub(super) series_display_name: String,
     pub(super) season_display_name: String,
 }
@@ -147,39 +177,49 @@ async fn discover_tv_folder_local_metadata(
 
 async fn ensure_tv_folder_local_cached(
     cache: &mut TvScanHierarchyCache,
-    dir: Option<&PathBuf>,
+    dir: Option<&Path>,
     kind: &'static str,
 ) -> Result<(), ScanReadError> {
     let Some(dir) = dir else {
         return Ok(());
     };
-    let key = (dir.clone(), kind);
-    if cache.folder_local.contains_key(&key) {
+    if cache
+        .folder_local
+        .get(dir)
+        .and_then(|entry| entry.slot(kind))
+        .is_some()
+    {
         return Ok(());
     }
     let discovered = discover_tv_folder_local_metadata(dir, kind)
         .await
         .map_err(|error| ScanReadError::new(dir, error))?;
-    cache.folder_local.insert(key, discovered);
+    cache
+        .folder_local
+        .entry(dir.to_path_buf())
+        .or_default()
+        .set_slot(kind, discovered);
     Ok(())
 }
 
 fn cached_tv_folder_assets(
     cache: &TvScanHierarchyCache,
-    dir: Option<&PathBuf>,
+    dir: Option<&Path>,
     kind: &'static str,
 ) -> FolderLocalAssets {
-    dir.and_then(|path| cache.folder_local.get(&(path.clone(), kind)))
+    dir.and_then(|path| cache.folder_local.get(path))
+        .and_then(|entry| entry.slot(kind))
         .cloned()
         .unwrap_or_else(|| (None, Vec::new()))
 }
 
 fn cached_tv_folder_nfo(
     cache: &TvScanHierarchyCache,
-    dir: Option<&PathBuf>,
+    dir: Option<&Path>,
     kind: &'static str,
 ) -> Option<PathBuf> {
-    dir.and_then(|path| cache.folder_local.get(&(path.clone(), kind)))
+    dir.and_then(|path| cache.folder_local.get(path))
+        .and_then(|entry| entry.slot(kind))
         .and_then(|(nfo, _)| nfo.clone())
 }
 
@@ -189,14 +229,14 @@ async fn resolve_series_and_season(
     series_nfo: Option<&Path>,
     prefer_parsed_unscraped_name: bool,
     cache: &mut TvScanHierarchyCache,
-) -> anyhow::Result<(HierarchyItem, HierarchyItem, String)> {
+) -> anyhow::Result<(Arc<HierarchyItem>, Arc<HierarchyItem>, String)> {
     let library_id = scan.lib.id;
     let series_key = series_scan_key(episode);
     let mut retried_stale_series = false;
 
     loop {
         let (series, series_from_cache) = if let Some(series) = cache.series.get(&series_key) {
-            (series.clone(), true)
+            (Arc::clone(series), true)
         } else {
             let mut series = ensure_series_item(
                 scan.db,
@@ -214,7 +254,8 @@ async fn resolve_series_and_season(
             {
                 series.display_name = Some(episode.series_name.clone());
             }
-            cache.series.insert(series_key.clone(), series.clone());
+            let series = Arc::new(series);
+            cache.series.insert(series_key.clone(), Arc::clone(&series));
             (series, false)
         };
 
@@ -233,7 +274,7 @@ async fn resolve_series_and_season(
                     episode.season_dir.as_ref(),
                 ) =>
             {
-                season.clone()
+                Arc::clone(season)
             }
             _ => match ensure_season_item(
                 scan.db,
@@ -253,7 +294,8 @@ async fn resolve_series_and_season(
                             dir.clone(),
                         ));
                     }
-                    cache.seasons.insert(season_key, resolved.clone());
+                    let resolved = Arc::new(resolved);
+                    cache.seasons.insert(season_key, Arc::clone(&resolved));
                     resolved
                 }
                 Err(error)
@@ -290,9 +332,9 @@ pub(super) async fn resolve_tv_episode_hierarchy(
     sink: &mut impl IndexBatchSink,
 ) -> anyhow::Result<ResolvedTvHierarchy> {
     let episode = parse_episode_name_for_path(file_stem, media_path, scan.library_paths);
-    ensure_tv_folder_local_cached(cache, episode.series_dir.as_ref(), "Series").await?;
-    ensure_tv_folder_local_cached(cache, episode.season_dir.as_ref(), "Season").await?;
-    let series_nfo = cached_tv_folder_nfo(cache, episode.series_dir.as_ref(), "Series");
+    ensure_tv_folder_local_cached(cache, episode.series_dir.as_deref(), "Series").await?;
+    ensure_tv_folder_local_cached(cache, episode.season_dir.as_deref(), "Season").await?;
+    let series_nfo = cached_tv_folder_nfo(cache, episode.series_dir.as_deref(), "Series");
 
     let (series, season, series_display_name) = resolve_series_and_season(
         scan,
@@ -310,8 +352,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
     if enqueue_metadata {
         let series_dir = episode.series_dir.as_deref();
         if cache.should_submit_folder(series.id, "Series", series_dir) {
-            let (nfo, images) =
-                cached_tv_folder_assets(cache, episode.series_dir.as_ref(), "Series");
+            let (nfo, images) = cached_tv_folder_assets(cache, series_dir, "Series");
             sink.folder(Folder {
                 item: &series,
                 kind: "Series",
@@ -326,8 +367,7 @@ pub(super) async fn resolve_tv_episode_hierarchy(
         }
         let season_dir = episode.season_dir.as_deref();
         if cache.should_submit_folder(season.id, "Season", season_dir) {
-            let (nfo, images) =
-                cached_tv_folder_assets(cache, episode.season_dir.as_ref(), "Season");
+            let (nfo, images) = cached_tv_folder_assets(cache, season_dir, "Season");
             sink.folder(Folder {
                 item: &season,
                 kind: "Season",
@@ -396,17 +436,21 @@ mod tests {
         let mut cache = TvScanHierarchyCache::default();
         let key_a = SeriesScanKey::Directory(PathBuf::from("/tv/ShowA"));
         let key_b = SeriesScanKey::Directory(PathBuf::from("/tv/ShowB"));
-        cache.series.insert(key_a.clone(), synthetic_item(10, None));
-        cache.series.insert(key_b.clone(), synthetic_item(20, None));
+        cache
+            .series
+            .insert(key_a.clone(), Arc::new(synthetic_item(10, None)));
+        cache
+            .series
+            .insert(key_b.clone(), Arc::new(synthetic_item(20, None)));
         cache
             .seasons
-            .insert((10, Some(1)), synthetic_item(11, None));
+            .insert((10, Some(1)), Arc::new(synthetic_item(11, None)));
         cache
             .seasons
-            .insert((10, Some(2)), synthetic_item(12, None));
+            .insert((10, Some(2)), Arc::new(synthetic_item(12, None)));
         cache
             .seasons
-            .insert((20, Some(1)), synthetic_item(21, None));
+            .insert((20, Some(1)), Arc::new(synthetic_item(21, None)));
         cache
             .attempted_season_dirs
             .insert((10, Some(1), PathBuf::from("/tv/ShowA/Season 1")));
@@ -448,11 +492,11 @@ mod tests {
             season_nfo: None,
             season_images: vec![],
         });
-        ensure_tv_folder_local_cached(&mut cache, Some(&virtual_series), "Series")
+        ensure_tv_folder_local_cached(&mut cache, Some(virtual_series.as_path()), "Series")
             .await
             .unwrap();
         assert_eq!(
-            cached_tv_folder_assets(&cache, Some(&virtual_series), "Series"),
+            cached_tv_folder_assets(&cache, Some(virtual_series.as_path()), "Series"),
             (Some(expected_nfo), vec![expected_poster])
         );
 
@@ -467,11 +511,11 @@ mod tests {
         tokio::fs::write(&nfo, "<tvshow/>").await.unwrap();
         tokio::fs::write(&poster, b"img").await.unwrap();
         tokio::fs::write(&ignored_tiff, b"img").await.unwrap();
-        ensure_tv_folder_local_cached(&mut cache, Some(&disk_dir), "Series")
+        ensure_tv_folder_local_cached(&mut cache, Some(disk_dir.as_path()), "Series")
             .await
             .unwrap();
         assert_eq!(
-            cached_tv_folder_assets(&cache, Some(&disk_dir), "Series"),
+            cached_tv_folder_assets(&cache, Some(disk_dir.as_path()), "Series"),
             (Some(nfo), vec![poster])
         );
     }
@@ -495,11 +539,11 @@ mod tests {
         // Evicting a Series also clears submitted folder entries for it and its Seasons.
         cache.series.insert(
             SeriesScanKey::Directory(dir_a.to_path_buf()),
-            synthetic_item(10, None),
+            Arc::new(synthetic_item(10, None)),
         );
         cache
             .seasons
-            .insert((10, Some(1)), synthetic_item(11, None));
+            .insert((10, Some(1)), Arc::new(synthetic_item(11, None)));
         cache.mark_folder_submitted(11, "Season", Some(Path::new("/mnt/disk1/Show/Season 1")));
         assert!(cache.evict_parent(10));
         assert!(cache.should_submit_folder(10, "Series", Some(dir_a)));

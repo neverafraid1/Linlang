@@ -2,11 +2,13 @@
 
 mod request;
 use crate::error::{ApiError, ApiResult};
+#[cfg(test)]
+use axum::http::header;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{ConnectInfo, Extension, Path, Query, RawQuery, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -40,23 +42,11 @@ pub fn router() -> Router<PlaybackInfo> {
 }
 
 async fn unavailable_legacy_playback_info(method: Method, Path(id): Path<String>) -> Response {
-    if method == Method::HEAD {
-        let message = legacy_playback_info_not_found_message(&id);
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain")
-            // Emby reports the would-be UTF-8 text body length for HEAD.
-            // The item ID is part of that message, so a fixed value is wrong.
-            .header(header::CONTENT_LENGTH, message.len().to_string())
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-    (
+    crate::router::plain_text_for_method(
         StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "text/plain")],
+        &method,
         legacy_playback_info_not_found_message(&id),
     )
-        .into_response()
 }
 
 fn legacy_playback_info_not_found_message(id: &str) -> String {
@@ -138,10 +128,7 @@ fn parse_bitrate_test_size(query: Option<&str>) -> ApiResult<u64> {
     if joined.trim().is_empty() {
         return Ok(102_400);
     }
-    let value = joined.parse::<i64>().map_err(|_| ApiError::PlainText {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("The input string '{joined}' was not in a correct format."),
-    })?;
+    let value = crate::query::parse_dotnet_i64(&joined)?;
     let size = u64::try_from(value).map_err(|_| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Arithmetic operation resulted in an overflow.".into(),

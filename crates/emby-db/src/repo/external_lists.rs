@@ -1095,57 +1095,6 @@ pub async fn match_scoped_items_to_local_targets<'a, T: MatchEntry + Sync + 'a>(
     Ok(matched)
 }
 
-/// Bulk-check which `(media_type, tmdb_id)` and `(media_type, imdb_id_lower)`
-/// keys already exist locally within `allowed_library_ids`. Uses
-/// `media_entity_provider_ids_lookup_idx` directly and only checks JSONB for
-/// entities without normalized provider rows.
-pub async fn find_matched_provider_keys(
-    pool: &PgPool,
-    allowed_library_ids: &[i64],
-    tmdb_pairs: &[(String, String)],
-    imdb_pairs: &[(String, String)],
-) -> DbResult<(HashSet<(String, String)>, HashSet<(String, String)>)> {
-    if allowed_library_ids.is_empty() {
-        return Ok((HashSet::new(), HashSet::new()));
-    }
-
-    async fn matched_keys(
-        pool: &PgPool,
-        libraries: &[i64],
-        provider: &'static str,
-        pairs: &[ProviderKey],
-    ) -> DbResult<HashSet<ProviderKey>> {
-        let normalize = |(kind, raw): &ProviderKey| {
-            Some((kind.clone(), normalized_non_empty_lower(Some(raw))?))
-        };
-        let keys = pairs.iter().filter_map(normalize).collect();
-        let found = provider_targets(
-            pool,
-            provider,
-            &keys,
-            libraries,
-            VisibilityPolicy::default(),
-        )
-        .await?;
-        Ok(pairs
-            .iter()
-            .filter_map(|pair| {
-                let key = normalize(pair)?;
-                found.contains_key(&key).then(|| {
-                    if provider == "tmdb" {
-                        pair.clone()
-                    } else {
-                        key
-                    }
-                })
-            })
-            .collect())
-    }
-    let tmdb = matched_keys(pool, allowed_library_ids, "tmdb", tmdb_pairs).await?;
-    let imdb = matched_keys(pool, allowed_library_ids, "imdb", imdb_pairs).await?;
-    Ok((tmdb, imdb))
-}
-
 // Include corrupt rows even when a negative interval would otherwise make them invisible.
 fn scheduled_or_invalid(eligible: Condition) -> Condition {
     Condition::any()
@@ -1200,16 +1149,6 @@ pub async fn due_ids(pool: &PgPool, now: DateTime<Utc>) -> DbResult<Vec<i64>> {
             Ok(id)
         })
         .collect()
-}
-
-pub async fn clear_permanent_sync_errors(
-    pool: &PgPool,
-    providers: Option<&[&str]>,
-) -> DbResult<u64> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let count = clear_permanent_sync_errors_on(&tx, providers).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(count)
 }
 
 async fn clear_permanent_sync_errors_on(

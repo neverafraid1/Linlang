@@ -3,14 +3,17 @@
 //! before executing an upgrade.
 mod decimal;
 
+use std::collections::HashSet;
+
 use crate::config::{
     ArchiveConfigError, ArchiveDisposalConfig, ArchiveQualityProfileConfig, ArchiveWashConfig,
-    DisposalPolicy, HardRejectRule, SourceDisposalPolicy, WashMode, WeightedDimension,
-    compile_pattern,
+    DisposalPolicy, HardRejectRule, QUALITY_DIMENSION_COUNT, SourceDisposalPolicy, WashMode,
+    compile_pattern, is_quality_dimension,
 };
 use crate::eligibility::video_stem;
 use crate::spec::{CanonicalMediaSpec, TriState};
 use decimal::Decimal;
+use regex::Regex;
 use serde::Serialize;
 
 const BYTES_PER_GB: f64 = 1_073_741_824.;
@@ -166,16 +169,269 @@ fn evidence<'a>(
     })
 }
 
+struct CompiledBucket<'a> {
+    name: &'a str,
+    regex: Option<Regex>,
+}
+
+struct CompiledTier<'a> {
+    pattern: &'a str,
+    score: f64,
+    regex: Regex,
+}
+
+struct CompiledDimension<'a> {
+    name: &'a str,
+    weight: f64,
+    tiers: Vec<CompiledTier<'a>>,
+    unknown_low: f64,
+    unknown_high: f64,
+}
+
+enum CompiledHardRejectMatcher<'a> {
+    Tag(Regex),
+    Dimension { name: &'a str, regex: Regex },
+    Extension(&'a str),
+}
+
+struct CompiledHardReject<'a> {
+    rule: &'a HardRejectRule,
+    matcher: CompiledHardRejectMatcher<'a>,
+}
+
+impl<'a> CompiledHardReject<'a> {
+    fn compile(rule: &'a HardRejectRule) -> Result<Self, ArchiveConfigError> {
+        let matcher = match rule {
+            HardRejectRule::Dimension { name, .. } if !is_quality_dimension(name) => {
+                return Err(ArchiveConfigError::Invalid("unknown hard reject dimension"));
+            }
+            HardRejectRule::Tag { pattern } => {
+                let regex = compile_pattern(pattern)?;
+                if regex.is_match("") {
+                    return Err(ArchiveConfigError::Invalid(
+                        "hard reject tag matches empty input",
+                    ));
+                }
+                CompiledHardRejectMatcher::Tag(regex)
+            }
+            HardRejectRule::Dimension { name, pattern } => {
+                let regex = compile_pattern(pattern)?;
+                if regex.is_match("") {
+                    return Err(ArchiveConfigError::Invalid(
+                        "hard reject tag matches empty input",
+                    ));
+                }
+                CompiledHardRejectMatcher::Dimension { name, regex }
+            }
+            HardRejectRule::Extension { extension } => {
+                if extension.is_empty() || !extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(ArchiveConfigError::Invalid("expected bare file extension"));
+                }
+                CompiledHardRejectMatcher::Extension(extension)
+            }
+        };
+        Ok(Self { rule, matcher })
+    }
+
+    fn matches(&self, spec: &CanonicalMediaSpec) -> Result<bool, ArchiveConfigError> {
+        Ok(match &self.matcher {
+            CompiledHardRejectMatcher::Tag(regex) => {
+                let stem = video_stem(&spec.filename).unwrap_or(&spec.filename);
+                regex.is_match(stem)
+                    || spec
+                        .release_group
+                        .known()
+                        .is_some_and(|s| regex.is_match(s))
+            }
+            CompiledHardRejectMatcher::Dimension { name, regex } => evidence(spec, name)?
+                .known()
+                .is_some_and(|s| regex.is_match(s)),
+            CompiledHardRejectMatcher::Extension(extension) => spec
+                .file_extension
+                .known()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
+        })
+    }
+}
+
+struct CompiledProfile<'a> {
+    edition_buckets: Vec<CompiledBucket<'a>>,
+    dimensions: Vec<CompiledDimension<'a>>,
+    size_weight: f64,
+    size_cap: Decimal,
+    hard_rejects: Vec<CompiledHardReject<'a>>,
+}
+
+impl<'a> CompiledProfile<'a> {
+    fn compile(profile: &'a ArchiveQualityProfileConfig) -> Result<Self, ArchiveConfigError> {
+        if ![profile.size_weight, profile.max_size_bonus]
+            .iter()
+            .all(|n| n.is_finite() && *n >= 0.0)
+        {
+            return Err(ArchiveConfigError::Invalid("invalid size bonus"));
+        }
+        if profile.edition_buckets.is_empty() {
+            return Err(ArchiveConfigError::Invalid("missing edition buckets"));
+        }
+        let mut bucket_names = HashSet::with_capacity(profile.edition_buckets.len());
+        let mut edition_buckets = Vec::with_capacity(profile.edition_buckets.len());
+        for (i, bucket) in profile.edition_buckets.iter().enumerate() {
+            if bucket.name.trim().is_empty() {
+                return Err(ArchiveConfigError::Invalid("empty edition bucket name"));
+            }
+            let regex = bucket.pattern.as_deref().map(compile_pattern).transpose()?;
+            if !bucket_names.insert(bucket.name.as_str())
+                || regex.is_none() != (i + 1 == profile.edition_buckets.len())
+            {
+                return Err(ArchiveConfigError::Invalid(
+                    "edition buckets need unique names and one final fallback",
+                ));
+            }
+            edition_buckets.push(CompiledBucket {
+                name: &bucket.name,
+                regex,
+            });
+        }
+
+        if profile.dimensions.len() != QUALITY_DIMENSION_COUNT {
+            return Err(ArchiveConfigError::Invalid(
+                "expected all 11 quality dimensions",
+            ));
+        }
+        let mut seen_dimensions = HashSet::with_capacity(profile.dimensions.len());
+        let mut dimensions = Vec::with_capacity(profile.dimensions.len());
+        for dim in &profile.dimensions {
+            if !is_quality_dimension(&dim.name) {
+                return Err(ArchiveConfigError::Invalid("unknown quality dimension"));
+            }
+            if !dim.weight.is_finite() || dim.weight < 0.0 || dim.tiers.is_empty() {
+                return Err(ArchiveConfigError::Invalid(
+                    "invalid dimension weight or missing tiers",
+                ));
+            }
+            let mut tiers = Vec::with_capacity(dim.tiers.len());
+            let (mut unknown_low, mut unknown_high) = (0_f64, 0_f64);
+            for tier in &dim.tiers {
+                if !tier.score.is_finite() {
+                    return Err(ArchiveConfigError::Invalid("non-finite tier score"));
+                }
+                let regex = compile_pattern(&tier.pattern)?;
+                unknown_low = unknown_low.min(tier.score);
+                unknown_high = unknown_high.max(tier.score);
+                tiers.push(CompiledTier {
+                    pattern: &tier.pattern,
+                    score: tier.score,
+                    regex,
+                });
+            }
+            if !seen_dimensions.insert(dim.name.as_str()) {
+                return Err(ArchiveConfigError::Invalid("duplicate quality dimension"));
+            }
+            dimensions.push(CompiledDimension {
+                name: &dim.name,
+                weight: dim.weight,
+                tiers,
+                unknown_low,
+                unknown_high,
+            });
+        }
+
+        let hard_rejects = profile
+            .hard_reject_tags
+            .iter()
+            .map(CompiledHardReject::compile)
+            .collect::<Result<Vec<_>, _>>()?;
+        let size_cap = if profile.size_weight == 0. {
+            Decimal::ZERO
+        } else {
+            Decimal::product(profile.max_size_bonus, 1.)?
+        };
+
+        Ok(Self {
+            edition_buckets,
+            dimensions,
+            size_weight: profile.size_weight,
+            size_cap,
+            hard_rejects,
+        })
+    }
+
+    fn bucket(&self, spec: &CanonicalMediaSpec) -> Result<String, ArchiveConfigError> {
+        for rule in &self.edition_buckets {
+            let Some(regex) = &rule.regex else {
+                return Ok(rule.name.to_owned());
+            };
+            if let Some(edition) = &spec.edition
+                && regex.is_match(edition)
+            {
+                return Ok(rule.name.to_owned());
+            }
+        }
+        Err(ArchiveConfigError::Invalid("missing edition fallback"))
+    }
+
+    fn hard_reject(
+        &self,
+        spec: &CanonicalMediaSpec,
+    ) -> Result<Option<&'a HardRejectRule>, ArchiveConfigError> {
+        for rule in &self.hard_rejects {
+            if rule.matches(spec)? {
+                return Ok(Some(rule.rule));
+            }
+        }
+        Ok(None)
+    }
+
+    /// GB is measured in binary gigabytes throughout, including SizeOnly comparisons.
+    fn score(
+        &self,
+        spec: &CanonicalMediaSpec,
+    ) -> Result<(ScoreBreakdown, ExactBounds), ArchiveConfigError> {
+        let mut exact = ExactBounds::point(Decimal::ZERO);
+        let dimensions = self
+            .dimensions
+            .iter()
+            .map(|dim| score_dimension(spec, dim, &mut exact))
+            .collect::<Result<Vec<_>, _>>()?;
+        let size_gb = spec.size_bytes.map(|n| n as f64 / BYTES_PER_GB);
+        // Only the logarithm is approximate. Its decimal value participates
+        // in the same exact multiplication, cap and sum as the weighted tiers.
+        let bonus = size_gb
+            .map(|gb| Decimal::product(self.size_weight, (gb + 1.).ln()))
+            .transpose()?
+            .map(|b| b.min(self.size_cap));
+        exact.add(bonus.map_or(
+            ExactBounds {
+                min: Decimal::ZERO,
+                max: self.size_cap,
+            },
+            ExactBounds::point,
+        ));
+        let bounds = exact.report()?;
+        let complete = (bonus.is_some() || self.size_cap == Decimal::ZERO)
+            && dimensions.iter().all(|d| d.points.is_some());
+        let score = ScoreBreakdown {
+            edition_bucket: self.bucket(spec)?,
+            dimensions,
+            size_gb,
+            capped_size_bonus: bonus.map(Decimal::report).transpose()?,
+            total: complete.then_some(bounds.min_possible),
+            bounds,
+        };
+        Ok((score, exact))
+    }
+}
+
 fn score_dimension(
     spec: &CanonicalMediaSpec,
-    dim: &WeightedDimension,
+    dim: &CompiledDimension<'_>,
     total: &mut ExactBounds,
 ) -> Result<DimensionScore, ArchiveConfigError> {
-    let value = evidence(spec, &dim.name)?;
+    let value = evidence(spec, dim.name)?;
     let mut matched = None;
     if let TriState::Known(label) = value {
         for tier in &dim.tiers {
-            if compile_pattern(&tier.pattern)?.is_match(label) {
+            if tier.regex.is_match(label) {
                 matched = Some(tier);
                 break;
             }
@@ -184,12 +440,9 @@ fn score_dimension(
     let range = if *value == TriState::Unknown {
         // Even the most specific tier list may miss, so include zero on both
         // sides. Weights are nonnegative, so only weight the two extrema.
-        let (low, high) = dim.tiers.iter().fold((0_f64, 0_f64), |(low, high), tier| {
-            (low.min(tier.score), high.max(tier.score))
-        });
         ExactBounds {
-            min: Decimal::product(low, dim.weight)?,
-            max: Decimal::product(high, dim.weight)?,
+            min: Decimal::product(dim.unknown_low, dim.weight)?,
+            max: Decimal::product(dim.unknown_high, dim.weight)?,
         }
     } else {
         ExactBounds::point(Decimal::product(
@@ -200,83 +453,22 @@ fn score_dimension(
     total.add(range);
     let bounds = range.report()?;
     Ok(DimensionScore {
-        name: dim.name.clone(),
+        name: dim.name.to_owned(),
         evidence: value.clone(),
         weight: dim.weight,
-        matched_pattern: matched.map(|tier| tier.pattern.clone()),
+        matched_pattern: matched.map(|tier| tier.pattern.to_owned()),
         tier_score: matched.map(|tier| tier.score),
         points: (*value != TriState::Unknown).then_some(bounds.min_possible),
         bounds,
     })
 }
 
-fn bucket(
-    spec: &CanonicalMediaSpec,
-    p: &ArchiveQualityProfileConfig,
-) -> Result<String, ArchiveConfigError> {
-    for rule in &p.edition_buckets {
-        let Some(pattern) = &rule.pattern else {
-            return Ok(rule.name.clone());
-        };
-        if let Some(edition) = &spec.edition
-            && compile_pattern(pattern)?.is_match(edition)
-        {
-            return Ok(rule.name.clone());
-        }
-    }
-    Err(ArchiveConfigError::Invalid("missing edition fallback"))
-}
-
-/// GB is measured in binary gigabytes throughout, including SizeOnly comparisons.
-fn score_validated(
-    spec: &CanonicalMediaSpec,
-    p: &ArchiveQualityProfileConfig,
-) -> Result<(ScoreBreakdown, ExactBounds), ArchiveConfigError> {
-    let mut exact = ExactBounds::point(Decimal::ZERO);
-    let dimensions = p
-        .dimensions
-        .iter()
-        .map(|dim| score_dimension(spec, dim, &mut exact))
-        .collect::<Result<Vec<_>, _>>()?;
-    let size_gb = spec.size_bytes.map(|n| n as f64 / BYTES_PER_GB);
-    let cap = if p.size_weight == 0. {
-        Decimal::ZERO
-    } else {
-        Decimal::product(p.max_size_bonus, 1.)?
-    };
-    // Only the logarithm is approximate. Its decimal value participates
-    // in the same exact multiplication, cap and sum as the weighted tiers.
-    let bonus = size_gb
-        .map(|gb| Decimal::product(p.size_weight, (gb + 1.).ln()))
-        .transpose()?
-        .map(|b| b.min(cap));
-    exact.add(bonus.map_or(
-        ExactBounds {
-            min: Decimal::ZERO,
-            max: cap,
-        },
-        ExactBounds::point,
-    ));
-    let bounds = exact.report()?;
-    let complete =
-        (bonus.is_some() || cap == Decimal::ZERO) && dimensions.iter().all(|d| d.points.is_some());
-    let score = ScoreBreakdown {
-        edition_bucket: bucket(spec, p)?,
-        dimensions,
-        size_gb,
-        capped_size_bonus: bonus.map(Decimal::report).transpose()?,
-        total: complete.then_some(bounds.min_possible),
-        bounds,
-    };
-    Ok((score, exact))
-}
-
 pub fn score_spec(
     spec: &CanonicalMediaSpec,
     profile: &ArchiveQualityProfileConfig,
 ) -> Result<ScoreBreakdown, ArchiveConfigError> {
-    profile.validate()?;
-    score_validated(spec, profile).map(|(score, _)| score)
+    let compiled = CompiledProfile::compile(profile)?;
+    compiled.score(spec).map(|(score, _)| score)
 }
 
 /// Can also be called before probing with just basename and extension evidence.
@@ -285,25 +477,8 @@ pub fn hard_reject<'a>(
     rules: &'a [HardRejectRule],
 ) -> Result<Option<&'a HardRejectRule>, ArchiveConfigError> {
     for rule in rules {
-        rule.validate()?;
-        let hit = match rule {
-            HardRejectRule::Tag { pattern } => {
-                let re = compile_pattern(pattern)?;
-                let stem = video_stem(&spec.filename).unwrap_or(&spec.filename);
-                re.is_match(stem) || spec.release_group.known().is_some_and(|s| re.is_match(s))
-            }
-            HardRejectRule::Dimension { name, pattern } => {
-                let re = compile_pattern(pattern)?;
-                evidence(spec, name)?
-                    .known()
-                    .is_some_and(|s| re.is_match(s))
-            }
-            HardRejectRule::Extension { extension } => spec
-                .file_extension
-                .known()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
-        };
-        if hit {
+        let compiled = CompiledHardReject::compile(rule)?;
+        if compiled.matches(spec)? {
             return Ok(Some(rule));
         }
     }
@@ -364,9 +539,9 @@ fn decide(
     use ConfirmationReason::*;
     wash.validate()?;
     disposal.validate()?;
-    profile.validate()?;
-    let rejected = hard_reject(incoming, &profile.hard_reject_tags)?;
-    let (score, bounds) = score_validated(incoming, profile)?;
+    let compiled = CompiledProfile::compile(profile)?;
+    let rejected = compiled.hard_reject(incoming)?;
+    let (score, bounds) = compiled.score(incoming)?;
     let mut report = DecisionReport {
         incoming: score,
         incumbents: Vec::with_capacity(incumbents.len()),
@@ -375,7 +550,7 @@ fn decide(
     let mut matching = None;
     let mut multiple = false;
     for candidate in incumbents {
-        let (score, exact) = score_validated(&candidate.spec, profile)?;
+        let (score, exact) = compiled.score(&candidate.spec)?;
         if score.edition_bucket == report.incoming.edition_bucket {
             multiple = matching.replace((candidate, exact)).is_some();
         }

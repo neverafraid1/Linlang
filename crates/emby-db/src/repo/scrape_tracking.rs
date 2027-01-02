@@ -462,7 +462,7 @@ struct PendingVersion {
 }
 
 fn decode_queue_string_vec(value: &JsonValue, column: &str, item_id: i64) -> DbResult<Vec<String>> {
-    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|e| {
+    serde::Deserialize::deserialize(value).map_err(|e| {
         DbError::InternalError(format!(
             "decode metadata_scrape_queue.{column} for item_id={item_id}: {e}"
         ))
@@ -1349,18 +1349,6 @@ pub async fn finish_scrape_attempt(
     result: ScrapeResult<'_>,
 ) -> DbResult<()> {
     finish_scrape_attempt_inner(pool, item_id, result).await
-}
-
-/// Record catch-up entity scrape history without deleting or mutating any
-/// unconsumed row in `metadata_scrape_queue`, and skipping settlement if a
-/// competing scan queue row arrived for the locked entity while catch-up ran.
-pub async fn finish_catch_up_attempt(
-    pool: &PgPool,
-    item_id: i64,
-    result: ScrapeResult<'_>,
-) -> DbResult<()> {
-    let _ = settle_scrape_attempt(pool, item_id, result, None, &QueueSettlement::CatchUp).await?;
-    Ok(())
 }
 
 async fn entity_has_competing_queue_row(

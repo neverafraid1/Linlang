@@ -1,7 +1,7 @@
 //! Resolve the representation before opening or decoding the source image.
 
 use super::{ApiError, ImageQuery, quoted_etag};
-use crate::middleware::etag::if_none_match_matches;
+use crate::middleware::etag::headers_if_none_match_matches;
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode, header},
@@ -166,17 +166,11 @@ pub(crate) fn not_modified_image_response_with_cache_control(
     etag_tag: &str,
     cache_control: &'static str,
 ) -> Option<Response> {
-    let condition = headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .map(|value| String::from_utf8_lossy(value.as_bytes()))
-        .collect::<Vec<_>>()
-        .join(",");
-    if condition.is_empty() {
+    if !headers.contains_key(header::IF_NONE_MATCH) {
         return None;
     }
     let expected = quoted_etag(etag_tag);
-    if !if_none_match_matches(&condition, &expected) {
+    if !headers_if_none_match_matches(headers, &expected) {
         return None;
     }
     Response::builder()

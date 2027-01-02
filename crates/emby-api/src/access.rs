@@ -3,7 +3,9 @@
 use emby_app::authentication::Accounts;
 #[cfg(test)]
 use emby_app::runtime::ClientNetworkConfig;
+use emby_app::runtime::ParsedNetwork;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use crate::error::{ApiError, ApiResult};
 use axum::http::{HeaderMap, StatusCode};
@@ -165,7 +167,7 @@ pub(crate) async fn require_admin_layer(
 fn parse_ip_header_bytes(
     headers: &HeaderMap,
     header_name: &str,
-    local_networks: &[String],
+    local_networks: &[ParsedNetwork],
 ) -> (bool, Option<IpAddr>) {
     let mut present = false;
     let mut parsed = Vec::new();
@@ -188,7 +190,7 @@ fn parse_ip_header_bytes(
 
 fn parse_rfc7239_forwarded_bytes(
     headers: &HeaderMap,
-    local_networks: &[String],
+    local_networks: &[ParsedNetwork],
 ) -> (bool, Option<IpAddr>) {
     let mut present = false;
     let mut parsed = Vec::new();
@@ -236,7 +238,10 @@ fn parse_forwarded_ip_token(value: &str) -> Option<IpAddr> {
     host.parse::<IpAddr>().ok()
 }
 
-fn select_client_ip_from_chain(chain: &[IpAddr], local_networks: &[String]) -> Option<IpAddr> {
+fn select_client_ip_from_chain(
+    chain: &[IpAddr],
+    local_networks: &[ParsedNetwork],
+) -> Option<IpAddr> {
     // Standard reverse proxies (Nginx `$proxy_add_x_forwarded_for`, Caddy,
     // Traefik, HAProxy) append each peer IP on the right. Walk right-to-left
     // skipping local/private/CGNAT and configured `local_networks` proxy hops
@@ -278,7 +283,7 @@ pub(crate) fn resolve_client_ip_with_networks(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     is_behind_proxy: bool,
-    local_networks: &[String],
+    local_networks: &[ParsedNetwork],
 ) -> Option<IpAddr> {
     if !is_behind_proxy {
         return peer_ip;
@@ -311,7 +316,7 @@ pub(crate) fn resolve_client_network_with_networks(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     is_behind_proxy: bool,
-    local_networks: &[String],
+    local_networks: &[ParsedNetwork],
 ) -> ResolvedClientNetwork {
     let ip = resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, local_networks)
         .map(|addr| addr.to_canonical());
@@ -319,7 +324,7 @@ pub(crate) fn resolve_client_network_with_networks(
     ResolvedClientNetwork { ip, is_lan }
 }
 
-pub(crate) async fn network_settings(state: &Accounts) -> ApiResult<(bool, Vec<String>)> {
+pub(crate) async fn network_settings(state: &Accounts) -> ApiResult<(bool, Arc<[ParsedNetwork]>)> {
     let config = state.network_settings().await?;
     Ok((config.is_behind_proxy, config.local_networks))
 }
@@ -328,10 +333,14 @@ pub(crate) async fn resolve_request_ip_string(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> Option<String> {
-    let (is_behind_proxy, local_networks) =
-        network_settings(state).await.unwrap_or((false, Vec::new()));
-    resolve_client_ip_with_networks(headers, peer_ip, is_behind_proxy, &local_networks)
-        .map(|ip| ip.to_canonical().to_string())
+    let policy = state.network_settings().await.unwrap_or_default();
+    resolve_client_ip_with_networks(
+        headers,
+        peer_ip,
+        policy.is_behind_proxy,
+        &policy.local_networks,
+    )
+    .map(|ip| ip.to_canonical().to_string())
 }
 
 pub(crate) async fn resolve_client_network(
@@ -340,9 +349,14 @@ pub(crate) async fn resolve_client_network(
     peer_ip: Option<IpAddr>,
 ) -> (Option<IpAddr>, bool) {
     // Best-effort classification only, never used to authorize a request.
-    match network_settings(state).await {
-        Ok((proxy, networks)) => {
-            let resolved = resolve_client_network_with_networks(headers, peer_ip, proxy, &networks);
+    match state.network_settings().await {
+        Ok(policy) => {
+            let resolved = resolve_client_network_with_networks(
+                headers,
+                peer_ip,
+                policy.is_behind_proxy,
+                &policy.local_networks,
+            );
             (resolved.ip, resolved.is_lan)
         }
         Err(error) => {
@@ -398,81 +412,19 @@ pub(crate) async fn resolve_remote_bitrate_cap(
 }
 
 /// Emby treats IPv4-mapped addresses as IPv6 for both built-in and configured ranges.
-pub(super) fn is_in_endpoint_network(client_ip: Option<IpAddr>, local_networks: &[String]) -> bool {
-    matches_local_networks(client_ip, local_networks, NetworkMatch::SameFamily)
+pub(super) fn is_in_endpoint_network(
+    client_ip: Option<IpAddr>,
+    local_networks: &[ParsedNetwork],
+) -> bool {
+    emby_app::runtime::is_endpoint_ip_in_networks(client_ip, local_networks)
 }
 
 /// Direct links use IPv4 LAN rules for mapped clients on dual-stack sockets.
-pub(crate) fn is_in_local_network(client_ip: Option<IpAddr>, local_networks: &[String]) -> bool {
-    matches_local_networks(
-        client_ip.map(|ip| ip.to_canonical()),
-        local_networks,
-        NetworkMatch::AllowMappedIpv4,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum NetworkMatch {
-    SameFamily,
-    AllowMappedIpv4,
-}
-
-fn matches_local_networks(
+pub(crate) fn is_in_local_network(
     client_ip: Option<IpAddr>,
-    local_networks: &[String],
-    mode: NetworkMatch,
+    local_networks: &[ParsedNetwork],
 ) -> bool {
-    client_ip.is_some_and(|ip| {
-        is_local_network_address(ip)
-            || local_networks
-                .iter()
-                .any(|network| ip_matches_network(ip, network, mode))
-    })
-}
-
-fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
-}
-
-fn is_local_network_address(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || is_cgnat_ipv4(ip)
-        }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-    }
-}
-
-fn ip_matches_network(ip: IpAddr, configured: &str, mode: NetworkMatch) -> bool {
-    let (network, prefix) = configured.split_once('/').unwrap_or((configured, ""));
-    let Ok(network) = network.trim().parse::<IpAddr>() else {
-        return false;
-    };
-    // Only direct links compare canonical IPv4 clients with explicitly mapped
-    // IPv6 networks. Keep the network's original 128-bit prefix length.
-    let ip = match (mode, ip, network) {
-        (NetworkMatch::AllowMappedIpv4, IpAddr::V4(ip), IpAddr::V6(net))
-            if net.to_ipv4_mapped().is_some() =>
-        {
-            IpAddr::V6(ip.to_ipv6_mapped())
-        }
-        _ => ip,
-    };
-    if prefix.is_empty() {
-        return ip == network;
-    }
-    let Ok(prefix) = prefix.parse::<u32>() else {
-        return false;
-    };
-
-    // The common prefix can never exceed the address width.
-    let common_bits = match (ip, network) {
-        (IpAddr::V4(ip), IpAddr::V4(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
-        (IpAddr::V6(ip), IpAddr::V6(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
-        _ => return false,
-    };
-    prefix <= common_bits
+    emby_app::runtime::is_local_ip_in_networks(client_ip, local_networks)
 }
 
 pub fn emby_guid_format_error() -> ApiError {
@@ -885,7 +837,8 @@ mod tests {
         let v4 = "192.168.50.10".parse()?;
         let other_subnet = "192.168.51.10".parse()?;
         let v6 = "2001:db8::1".parse()?;
-        let matches = |ip, network| ip_matches_network(ip, network, NetworkMatch::SameFamily);
+        let matches =
+            |ip: IpAddr, network: &str| ParsedNetwork::from(network).matches_same_family(ip);
         assert!(matches(v4, "192.168.50.10"));
         assert!(matches(v4, "192.168.50.0/24"));
         assert!(!matches(other_subnet, "192.168.50.0/24"));
@@ -998,7 +951,7 @@ mod tests {
         );
 
         // Configured `local_networks` both authorize proxy peers and skip right-hand proxy hops.
-        let trusted_proxy_nets = vec!["203.0.113.0/24".to_string()];
+        let trusted_proxy_nets = vec![ParsedNetwork::from("203.0.113.0/24")];
         assert_eq!(
             resolve_client_ip_with_networks(
                 &headers,

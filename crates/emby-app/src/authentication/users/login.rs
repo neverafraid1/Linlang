@@ -92,7 +92,7 @@ pub async fn login(
         let has_active_ws = state.accounts.session_cache.has_live_session_ws(&row.id);
         let session = session_row_to_emby_json(
             &state.accounts.server_id,
-            row,
+            &row,
             &login.user.name,
             &member_names,
             login.session.internal_device_id,

@@ -3,17 +3,16 @@
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
-    extract::{Extension, Query, Request},
+    extract::Query,
     http::{StatusCode, header},
-    middleware::{Next, from_fn},
+    middleware::from_fn,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::access::require_admin;
-use crate::middleware::auth::AuthenticatedUser;
+use crate::access::require_admin_layer;
 
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
@@ -30,17 +29,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/Environment/Drives", get(list_drives))
         .route("/Environment/ParentPath", get(get_parent_path))
         .route("/Environment/NetworkDevices", get(list_network_devices))
-        .route_layer(from_fn(environment_admin))
-}
-
-// Enforce access before Axum parses a directory query or a JSON body.
-async fn environment_admin(
-    Extension(auth): Extension<AuthenticatedUser>,
-    request: Request,
-    next: Next,
-) -> ApiResult<Response> {
-    require_admin(&auth)?;
-    Ok(next.run(request).await)
+        .route_layer(from_fn(require_admin_layer))
 }
 
 #[derive(Deserialize, Default)]
@@ -367,7 +356,8 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::{AuthenticatedUser, directory_not_found_response, file_not_found_response};
+    use super::{directory_not_found_response, file_not_found_response};
+    use crate::middleware::auth::AuthenticatedUser;
 
     fn routes(admin: bool) -> Router {
         super::router().layer(Extension(AuthenticatedUser {

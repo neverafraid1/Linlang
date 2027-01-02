@@ -6,15 +6,25 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Extension, RawQuery, State},
+    middleware::from_fn,
     routing::{get, post},
 };
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
 use serde_json::Value;
 
-use crate::access::AdminUser;
+use crate::access::require_admin_layer;
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::clouddrive::admin::{CloudDriveAdmin, NotifyFolderOutcome};
 pub fn router() -> Router<CloudDriveAdmin> {
+    let admin = Router::new()
+        // Linlang administrator configuration & connection test endpoints
+        .route(
+            "/Linlang/CloudDrive/Config",
+            get(get_config).post(post_config),
+        )
+        .route("/Linlang/CloudDrive/Test", post(test_connection))
+        .route_layer(from_fn(require_admin_layer));
+
     Router::new()
         // 8 official Emby-compatible CloudDrive2 plugin endpoints ([Authenticated])
         .route("/CloudDrive/Info", get(get_info))
@@ -28,12 +38,7 @@ pub fn router() -> Router<CloudDriveAdmin> {
             post(notify_folder_changed),
         )
         .route("/CloudDrive/PlaybackDirect", post(playback_direct))
-        // Linlang administrator configuration & connection test endpoints
-        .route(
-            "/Linlang/CloudDrive/Config",
-            get(get_config).post(post_config),
-        )
-        .route("/Linlang/CloudDrive/Test", post(test_connection))
+        .merge(admin)
 }
 
 /// Case-insensitive Emby query parameter extractor supporting form `+` decoding,
@@ -172,16 +177,12 @@ async fn playback_direct(
     Ok(Json(state.direct_for(&auth, &path, direct).await?))
 }
 
-async fn get_config(
-    State(state): State<CloudDriveAdmin>,
-    _admin: AdminUser,
-) -> ApiResult<Json<CloudDriveConfigView>> {
+async fn get_config(State(state): State<CloudDriveAdmin>) -> ApiResult<Json<CloudDriveConfigView>> {
     Ok(Json(state.config(None).await?))
 }
 
 async fn post_config(
     State(state): State<CloudDriveAdmin>,
-    _admin: AdminUser,
     Json(patch): Json<UpdateCloudDriveConfigPayload>,
 ) -> ApiResult<Json<CloudDriveConfigView>> {
     Ok(Json(state.config(Some(patch)).await?))
@@ -189,7 +190,6 @@ async fn post_config(
 
 async fn test_connection(
     State(state): State<CloudDriveAdmin>,
-    _admin: AdminUser,
     body: Bytes,
 ) -> ApiResult<Json<CloudDriveTestResult>> {
     Ok(Json(state.test(&body).await?))

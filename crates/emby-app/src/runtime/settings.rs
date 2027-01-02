@@ -2,6 +2,170 @@
 use super::*;
 use crate::configuration::fields::{Flag, NetworkList, Scalar};
 use emby_core::error::{DomainError, DomainResult};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::LazyLock;
+
+static EMPTY_PARSED_NETWORKS: LazyLock<Arc<[ParsedNetwork]>> = LazyLock::new(|| Arc::from([]));
+
+fn arc_parsed_networks(entries: &[ParsedNetwork]) -> Arc<[ParsedNetwork]> {
+    if entries.is_empty() {
+        Arc::clone(&EMPTY_PARSED_NETWORKS)
+    } else {
+        Arc::from(entries)
+    }
+}
+
+/// Pre-parsed IPv4/IPv6 host or CIDR prefix range for zero-allocation per-request matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParsedNetwork {
+    V4 {
+        network_bits: u32,
+        prefix: u8,
+    },
+    V6 {
+        network_bits: u128,
+        prefix: u8,
+        ipv4_mapped: bool,
+    },
+    Invalid,
+}
+
+impl ParsedNetwork {
+    pub fn parse_strict(entry: &str) -> Option<Self> {
+        let (ip, prefix) = match entry.split_once('/') {
+            None => (entry, None),
+            Some((ip, bits)) if !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit()) => {
+                let bits = bits.parse::<u8>().ok()?;
+                (ip, Some(bits))
+            }
+            _ => return None,
+        };
+        match ip.parse::<IpAddr>().ok()? {
+            IpAddr::V4(addr) => {
+                let prefix = prefix.unwrap_or(32);
+                (prefix <= 32).then_some(Self::V4 {
+                    network_bits: addr.to_bits(),
+                    prefix,
+                })
+            }
+            IpAddr::V6(addr) => {
+                let prefix = prefix.unwrap_or(128);
+                (prefix <= 128).then_some(Self::V6 {
+                    network_bits: addr.to_bits(),
+                    prefix,
+                    ipv4_mapped: addr.to_ipv4_mapped().is_some(),
+                })
+            }
+        }
+    }
+
+    pub fn matches_same_family(self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (
+                Self::V4 {
+                    network_bits,
+                    prefix,
+                },
+                IpAddr::V4(addr),
+            ) => (addr.to_bits() ^ network_bits).leading_zeros() >= u32::from(prefix),
+            (
+                Self::V6 {
+                    network_bits,
+                    prefix,
+                    ..
+                },
+                IpAddr::V6(addr),
+            ) => (addr.to_bits() ^ network_bits).leading_zeros() >= u32::from(prefix),
+            _ => false,
+        }
+    }
+
+    pub fn matches_allow_mapped_ipv4(self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (
+                Self::V6 {
+                    network_bits,
+                    prefix,
+                    ipv4_mapped: true,
+                },
+                IpAddr::V4(addr),
+            ) => {
+                let mapped = addr.to_ipv6_mapped().to_bits();
+                (mapped ^ network_bits).leading_zeros() >= u32::from(prefix)
+            }
+            _ => self.matches_same_family(ip),
+        }
+    }
+}
+
+impl From<&str> for ParsedNetwork {
+    fn from(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let normalized = match trimmed.split_once('/') {
+            Some((ip, bits)) => {
+                let ip_trimmed = ip.trim();
+                if ip_trimmed.len() == ip.len() {
+                    Self::parse_strict(trimmed)
+                } else {
+                    Self::parse_strict(&format!("{ip_trimmed}/{bits}"))
+                }
+            }
+            None => Self::parse_strict(trimmed),
+        };
+        normalized.unwrap_or(Self::Invalid)
+    }
+}
+
+impl From<String> for ParsedNetwork {
+    fn from(raw: String) -> Self {
+        Self::from(raw.as_str())
+    }
+}
+
+impl PartialEq<&str> for ParsedNetwork {
+    fn eq(&self, other: &&str) -> bool {
+        *self != Self::Invalid && *self == Self::from(*other)
+    }
+}
+
+/// O(1)-cloneable pre-parsed network policy snapshot shared across hot-path requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientNetworkPolicy {
+    pub is_behind_proxy: bool,
+    pub local_networks: Arc<[ParsedNetwork]>,
+    pub remote_ip_filter: Arc<[ParsedNetwork]>,
+    pub is_remote_ip_filter_blacklist: bool,
+}
+
+impl Default for ClientNetworkPolicy {
+    fn default() -> Self {
+        Self {
+            is_behind_proxy: false,
+            local_networks: Arc::clone(&EMPTY_PARSED_NETWORKS),
+            remote_ip_filter: Arc::clone(&EMPTY_PARSED_NETWORKS),
+            is_remote_ip_filter_blacklist: false,
+        }
+    }
+}
+
+impl ClientNetworkPolicy {
+    pub fn permits_ip(&self, ip: Option<IpAddr>) -> bool {
+        permits_remote_ip(
+            ip,
+            &self.local_networks,
+            &self.remote_ip_filter,
+            self.is_remote_ip_filter_blacklist,
+        )
+    }
+
+    pub fn is_local_ip(&self, ip: Option<IpAddr>) -> bool {
+        is_local_ip_in_networks(ip, &self.local_networks)
+    }
+
+    pub fn is_endpoint_network_ip(&self, ip: Option<IpAddr>) -> bool {
+        is_endpoint_ip_in_networks(ip, &self.local_networks)
+    }
+}
 
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
 #[derive(Default)]
@@ -29,35 +193,70 @@ impl RuntimeConfigStore {
         self.system_config_update_lock.clone().lock_owned().await
     }
 
-    pub(crate) async fn ui_culture(&self, db: &emby_db::PgPool) -> crate::AppResult<String> {
-        if let Some(culture) = self.read().await.ui_culture.clone() {
-            return Ok(culture);
+    async fn get_or_load_cached<C, S, Fut>(
+        &self,
+        mut read_slot: impl FnMut(&RuntimeConfig) -> Option<C>,
+        load: impl FnOnce() -> Fut,
+        write_slot: impl FnOnce(&mut RuntimeConfig, S) -> C,
+    ) -> crate::AppResult<C>
+    where
+        Fut: std::future::Future<Output = crate::AppResult<S>>,
+    {
+        if let Some(cached) = {
+            let rt = self.read().await;
+            read_slot(&rt)
+        } {
+            return Ok(cached);
         }
         let _update = self.lock_updates().await;
-        if let Some(culture) = self.read().await.ui_culture.clone() {
-            return Ok(culture);
+        if let Some(cached) = {
+            let rt = self.read().await;
+            read_slot(&rt)
+        } {
+            return Ok(cached);
         }
-        let value = emby_db::repo::settings::get(db, "ui_culture").await?;
-        let culture = value.unwrap_or_else(|| "zh-CN".to_owned());
-        self.write().await.ui_culture = Some(culture.clone());
-        Ok(culture)
+        let loaded = load().await?;
+        let mut rt = self.write().await;
+        Ok(write_slot(&mut rt, loaded))
+    }
+
+    pub(crate) async fn ui_culture(&self, db: &emby_db::PgPool) -> crate::AppResult<String> {
+        self.get_or_load_cached(
+            |rt| rt.ui_culture.clone(),
+            || async {
+                let value = emby_db::repo::settings::get(db, "ui_culture").await?;
+                Ok(value.unwrap_or_else(|| "zh-CN".to_owned()))
+            },
+            |rt, culture| {
+                rt.ui_culture = Some(culture.clone());
+                culture
+            },
+        )
+        .await
     }
 
     pub async fn client_network(
         &self,
         db: &emby_db::PgPool,
-    ) -> crate::AppResult<ClientNetworkConfig> {
-        if let Some(cached) = self.read().await.client_network.clone() {
-            return Ok(cached);
-        }
-        let _update = self.lock_updates().await;
-        if let Some(cached) = self.read().await.client_network.clone() {
-            return Ok(cached);
-        }
-        let settings = emby_db::repo::settings::get_values(db, &ClientNetworkConfig::KEYS).await?;
-        let config = ClientNetworkConfig::from_settings(&settings)?;
-        self.write().await.client_network = Some(config.clone());
-        Ok(config)
+    ) -> crate::AppResult<ClientNetworkPolicy> {
+        self.get_or_load_cached(
+            |rt| {
+                rt.client_network
+                    .as_ref()
+                    .map(ClientNetworkConfig::to_policy)
+            },
+            || async {
+                let settings =
+                    emby_db::repo::settings::get_values(db, &ClientNetworkConfig::KEYS).await?;
+                Ok(ClientNetworkConfig::from_settings(&settings)?)
+            },
+            |rt, config| {
+                let policy = config.to_policy();
+                rt.client_network = Some(config);
+                policy
+            },
+        )
+        .await
     }
 
     /// Returns the cached valid global remote bitrate limit if already loaded
@@ -75,16 +274,19 @@ impl RuntimeConfigStore {
     /// - `Some(Err(err))`: returns persisted configuration error (never degrades to 0)
     /// - `None`: loads from PostgreSQL under update serialization lock and caches the result
     pub async fn remote_client_bitrate_limit(&self, db: &emby_db::PgPool) -> crate::AppResult<u64> {
-        if let Some(cached) = self.read().await.remote_client_bitrate_limit.clone() {
-            return Ok(cached?);
-        }
-        let _update = self.lock_updates().await;
-        if let Some(cached) = self.read().await.remote_client_bitrate_limit.clone() {
-            return Ok(cached?);
-        }
-        let raw = emby_db::repo::settings::get(db, Scalar::BITRATE.key).await?;
-        let parsed = Scalar::BITRATE.decode(raw.as_deref());
-        self.write().await.remote_client_bitrate_limit = Some(parsed.clone());
+        let parsed = self
+            .get_or_load_cached(
+                |rt| rt.remote_client_bitrate_limit.clone(),
+                || async {
+                    let raw = emby_db::repo::settings::get(db, Scalar::BITRATE.key).await?;
+                    Ok(Scalar::BITRATE.decode(raw.as_deref()))
+                },
+                |rt, decoded| {
+                    rt.remote_client_bitrate_limit = Some(decoded.clone());
+                    decoded
+                },
+            )
+            .await?;
         Ok(parsed?)
     }
 
@@ -103,16 +305,19 @@ impl RuntimeConfigStore {
     /// - `Some(Err(err))`: returns persisted configuration error (never degrades to `true`)
     /// - `None`: loads from PostgreSQL under update serialization lock and caches the result
     pub async fn enable_remote_access(&self, db: &emby_db::PgPool) -> crate::AppResult<bool> {
-        if let Some(cached) = self.read().await.enable_remote_access.clone() {
-            return Ok(cached?);
-        }
-        let _update = self.lock_updates().await;
-        if let Some(cached) = self.read().await.enable_remote_access.clone() {
-            return Ok(cached?);
-        }
-        let raw = emby_db::repo::settings::get(db, Flag::REMOTE.key).await?;
-        let parsed = Flag::REMOTE.decode(raw.as_deref());
-        self.write().await.enable_remote_access = Some(parsed.clone());
+        let parsed = self
+            .get_or_load_cached(
+                |rt| rt.enable_remote_access.clone(),
+                || async {
+                    let raw = emby_db::repo::settings::get(db, Flag::REMOTE.key).await?;
+                    Ok(Flag::REMOTE.decode(raw.as_deref()))
+                },
+                |rt, decoded| {
+                    rt.enable_remote_access = Some(decoded.clone());
+                    decoded
+                },
+            )
+            .await?;
         Ok(parsed?)
     }
 }
@@ -196,98 +401,126 @@ impl ClientNetworkConfig {
     ];
 
     pub(crate) fn valid_network(entry: &str) -> bool {
-        let (ip, prefix) = match entry.split_once('/') {
-            None => (entry, None),
-            Some((ip, bits)) if bits.bytes().all(|b| b.is_ascii_digit()) => {
-                let Ok(bits) = bits.parse::<u8>() else {
-                    return false;
-                };
-                (ip, Some(bits))
-            }
-            _ => return false,
-        };
-        ip.parse::<std::net::IpAddr>().is_ok_and(|addr| {
-            prefix.is_none_or(|bits| bits <= if addr.is_ipv4() { 32 } else { 128 })
-        })
+        ParsedNetwork::parse_strict(entry).is_some()
     }
 
     pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
-        let mut local_networks = NetworkList::ADDRESSES.read(settings)?;
-        local_networks.extend(NetworkList::SUBNETS.read(settings)?);
+        let is_behind_proxy = Flag::PROXY.read(settings)?;
+        let mut local_networks = NetworkList::ADDRESSES.read_parsed(settings)?;
+        local_networks.extend(NetworkList::SUBNETS.read_parsed(settings)?);
+        let remote_ip_filter = NetworkList::FILTER.read_parsed(settings)?;
+        let is_remote_ip_filter_blacklist = Flag::BLACKLIST.read(settings)?;
+        let policy = ClientNetworkPolicy {
+            is_behind_proxy,
+            local_networks: arc_parsed_networks(&local_networks),
+            remote_ip_filter: arc_parsed_networks(&remote_ip_filter),
+            is_remote_ip_filter_blacklist,
+        };
         Ok(Self {
-            is_behind_proxy: Flag::PROXY.read(settings)?,
+            is_behind_proxy,
             local_networks,
-            remote_ip_filter: NetworkList::FILTER.read(settings)?,
-            is_remote_ip_filter_blacklist: Flag::BLACKLIST.read(settings)?,
+            remote_ip_filter,
+            is_remote_ip_filter_blacklist,
+            cached_policy: Some(policy),
         })
+    }
+
+    pub fn to_policy(&self) -> ClientNetworkPolicy {
+        if let Some(policy) = &self.cached_policy
+            && policy.is_behind_proxy == self.is_behind_proxy
+            && policy.is_remote_ip_filter_blacklist == self.is_remote_ip_filter_blacklist
+            && policy.local_networks.as_ref() == self.local_networks.as_slice()
+            && policy.remote_ip_filter.as_ref() == self.remote_ip_filter.as_slice()
+        {
+            return policy.clone();
+        }
+        ClientNetworkPolicy {
+            is_behind_proxy: self.is_behind_proxy,
+            local_networks: arc_parsed_networks(&self.local_networks),
+            remote_ip_filter: arc_parsed_networks(&self.remote_ip_filter),
+            is_remote_ip_filter_blacklist: self.is_remote_ip_filter_blacklist,
+        }
     }
 
     /// A nonempty filter requires a resolved address even in blacklist mode.
     /// Invalid forwarding evidence must never allow bypassing a deny rule.
-    pub fn permits_ip(&self, ip: Option<std::net::IpAddr>) -> bool {
-        if self.remote_ip_filter.is_empty() || self.is_local_ip(ip) {
-            return true;
-        }
-        ip.is_some_and(|ip| {
-            let matched = self
-                .remote_ip_filter
-                .iter()
-                .any(|entry| ip_matches_local_network(ip.to_canonical(), entry));
-            matched != self.is_remote_ip_filter_blacklist
-        })
+    pub fn permits_ip(&self, ip: Option<IpAddr>) -> bool {
+        permits_remote_ip(
+            ip,
+            &self.local_networks,
+            &self.remote_ip_filter,
+            self.is_remote_ip_filter_blacklist,
+        )
     }
 
-    pub fn is_local_ip(&self, ip: Option<std::net::IpAddr>) -> bool {
-        ip.map(|addr| addr.to_canonical()).is_some_and(|addr| {
-            is_local_network_address(addr)
-                || self
-                    .local_networks
-                    .iter()
-                    .any(|network| ip_matches_local_network(addr, network))
-        })
+    pub fn is_local_ip(&self, ip: Option<IpAddr>) -> bool {
+        is_local_ip_in_networks(ip, &self.local_networks)
+    }
+
+    pub fn is_endpoint_network_ip(&self, ip: Option<IpAddr>) -> bool {
+        is_endpoint_ip_in_networks(ip, &self.local_networks)
     }
 }
 
-fn is_cgnat_ipv4(ip: std::net::Ipv4Addr) -> bool {
+fn permits_remote_ip(
+    ip: Option<IpAddr>,
+    local_networks: &[ParsedNetwork],
+    remote_ip_filter: &[ParsedNetwork],
+    is_blacklist: bool,
+) -> bool {
+    if remote_ip_filter.is_empty() || is_local_ip_in_networks(ip, local_networks) {
+        return true;
+    }
+    ip.is_some_and(|ip| {
+        let canonical = ip.to_canonical();
+        let matched = remote_ip_filter
+            .iter()
+            .any(|entry| entry.matches_allow_mapped_ipv4(canonical));
+        matched != is_blacklist
+    })
+}
+
+fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
 }
 
-fn is_local_network_address(ip: std::net::IpAddr) -> bool {
+pub fn is_local_network_address(ip: IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(ip) => {
+        IpAddr::V4(ip) => {
             ip.is_private() || ip.is_loopback() || ip.is_link_local() || is_cgnat_ipv4(ip)
         }
-        std::net::IpAddr::V6(ip) => {
-            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-        }
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
     }
 }
 
-fn ip_matches_local_network(ip: std::net::IpAddr, configured: &str) -> bool {
-    use std::net::IpAddr;
-    let (network, prefix) = configured.split_once('/').unwrap_or((configured, ""));
-    let Ok(network) = network.trim().parse::<IpAddr>() else {
-        return false;
-    };
-    let ip = match (ip, network) {
-        (IpAddr::V4(ip), IpAddr::V6(net)) if net.to_ipv4_mapped().is_some() => {
-            IpAddr::V6(ip.to_ipv6_mapped())
-        }
-        _ => ip,
-    };
-    if prefix.is_empty() {
-        return ip == network;
-    }
-    let Ok(prefix) = prefix.parse::<u32>() else {
-        return false;
-    };
-    let common_bits = match (ip, network) {
-        (IpAddr::V4(ip), IpAddr::V4(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
-        (IpAddr::V6(ip), IpAddr::V6(network)) => (ip.to_bits() ^ network.to_bits()).leading_zeros(),
-        _ => return false,
-    };
-    prefix <= common_bits
+/// Direct links, proxy trust, and LAN/WAN classification canonicalize IPv4-mapped
+/// IPv6 peers and match both IPv4 ranges and explicitly mapped IPv6 ranges.
+pub fn is_local_ip_in_networks(
+    client_ip: Option<IpAddr>,
+    local_networks: &[ParsedNetwork],
+) -> bool {
+    client_ip.is_some_and(|ip| {
+        let addr = ip.to_canonical();
+        is_local_network_address(addr)
+            || local_networks
+                .iter()
+                .any(|network| network.matches_allow_mapped_ipv4(addr))
+    })
+}
+
+/// Emby `/System/Endpoint` preserves the socket address family (treating IPv4-mapped
+/// IPv6 addresses as IPv6 for both built-in and configured ranges).
+pub fn is_endpoint_ip_in_networks(
+    client_ip: Option<IpAddr>,
+    local_networks: &[ParsedNetwork],
+) -> bool {
+    client_ip.is_some_and(|addr| {
+        is_local_network_address(addr)
+            || local_networks
+                .iter()
+                .any(|network| network.matches_same_family(addr))
+    })
 }
 
 const NETWORK_SERVICES: [&str; 3] = ["http_proxy", Flag::DISCOVERY.key, "discovery_advertise_url"];

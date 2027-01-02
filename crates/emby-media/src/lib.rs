@@ -6,6 +6,7 @@ pub mod bif;
 pub mod chapters;
 pub mod command;
 pub mod hardware;
+pub mod local_file;
 pub mod markers;
 pub mod playback;
 pub mod probe;

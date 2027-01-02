@@ -211,117 +211,20 @@ pub(in crate::browse::items) fn csv_or_pipe_values(value: Option<&str>) -> Vec<S
         .collect()
 }
 
-const STABLE_NUMERIC_ID_MODULUS: i64 = 2_147_483_647;
-
-fn collect_matching_genre_spellings(
-    spellings: Vec<String>,
-    parsed_ids: &[i64],
-    matched_hash_ids: &mut std::collections::HashSet<i64>,
-    resolved_names: &mut Vec<String>,
+fn merge_resolved_facet_names(
+    names: &mut Vec<String>,
+    resolved: Vec<String>,
+    force_empty: &mut bool,
 ) {
-    for name in spellings {
-        let numeric = stable_numeric_id(&format!("genre:{name}"));
-        if parsed_ids.binary_search(&numeric).is_ok() {
-            matched_hash_ids.insert(numeric);
-            if !resolved_names.contains(&name) {
-                resolved_names.push(name);
+    if resolved.is_empty() && names.is_empty() {
+        *force_empty = true;
+    } else {
+        for name in resolved {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }
-}
-
-fn unresolved_genre_hashes(ids: &[i64], indexed: &[(i64, String)]) -> Vec<i64> {
-    let resolved: std::collections::HashSet<_> = indexed.iter().map(|(id, _)| *id).collect();
-    ids.iter()
-        .copied()
-        .filter(|id| (0..STABLE_NUMERIC_ID_MODULUS).contains(id) && !resolved.contains(id))
-        .collect()
-}
-
-/// Resolve `GenreIds` via indexed `taxonomy_items` first, then narrow any
-/// unresolved stable-hash fallback to the current request scope before falling
-/// back to the full visible catalog (matching `studio_names_by_ids`).
-async fn resolve_genre_names_by_ids(
-    state: &Browse,
-    access: &UserAccessContext,
-    query: &ItemQuery,
-    parsed_ids: &[i64],
-) -> AppResult<Vec<String>> {
-    if parsed_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let indexed = emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, parsed_ids).await?;
-    let hash_candidate_ids = unresolved_genre_hashes(parsed_ids, &indexed);
-    let mut resolved_names: Vec<_> = indexed.into_iter().map(|(_, name)| name).collect();
-    if hash_candidate_ids.is_empty() {
-        return Ok(resolved_names);
-    }
-
-    let visible = access.visible_library_ids.as_slice();
-    let scoped_libraries: Vec<i64> = match (&query.library_id, &query.library_ids) {
-        (Some(id), _) if visible.contains(id) => vec![*id],
-        (Some(_), _) => return Ok(resolved_names),
-        (None, Some(ids)) => ids
-            .iter()
-            .copied()
-            .filter(|id| visible.contains(id))
-            .collect(),
-        (None, None) => visible.to_vec(),
-    };
-    let parent = query
-        .series_id
-        .or(query.season_id)
-        .map(|id| (id, true))
-        .or_else(|| query.parent_id.map(|id| (id, false)));
-    let include = query
-        .item_types
-        .as_deref()
-        .unwrap_or(query.item_type.as_slice());
-    let types: Vec<&str> = emby_catalog::taxonomy::VIDEO_ITEM_TYPES
-        .iter()
-        .copied()
-        .filter(|kind| include.is_empty() || include.iter().any(|v| v.as_str() == *kind))
-        .collect();
-
-    let mut matched_hash_ids = std::collections::HashSet::new();
-    if !scoped_libraries.is_empty() && !types.is_empty() {
-        let scoped_spellings = emby_db::repo::taxonomy::visible_facet_spellings(
-            &state.db,
-            emby_db::repo::taxonomy::TaxonomyKind::Genres,
-            &types,
-            &scoped_libraries,
-            parent,
-            access.visibility_policy(),
-        )
-        .await?;
-        collect_matching_genre_spellings(
-            scoped_spellings,
-            &hash_candidate_ids,
-            &mut matched_hash_ids,
-            &mut resolved_names,
-        );
-    }
-    let scoped = scoped_libraries.as_slice() != visible
-        || parent.is_some()
-        || types != emby_catalog::taxonomy::VIDEO_ITEM_TYPES;
-    let has_unresolved_hash = hash_candidate_ids
-        .iter()
-        .any(|id| !matched_hash_ids.contains(id));
-    if scoped && has_unresolved_hash {
-        let all_genres = crate::browse::taxonomy::visible_facet_spellings(
-            state,
-            access,
-            emby_db::repo::taxonomy::TaxonomyKind::Genres,
-        )
-        .await?;
-        collect_matching_genre_spellings(
-            all_genres,
-            &hash_candidate_ids,
-            &mut matched_hash_ids,
-            &mut resolved_names,
-        );
-    }
-    Ok(resolved_names)
 }
 
 /// Shared filter application for both `/Items` and `/Users/{user_id}/Items`.
@@ -369,22 +272,10 @@ pub(super) async fn apply_shared_items_query_filters(
     let mut genres = csv_or_pipe_values(q.genres.as_deref());
     let genre_id_tokens = csv_or_pipe_values(q.genre_ids.as_deref());
     if !genre_id_tokens.is_empty() && !query.force_empty {
-        let mut parsed_ids: Vec<i64> = genre_id_tokens
-            .iter()
-            .filter_map(|token| parse_media_id(token))
-            .collect();
-        parsed_ids.sort_unstable();
-        parsed_ids.dedup();
-        let resolved_names = resolve_genre_names_by_ids(state, access, query, &parsed_ids).await?;
-        if resolved_names.is_empty() && genres.is_empty() {
-            query.force_empty = true;
-        } else {
-            for name in resolved_names {
-                if !genres.contains(&name) {
-                    genres.push(name);
-                }
-            }
-        }
+        let resolved =
+            crate::browse::taxonomy::genre_names_by_ids(state, access, query, &genre_id_tokens)
+                .await?;
+        merge_resolved_facet_names(&mut genres, resolved, &mut query.force_empty);
     }
     if !genres.is_empty() {
         query.genres = Some(genres);
@@ -393,14 +284,10 @@ pub(super) async fn apply_shared_items_query_filters(
     let mut studios = csv_or_pipe_values(q.studios.as_deref());
     let studio_id_tokens = csv_or_pipe_values(q.studio_ids.as_deref());
     if !studio_id_tokens.is_empty() && !query.force_empty {
-        let resolved_studios =
+        let resolved =
             crate::browse::taxonomy::studio_names_by_ids(state, access, query, &studio_id_tokens)
                 .await?;
-        if resolved_studios.is_empty() && studios.is_empty() {
-            query.force_empty = true;
-        } else {
-            studios.extend(resolved_studios);
-        }
+        merge_resolved_facet_names(&mut studios, resolved, &mut query.force_empty);
     }
     if !studios.is_empty() {
         query.studios = Some(studios);
@@ -547,24 +434,5 @@ pub(in crate::browse::items) fn external_list_filters_from_items_query(
         limit: query.limit.take(),
         local_only: false,
         metadata: query,
-    }
-}
-
-#[cfg(test)]
-mod genre_tests {
-    use super::*;
-
-    #[test]
-    fn scoped_hash_completes_mixed_ids_without_full_catalog_fallback() {
-        let hash = stable_numeric_id("genre:Drama");
-        let indexed = [(42, "Comedy".to_owned())];
-        let pending = unresolved_genre_hashes(&[42, hash], &indexed);
-        assert_eq!(pending, [hash]);
-        let mut matched = std::collections::HashSet::new();
-        let mut names = vec!["Comedy".to_owned()];
-        collect_matching_genre_spellings(vec!["Drama".into()], &pending, &mut matched, &mut names);
-        assert!(pending.iter().all(|id| matched.contains(id)));
-        assert_eq!(names, ["Comedy", "Drama"]);
-        assert_eq!(unresolved_genre_hashes(&[42, 99], &indexed), [99]);
     }
 }

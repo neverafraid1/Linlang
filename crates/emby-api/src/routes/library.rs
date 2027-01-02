@@ -1,9 +1,5 @@
 //! Emby library administration endpoints.
-use crate::{
-    access::{AdminUser, require_admin_layer},
-    error::ApiResult,
-    middleware::auth::AuthenticatedUser,
-};
+use crate::{access::require_admin_layer, error::ApiResult, middleware::auth::AuthenticatedUser};
 use axum::{
     Json, Router,
     extract::{Extension, Query, State},
@@ -69,7 +65,6 @@ pub fn router() -> Router<LibraryAdmin> {
 }
 async fn refresh_library(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Query(query): Query<RefreshLibraryQuery>,
 ) -> ApiResult<impl IntoResponse> {
     folders::refresh_library(&state, query).await?;
@@ -77,7 +72,7 @@ async fn refresh_library(
 }
 async fn media_updated(
     State(state): State<LibraryAdmin>,
-    AdminUser(auth): AdminUser,
+    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     folders::media_updated(&state, auth.user_id, body).await?;
@@ -91,33 +86,20 @@ async fn get_media_folders(
         folders::get_media_folders(&state, auth.user_id).await?,
     ))
 }
-async fn get_physical_paths(
-    State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn get_physical_paths(State(state): State<LibraryAdmin>) -> ApiResult<impl IntoResponse> {
     Ok(Json(folders::get_physical_paths(&state).await?))
 }
-async fn get_selectable_folders(
-    State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn get_selectable_folders(State(state): State<LibraryAdmin>) -> ApiResult<impl IntoResponse> {
     Ok(Json(folders::get_selectable_folders(&state).await?))
 }
-async fn get_virtual_folders(
-    State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn get_virtual_folders(State(state): State<LibraryAdmin>) -> ApiResult<impl IntoResponse> {
     Ok(Json(folders::get_virtual_folders(&state).await?))
 }
-async fn query_virtual_folders(
-    State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
-) -> ApiResult<impl IntoResponse> {
+async fn query_virtual_folders(State(state): State<LibraryAdmin>) -> ApiResult<impl IntoResponse> {
     Ok(Json(folders::query_virtual_folders(&state).await?))
 }
 async fn create_virtual_folder(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Query(q): Query<CreateVirtualFolderQuery>,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
@@ -126,7 +108,6 @@ async fn create_virtual_folder(
 }
 async fn delete_virtual_folder(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Query(q): Query<DeleteVirtualFolderQuery>,
 ) -> ApiResult<impl IntoResponse> {
     folders::delete_virtual_folder(&state, q).await?;
@@ -134,7 +115,6 @@ async fn delete_virtual_folder(
 }
 async fn rename_virtual_folder(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     folders::rename_virtual_folder(&state, body).await?;
@@ -142,7 +122,6 @@ async fn rename_virtual_folder(
 }
 async fn add_virtual_folder_path(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     folders::add_virtual_folder_path(&state, body).await?;
@@ -150,7 +129,6 @@ async fn add_virtual_folder_path(
 }
 async fn remove_virtual_folder_path(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Query(q): Query<RemovePathQuery>,
     body: Option<Json<Value>>,
 ) -> ApiResult<impl IntoResponse> {
@@ -159,7 +137,6 @@ async fn remove_virtual_folder_path(
 }
 async fn update_virtual_folder_path(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     folders::update_virtual_folder_path(&state, body).await?;
@@ -167,7 +144,6 @@ async fn update_virtual_folder_path(
 }
 async fn update_library_options(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     folders::update_library_options(&state, body).await?;
@@ -175,7 +151,6 @@ async fn update_library_options(
 }
 async fn remove_virtual_folder_path_post(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult<impl IntoResponse> {
     folders::remove_virtual_folder_path(&state, RemovePathQuery::default(), Some(body)).await?;

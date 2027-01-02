@@ -334,7 +334,7 @@ pub(super) fn parse_playback_info_request(
     body: &[u8],
 ) -> (PlaybackInfoRequestBody, Value) {
     let is_json = headers
-        .get(header::CONTENT_TYPE)
+        .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));

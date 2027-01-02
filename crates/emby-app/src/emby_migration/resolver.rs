@@ -34,24 +34,23 @@ pub(super) struct SourceMediaDescriptor {
 }
 
 impl SourceMediaDescriptor {
-    pub(super) fn from_value(item: &Value) -> Option<Self> {
-        let item_type = string_field(item, "Type").unwrap_or_else(|| "Video".into());
-        let index_number = i32_field(item, "IndexNumber");
+    pub(super) fn from_value(mut item: Value) -> Option<Self> {
+        let source_item_id = take_string_field(&mut item, "Id")?;
+        let item_type = take_string_field(&mut item, "Type").unwrap_or_else(|| "Video".into());
+        let index_number = i32_field(&item, "IndexNumber");
         let index_number_end = emby_core::episode_range::EpisodeSpan::normalize_end(
             &item_type,
             index_number,
-            i32_field(item, "IndexNumberEnd"),
+            i32_field(&item, "IndexNumberEnd"),
         );
+        let parent_index_number = i32_field(&item, "ParentIndexNumber");
         Some(Self {
-            source_item_id: string_field(item, "Id")?,
+            source_item_id,
             item_type,
-            path: string_field(item, "Path"),
-            provider_ids: item
-                .get("ProviderIds")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-            series_id: string_field(item, "SeriesId"),
-            parent_index_number: i32_field(item, "ParentIndexNumber"),
+            path: take_string_field(&mut item, "Path"),
+            provider_ids: take_field(&mut item, "ProviderIds").unwrap_or_else(|| json!({})),
+            series_id: take_string_field(&mut item, "SeriesId"),
+            parent_index_number,
             index_number,
             index_number_end,
         })
@@ -73,6 +72,18 @@ impl SourceMediaDescriptor {
             self.index_number,
             self.index_number_end,
         )
+    }
+}
+
+impl AsRef<SourceMediaDescriptor> for SourceMediaDescriptor {
+    fn as_ref(&self) -> &SourceMediaDescriptor {
+        self
+    }
+}
+
+impl AsRef<SourceMediaDescriptor> for SourceUserItemState {
+    fn as_ref(&self) -> &SourceMediaDescriptor {
+        &self.media
     }
 }
 
@@ -102,23 +113,24 @@ impl SeriesProviderStore for SeriesProviderLookup<'_> {
 /// Batch-populates parent Series `ProviderIds` for any Season/Episode
 /// descriptors whose `series_id` is not yet cached. Entries beyond the
 /// bounded cache limit are returned for the current batch only.
-async fn ensure_series_providers(
+async fn ensure_series_providers<T: AsRef<SourceMediaDescriptor>>(
     source: &SourceEmby,
-    descriptors: &[SourceMediaDescriptor],
+    descriptors: &[T],
     cache: &mut HashMap<String, Value>,
 ) -> AppResult<HashMap<String, Value>> {
     ensure_series_providers_with_limit(source, descriptors, cache, MAX_SERIES_PROVIDER_IDS_CACHE)
         .await
 }
 
-async fn ensure_series_providers_with_limit(
+async fn ensure_series_providers_with_limit<T: AsRef<SourceMediaDescriptor>>(
     source: &SourceEmby,
-    descriptors: &[SourceMediaDescriptor],
+    descriptors: &[T],
     cache: &mut HashMap<String, Value>,
     limit: usize,
 ) -> AppResult<HashMap<String, Value>> {
     let mut missing: Vec<String> = descriptors
         .iter()
+        .map(AsRef::as_ref)
         .filter(|d| matches!(d.item_type.as_str(), "Season" | "Episode"))
         .filter_map(|d| d.series_id.as_ref())
         .filter(|sid| !cache.contains_key(*sid))
@@ -468,9 +480,9 @@ impl<'a> ResolverContext<'a> {
 
     /// Only the remote read is cancellable. Once started, all SQL reads
     /// finish together. Outer None means cancellation, inner None a miss.
-    pub(super) async fn resolve(
+    pub(super) async fn resolve<T: AsRef<SourceMediaDescriptor>>(
         &mut self,
-        descriptors: &[SourceMediaDescriptor],
+        descriptors: &[T],
         cancel_rx: &mut ImportCancellation,
     ) -> AppResult<Option<Vec<Option<ResolvedMediaRef>>>> {
         let fetch =
@@ -482,9 +494,9 @@ impl<'a> ResolverContext<'a> {
         Ok((!is_cancelled(cancel_rx)).then_some(resolved))
     }
 
-    pub(super) async fn container_refs(
+    pub(super) async fn container_refs<T: AsRef<SourceMediaDescriptor>>(
         &mut self,
-        descriptors: &[SourceMediaDescriptor],
+        descriptors: &[T],
         malformed: usize,
         cancel_rx: &mut ImportCancellation,
     ) -> AppResult<Option<(Vec<ResolvedMediaRef>, usize)>> {
@@ -497,9 +509,9 @@ impl<'a> ResolverContext<'a> {
     }
 }
 
-async fn resolve_media_batch(
+async fn resolve_media_batch<T: AsRef<SourceMediaDescriptor>>(
     resolver: &ResolverContext<'_>,
-    descriptors: &[SourceMediaDescriptor],
+    descriptors: &[T],
     series_provider_overflow: &HashMap<String, Value>,
 ) -> AppResult<Vec<Option<ResolvedMediaRef>>> {
     let ImportContext {
@@ -525,7 +537,8 @@ async fn resolve_media_batch(
     let mut direct_provider_queries = Vec::new();
     let mut tv_series_provider_queries = Vec::new();
 
-    for d in descriptors {
+    for item in descriptors {
+        let d = item.as_ref();
         if source_item_targets.contains_key(&d.source_item_id) {
             continue;
         }
@@ -576,6 +589,7 @@ async fn resolve_media_batch(
 
     let selections: Vec<_> = descriptors
         .iter()
+        .map(AsRef::as_ref)
         .map(|d| match source_item_targets.get(&d.source_item_id) {
             Some(&id) => Selection::Cached(id),
             None => index.select(d, mappings, &series_provider_cache),
@@ -589,7 +603,7 @@ async fn resolve_media_batch(
     Ok(selections
         .into_iter()
         .zip(descriptors)
-        .map(|(selection, d)| selection.resolve(d, &series_provider_cache, &targets))
+        .map(|(selection, item)| selection.resolve(item.as_ref(), &series_provider_cache, &targets))
         .collect())
 }
 
@@ -733,7 +747,7 @@ mod tests {
     #[test]
     fn span_matches_without_direct_ids_but_keeps_series_and_coordinates()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut descriptor = SourceMediaDescriptor::from_value(&json!({
+        let mut descriptor = SourceMediaDescriptor::from_value(json!({
             "Id":"episode", "Type":"Episode", "SeriesId":"series",
             "ProviderIds":{"Tmdb":"101"}, "ParentIndexNumber":1,
             "IndexNumber":1, "IndexNumberEnd":2
@@ -840,7 +854,7 @@ mod tests {
             content_id: 4,
             provider_ids: json!({"Tmdb":"77"}),
         };
-        let mut descriptor = SourceMediaDescriptor::from_value(&json!({
+        let mut descriptor = SourceMediaDescriptor::from_value(json!({
             "Id":"hd", "Type":"Movie", "Path":"/old/file.mkv", "ProviderIds":{"Tmdb":"77"}
         }))
         .ok_or("missing descriptor")?;
@@ -1008,7 +1022,7 @@ mod tests {
             cached: &cache,
             overflow: &overflow,
         };
-        let ep = SourceMediaDescriptor::from_value(&json!({
+        let ep = SourceMediaDescriptor::from_value(json!({
             "Id": "ep-3",
             "Type": "Episode",
             "SeriesId": "s3",

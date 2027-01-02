@@ -467,6 +467,18 @@ pub fn resize_cover_pixmap(
     target_h: u32,
     focal: (f64, f64),
 ) -> Option<Pixmap> {
+    let mut resizer = Resizer::new();
+    resize_cover_pixmap_with_resizer(src, target_w, target_h, focal, &mut resizer)
+}
+
+/// Aspect-fill crop and Lanczos3 resize an image reusing a caller-owned SIMD [`Resizer`].
+pub fn resize_cover_pixmap_with_resizer(
+    src: &DynamicImage,
+    target_w: u32,
+    target_h: u32,
+    focal: (f64, f64),
+    resizer: &mut Resizer,
+) -> Option<Pixmap> {
     if target_w == 0 || target_h == 0 || src.width() == 0 || src.height() == 0 {
         return None;
     }
@@ -484,13 +496,13 @@ pub fn resize_cover_pixmap(
         | DynamicImage::ImageLuma8(_)
         | DynamicImage::ImageLumaA8(_) => {
             let mut dst = DynamicImage::new(target_w, target_h, src.color());
-            Resizer::new().resize(src, &mut dst, &options).ok()?;
+            resizer.resize(src, &mut dst, &options).ok()?;
             dynamic_8bit_to_pixmap(&dst)
         }
         _ => {
             let rgba_src = DynamicImage::ImageRgba8(src.to_rgba8());
             let mut dst = DynamicImage::new_rgba8(target_w, target_h);
-            Resizer::new().resize(&rgba_src, &mut dst, &options).ok()?;
+            resizer.resize(&rgba_src, &mut dst, &options).ok()?;
             dynamic_8bit_to_pixmap(&dst)
         }
     }
@@ -528,6 +540,58 @@ fn dynamic_8bit_to_pixmap(img: &DynamicImage) -> Option<Pixmap> {
     Some(pixmap)
 }
 
+/// Precompute an anti-aliased rounded-rectangle coverage [`Mask`] of size `w x h`.
+pub fn build_rounded_card_mask(w: u32, h: u32, radius: f32) -> Option<Mask> {
+    let mut mask = Mask::new(w, h)?;
+    let path = rounded_rect_path(0.0, 0.0, w as f32, h as f32, radius)?;
+    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    Some(mask)
+}
+
+fn apply_alpha_mask_in_place(pixmap: &mut Pixmap, mask: &Mask) {
+    let transparent = ColorU8::from_rgba(0, 0, 0, 0).premultiply();
+    for (px, &cov) in pixmap.pixels_mut().iter_mut().zip(mask.data()) {
+        if cov == 255 {
+            continue;
+        }
+        if cov == 0 {
+            *px = transparent;
+            continue;
+        }
+        let c = u16::from(cov);
+        let a = ((u16::from(px.alpha()) * c + 127) / 255) as u8;
+        let r = (((u16::from(px.red()) * c + 127) / 255) as u8).min(a);
+        let g = (((u16::from(px.green()) * c + 127) / 255) as u8).min(a);
+        let b = (((u16::from(px.blue()) * c + 127) / 255) as u8).min(a);
+        if let Some(masked) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+            *px = masked;
+        }
+    }
+}
+
+/// Render a poster image into a rounded-corner card pixmap in-place using a
+/// prebuilt [`Mask`] and [`Resizer`] (eliminating the second card `Pixmap`
+/// allocation and full-card blit across multi-card templates).
+pub fn build_rounded_card_with_mask(
+    src: &DynamicImage,
+    w: u32,
+    h: u32,
+    radius: f32,
+    border_alpha: u8,
+    mask: &Mask,
+    resizer: &mut Resizer,
+) -> Option<Pixmap> {
+    if mask.width() != w || mask.height() != h {
+        return None;
+    }
+    let mut card = resize_cover_pixmap_with_resizer(src, w, h, (0.5, 0.38), resizer)?;
+    apply_alpha_mask_in_place(&mut card, mask);
+    if border_alpha > 0 {
+        draw_specular_card_rim(&mut card, mask, w, h, radius, border_alpha);
+    }
+    Some(card)
+}
+
 /// Render a poster image into a rounded-corner card pixmap with a 2-tier
 /// tactile glass specular catch-light rim.
 pub fn build_rounded_card(
@@ -537,25 +601,9 @@ pub fn build_rounded_card(
     radius: f32,
     border_alpha: u8,
 ) -> Option<Pixmap> {
-    let resized = resize_cover_pixmap(src, w, h, (0.5, 0.38))?;
-    let mut mask = Mask::new(w, h)?;
-    let path = rounded_rect_path(0.0, 0.0, w as f32, h as f32, radius)?;
-    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-
-    let mut card = Pixmap::new(w, h)?;
-    card.draw_pixmap(
-        0,
-        0,
-        resized.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        Some(&mask),
-    );
-
-    if border_alpha > 0 {
-        draw_specular_card_rim(&mut card, &mask, w, h, radius, border_alpha);
-    }
-    Some(card)
+    let mask = build_rounded_card_mask(w, h, radius)?;
+    let mut resizer = Resizer::new();
+    build_rounded_card_with_mask(src, w, h, radius, border_alpha, &mask, &mut resizer)
 }
 
 fn draw_specular_card_rim(
@@ -622,13 +670,17 @@ pub fn build_card_shadow(
     let path = rounded_rect_path(pad as f32, pad as f32, w as f32, h as f32, radius)?;
     mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
 
-    let mut alpha = mask.data().to_vec();
     if blur_radius > 0 {
-        box_blur_alpha(&mut alpha, sw as usize, sh as usize, blur_radius as usize);
+        box_blur_alpha(
+            mask.data_mut(),
+            sw as usize,
+            sh as usize,
+            blur_radius as usize,
+        );
     }
 
     let mut shadow = Pixmap::new(sw, sh)?;
-    for (px, a) in shadow.pixels_mut().iter_mut().zip(alpha) {
+    for (px, &a) in shadow.pixels_mut().iter_mut().zip(mask.data()) {
         let scaled = ((u16::from(a) * u16::from(opacity) + 127) / 255) as u8;
         if scaled > 0
             && let Some(c) = PremultipliedColorU8::from_rgba(0, 0, 0, scaled)
@@ -680,7 +732,8 @@ pub fn draw_transformed_card(
     canvas.draw_pixmap(0, 0, card.as_ref(), &paint, card_transform, None);
 }
 
-/// Fast 3-pass separable O(W*H) box blur across all 4 premultiplied RGBA planes of a `Pixmap`.
+/// Fast 3-pass separable O(W*H) box blur across all 4 premultiplied RGBA planes of a `Pixmap`,
+/// reusing a single `plane` buffer and a single `scratch` buffer across all channels.
 pub fn box_blur_pixmap(pixmap: &mut Pixmap, radius: usize) {
     let w = pixmap.width() as usize;
     let h = pixmap.height() as usize;
@@ -688,43 +741,52 @@ pub fn box_blur_pixmap(pixmap: &mut Pixmap, radius: usize) {
     if radius == 0 || w < 2 || h < 2 || len == 0 {
         return;
     }
-    let mut r_plane = Vec::with_capacity(len);
-    let mut g_plane = Vec::with_capacity(len);
-    let mut b_plane = Vec::with_capacity(len);
-    let mut a_plane = Vec::with_capacity(len);
-    for px in pixmap.pixels() {
-        r_plane.push(px.red());
-        g_plane.push(px.green());
-        b_plane.push(px.blue());
-        a_plane.push(px.alpha());
-    }
-    box_blur_alpha(&mut r_plane, w, h, radius);
-    box_blur_alpha(&mut g_plane, w, h, radius);
-    box_blur_alpha(&mut b_plane, w, h, radius);
-    box_blur_alpha(&mut a_plane, w, h, radius);
-
-    for (idx, px) in pixmap.pixels_mut().iter_mut().enumerate() {
-        let a = a_plane[idx];
-        let r = r_plane[idx].min(a);
-        let g = g_plane[idx].min(a);
-        let b = b_plane[idx].min(a);
-        if let Some(c) = PremultipliedColorU8::from_rgba(r, g, b, a) {
-            *px = c;
+    let mut plane = vec![0u8; len];
+    let mut scratch = vec![0u8; len];
+    let data = pixmap.data_mut();
+    for channel in 0..4 {
+        for (idx, dst) in plane.iter_mut().enumerate() {
+            *dst = data[idx * 4 + channel];
         }
+        box_blur_alpha_with_scratch(&mut plane, &mut scratch, w, h, radius);
+        for (idx, &val) in plane.iter().enumerate() {
+            data[idx * 4 + channel] = val;
+        }
+    }
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        px[0] = px[0].min(a);
+        px[1] = px[1].min(a);
+        px[2] = px[2].min(a);
+    }
+}
+
+fn box_blur_alpha_with_scratch(
+    buf: &mut [u8],
+    scratch: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let len = width.saturating_mul(height);
+    if radius == 0 || width < 2 || height < 2 || buf.len() < len || scratch.len() < len {
+        return;
+    }
+    let r = radius.min(width.min(height) / 2).max(1);
+    for _ in 0..3 {
+        blur_horizontal(buf, scratch, width, height, r);
+        blur_vertical(scratch, buf, width, height, r);
     }
 }
 
 /// Fast 3-pass separable O(W*H) box blur on an 8-bit alpha plane (approximates Gaussian).
 pub fn box_blur_alpha(buf: &mut [u8], width: usize, height: usize, radius: usize) {
-    if radius == 0 || width < 2 || height < 2 || buf.len() < width * height {
+    let len = width.saturating_mul(height);
+    if radius == 0 || width < 2 || height < 2 || buf.len() < len {
         return;
     }
-    let r = radius.min(width.min(height) / 2).max(1);
-    let mut scratch = vec![0u8; width * height];
-    for _ in 0..3 {
-        blur_horizontal(buf, &mut scratch, width, height, r);
-        blur_vertical(&scratch, buf, width, height, r);
-    }
+    let mut scratch = vec![0u8; len];
+    box_blur_alpha_with_scratch(buf, &mut scratch, width, height, radius);
 }
 
 fn blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
@@ -1310,10 +1372,9 @@ fn draw_text_shadow_pass(
         mask.fill_path(path, FillRule::Winding, true, transform);
     }
 
-    let mut alpha = mask.data().to_vec();
     if shadow_blur > 0 {
         box_blur_alpha(
-            &mut alpha,
+            mask.data_mut(),
             region.width as usize,
             region.height as usize,
             shadow_blur as usize,
@@ -1323,7 +1384,7 @@ fn draw_text_shadow_pass(
     let Some(mut shadow_pm) = Pixmap::new(region.width, region.height) else {
         return;
     };
-    for (px, cov) in shadow_pm.pixels_mut().iter_mut().zip(alpha) {
+    for (px, &cov) in shadow_pm.pixels_mut().iter_mut().zip(mask.data()) {
         let scaled_a = ((u32::from(cov) * u32::from(sa) + 127) / 255) as u8;
         if scaled_a > 0 {
             *px = ColorU8::from_rgba(sr, sg, sb, scaled_a).premultiply();

@@ -25,6 +25,36 @@ use uuid::Uuid;
 
 const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
 
+/// Recursively estimate the serialized JSON byte footprint of `value` without
+/// allocating a temporary `String` via `.to_string()`.
+pub(crate) fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(arr) => {
+            2 + arr
+                .iter()
+                .map(|elem| estimate_json_value_bytes(elem) + 1)
+                .sum::<usize>()
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + estimate_json_value_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
 /// Explicit entity and sibling-version ownership attached to cached item detail
 /// responses so restricted, oversized, and unrestricted cache fills share one
 /// unified invalidation index.
@@ -582,8 +612,8 @@ impl MediaReadCache {
                 std::mem::size_of::<TvFolder>()
                     + folder.name.len()
                     + folder.r#type.len()
-                    + folder.image_tags.to_string().len()
-                    + folder.backdrop_image_tags.to_string().len()
+                    + estimate_json_value_bytes(&folder.image_tags)
+                    + estimate_json_value_bytes(&folder.backdrop_image_tags)
             }
         };
         if !self.admits(bytes) {
@@ -1304,5 +1334,18 @@ mod tests {
                 "live short-TTL entry {i} must survive because invalidated slots were pruned first"
             );
         }
+    }
+
+    #[test]
+    fn json_value_byte_estimation_tracks_nested_objects_and_arrays_without_formatting() {
+        let small = serde_json::json!({"Primary": "abc"});
+        let large = serde_json::json!({
+            "Primary": "abc",
+            "Logo": "def",
+            "Backdrops": ["tag-1", "tag-2", "tag-3"],
+            "Counts": [1, 2, true, false, null]
+        });
+        assert!(estimate_json_value_bytes(&small) >= 15);
+        assert!(estimate_json_value_bytes(&large) > estimate_json_value_bytes(&small) + 40);
     }
 }

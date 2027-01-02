@@ -185,15 +185,18 @@ pub async fn was_recently_written_by_linlang(path: &Path) -> bool {
 /// Replace a sidecar by renaming a fully written temporary file in the same directory.
 pub async fn atomic_write_bytes(
     path: &Path,
-    bytes: &[u8],
+    bytes: impl Into<Vec<u8>>,
     _fallback_name: &str,
 ) -> std::io::Result<()> {
-    publish(path, bytes, PublishMode::Replace).await
+    publish(path, bytes.into(), PublishMode::Replace).await
 }
 
 /// Publish only when no artwork exists. A pre-existing file remains untouched.
-pub async fn create_sidecar_if_absent(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    publish(path, bytes, PublishMode::Create).await
+pub async fn create_sidecar_if_absent(
+    path: &Path,
+    bytes: impl Into<Vec<u8>>,
+) -> std::io::Result<()> {
+    publish(path, bytes.into(), PublishMode::Create).await
 }
 
 /// A directory or special file cannot satisfy an artwork export.
@@ -527,9 +530,9 @@ fn publish_locked_sync(
     Ok(())
 }
 
-async fn publish(path: &Path, bytes: &[u8], mode: PublishMode) -> std::io::Result<()> {
+async fn publish(path: &Path, bytes: Vec<u8>, mode: PublishMode) -> std::io::Result<()> {
     let lock = lock_sidecar_path(path).await?;
-    publish_with_held_lock(lock, path, bytes.to_vec(), mode).await
+    publish_with_held_lock(lock, path, bytes, mode).await
 }
 
 #[cfg(test)]
@@ -544,7 +547,10 @@ mod tests {
         create_sidecar_if_absent(&path, b"same").await?;
         assert!(!was_recently_written_by_linlang(&path).await);
         atomic_write_bytes(&path, b"ours", "poster").await?;
-        create_sidecar_if_absent(&path, b"skip").await?;
+        create_sidecar_if_absent(&path, Vec::from(&b"skip"[..])).await?;
+        assert!(was_recently_written_by_linlang(&path).await);
+        atomic_write_bytes(&path, Vec::from(&b"owned-vec"[..]), "poster").await?;
+        assert_eq!(tokio::fs::read(&path).await?, b"owned-vec");
         assert!(was_recently_written_by_linlang(&path).await);
         tokio::fs::write(&path, b"user").await?;
         assert!(!was_recently_written_by_linlang(&path).await);

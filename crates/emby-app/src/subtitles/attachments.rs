@@ -42,11 +42,7 @@ pub async fn open_attachment(
         .or_else(|| stream["DisplayTitle"].as_str())
         .unwrap_or("attachment.bin");
     let filename = sanitize_attachment_filename(name);
-    let path = extract_attachment_to_cache(state, row, index, &filename).await?;
-    let verified = state
-        .delivery
-        .open_item_attachment(row.library_id, row.id, &path.to_string_lossy())
-        .await?;
+    let verified = open_extracted_attachment_from_cache(state, row, index, &filename).await?;
     Ok((verified, filename))
 }
 
@@ -114,12 +110,12 @@ async fn run_attachment_ffmpeg_attempt(
     }
 }
 
-async fn extract_attachment_to_cache(
+async fn open_extracted_attachment_from_cache(
     state: &SubtitleState,
     row: &DeliverySource,
     index: i32,
     filename: &str,
-) -> AppResult<std::path::PathBuf> {
+) -> AppResult<VerifiedLocalFile> {
     if !state
         .runtime_config
         .read()
@@ -131,7 +127,7 @@ async fn extract_attachment_to_cache(
         ));
     }
     let ffmpeg_path = state.config.ffmpeg_path.clone();
-    cached_extraction(
+    open_or_extract_cached(
         state,
         row,
         "attachments",
@@ -197,6 +193,7 @@ async fn extract_attachment_to_cache(
         },
     )
     .await
+    .map(|(_, verified)| verified)
 }
 
 pub async fn has_attachment_data(path: &std::path::Path) -> std::io::Result<bool> {

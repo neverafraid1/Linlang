@@ -662,7 +662,7 @@ pub async fn emby_session_list(state: &Reports) -> AppResult<Vec<Value>> {
     let now = Utc::now();
 
     let payload: Vec<Value> = rows
-        .into_iter()
+        .iter()
         .map(|s| {
             let user_id_raw = s.user_id.map(uuid_to_raw);
             let user = user_id_raw.as_ref().and_then(|id| users.get(id));
@@ -680,7 +680,7 @@ pub async fn emby_session_list(state: &Reports) -> AppResult<Vec<Value>> {
                 .get("IconUrl")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let play_state = crate::sessions::session_player_state(&s);
+            let play_state = crate::sessions::session_player_state(s);
             let transcoding_info = Some(s.device_id.as_str())
                 .filter(|d| !d.trim().is_empty())
                 .and_then(|dev_id| {
@@ -703,15 +703,15 @@ pub async fn emby_session_list(state: &Reports) -> AppResult<Vec<Value>> {
                 "TranscodingInfo": transcoding_info,
                 "PlayState": play_state,
                 "NowPlayingItem": now_playing,
-                "device_name": s.device_name.unwrap_or_default(),
-                "client_name": s.client_name.unwrap_or_default(),
+                "device_name": s.device_name.as_deref().unwrap_or_default(),
+                "client_name": s.client_name.as_deref().unwrap_or_default(),
                 "app_icon": app_icon,
-                "app_version": s.app_version.or(s.client_version).unwrap_or_default(),
+                "app_version": s.app_version.as_deref().or(s.client_version.as_deref()).unwrap_or_default(),
                 "has_user": s.user_id.is_some(),
                 "user_id": user_id_raw.unwrap_or_default(),
                 "user_name": user_name,
                 "has_image": image_tag,
-                "remote_address": s.remote_end_point.unwrap_or_default(),
+                "remote_address": s.remote_end_point.as_deref().unwrap_or_default(),
                 "last_active": last_active,
             })
         })

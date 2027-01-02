@@ -180,120 +180,92 @@ async fn check_facets(pool: PgPool) -> Result<()> {
     .await?;
     spellings.sort();
     assert_eq!(spellings, ["Studio", "Unscoped Studio", "studio"]);
+    let scoped_policy = |inclusive| emby_db::repo::VisibilityPolicy {
+        parental_rating_limit: Some(5),
+        blocked_tags: Some(tags),
+        tag_blocking_mode_inclusive: inclusive,
+        ..Default::default()
+    };
+    let make_scope = |include_item_types, parent_id, recursive, policy| taxonomy::TaxonomyScope {
+        visible_library_ids: libraries,
+        include_item_types,
+        parent_id,
+        recursive,
+        policy,
+        entity_scope: taxonomy::EntityScope::EntityIds(&scope),
+    };
     for (kind, allowed, other) in [
         (TaxonomyKind::Genres, "Drama", "9 Lives Genre"),
         (TaxonomyKind::Studios, "Studio", "9 Lives Studio"),
         (TaxonomyKind::People, "Alpha Actor", "9 Lives Actor"),
     ] {
         for (inclusive, expected, hidden) in [(true, allowed, other), (false, other, allowed)] {
-            let values = taxonomy::list_values_scoped(
-                &pool,
-                kind,
-                types,
-                libraries,
-                Some(include),
-                Some(library),
-                true,
-                Some(5),
-                Some(tags),
-                inclusive,
-                Some(&scope),
-                Default::default(),
-            )
-            .await?;
+            let facet_scope =
+                make_scope(Some(include), Some(library), true, scoped_policy(inclusive));
+            let values = facet_scope
+                .list_values(&pool, kind, types, Default::default())
+                .await?;
             assert_eq!(values, [expected], "{kind:?}, inclusive={inclusive}");
             for (requested, visible) in [(expected, Some(expected)), (hidden, None)] {
-                let found = taxonomy::find_visible_value_scoped(
-                    &pool,
-                    kind,
-                    libraries,
-                    types,
-                    Some(include),
-                    Some(library),
-                    true,
-                    &requested.to_lowercase(),
-                    Some(5),
-                    Some(tags),
-                    inclusive,
-                    Some(&scope),
-                )
-                .await?;
+                let found = facet_scope
+                    .find_visible_value(&pool, kind, types, &requested.to_lowercase())
+                    .await?;
                 assert_eq!(found.as_ref().map(|value| value.name.as_str()), visible);
             }
         }
     }
-    let canonical = taxonomy::find_visible_value_scoped(
-        &pool,
-        TaxonomyKind::People,
-        libraries,
-        types,
-        None,
-        None,
-        true,
-        " canonical ACTOR ",
-        Some(5),
-        Some(tags),
-        true,
-        Some(&scope),
-    )
-    .await?;
+    let unscoped_inclusive = make_scope(None, None, true, scoped_policy(true));
+    let canonical = unscoped_inclusive
+        .find_visible_value(&pool, TaxonomyKind::People, types, " canonical ACTOR ")
+        .await?;
     let canonical = canonical.unwrap();
     assert_eq!(canonical.name, "Canonical Actor");
     assert_eq!(canonical.person.unwrap().identity_key, "Alpha");
     for (offset, expected) in [(0, Some("Canonical Actor")), (1, None)] {
-        let page = taxonomy::list_person_page_scoped(
-            &pool,
-            types,
-            libraries,
-            None,
-            None,
-            true,
-            Some(5),
-            Some(tags),
-            true,
-            Some(&scope),
-            Some("canonical"),
-            false,
-            false,
-            offset,
-            1,
-            Default::default(),
-            Default::default(),
-        )
-        .await?;
+        let page = unscoped_inclusive
+            .list_person_page(
+                &pool,
+                types,
+                taxonomy::PersonPageQuery {
+                    search: Some("canonical"),
+                    enable_chinese_search: false,
+                    descending: false,
+                    by_date: false,
+                    favorite: None,
+                    start: offset,
+                    limit: 1,
+                    fields: Default::default(),
+                    ids: Default::default(),
+                },
+            )
+            .await?;
         assert_eq!(page.total_count, 1);
         assert_eq!(page.items.len(), usize::from(expected.is_some()));
         assert_eq!(page.items.first().map(|row| row.name.as_str()), expected);
     }
 
     for (inclusive, rating) in [(true, "PG"), (false, "G")] {
-        let ratings = taxonomy::list_official_ratings_scoped(
-            &pool,
-            libraries,
+        let ratings = make_scope(
             Some(include),
             Some(library),
             false,
-            Some(5),
-            Some(tags),
-            inclusive,
-            Some(&scope),
+            scoped_policy(inclusive),
         )
+        .list_official_ratings(&pool)
         .await?;
         assert_eq!(ratings, [rating]);
     }
     for (pinyin, expected) in [(false, ["9", "A"]), (true, ["#", "A"])] {
-        let prefixes = taxonomy::list_name_prefixes_scoped(
-            &pool,
-            libraries,
+        let prefixes = make_scope(
             Some(include),
             Some(library),
             true,
-            pinyin,
-            Some(5),
-            None,
-            false,
-            Some(&scope),
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: Some(5),
+                ..Default::default()
+            },
         )
+        .list_name_prefixes(&pool, pinyin)
         .await?;
         assert_eq!(prefixes, expected);
     }
@@ -309,20 +281,9 @@ async fn check_facets(pool: PgPool) -> Result<()> {
             vec!["DolbyVision", "HDR10", "HLG"],
         ),
     ] {
-        let mut values = taxonomy::list_dictionary_values_scoped(
-            &pool,
-            kind,
-            types,
-            libraries,
-            Some(include),
-            Some(library),
-            true,
-            Some(5),
-            Some(tags),
-            true,
-            Some(&scope),
-        )
-        .await?;
+        let mut values = make_scope(Some(include), Some(library), true, scoped_policy(true))
+            .list_dictionary_values(&pool, kind, types)
+            .await?;
         values.sort();
         assert_eq!(values, expected, "{kind:?}");
     }
@@ -357,7 +318,9 @@ async fn fast_person_pages_keep_distinct_ids_with_equal_turkish_names() -> Resul
         // Turkish LOWER maps both names to ırmak, but they belong to two people.
         let libraries = &[library];
         assert_eq!(
-            taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+            taxonomy::list_person_page_fast(&pool, libraries, false, 0, 0, Default::default())
+                .await?
+                .total_count,
             2
         );
         for (descending, expected) in [
@@ -417,7 +380,9 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
 
         let libraries = &[library];
         assert_eq!(
-            taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+            taxonomy::list_person_page_fast(&pool, libraries, false, 0, 0, Default::default())
+                .await?
+                .total_count,
             2
         );
         for (descending, expected) in [
@@ -441,7 +406,9 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
             }
         }
         assert_eq!(
-            taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
+            taxonomy::list_person_page_fast(&pool, libraries, false, 0, 0, Default::default())
+                .await?
+                .total_count,
             2
         );
         Ok(())
@@ -467,19 +434,20 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
     let mut two = empty_media_insert("Second".into(), "Movie", b);
     two.people = json!([{"Id":"b1","Name":"alice"},{"Id":"b2","Name":"Charlie"}]);
     items::insert(&pool, &two).await?;
-    assert_eq!(
-        taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-        4
-    );
+    let fast_person_count = async |libs: &[i64]| -> Result<i64> {
+        Ok(
+            taxonomy::list_person_page_fast(&pool, libs, false, 0, 0, Default::default())
+                .await?
+                .total_count,
+        )
+    };
+    assert_eq!(fast_person_count(libraries).await?, 4);
     sqlx::query("DELETE FROM person_credits WHERE entity_id=$1 AND ordinal=2")
         .bind(first)
         .execute(&pool)
         .await?;
-    assert_eq!(
-        taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-        4
-    );
-    assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, &[a]).await?, 2);
+    assert_eq!(fast_person_count(libraries).await?, 4);
+    assert_eq!(fast_person_count(&[a]).await?, 2);
     for (descending, keys, names) in [
         (
             false,
@@ -531,11 +499,8 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
     .bind(first)
     .execute(&pool)
     .await?;
-    assert_eq!(
-        taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-        5
-    );
-    assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, &[b]).await?, 2);
+    assert_eq!(fast_person_count(libraries).await?, 5);
+    assert_eq!(fast_person_count(&[b]).await?, 2);
     check_person_row_plans(&pool, a, first).await
 }
 
@@ -610,15 +575,13 @@ async fn check_count_batches(pool: PgPool) -> Result<()> {
     movie.path = Some("/movies/first.mkv".into());
     items::insert(&pool, &movie).await?;
     let counts = async || {
-        items::count_by_type_for_user_in_libraries(
+        items::count_by_type_for_user_in_libraries_with_policy(
             &pool,
             Some(library),
             None,
             None,
             None,
-            None,
-            None,
-            false,
+            Default::default(),
         )
         .await
     };

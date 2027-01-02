@@ -79,34 +79,72 @@ pub(crate) struct ImageQuery {
     pub(super) format: Option<String>,
 }
 
+fn parse_optional_u32_entry<'de, A>(map: &mut A) -> Result<Option<u32>, A::Error>
+where
+    A: serde::de::MapAccess<'de>,
+{
+    let raw = map.next_value::<std::borrow::Cow<'de, str>>()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        trimmed.parse::<u32>().map(Some).map_err(A::Error::custom)
+    }
+}
+
+fn parse_optional_string_entry<'de, A>(map: &mut A) -> Result<Option<String>, A::Error>
+where
+    A: serde::de::MapAccess<'de>,
+{
+    let raw = map.next_value::<std::borrow::Cow<'de, str>>()?;
+    let trimmed = raw.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
 impl<'de> Deserialize<'de> for ImageQuery {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let values = std::collections::HashMap::<String, String>::deserialize(deserializer)?;
-        let mut query = Self::default();
-        for (key, value) in values {
-            let value = value.trim();
-            let integer = || {
-                if value.is_empty() {
-                    Ok(None)
-                } else {
-                    value.parse::<u32>().map(Some).map_err(D::Error::custom)
+        struct ImageQueryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ImageQueryVisitor {
+            type Value = ImageQuery;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("image query parameters")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut query = ImageQuery::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    let key = key.as_ref();
+                    if key.eq_ignore_ascii_case("maxwidth") {
+                        query.max_width = parse_optional_u32_entry(&mut map)?;
+                    } else if key.eq_ignore_ascii_case("maxheight") {
+                        query.max_height = parse_optional_u32_entry(&mut map)?;
+                    } else if key.eq_ignore_ascii_case("width") {
+                        query.width = parse_optional_u32_entry(&mut map)?;
+                    } else if key.eq_ignore_ascii_case("height") {
+                        query.height = parse_optional_u32_entry(&mut map)?;
+                    } else if key.eq_ignore_ascii_case("quality") {
+                        query.quality = parse_optional_u32_entry(&mut map)?;
+                    } else if key.eq_ignore_ascii_case("tag") {
+                        query.tag = parse_optional_string_entry(&mut map)?;
+                    } else if key.eq_ignore_ascii_case("format") {
+                        query.format = parse_optional_string_entry(&mut map)?;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
                 }
-            };
-            match key.to_ascii_lowercase().as_str() {
-                "maxwidth" => query.max_width = integer()?,
-                "maxheight" => query.max_height = integer()?,
-                "width" => query.width = integer()?,
-                "height" => query.height = integer()?,
-                "quality" => query.quality = integer()?,
-                "tag" => query.tag = (!value.is_empty()).then(|| value.to_string()),
-                "format" => query.format = (!value.is_empty()).then(|| value.to_string()),
-                _ => {}
+                Ok(query)
             }
         }
-        Ok(query)
+
+        deserializer.deserialize_map(ImageQueryVisitor)
     }
 }
 

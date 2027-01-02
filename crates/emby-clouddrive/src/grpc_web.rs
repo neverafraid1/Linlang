@@ -250,7 +250,7 @@ pub fn parse_frames<T: ProtoDecode>(body: &[u8]) -> Result<Vec<T>, GrpcWebError>
 struct FiniteResponse {
     decoder: FrameDecoder,
     header_status: Option<GrpcStatus>,
-    trailer: Option<String>,
+    trailer: Option<Result<Option<GrpcStatus>, GrpcWebError>>,
 }
 
 impl FiniteResponse {
@@ -268,16 +268,34 @@ impl FiniteResponse {
         mut on_message: impl FnMut(Rep) -> Result<(), GrpcWebError>,
     ) -> Result<(), GrpcWebError> {
         self.decoder.push(chunk);
-        while let Some(frame) = self.decoder.next_frame()? {
-            if self.trailer.is_some() {
-                return Err(GrpcWebError::Framing(
-                    "unexpected frame after gRPC-Web trailer".into(),
-                ));
+        loop {
+            let had_trailer = self.trailer.is_some();
+            let mut parsed_trailer = None;
+            let consumed = self.decoder.consume_next_frame(|frame| {
+                if had_trailer {
+                    return Err(GrpcWebError::Framing(
+                        "unexpected frame after gRPC-Web trailer".into(),
+                    ));
+                }
+                match frame {
+                    BorrowedFrame::Data(bytes) => on_message(Rep::decode(bytes)?),
+                    // Parse status directly from the borrowed trailer slice without
+                    // allocating a String, while still waiting for EOF before returning
+                    // a rejection so trailing frames after a trailer fail framing.
+                    BorrowedFrame::Trailer {
+                        raw,
+                        saw_data_frame,
+                    } => {
+                        parsed_trailer = Some(trailer_status_bytes(raw, saw_data_frame));
+                        Ok(())
+                    }
+                }
+            })?;
+            if let Some(status_result) = parsed_trailer {
+                self.trailer = Some(status_result);
             }
-            match frame {
-                DecodedFrame::Data(bytes) => on_message(Rep::decode(&bytes)?)?,
-                // Wait for EOF before treating any status as a rejection.
-                DecodedFrame::Trailer(block) => self.trailer = Some(block),
+            if consumed.is_none() {
+                break;
             }
         }
         Ok(())
@@ -295,7 +313,7 @@ impl FiniteResponse {
                     "unexpected trailer after grpc-status header".into(),
                 ));
             }
-            (None, Some(block)) => trailer_status(&block, self.decoder.saw_data_frame)?,
+            (None, Some(trailer_result)) => trailer_result?,
             (header, None) => header,
         };
         if status != Some(GrpcStatus::Ok) {
@@ -310,6 +328,16 @@ impl FiniteResponse {
 /// Parse an HTTP/1-style trailer block (`grpc-status:0\r\ngrpc-message:...`).
 pub fn check_trailer_block(block: &str) -> Result<Option<GrpcStatus>, GrpcWebError> {
     trailer_status(block, false)
+}
+
+fn trailer_status_bytes(
+    raw: &[u8],
+    saw_data_frame: bool,
+) -> Result<Option<GrpcStatus>, GrpcWebError> {
+    match std::str::from_utf8(raw) {
+        Ok(block) => trailer_status(block, saw_data_frame),
+        Err(_) => trailer_status(&String::from_utf8_lossy(raw), saw_data_frame),
+    }
 }
 
 fn trailer_status(block: &str, saw_data_frame: bool) -> Result<Option<GrpcStatus>, GrpcWebError> {
@@ -398,6 +426,12 @@ pub enum DecodedFrame {
     Trailer(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorrowedFrame<'a> {
+    Data(&'a [u8]),
+    Trailer { raw: &'a [u8], saw_data_frame: bool },
+}
+
 impl FrameDecoder {
     pub fn new(max_frame_bytes: usize) -> Self {
         Self {
@@ -411,7 +445,7 @@ impl FrameDecoder {
         self.buf.extend_from_slice(chunk);
     }
 
-    pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>, GrpcWebError> {
+    fn peek_frame_header(&self) -> Result<Option<(u8, usize)>, GrpcWebError> {
         if self.buf.len() < 5 {
             return Ok(None);
         }
@@ -432,15 +466,40 @@ impl FrameDecoder {
         if self.buf.len() < 5 + length {
             return Ok(None);
         }
-        self.buf.advance(5);
-        let payload = self.buf.split_to(length).freeze();
-        if (flags & TRAILER_FRAME_FLAG) == TRAILER_FRAME_FLAG {
-            let text = String::from_utf8_lossy(&payload).into_owned();
-            Ok(Some(DecodedFrame::Trailer(text)))
+        Ok(Some((flags, length)))
+    }
+
+    /// Borrow the next complete frame payload directly from `self.buf` and
+    /// advance the cursor in-place after `consume` finishes, keeping `BytesMut`
+    /// uniquely owned so capacity is reclaimed without reallocation.
+    pub fn consume_next_frame<R>(
+        &mut self,
+        consume: impl FnOnce(BorrowedFrame<'_>) -> Result<R, GrpcWebError>,
+    ) -> Result<Option<R>, GrpcWebError> {
+        let Some((flags, length)) = self.peek_frame_header()? else {
+            return Ok(None);
+        };
+        let frame = if (flags & TRAILER_FRAME_FLAG) == TRAILER_FRAME_FLAG {
+            BorrowedFrame::Trailer {
+                raw: &self.buf[5..5 + length],
+                saw_data_frame: self.saw_data_frame,
+            }
         } else {
             self.saw_data_frame = true;
-            Ok(Some(DecodedFrame::Data(payload)))
-        }
+            BorrowedFrame::Data(&self.buf[5..5 + length])
+        };
+        let result = consume(frame);
+        self.buf.advance(5 + length);
+        result.map(Some)
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>, GrpcWebError> {
+        self.consume_next_frame(|frame| match frame {
+            BorrowedFrame::Data(slice) => Ok(DecodedFrame::Data(Bytes::copy_from_slice(slice))),
+            BorrowedFrame::Trailer { raw, .. } => Ok(DecodedFrame::Trailer(
+                String::from_utf8_lossy(raw).into_owned(),
+            )),
+        })
     }
 
     pub fn has_trailing_bytes(&self) -> bool {
@@ -463,17 +522,22 @@ impl<T: ProtoDecode> GrpcWebStream<T> {
             if self.finished {
                 return Ok(None);
             }
-            if let Some(frame) = self.decoder.next_frame()? {
-                match frame {
-                    DecodedFrame::Data(bytes) => {
-                        return Ok(Some(T::decode(&bytes)?));
-                    }
-                    DecodedFrame::Trailer(block) => {
-                        self.finished = true;
-                        trailer_status(&block, self.decoder.saw_data_frame)?;
-                        return Ok(None);
-                    }
+            let mut saw_trailer = false;
+            if let Some(item) = self.decoder.consume_next_frame(|frame| match frame {
+                BorrowedFrame::Data(bytes) => Ok(Some(T::decode(bytes)?)),
+                BorrowedFrame::Trailer {
+                    raw,
+                    saw_data_frame,
+                } => {
+                    saw_trailer = true;
+                    trailer_status_bytes(raw, saw_data_frame)?;
+                    Ok(None)
                 }
+            })? {
+                if saw_trailer {
+                    self.finished = true;
+                }
+                return Ok(item);
             }
             match self.response.chunk().await? {
                 Some(chunk) => self.decoder.push(&chunk),
@@ -614,16 +678,16 @@ impl GrpcWebChannel {
         })
     }
 
-    fn build_request(
+    fn build_request<Req: ProtoEncode>(
         &self,
         client: &Client,
         service: &str,
         method: &str,
-        payload: &[u8],
+        request: &Req,
         bearer_token: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let url = format!("{}/{}/{}", self.base_url, service, method);
-        let framed = encode_data_frame(payload);
+        let framed = request.encode_framed();
         let mut req = client
             .post(url)
             .header(header::CONTENT_TYPE, GRPC_WEB_CONTENT_TYPE)
@@ -690,9 +754,8 @@ impl GrpcWebChannel {
         Rep: ProtoDecode,
         F: FnMut(Rep) -> Result<(), GrpcWebError>,
     {
-        let payload = request.encode();
         let mut response = self
-            .build_request(&self.unary_client, service, method, &payload, bearer_token)
+            .build_request(&self.unary_client, service, method, request, bearer_token)
             .send()
             .await?;
 
@@ -770,10 +833,9 @@ impl GrpcWebChannel {
         Req: ProtoEncode,
         Rep: ProtoDecode,
     {
-        let payload = request.encode();
         let mut response = tokio::time::timeout(
             header_timeout,
-            self.build_request(&self.stream_client, service, method, &payload, bearer_token)
+            self.build_request(&self.stream_client, service, method, request, bearer_token)
                 .send(),
         )
         .await
@@ -1165,6 +1227,32 @@ mod tests {
             oversized.next_frame(),
             Err(GrpcWebError::Framing(_))
         ));
+
+        // Borrowed frame consumption keeps BytesMut uniquely owned so capacity
+        // is reused in-place across multi-frame chunks without reallocation.
+        let multi = [
+            encode_data_frame(b"first-frame"),
+            encode_data_frame(b"second-frame"),
+        ]
+        .concat();
+        let mut inplace = FrameDecoder::new(1024);
+        inplace.push(&multi);
+        let cap_before = inplace.buf.capacity();
+        let ptr_before = inplace.buf.as_ptr();
+        for expected in [&b"first-frame"[..], &b"second-frame"[..]] {
+            let got = inplace
+                .consume_next_frame(|frame| match frame {
+                    BorrowedFrame::Data(slice) => Ok(slice.to_vec()),
+                    BorrowedFrame::Trailer { .. } => panic!("expected data frame"),
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+        assert!(!inplace.has_trailing_bytes());
+        inplace.push(&multi);
+        assert_eq!(inplace.buf.capacity(), cap_before);
+        assert_eq!(inplace.buf.as_ptr(), ptr_before);
     }
 
     #[test]

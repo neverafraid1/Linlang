@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::concurrency::lock_unpoisoned;
 
@@ -131,15 +131,6 @@ impl PathProtectionRegistry {
         let mut all_paths = Vec::new();
         push_unique_non_empty(&mut all_paths, [path]);
         self.register_entry(library_id, all_paths, Vec::new(), Some(expires_at))
-    }
-
-    pub fn protect_path_with_ttl(
-        &self,
-        library_id: Option<i64>,
-        path: PathBuf,
-        ttl: Duration,
-    ) -> PathProtectionGuard {
-        self.protect_path_until(library_id, path, Instant::now() + ttl)
     }
 
     fn register_entry(
@@ -395,6 +386,8 @@ impl From<PathProtectionGuard> for PathProtectionHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]

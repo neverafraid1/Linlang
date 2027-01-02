@@ -1271,15 +1271,13 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
             .await
             .unwrap();
     assert!(!legacy);
-    let multi_lib_counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
+    let multi_lib_counts = emby_db::repo::items::count_by_type_for_user_in_libraries_with_policy(
         &pool,
         None,
         Some(&[lib_a, lib_b]),
         Some(admin_id),
         None,
-        None,
-        None,
-        false,
+        Default::default(),
     )
     .await
     .unwrap();

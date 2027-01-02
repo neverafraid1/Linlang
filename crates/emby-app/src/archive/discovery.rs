@@ -180,7 +180,7 @@ impl ArchiveService {
             .into_iter()
             .filter(|t| t.config.enabled)
         {
-            let task = Task::decode(row.id, row.config)?;
+            let task = Task::decode(row.id, &row.config)?;
             let local = match storage.locate(task.source()).await {
                 Ok(loc) if loc.local() => match watch_local(task.source().into(), tx.clone()).await
                 {
@@ -320,7 +320,7 @@ fn observation_failure(
     let attempts = match plan {
         None => 0,
         Some(raw) => {
-            serde_json::from_value::<ObservationRetryJournal>(raw.clone())
+            <ObservationRetryJournal as serde::Deserialize>::deserialize(raw)
                 .map_err(invalid)?
                 .observation_retries
         }
@@ -507,23 +507,12 @@ mod tests {
         };
         Task {
             id: uuid::Uuid::new_v4(),
-            config: ArchiveTaskConfig {
-                name: "test".into(),
-                enabled: true,
-                source_path: source.to_string_lossy().into_owned(),
-                default_library_id: 1,
-                default_dest_root: "/dest".into(),
-                category_library_map: serde_json::json!({}),
-                naming_rule_id: uuid::Uuid::new_v4(),
-                movie_profile_id: None,
-                tv_profile_id: None,
-                fallback_poll_enabled: filter.fallback_poll_enabled,
-                fallback_poll_interval_secs: filter.fallback_poll_interval_secs as i32,
-                stability_window_secs: filter.stability_window_secs as i32,
-                filter_config: serde_json::json!({}),
-                wash_config: serde_json::json!({}),
-                disposal_config: serde_json::json!({}),
-            },
+            source_path: source.to_path_buf(),
+            default_library_id: 1,
+            default_dest_root: "/dest".into(),
+            naming_rule_id: uuid::Uuid::new_v4(),
+            movie_profile_id: None,
+            tv_profile_id: None,
             targets: std::collections::BTreeMap::new(),
             filter,
             disposal: config::ArchiveDisposalConfig::recycle_dir("/recycle"),

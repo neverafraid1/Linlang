@@ -436,6 +436,47 @@ fn episode_window_anchors(q: &BrowseQuery) -> (Option<i64>, Option<i64>) {
 
 const SHOW_EPISODES_CACHE_TTL: Duration = Duration::from_secs(60);
 
+fn hash_opt_bool(hasher: &mut sha2::Sha256, value: Option<bool>) {
+    hasher.update([match value {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }]);
+}
+
+fn hash_opt_str(hasher: &mut sha2::Sha256, value: Option<&str>) {
+    match value {
+        None => hasher.update([0]),
+        Some(s) => {
+            hasher.update([1]);
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+    }
+}
+
+fn hash_sorted_library_ids(hasher: &mut sha2::Sha256, ids: &[i64]) {
+    hasher.update((ids.len() as u64).to_le_bytes());
+    if ids.windows(2).all(|pair| pair[0] <= pair[1]) {
+        for &id in ids {
+            hasher.update(id.to_le_bytes());
+        }
+    } else if ids.len() <= 64 {
+        let mut buf = [0i64; 64];
+        buf[..ids.len()].copy_from_slice(ids);
+        buf[..ids.len()].sort_unstable();
+        for &id in &buf[..ids.len()] {
+            hasher.update(id.to_le_bytes());
+        }
+    } else {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        for id in sorted {
+            hasher.update(id.to_le_bytes());
+        }
+    }
+}
+
 pub(super) fn show_episodes_cache_key(
     user_id: Uuid,
     path_item_id: i64,
@@ -443,43 +484,97 @@ pub(super) fn show_episodes_cache_key(
     enable_pinyin_sort: bool,
     access: &UserAccessContext,
 ) -> Option<String> {
+    let BrowseQuery {
+        user_id: _,
+        series_id: _,
+        category_limit: _,
+        item_limit: _,
+        inherit_from_parent: _,
+        search_term,
+        start_item_id,
+        adjacent_to,
+        parent_id,
+        ids,
+        exclude_item_ids,
+        filters,
+        is_played,
+        is_favorite,
+        has_overview,
+        has_subtitles,
+        is_special_season,
+        season_id,
+        season,
+        sort_by,
+        sort_order,
+        start_index,
+        limit,
+        fields,
+        enable_images,
+        enable_image_types,
+        image_type_limit,
+        enable_user_data,
+        enable_total_record_count,
+    } = q;
     if access.visibility_policy().is_restricted()
-        || q.search_term
+        || search_term
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-        || q.start_item_id.is_some()
-        || q.adjacent_to.is_some()
-        || q.parent_id
+        || start_item_id.is_some()
+        || adjacent_to.is_some()
+        || parent_id
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-        || has_nonempty_csv_value(q.ids.as_deref())
-        || has_nonempty_csv_value(q.exclude_item_ids.as_deref())
-        || q.filters
+        || has_nonempty_csv_value(ids.as_deref())
+        || has_nonempty_csv_value(exclude_item_ids.as_deref())
+        || filters
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-        || q.is_played.is_some()
-        || q.is_favorite.is_some()
-        || q.has_overview.is_some()
-        || q.has_subtitles.is_some()
-        || q.is_special_season.is_some()
+        || is_played.is_some()
+        || is_favorite.is_some()
+        || has_overview.is_some()
+        || has_subtitles.is_some()
+        || is_special_season.is_some()
     {
         return None;
     }
-    let scope = catalog_cache_key_fragment(access, Some(path_item_id), false, None);
-    let mut normalized_q = q.clone();
-    normalized_q.limit = Some(normalize_http_items_limit(q.limit));
-    let key_payload = serde_json::to_vec(&(
-        scope,
-        access.can_download,
-        access.can_delete,
-        access.stream_limited,
-        enable_pinyin_sort,
-        &normalized_q,
-    ))
-    .ok()?;
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(path_item_id.to_le_bytes());
+    hash_sorted_library_ids(&mut hasher, &access.visible_library_ids);
+    hasher.update([
+        u8::from(access.can_download),
+        u8::from(access.can_delete),
+        u8::from(access.stream_limited),
+        u8::from(enable_pinyin_sort),
+    ]);
+    hash_opt_str(&mut hasher, season_id.as_deref());
+    hash_opt_str(&mut hasher, season.as_deref());
+    hash_opt_str(&mut hasher, sort_by.as_deref());
+    hash_opt_str(&mut hasher, sort_order.as_deref());
+    match start_index {
+        None => hasher.update([0]),
+        Some(idx) => {
+            hasher.update([1]);
+            hasher.update(idx.to_le_bytes());
+        }
+    }
+    hasher.update(normalize_http_items_limit(*limit).to_le_bytes());
+    hash_opt_str(&mut hasher, fields.as_deref());
+    hash_opt_bool(&mut hasher, *enable_images);
+    hash_opt_str(&mut hasher, enable_image_types.as_deref());
+    match image_type_limit {
+        None => hasher.update([0]),
+        Some(lim) => {
+            hasher.update([1]);
+            hasher.update(lim.to_le_bytes());
+        }
+    }
+    hash_opt_bool(&mut hasher, *enable_user_data);
+    hash_opt_bool(&mut hasher, *enable_total_record_count);
+
     Some(format!(
         "show-episodes:{user_id}:{path_item_id}:{}",
-        hex::encode(sha2::Sha256::digest(key_payload))
+        hex::encode(hasher.finalize())
     ))
 }
 

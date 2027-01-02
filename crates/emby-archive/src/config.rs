@@ -75,6 +75,16 @@ fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T, Ar
     Ok(config)
 }
 
+fn decode_value<T: serde::de::DeserializeOwned + Serialize>(
+    value: &Value,
+) -> Result<T, ArchiveConfigError> {
+    let config = T::deserialize(value)?;
+    if !lossless(value, &serde_json::to_value(&config)?) {
+        return Err(Invalid("incomplete or noncanonical persisted object"));
+    }
+    Ok(config)
+}
+
 /// Check the native configuration documents inside a typed request before
 /// storing them. The envelope may have optional or write-only fields. The
 /// documents themselves must survive decoding without widening a rule, turning
@@ -188,6 +198,12 @@ macro_rules! persisted_config {
                     None => Self::default(),
                     Some(raw) => decode(raw)?,
                 };
+                config.validate()?;
+                Ok(config)
+            }
+
+            pub fn parse_persisted_value(value: &Value) -> Result<Self, ArchiveConfigError> {
+                let config: Self = decode_value(value)?;
                 config.validate()?;
                 Ok(config)
             }
@@ -401,6 +417,12 @@ impl ArchiveDisposalConfig {
         Ok(config)
     }
 
+    pub fn parse_persisted_value(value: &Value) -> Result<Self, ArchiveConfigError> {
+        let config: Self = decode_value(value)?;
+        config.validate()?;
+        Ok(config)
+    }
+
     pub fn validate(&self) -> Result<(), ArchiveConfigError> {
         self.replaced_old_disposal.validate()?;
         self.lower_quality_source_disposal.validate()?;
@@ -453,7 +475,9 @@ pub struct WeightedDimension {
     pub tiers: Vec<ScoreTier>,
 }
 
-fn is_quality_dimension(name: &str) -> bool {
+pub(crate) const QUALITY_DIMENSION_COUNT: usize = DIMENSIONS.len();
+
+pub(crate) fn is_quality_dimension(name: &str) -> bool {
     DIMENSIONS.iter().any(|&(key, _, _)| key == name)
 }
 
@@ -1211,6 +1235,95 @@ mod tests {
                 replacement: String::new(),
             });
             assert!(naming.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn parse_persisted_value_round_trips_and_fail_closes_bad_inputs() {
+        let filter = ArchiveFilterConfig::default();
+        let filter_val = serde_json::to_value(&filter).unwrap();
+        assert_eq!(
+            ArchiveFilterConfig::parse_persisted_value(&filter_val).unwrap(),
+            filter
+        );
+
+        let wash = ArchiveWashConfig::default();
+        let wash_val = serde_json::to_value(&wash).unwrap();
+        assert_eq!(
+            ArchiveWashConfig::parse_persisted_value(&wash_val).unwrap(),
+            wash
+        );
+
+        let disposal = ArchiveDisposalConfig::recycle_dir("/recycle");
+        let disposal_val = serde_json::to_value(&disposal).unwrap();
+        assert_eq!(
+            ArchiveDisposalConfig::parse_persisted_value(&disposal_val).unwrap(),
+            disposal
+        );
+
+        let profile = ArchiveQualityProfileConfig::default();
+        let mut profile_val = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            ArchiveQualityProfileConfig::parse_persisted_value(&profile_val).unwrap(),
+            profile
+        );
+
+        let naming = ArchiveNamingRuleConfig::default();
+        let naming_val = serde_json::to_value(&naming).unwrap();
+        assert_eq!(
+            ArchiveNamingRuleConfig::parse_persisted_value(&naming_val).unwrap(),
+            naming
+        );
+
+        // Unknown fields must fail closed.
+        let mut unknown = filter_val.clone();
+        unknown["trigger_mode"] = "manual".into();
+        assert!(ArchiveFilterConfig::parse_persisted_value(&unknown).is_err());
+
+        // Type mismatches, non-objects, float-for-integer, and positional arrays must fail closed.
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!("bad"),
+        ] {
+            assert!(ArchiveWashConfig::parse_persisted_value(&bad).is_err());
+        }
+        let mut float_for_int = filter_val;
+        float_for_int["fallback_poll_interval_secs"] = serde_json::json!(300.5);
+        assert!(ArchiveFilterConfig::parse_persisted_value(&float_for_int).is_err());
+
+        let mut positional = disposal_val;
+        positional["replaced_old_disposal"]["recycle_dir"] = serde_json::json!(["/recycle", 30]);
+        assert!(ArchiveDisposalConfig::parse_persisted_value(&positional).is_err());
+
+        // Missing Option fields (which could widen rewrite rule scope) must fail closed.
+        let mut missing_opt = naming_val;
+        missing_opt["rewrite_rules"] = serde_json::json!([{"season_episode_offset":{
+            "match_title_or_pattern": {"literal":"Show"},
+            "from_season": 1,
+            "target_season": 2,
+            "episode_offset": 5,
+            "target_provider_id": null
+        }}]);
+        assert!(ArchiveNamingRuleConfig::parse_persisted_value(&missing_opt).is_err());
+
+        // Integer-to-float precision loss must fail closed while exact integers succeed.
+        profile_val["dimensions"][0]["weight"] = 1.into();
+        assert!(ArchiveQualityProfileConfig::parse_persisted_value(&profile_val).is_ok());
+        profile_val["dimensions"][0]["weight"] = 9_007_199_254_740_994_u64.into();
+        assert!(ArchiveQualityProfileConfig::parse_persisted_value(&profile_val).is_ok());
+        profile_val["dimensions"][0]["tiers"][0]["score"] = i64::MIN.into();
+        assert!(ArchiveQualityProfileConfig::parse_persisted_value(&profile_val).is_ok());
+
+        for lossy in [
+            serde_json::Value::from(9_007_199_254_740_993_u64),
+            serde_json::Value::from(u64::MAX),
+            serde_json::Value::from(i64::MAX),
+        ] {
+            let mut bad_profile = serde_json::to_value(&profile).unwrap();
+            bad_profile["dimensions"][0]["tiers"][0]["score"] = lossy;
+            assert!(ArchiveQualityProfileConfig::parse_persisted_value(&bad_profile).is_err());
         }
     }
 }

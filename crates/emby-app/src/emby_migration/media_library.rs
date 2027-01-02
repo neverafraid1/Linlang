@@ -192,7 +192,7 @@ impl MediaTarget<'_> {
 
     async fn commit_folder(
         &self,
-        item: &Value,
+        item: &mut Value,
         info: &MediaItemInfo,
         targets: &PageTargets,
         people: &PersonImportCache,
@@ -246,7 +246,7 @@ impl MediaTarget<'_> {
 
     async fn commit_physical(
         &mut self,
-        item: &Value,
+        item: &mut Value,
         info: &MediaItemInfo,
         targets: &PageTargets,
         people: &PersonImportCache,
@@ -310,7 +310,7 @@ impl MediaTarget<'_> {
                 &self.state.db,
                 self.library_id,
                 self.source_server_id,
-                item,
+                &*item,
                 existing,
                 &self.context,
             )
@@ -701,6 +701,52 @@ impl MediaLibraryProgress<'_> {
     }
 }
 
+struct FollowUpHint {
+    images_locked: bool,
+    chapter_tags: Option<Value>,
+}
+
+impl FollowUpHint {
+    fn capture(item: &Value) -> Self {
+        let images_locked = item["LockedFields"].as_array().is_some_and(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| name.trim().eq_ignore_ascii_case("Images"))
+        });
+        let chapter_tags = item
+            .get("Chapters")
+            .and_then(Value::as_array)
+            .map(|chapters| {
+                Value::Array(
+                    chapters
+                        .iter()
+                        .map(|entry| match entry.get("ImageTag") {
+                            None | Some(Value::Null) => Value::Null,
+                            Some(tag) => json!({ "ImageTag": tag }),
+                        })
+                        .collect(),
+                )
+            });
+        Self {
+            images_locked,
+            chapter_tags,
+        }
+    }
+
+    fn restore_into(self, item: &mut Value) {
+        let Some(object) = item.as_object_mut() else {
+            return;
+        };
+        if self.images_locked {
+            object.insert("LockedFields".into(), json!(["Images"]));
+        }
+        if let Some(chapters) = self.chapter_tags {
+            object.insert("Chapters".into(), chapters);
+        }
+    }
+}
+
 struct MediaPage<'a> {
     targets: PageTargets,
     cache: &'a mut MigrationImportCache,
@@ -748,12 +794,13 @@ impl MediaPage<'_> {
         &mut self,
         target: &mut MediaTarget<'_>,
         progress: &mut MediaLibraryProgress<'_>,
-        item: Value,
+        mut item: Value,
         index: usize,
         reporter: &mut ProgressReporter<'_>,
     ) -> bool {
         progress.collect_artwork(&mut reporter.progress);
         let mut info = MediaItemInfo::new(&item, target.mappings);
+        let follow_up_hint = FollowUpHint::capture(&item);
         info.entity_id = info
             .path
             .as_ref()
@@ -768,12 +815,12 @@ impl MediaPage<'_> {
         );
         let result = if self.hierarchy {
             target
-                .commit_folder(&item, &info, &self.targets, &self.cache.people)
+                .commit_folder(&mut item, &info, &self.targets, &self.cache.people)
                 .await
         } else {
             target
                 .commit_physical(
-                    &item,
+                    &mut item,
                     &info,
                     &self.targets,
                     &self.cache.people,
@@ -783,6 +830,7 @@ impl MediaPage<'_> {
         };
         match result {
             Ok(ItemCommitOutcome::Committed(committed)) => {
+                follow_up_hint.restore_into(&mut item);
                 info.entity_id = Some(committed.outcome.write.entity_id);
                 reporter.progress.imported += 1;
                 reporter

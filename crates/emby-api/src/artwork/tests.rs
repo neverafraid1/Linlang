@@ -970,16 +970,32 @@ fn if_none_match_uses_emby_style_quoted_etag_and_returns_not_modified() {
 }
 
 #[test]
-fn image_query_accepts_emby_case_insensitive_parameter_spellings() {
+fn image_query_accepts_emby_case_insensitive_parameter_spellings()
+-> Result<(), serde_urlencoded::de::Error> {
     for query in [
         "MaxHeight=48&Quality=80",
         "maxHeight=48&quality=80",
         "maxheight=48&QUALITY=80",
     ] {
-        let parsed: ImageQuery = serde_urlencoded::from_str(query).unwrap();
+        let parsed: ImageQuery = serde_urlencoded::from_str(query)?;
         assert_eq!(parsed.max_height, Some(48));
         assert_eq!(parsed.quality, Some(80));
     }
+
+    let mixed: ImageQuery = serde_urlencoded::from_str(
+        "MAXWIDTH=320&mAxHeIgHt=180&WiDtH=&hEiGhT=+90+&QuAlItY=85&TaG=+v2tag+&FoRmAt=WebP&api_key=secret&EnableImageEnhancers=true&percentPlayed=42&unknown=%E4%B8%AD%E6%96%87",
+    )?;
+    assert_eq!(mixed.max_width, Some(320));
+    assert_eq!(mixed.max_height, Some(180));
+    assert_eq!(mixed.width, None);
+    assert_eq!(mixed.height, Some(90));
+    assert_eq!(mixed.quality, Some(85));
+    assert_eq!(mixed.tag.as_deref(), Some("v2tag"));
+    assert_eq!(mixed.format.as_deref(), Some("WebP"));
+    assert_eq!(mixed.path_tag, None);
+
+    assert!(serde_urlencoded::from_str::<ImageQuery>("MaxWidth=notanumber").is_err());
+    Ok(())
 }
 
 #[test]

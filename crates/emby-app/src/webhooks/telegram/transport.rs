@@ -3,7 +3,9 @@
 
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use emby_core::redaction::redact_telegram_token;
+use reqwest::Body;
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +25,7 @@ pub enum TelegramApiAction {
     SendPhoto {
         caption_html: String,
         fallback_text_html: String,
-        jpeg_bytes: Vec<u8>,
+        jpeg_bytes: Bytes,
         inline_buttons: Vec<InlineButton>,
         effect_id: Option<&'static str>,
     },
@@ -36,7 +38,7 @@ pub enum TelegramApiAction {
         message_id: i64,
         caption_html: String,
         inline_buttons: Vec<InlineButton>,
-        fallback_fresh_photo: Option<Vec<u8>>,
+        fallback_fresh_photo: Option<Bytes>,
         fallback_fresh_text_html: String,
     },
     EditMessageText {
@@ -234,7 +236,7 @@ pub fn is_retryable_transport_error(is_edit: bool, is_connect: bool) -> bool {
 enum Call<'a> {
     SendPhoto {
         caption: &'a str,
-        jpeg: &'a [u8],
+        jpeg: &'a Bytes,
         buttons: &'a [InlineButton],
         effect_id: Option<&'static str>,
     },
@@ -370,11 +372,11 @@ fn api_url(target: &TelegramTarget, method: &str) -> String {
 fn photo_form(
     target: &TelegramTarget,
     caption: &str,
-    jpeg_bytes: &[u8],
+    jpeg_bytes: &Bytes,
     buttons: &[InlineButton],
     effect_id: Option<&'static str>,
 ) -> Result<Form, reqwest::Error> {
-    let photo = Part::bytes(jpeg_bytes.to_vec())
+    let photo = Part::stream_with_length(Body::from(jpeg_bytes.clone()), jpeg_bytes.len() as u64)
         .file_name("cover.jpg")
         .mime_str("image/jpeg")?;
     let mut form = Form::new()
@@ -1208,7 +1210,7 @@ mod tests {
         TelegramApiAction::SendPhoto {
             caption_html: "caption".into(),
             fallback_text_html: "text".into(),
-            jpeg_bytes: vec![1, 2],
+            jpeg_bytes: Bytes::from_static(&[1, 2]),
             inline_buttons: buttons(),
             effect_id: Some(EFFECT),
         }
@@ -1451,7 +1453,7 @@ mod tests {
             message_id: 42,
             caption_html: "caption".into(),
             inline_buttons: buttons(),
-            fallback_fresh_photo: Some(vec![1, 2]),
+            fallback_fresh_photo: Some(Bytes::from_static(&[1, 2])),
             fallback_fresh_text_html: "full text".into(),
         };
         let responses = [
@@ -1470,7 +1472,7 @@ mod tests {
                 },
                 Call::SendPhoto {
                     caption: "caption",
-                    jpeg: &[1, 2],
+                    jpeg: &Bytes::from_static(&[1, 2]),
                     buttons: &buttons(),
                     effect_id: None,
                 },

@@ -15,21 +15,6 @@ use std::time::Duration;
 const OPENSUBTITLES_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENSUBTITLES_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn opensubtitles_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if let Err(reason) = emby_core::outbound::validate_http_redirect_url(
-            attempt.url().as_str(),
-            attempt.previous().len(),
-        ) {
-            return attempt.error(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            ));
-        }
-        attempt.follow()
-    })
-}
-
 fn validate_opensubtitles_proxy(proxy_url: &str) -> AppResult<reqwest::Proxy> {
     crate::runtime::validate_proxy(proxy_url)
         .map_err(|_| AppError::ValidationError("OpenSubtitles HTTP 代理地址无效".into()))?;
@@ -61,7 +46,7 @@ fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::C
         .connect_timeout(OPENSUBTITLES_CONNECT_TIMEOUT)
         .timeout(OPENSUBTITLES_REQUEST_TIMEOUT)
         .dns_resolver(emby_media::strm::metadata_blocking_dns_resolver())
-        .redirect(opensubtitles_redirect_policy());
+        .redirect(emby_media::strm::strm_redirect_policy());
     if let Some(proxy_url) = cache_key.as_deref() {
         builder = builder.proxy(validate_opensubtitles_proxy(proxy_url)?);
     } else {

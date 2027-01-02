@@ -564,15 +564,16 @@ async fn next_up_global_and_tmdb_collection_always_select_primary_version_id() {
         .await
         .unwrap();
 
-    let (next_up_rows, _) = emby_db::repo::items::get_next_up_global(
+    let (next_up_rows, _) = emby_db::repo::items::get_next_up_global_with_policy(
         &pool,
         user_id,
         &[tv_lib],
         None,
-        false,
-        None,
+        Default::default(),
         0,
         10,
+        true,
+        Default::default(),
     )
     .await
     .unwrap();

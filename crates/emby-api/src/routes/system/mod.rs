@@ -399,12 +399,7 @@ async fn get_public_system_info_head() -> Response {
     // Emby intentionally rejects HEAD on this public GET endpoint. Its response
     // advertises a 38-byte representation (rather than deriving the generic
     // fallback message from the request path), so preserve that wire contract.
-    let mut response = crate::router::emby_file_not_found_head_response("");
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        axum::http::HeaderValue::from_static("38"),
-    );
-    response
+    crate::router::plain_text_head_response(StatusCode::NOT_FOUND, 38)
 }
 
 async fn ping() -> impl IntoResponse {
@@ -686,7 +681,10 @@ async fn get_release_notes_versions(
     }]))
 }
 
-fn endpoint_info(client_ip: Option<IpAddr>, local_networks: &[String]) -> Value {
+fn endpoint_info(
+    client_ip: Option<IpAddr>,
+    local_networks: &[emby_app::runtime::ParsedNetwork],
+) -> Value {
     let is_local = client_ip.is_some_and(|ip| ip.is_loopback());
     let is_in_network = is_in_endpoint_network(client_ip, local_networks);
 

@@ -8,6 +8,7 @@ use super::telegram::batching::{
 };
 use super::telegram::dispatch::TelegramWorkerFeedback;
 use super::telegram::rate_limit::{ChatReservationGuard, ChatThrottle, reserve_chat};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use emby_core::webhook::WebhookEvent;
 use serde_json::Value;
@@ -47,7 +48,7 @@ pub(super) struct PendingSeriesGroup {
 
 pub(super) struct EncodedPayload {
     pub(super) event: String,
-    pub(super) json: String,
+    pub(super) json: Bytes,
 }
 
 impl EncodedPayload {
@@ -59,7 +60,7 @@ impl EncodedPayload {
         }
         Some(Self {
             event: payload.event.clone(),
-            json: String::from_utf8(writer.0).ok()?,
+            json: Bytes::from(writer.0),
         })
     }
 }
@@ -93,7 +94,9 @@ impl DeliveryJob {
         matches!(
             self,
             Self::Telegram {
-                job: TelegramDeliveryJob::SeriesBatch { .. },
+                job: TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(
+                    BulkDigestUnit::SeriesBatch { .. }
+                )),
                 ..
             }
         )
@@ -101,7 +104,7 @@ impl DeliveryJob {
 
     fn byte_len(&self) -> usize {
         match self {
-            Self::Webhook(body) => body.json.capacity(),
+            Self::Webhook(body) => body.json.len(),
             Self::Telegram { job, .. } => job.estimated_bytes(),
         }
     }
@@ -109,78 +112,14 @@ impl DeliveryJob {
 
 #[derive(Clone)]
 pub(super) enum TelegramDeliveryJob {
+    Library(ReadyTelegramJob),
     Archive(Box<ArchiveBatch>),
-    Movie {
-        library_id: i64,
-        entity_id: i64,
-        version_id: i64,
-    },
-    SingleEpisode {
-        library_id: i64,
-        entity_id: i64,
-        version_id: i64,
-        series_entity_id: Option<i64>,
-    },
-    SeriesBatch {
-        library_id: i64,
-        series_entity_id: i64,
-        version_ids: Vec<i64>,
-        overflow_count: usize,
-    },
-    BulkDigest {
-        units: Vec<BulkDigestUnit>,
-        overflow_count: usize,
-        distinct_units: usize,
-    },
-    GenericEvent {
-        event: Arc<WebhookEvent>,
-    },
+    GenericEvent { event: Arc<WebhookEvent> },
 }
 
 impl From<ReadyTelegramJob> for TelegramDeliveryJob {
     fn from(job: ReadyTelegramJob) -> Self {
-        match job {
-            ReadyTelegramJob::Movie {
-                library_id,
-                entity_id,
-                version_id,
-            } => Self::Movie {
-                library_id,
-                entity_id,
-                version_id,
-            },
-            ReadyTelegramJob::SingleEpisode {
-                library_id,
-                entity_id,
-                version_id,
-                series_entity_id,
-            } => Self::SingleEpisode {
-                library_id,
-                entity_id,
-                version_id,
-                series_entity_id,
-            },
-            ReadyTelegramJob::SeriesBatch {
-                library_id,
-                series_entity_id,
-                version_ids,
-                overflow_count,
-            } => Self::SeriesBatch {
-                library_id,
-                series_entity_id,
-                version_ids,
-                overflow_count,
-            },
-            ReadyTelegramJob::BulkDigest {
-                units,
-                overflow_count,
-                distinct_units,
-            } => Self::BulkDigest {
-                units,
-                overflow_count,
-                distinct_units,
-            },
-        }
+        Self::Library(job)
     }
 }
 
@@ -188,16 +127,13 @@ impl TelegramDeliveryJob {
     fn estimated_bytes(&self) -> usize {
         let heap = match self {
             Self::Archive(batch) => batch.heap_bytes(),
-            Self::Movie { .. } | Self::SingleEpisode { .. } => 0,
-            Self::SeriesBatch { version_ids, .. } => size_of_val(version_ids.as_slice()),
-            Self::BulkDigest { units, .. } => {
-                let versions = units.iter().map(|unit| match unit {
-                    BulkDigestUnit::SeriesBatch { version_ids, .. } => {
-                        size_of_val(version_ids.as_slice())
-                    }
-                    _ => 0,
-                });
-                size_of_val(units.as_slice()) + versions.sum::<usize>()
+            Self::Library(ReadyTelegramJob::Unit(unit)) => unit.version_heap_bytes(),
+            Self::Library(ReadyTelegramJob::BulkDigest { units, .. }) => {
+                size_of_val(units.as_slice())
+                    + units
+                        .iter()
+                        .map(BulkDigestUnit::version_heap_bytes)
+                        .sum::<usize>()
             }
             Self::GenericEvent { event } => event.heap_bytes(),
         };
@@ -208,7 +144,7 @@ impl TelegramDeliveryJob {
         match self {
             Self::Archive(batch) => batch.event.event_id(),
             Self::GenericEvent { event } => event.event_id(),
-            _ => "library.new",
+            Self::Library(_) => "library.new",
         }
     }
 
@@ -216,11 +152,11 @@ impl TelegramDeliveryJob {
         if let Self::Archive(batch) = self {
             return batch.edit_key();
         }
-        let Self::SeriesBatch {
+        let Self::Library(ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
             library_id,
             series_entity_id,
             ..
-        } = self
+        })) = self
         else {
             return None;
         };
@@ -870,12 +806,12 @@ impl Deliveries {
             let before = delivery.job.byte_len();
             if let DeliveryJob::Telegram {
                 job:
-                    TelegramDeliveryJob::SeriesBatch {
+                    TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                         library_id: lib,
                         series_entity_id: sid,
                         version_ids: existing,
                         overflow_count: overflow,
-                    },
+                    })),
                 ..
             } = &mut delivery.job
                 && *lib == library_id
@@ -909,12 +845,13 @@ impl Deliveries {
         ) {
             return true;
         }
-        let job = TelegramDeliveryJob::SeriesBatch {
+        let job = ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
             library_id: key.library_id,
             series_entity_id: key.series_entity_id,
             version_ids,
             overflow_count,
-        };
+        })
+        .into();
         self.push_telegram(key.endpoint_id, key.updated_at, job, ext_ep, ext_global)
     }
 
@@ -1258,7 +1195,9 @@ mod tests {
                     "library.deleted"
                 }
             );
-            assert!(head.json.contains(&format!(r#""Title":"item-{idx}""#)));
+            assert!(
+                String::from_utf8_lossy(&head.json).contains(&format!(r#""Title":"item-{idx}""#))
+            );
             queues.advance(ep);
         }
         assert!(queues.endpoints.is_empty());
@@ -1316,7 +1255,7 @@ mod tests {
                     Utc::now(),
                     Arc::new(EncodedPayload {
                         event: "x".into(),
-                        json: "{}".into(),
+                        json: Bytes::from_static(b"{}"),
                     }),
                     &TelegramCoalescer::new(),
                 );
@@ -1338,7 +1277,7 @@ mod tests {
         let mut queues = Deliveries::default();
         let body = Arc::new(EncodedPayload {
             event: "x".into(),
-            json: "{}".into(),
+            json: Bytes::from_static(b"{}"),
         });
         queues.push(id, cfg.updated_at, body.clone(), &TelegramCoalescer::new());
         let other = Uuid::new_v4();
@@ -1413,11 +1352,11 @@ mod tests {
     fn series_at(queues: &Deliveries, id: Uuid, index: usize) -> (&[i64], usize) {
         let DeliveryJob::Telegram {
             job:
-                TelegramDeliveryJob::SeriesBatch {
+                TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                     version_ids,
                     overflow_count,
                     ..
-                },
+                })),
             ..
         } = &queues.endpoints[&id].items[index].job
         else {
@@ -1544,7 +1483,7 @@ mod tests {
         let fill = |bytes| {
             Arc::new(EncodedPayload {
                 event: "x".into(),
-                json: String::with_capacity(bytes),
+                json: Bytes::from(vec![0; bytes]),
             })
         };
         queues.push(id, rev, fill(remaining), &pending);
@@ -1568,11 +1507,12 @@ mod tests {
     }
 
     fn movie_job() -> TelegramDeliveryJob {
-        TelegramDeliveryJob::Movie {
+        ReadyTelegramJob::Unit(BulkDigestUnit::Movie {
             library_id: 1,
             entity_id: 2,
             version_id: 3,
-        }
+        })
+        .into()
     }
 
     #[test]
@@ -1603,7 +1543,7 @@ mod tests {
 
     #[test]
     fn telegram_estimates_digest_versions_and_shared_event_storage() {
-        let digest = TelegramDeliveryJob::BulkDigest {
+        let digest = TelegramDeliveryJob::Library(ReadyTelegramJob::BulkDigest {
             units: vec![
                 BulkDigestUnit::Movie {
                     library_id: 1,
@@ -1619,7 +1559,7 @@ mod tests {
             ],
             overflow_count: 0,
             distinct_units: 2,
-        };
+        });
         let base = size_of::<TelegramDeliveryJob>();
         assert_eq!(
             digest.estimated_bytes(),
@@ -1707,14 +1647,18 @@ mod tests {
         assert!(matches!(
             &q.items[0].job,
             DeliveryJob::Telegram {
-                job: TelegramDeliveryJob::SeriesBatch { version_ids, .. },
+                job: TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(
+                    BulkDigestUnit::SeriesBatch { version_ids, .. }
+                )),
                 force_text_only: true,
             } if version_ids == &[1]
         ));
         assert!(matches!(
             &q.items[1].job,
             DeliveryJob::Telegram {
-                job: TelegramDeliveryJob::SeriesBatch { version_ids, .. },
+                job: TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(
+                    BulkDigestUnit::SeriesBatch { version_ids, .. }
+                )),
                 force_text_only: false,
             } if version_ids == &[2, 3]
         ));

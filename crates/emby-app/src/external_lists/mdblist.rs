@@ -116,37 +116,13 @@ fn parse_mdblist_entry(entry: &Value, collection_type: &str) -> Option<UpsertExt
     })
 }
 
-enum MdblistParseError {
-    Temporary(String),
-    Permanent(String),
-}
-
-impl MdblistParseError {
-    fn into_string(self) -> String {
-        match self {
-            Self::Temporary(msg) | Self::Permanent(msg) => msg,
-        }
-    }
-
-    fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
-        match self {
-            Self::Temporary(msg) => {
-                SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
-            }
-            Self::Permanent(msg) => {
-                SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
-            }
-        }
-    }
-}
-
 fn parse_mdblist_json_classified(
     body: &str,
     collection_type: &str,
     max_items: Option<i32>,
-) -> Result<Vec<UpsertExternalListItem>, MdblistParseError> {
+) -> Result<Vec<UpsertExternalListItem>, ProviderParseError> {
     let root: Value = serde_json::from_str(body)
-        .map_err(|err| MdblistParseError::Permanent(format!("MDBList JSON 解析失败: {err}")))?;
+        .map_err(|err| ProviderParseError::Permanent(format!("MDBList JSON 解析失败: {err}")))?;
     let raw_items: &[Value] = match &root {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(map) => {
@@ -155,9 +131,9 @@ fn parse_mdblist_json_classified(
             {
                 let message = format!("MDBList 返回错误: {error}");
                 return Err(if error.as_str().is_some_and(transient_provider_message) {
-                    MdblistParseError::Temporary(message)
+                    ProviderParseError::Transient(message)
                 } else {
-                    MdblistParseError::Permanent(message)
+                    ProviderParseError::Permanent(message)
                 });
             }
             if map
@@ -167,20 +143,20 @@ fn parse_mdblist_json_classified(
                     .get("errors")
                     .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
             {
-                return Err(MdblistParseError::Permanent("MDBList 榜单返回错误".into()));
+                return Err(ProviderParseError::Permanent("MDBList 榜单返回错误".into()));
             }
             if let Some(arr) = map.get("items").and_then(Value::as_array) {
                 arr.as_slice()
             } else if let Some(arr) = map.get("results").and_then(Value::as_array) {
                 arr.as_slice()
             } else {
-                return Err(MdblistParseError::Permanent(
+                return Err(ProviderParseError::Permanent(
                     "MDBList JSON 缺少榜单条目数组".into(),
                 ));
             }
         }
         _ => {
-            return Err(MdblistParseError::Permanent(
+            return Err(ProviderParseError::Permanent(
                 "MDBList JSON 顶层结构不是数组或对象".into(),
             ));
         }
@@ -189,10 +165,10 @@ fn parse_mdblist_json_classified(
     // Publication replaces the complete snapshot. Validate each upstream row
     // before applying the user's type filter, even beyond the display limit.
     let mut collector = DedupItemCollector::new(max_items)
-        .map_err(|err| MdblistParseError::Permanent(err.to_string()))?;
+        .map_err(|err| ProviderParseError::Permanent(err.to_string()))?;
     for (index, entry) in raw_items.iter().enumerate() {
         let item = parse_mdblist_entry(entry, collection_type).ok_or_else(|| {
-            MdblistParseError::Permanent(format!("MDBList 第 {} 条记录无效", index + 1))
+            ProviderParseError::Permanent(format!("MDBList 第 {} 条记录无效", index + 1))
         })?;
         if matches_collection_type(&item.media_type, collection_type) {
             collector.push_all([item]);
@@ -210,7 +186,7 @@ fn parse_mdblist_json_classified(
                 .get("total_results")
                 .is_some_and(|v| v.as_u64() != Some(raw_items.len() as u64)))
     {
-        return Err(MdblistParseError::Permanent(
+        return Err(ProviderParseError::Permanent(
             "MDBList 榜单分页数据不完整".into(),
         ));
     }
@@ -223,7 +199,7 @@ pub fn parse_mdblist_json(
     max_items: Option<i32>,
 ) -> Result<Vec<UpsertExternalListItem>, String> {
     parse_mdblist_json_classified(body, collection_type, max_items)
-        .map_err(MdblistParseError::into_string)
+        .map_err(ProviderParseError::into_string)
 }
 
 pub(super) async fn fetch_mdblist_items(
@@ -273,7 +249,7 @@ mod envelope_tests {
         ] {
             assert!(matches!(
                 parse_mdblist_json_classified(body, "movies", None),
-                Err(MdblistParseError::Permanent(_))
+                Err(ProviderParseError::Permanent(_))
             ));
         }
         for (message, expected) in [

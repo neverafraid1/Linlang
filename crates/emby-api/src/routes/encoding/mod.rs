@@ -20,6 +20,7 @@ use axum::{
     body::Bytes,
     extract::{Extension, Query, State},
     http::StatusCode,
+    middleware::from_fn,
     response::IntoResponse,
     routing::get,
 };
@@ -30,13 +31,13 @@ use emby_playback::encoder::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::access::require_admin;
+use crate::access::{AdminUser, require_admin, require_admin_layer};
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::encoder::{EncoderService, editor_object};
 use std::sync::Arc;
 type CodecState = Arc<EncoderService>;
 pub fn router() -> Router<CodecState> {
-    Router::new()
+    let admin = Router::new()
         .route(
             "/Encoding/FfmpegOptions",
             get(get_ffmpeg_options).post(update_ffmpeg_options),
@@ -51,14 +52,6 @@ pub fn router() -> Router<CodecState> {
             get(get_full_tone_map_options).post(update_tone_map_options),
         )
         .route(
-            "/Encoding/PublicToneMapOptions",
-            get(get_public_tone_map_options).post(update_tone_map_options),
-        )
-        .route(
-            "/Encoding/SubtitleOptions",
-            get(get_subtitle_options).post(update_subtitle_options),
-        )
-        .route(
             "/Encoding/CodecInformation/Video",
             get(get_video_codec_info),
         )
@@ -66,6 +59,18 @@ pub fn router() -> Router<CodecState> {
             "/Encoding/CodecConfiguration/Defaults",
             get(get_default_codec_config),
         )
+        .route_layer(from_fn(require_admin_layer));
+
+    Router::new()
+        .route(
+            "/Encoding/PublicToneMapOptions",
+            get(get_public_tone_map_options).post(update_tone_map_options),
+        )
+        .route(
+            "/Encoding/SubtitleOptions",
+            get(get_subtitle_options).post(update_subtitle_options),
+        )
+        .merge(admin)
 }
 
 #[derive(Debug, Deserialize, Default)]

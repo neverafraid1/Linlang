@@ -2,10 +2,11 @@ use super::Analysis;
 use anyhow::{Result, anyhow};
 use emby_core::library_options::library_option_bool;
 use emby_db::repo::{items, libraries, tasks};
+use emby_media::local_file::{LocalProbeRootPolicy, open_media_in_policy};
 use emby_media::markers::{LinlangMediaRunner, SeasonGroups};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     path::Path,
     sync::{
         Arc,
@@ -140,14 +141,20 @@ pub async fn detect_intro_markers_scoped(
 
     let total_series = series.len();
     let progress = emby_core::concurrency::ProgressThrottle::new();
+    let mut policy_cache: HashMap<(i64, bool), LocalProbeRootPolicy> = HashMap::new();
     for (series_index, series) in series.into_iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
         let episodes = items::list_marker_episodes(&analysis.db, series.id).await?;
-        let (revisions, groups) =
-            collect_authorized_season_groups(analysis, episodes, allow_remote_strm, &cancelled)
-                .await;
+        let (revisions, groups) = collect_authorized_season_groups(
+            analysis,
+            episodes,
+            allow_remote_strm,
+            &cancelled,
+            &mut policy_cache,
+        )
+        .await;
         let results = groups
             .detect(
                 series.name,
@@ -220,9 +227,36 @@ struct MarkerEpisodeCandidate {
     has_markers: bool,
 }
 
+async fn authorize_local_marker_episode(
+    analysis: &Analysis,
+    candidate: &MarkerEpisodeCandidate,
+    policy_cache: &mut HashMap<(i64, bool), LocalProbeRootPolicy>,
+) -> crate::AppResult<std::path::PathBuf> {
+    let policy = match policy_cache.entry((candidate.library_id, candidate.is_local_strm)) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let loaded = crate::delivery::load_library_read_policy(
+                &analysis.db,
+                candidate.library_id,
+                candidate.is_local_strm,
+                analysis.cloud.as_deref(),
+                None,
+            )
+            .await?;
+            entry.insert(loaded)
+        }
+    };
+    Ok(
+        open_media_in_policy(Path::new(&candidate.raw_input), policy)
+            .await?
+            .canonical_path,
+    )
+}
+
 async fn authorize_marker_episode(
     analysis: &Analysis,
     candidate: &MarkerEpisodeCandidate,
+    policy_cache: &mut HashMap<(i64, bool), LocalProbeRootPolicy>,
 ) -> Option<String> {
     if emby_media::strm::is_remote_target(&candidate.raw_input) {
         if let Err(reason) = emby_media::strm::validate_remote_media_input(&candidate.raw_input) {
@@ -235,16 +269,7 @@ async fn authorize_marker_episode(
         }
         return Some(candidate.raw_input.clone());
     }
-    match crate::delivery::authorize_local_media_target(
-        &analysis.db,
-        analysis.cloud.as_deref(),
-        None,
-        candidate.library_id,
-        candidate.is_local_strm,
-        &candidate.raw_input,
-    )
-    .await
-    {
+    match authorize_local_marker_episode(analysis, candidate, policy_cache).await {
         Ok(verified) => Some(verified.to_string_lossy().into_owned()),
         Err(error) => {
             warn!(
@@ -262,6 +287,7 @@ async fn collect_authorized_season_groups(
     episodes: Vec<items::MarkerEpisodeRow>,
     allow_remote_strm: bool,
     cancelled: &AtomicBool,
+    policy_cache: &mut HashMap<(i64, bool), LocalProbeRootPolicy>,
 ) -> (HashMap<i64, i64>, SeasonGroups) {
     let mut by_season: BTreeMap<i32, Vec<MarkerEpisodeCandidate>> = BTreeMap::new();
     for episode in episodes {
@@ -320,7 +346,9 @@ async fn collect_authorized_season_groups(
             if cancelled.load(Ordering::Relaxed) {
                 return (revisions, groups);
             }
-            let Some(verified_input) = authorize_marker_episode(analysis, &candidate).await else {
+            let Some(verified_input) =
+                authorize_marker_episode(analysis, &candidate, policy_cache).await
+            else {
                 continue;
             };
             revisions.insert(candidate.id, candidate.content_revision);

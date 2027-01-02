@@ -13,18 +13,47 @@ use sha2::{Digest, Sha256};
 
 pub const MAX_JSON_ETAG_BYTES: usize = 4 * 1024 * 1024;
 
+enum IfNoneMatchCondition {
+    Absent,
+    Single(HeaderValue),
+    Multiple(Vec<HeaderValue>),
+}
+
+impl IfNoneMatchCondition {
+    fn capture(headers: &HeaderMap) -> Self {
+        let mut iter = headers.get_all(header::IF_NONE_MATCH).iter();
+        let Some(first) = iter.next() else {
+            return Self::Absent;
+        };
+        let Some(second) = iter.next() else {
+            return Self::Single(first.clone());
+        };
+        let mut values = Vec::with_capacity(2 + iter.size_hint().0);
+        values.push(first.clone());
+        values.push(second.clone());
+        values.extend(iter.cloned());
+        Self::Multiple(values)
+    }
+
+    fn matches(&self, etag: &str) -> bool {
+        match self {
+            Self::Absent => false,
+            Self::Single(value) => if_none_match_slices_match([value.as_bytes()], 1, etag),
+            Self::Multiple(values) => if_none_match_slices_match(
+                values.iter().map(HeaderValue::as_bytes),
+                values.len(),
+                etag,
+            ),
+        }
+    }
+}
+
 pub async fn json_etag_middleware(req: Request, next: Next) -> Response {
     if req.method() != Method::GET {
         return next.run(req).await;
     }
 
-    let condition = req
-        .headers()
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .map(|value| String::from_utf8_lossy(value.as_bytes()))
-        .collect::<Vec<_>>()
-        .join(",");
+    let condition = IfNoneMatchCondition::capture(req.headers());
     let response = next.run(req).await;
     if !is_eligible_response(&response) {
         return response;
@@ -39,10 +68,7 @@ pub async fn json_etag_middleware(req: Request, next: Next) -> Response {
     if etag.is_empty() {
         return Response::from_parts(parts, Body::from(bytes));
     }
-    let matched = !condition.is_empty()
-        && etag
-            .to_str()
-            .is_ok_and(|tag| if_none_match_matches(&condition, tag));
+    let matched = etag.to_str().is_ok_and(|tag| condition.matches(tag));
     parts.headers.insert(header::ETAG, etag);
     parts
         .headers
@@ -118,40 +144,89 @@ pub(crate) fn compute_weak_json_etag(bytes: &[u8]) -> HeaderValue {
     HeaderValue::from_str(&tag).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-fn opaque_tag(tag: &str) -> Option<&str> {
-    let tag = tag.strip_prefix("W/").unwrap_or(tag);
-    let opaque = tag.strip_prefix('"')?.strip_suffix('"')?;
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b' ' || first == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b' ' || last == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn opaque_tag_bytes(tag: &[u8]) -> Option<&[u8]> {
+    let tag = tag.strip_prefix(b"W/").unwrap_or(tag);
+    let opaque = tag.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
     opaque
-        .bytes()
-        .all(|byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+        .iter()
+        .all(|&byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
         .then_some(opaque)
 }
 
-pub(crate) fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
-    let value = header_value.trim_matches([' ', '\t']);
-    if value == "*" {
-        return true;
-    }
-    let Some(expected) = opaque_tag(etag) else {
+fn if_none_match_slices_match<'a>(
+    fields: impl IntoIterator<Item = &'a [u8]>,
+    field_count: usize,
+    etag: &str,
+) -> bool {
+    let mut fields = fields.into_iter();
+    let Some(first) = fields.next() else {
         return false;
     };
-    // RFC 9110 §8.8.3 permits commas but no escaped quotes inside opaque tags.
-    let mut quoted = false;
-    let tokens = value.split(|ch| {
-        if ch == '"' {
-            quoted = !quoted;
+    if field_count == 1 {
+        let trimmed = trim_http_ows(first);
+        if trimmed.is_empty() {
+            return false;
         }
-        ch == ',' && !quoted
-    });
+        if trimmed == b"*" {
+            return true;
+        }
+    }
+    let Some(expected) = opaque_tag_bytes(etag.as_bytes()) else {
+        return false;
+    };
     let mut matched = false;
-    for token in tokens {
-        let token = token.trim_matches([' ', '\t']);
-        if token == "*" {
-            return false; // The wildcard is only valid as the entire field value.
+    for field in std::iter::once(first).chain(fields) {
+        // RFC 9110 §8.8.3 permits commas but no escaped quotes inside opaque tags.
+        let mut quoted = false;
+        let tokens = field.split(|&byte| {
+            if byte == b'"' {
+                quoted = !quoted;
+            }
+            byte == b',' && !quoted
+        });
+        for token in tokens {
+            let token = trim_http_ows(token);
+            if token == b"*" {
+                return false; // The wildcard is only valid as the entire combined field value.
+            }
+            matched |= opaque_tag_bytes(token) == Some(expected);
         }
-        matched |= opaque_tag(token) == Some(expected);
     }
     matched
+}
+
+/// Evaluates `If-None-Match` headers directly over `headers.get_all(IF_NONE_MATCH)`
+/// without allocating a `Vec` or comma-joined `String`.
+pub(crate) fn headers_if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let values = headers.get_all(header::IF_NONE_MATCH);
+    let count = values.iter().count();
+    if count == 0 {
+        return false;
+    }
+    if_none_match_slices_match(values.iter().map(HeaderValue::as_bytes), count, etag)
+}
+
+#[cfg(test)]
+pub(crate) fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
+    if_none_match_slices_match([header_value.as_bytes()], 1, etag)
 }
 
 fn merged_vary_header(headers: &HeaderMap) -> HeaderValue {

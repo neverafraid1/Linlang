@@ -595,7 +595,7 @@ pub async fn update_policy_tx(
     } else if policy.get("EnableAllDevices") == Some(&JsonValue::Bool(false)) {
         let allowed: Vec<String> = policy
             .get("EnabledDevices")
-            .map(|value| serde_json::from_value(value.clone()))
+            .map(serde::Deserialize::deserialize)
             .transpose()
             .map_err(|error| {
                 crate::DbError::ValidationError(format!("Invalid EnabledDevices: {error}"))
@@ -1044,18 +1044,8 @@ impl CoverUserPolicy {
     }
 }
 
-pub async fn list_active_non_admin_cover_policies(pool: &PgPool) -> DbResult<Vec<CoverUserPolicy>> {
-    list_active_non_admin_cover_policies_on(&orm_db(pool)).await
-}
-
 pub async fn list_active_non_admin_cover_policies_tx(
     tx: &crate::DbTransaction,
-) -> DbResult<Vec<CoverUserPolicy>> {
-    list_active_non_admin_cover_policies_on(tx.conn()).await
-}
-
-async fn list_active_non_admin_cover_policies_on(
-    db: &impl ConnectionTrait,
 ) -> DbResult<Vec<CoverUserPolicy>> {
     let rows = Users::find()
         .select_only()
@@ -1066,7 +1056,7 @@ async fn list_active_non_admin_cover_policies_on(
             "policy->'IsAdministrator' IS DISTINCT FROM 'true'::jsonb",
         ))
         .into_tuple::<(Uuid, JsonValue)>()
-        .all(db)
+        .all(tx.conn())
         .await
         .map_err(orm_err)?;
     Ok(rows

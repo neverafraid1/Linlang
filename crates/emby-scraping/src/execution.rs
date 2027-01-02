@@ -29,6 +29,8 @@ pub enum ScrapeError {
     Provider(#[from] emby_metadata::MetadataError),
 }
 
+pub type ScrapeResult<T> = Result<T, ScrapeError>;
+
 use emby_core::posterizarr::PosterizarrDispatchEvent;
 
 #[async_trait::async_trait]

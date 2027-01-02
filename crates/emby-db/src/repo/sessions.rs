@@ -662,39 +662,6 @@ pub async fn update_now_playing(
     Ok(())
 }
 
-/// Clears `now_playing_item_id` / `now_playing_position_ticks` only if the
-/// session is currently playing `expected_item_id` (or if `expected_item_id`
-/// is `None` for anonymous stops). Returns `true` if the session row matched.
-pub async fn clear_now_playing_if_matches(
-    pool: &PgPool,
-    session_id: &str,
-    expected_item_id: Option<i64>,
-) -> DbResult<bool> {
-    let mut upd = Sessions::update_many()
-        .col_expr(
-            Column::Capabilities,
-            Expr::cust(strip_playback_activity_sql()),
-        )
-        .col_expr(Column::NowPlayingItemId, Expr::val(Option::<i64>::None))
-        .col_expr(
-            Column::NowPlayingPositionTicks,
-            Expr::val(Option::<i64>::None),
-        )
-        .col_expr(Column::LastActivityDate, Expr::current_timestamp())
-        .filter(Column::Id.eq(session_id));
-
-    if let Some(expected) = expected_item_id {
-        upd = upd.filter(
-            Condition::any()
-                .add(Column::NowPlayingItemId.is_null())
-                .add(Column::NowPlayingItemId.eq(expected)),
-        );
-    }
-
-    let res = upd.exec(&orm_db(pool)).await.map_err(orm_err)?;
-    Ok(res.rows_affected > 0)
-}
-
 /// Applies the newest reported position for each active playback session.
 pub async fn update_now_playing_positions_batch(
     pool: &PgPool,

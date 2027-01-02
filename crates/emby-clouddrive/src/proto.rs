@@ -59,7 +59,21 @@ impl ProtoWriter {
         Self { buf: Vec::new() }
     }
 
+    /// Start a writer with a reserved 5-byte gRPC-Web frame header `[flag, 0, 0, 0, 0]`.
+    pub fn new_framed(flag: u8) -> Self {
+        Self {
+            buf: vec![flag, 0, 0, 0, 0],
+        }
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    /// Backfill the 4-byte big-endian payload length into `[1..5]` and return the framed buffer.
+    pub fn finish_framed(mut self) -> Vec<u8> {
+        let payload_len = self.buf.len().saturating_sub(5);
+        self.buf[1..5].copy_from_slice(&(payload_len as u32).to_be_bytes());
         self.buf
     }
 
@@ -209,7 +223,21 @@ impl<'a> ProtoReader<'a> {
 }
 
 pub trait ProtoEncode {
-    fn encode(&self) -> Vec<u8>;
+    fn encode_to(&self, w: &mut ProtoWriter);
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        self.encode_to(&mut w);
+        w.into_bytes()
+    }
+
+    /// Serialize directly after a reserved 5-byte gRPC-Web data frame header (`flag = 0x00`),
+    /// avoiding a second buffer allocation and full payload copy.
+    fn encode_framed(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new_framed(0x00);
+        self.encode_to(&mut w);
+        w.finish_framed()
+    }
 }
 
 pub trait ProtoDecode: Sized {
@@ -220,9 +248,7 @@ pub trait ProtoDecode: Sized {
 pub struct EmptyRequest;
 
 impl ProtoEncode for EmptyRequest {
-    fn encode(&self) -> Vec<u8> {
-        Vec::new()
-    }
+    fn encode_to(&self, _w: &mut ProtoWriter) {}
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -241,11 +267,9 @@ pub struct GetTokenRequest {
 }
 
 impl ProtoEncode for GetTokenRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.user_name);
         w.write_string(2, &self.password);
-        w.into_bytes()
     }
 }
 
@@ -256,11 +280,9 @@ pub struct FindFileByPathRequest {
 }
 
 impl ProtoEncode for FindFileByPathRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.parent_path);
         w.write_string(2, &self.path);
-        w.into_bytes()
     }
 }
 
@@ -271,11 +293,9 @@ pub struct ListSubFileRequest {
 }
 
 impl ProtoEncode for ListSubFileRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.path);
         w.write_bool(2, self.force_refresh);
-        w.into_bytes()
     }
 }
 
@@ -366,12 +386,10 @@ impl_proto_decode!(CloudApi, |out, r| {
 });
 
 impl ProtoEncode for CloudApi {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.name);
         w.write_string(2, &self.user_name);
         w.write_string(3, &self.nick_name);
-        w.into_bytes()
     }
 }
 
@@ -422,8 +440,7 @@ impl_proto_decode!(CloudDriveFile, |out, r| {
 });
 
 impl ProtoEncode for CloudDriveFile {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.id);
         w.write_string(2, &self.name);
         w.write_string(3, &self.full_path_name);
@@ -437,7 +454,6 @@ impl ProtoEncode for CloudDriveFile {
             w.write_present_bytes(9, &api.encode());
         }
         w.write_bool(30, self.is_directory);
-        w.into_bytes()
     }
 }
 
@@ -531,8 +547,7 @@ impl PrefetchFileRangesRequest {
 }
 
 impl ProtoEncode for PrefetchFileRangesRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.path);
         for range in &self.ranges {
             let mut nested = ProtoWriter::new();
@@ -543,7 +558,6 @@ impl ProtoEncode for PrefetchFileRangesRequest {
         w.write_varint(3, u64::from(self.priority));
         w.write_varint(5, u64::from(self.ttl_seconds));
         w.write_bool(6, self.replace_existing);
-        w.into_bytes()
     }
 }
 
@@ -566,10 +580,8 @@ pub struct CancelFilePrefetchRequest {
 }
 
 impl ProtoEncode for CancelFilePrefetchRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.path);
-        w.into_bytes()
     }
 }
 
@@ -579,10 +591,8 @@ pub struct FileRequest {
 }
 
 impl ProtoEncode for FileRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.path);
-        w.into_bytes()
     }
 }
 
@@ -597,11 +607,9 @@ pub struct CreateFolderRequest {
 }
 
 impl ProtoEncode for CreateFolderRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.parent_path);
         w.write_string(2, &self.folder_name);
-        w.into_bytes()
     }
 }
 
@@ -618,14 +626,12 @@ pub struct FileOperationResult {
 }
 
 impl ProtoEncode for FileOperationResult {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_bool(1, self.success);
         w.write_string(2, &self.error_message);
         for path in &self.result_file_paths {
             w.write_present_bytes(3, path.as_bytes());
         }
-        w.into_bytes()
     }
 }
 
@@ -642,15 +648,13 @@ pub struct CreateFolderResult {
 }
 
 impl ProtoEncode for CreateFolderResult {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         if let Some(file) = &self.folder_created {
             w.write_present_bytes(1, &file.encode());
         }
         if let Some(result) = &self.result {
             w.write_present_bytes(2, &result.encode());
         }
-        w.into_bytes()
     }
 }
 
@@ -689,8 +693,7 @@ pub struct MoveFileRequest {
 }
 
 impl ProtoEncode for MoveFileRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         for path in &self.the_file_paths {
             w.write_present_bytes(1, path.as_bytes());
         }
@@ -698,7 +701,6 @@ impl ProtoEncode for MoveFileRequest {
         // Optional enum. Explicit Overwrite (0) must retain presence.
         w.write_tag(3, WireType::Varint);
         w.write_raw_varint(self.conflict_policy as u64);
-        w.into_bytes()
     }
 }
 
@@ -721,11 +723,9 @@ pub struct RenameFileRequest {
 }
 
 impl ProtoEncode for RenameFileRequest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = ProtoWriter::new();
+    fn encode_to(&self, w: &mut ProtoWriter) {
         w.write_string(1, &self.the_file_path);
         w.write_string(2, &self.new_name);
-        w.into_bytes()
     }
 }
 
@@ -743,6 +743,10 @@ mod tests {
         wire: &[u8],
     ) {
         assert_eq!(value.encode(), wire);
+        let framed = value.encode_framed();
+        assert_eq!(framed[0], 0x00);
+        assert_eq!(&framed[1..5], &(wire.len() as u32).to_be_bytes());
+        assert_eq!(&framed[5..], wire);
         assert_eq!(T::decode(wire).unwrap(), value);
     }
 

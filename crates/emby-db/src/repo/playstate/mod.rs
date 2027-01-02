@@ -22,9 +22,9 @@ pub use local::{
     set_favorite, set_hide_from_resume, set_played_many, update_from_user_data,
 };
 pub use read::{
-    count_resume_items, count_resume_items_with_policy, get, get_by_content_id, get_by_content_ids,
-    get_for_user_and_ids, get_recently_played_item_ids_for_user, get_resume_item_page,
-    get_resume_item_page_projected, get_resume_item_page_with_policy, get_with_runtime,
+    count_resume_items_with_policy, get, get_by_content_id, get_by_content_ids,
+    get_for_user_and_ids, get_recently_played_item_ids_for_user, get_resume_item_page_with_policy,
+    get_with_runtime,
 };
 pub use remote::{RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate};
 pub use report::{HistoryWrite, NowPlaying, PlaybackActivity, ReportWrite, commit_report};

@@ -71,11 +71,7 @@ pub enum EntityScope<'a> {
     VirtualRule(&'a ItemQuery),
 }
 
-impl<'a> EntityScope<'a> {
-    fn from_ids(ids: Option<&'a [i64]>) -> Self {
-        ids.map_or(Self::All, Self::EntityIds)
-    }
-
+impl EntityScope<'_> {
     fn is_unscoped(self) -> bool {
         matches!(self, Self::All)
     }
@@ -314,68 +310,6 @@ pub async fn visible_facet_spellings(
     fetch_values(pool, stmt).await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn list_values(
-    pool: &PgPool,
-    kind: TaxonomyKind,
-    video_item_types: &[&str],
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<Vec<String>> {
-    list_values_scoped(
-        pool,
-        kind,
-        video_item_types,
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-        TaxonomyIds::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn list_values_scoped(
-    pool: &PgPool,
-    kind: TaxonomyKind,
-    video_item_types: &[&str],
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    scoped_entity_ids: Option<&[i64]>,
-    genre_ids: TaxonomyIds,
-) -> DbResult<Vec<String>> {
-    TaxonomyScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy: VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        entity_scope: EntityScope::from_ids(scoped_entity_ids),
-    }
-    .list_values(pool, kind, video_item_types, genre_ids)
-    .await
-}
-
 impl TaxonomyScope<'_> {
     pub async fn list_values(
         self,
@@ -439,38 +373,6 @@ pub struct VisibleTaxonomyValue {
     pub name: String,
     pub date_created: DateTime<Utc>,
     pub person: Option<PersonRow>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn find_visible_value_scoped(
-    pool: &PgPool,
-    kind: TaxonomyKind,
-    visible_library_ids: &[i64],
-    video_item_types: &[&str],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    requested_name: &str,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    scoped_entity_ids: Option<&[i64]>,
-) -> DbResult<Option<VisibleTaxonomyValue>> {
-    TaxonomyScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy: VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        entity_scope: EntityScope::from_ids(scoped_entity_ids),
-    }
-    .find_visible_value(pool, kind, video_item_types, requested_name)
-    .await
 }
 
 impl TaxonomyScope<'_> {
@@ -750,68 +652,6 @@ pub async fn list_person_page_fast(
     .await
 }
 
-pub async fn count_person_taxonomy_fast(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-) -> DbResult<i64> {
-    Ok(
-        list_person_page_fast(pool, visible_library_ids, false, 0, 0, Default::default())
-            .await?
-            .total_count,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn list_person_page_scoped(
-    pool: &PgPool,
-    video_item_types: &[&str],
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    scoped_entity_ids: Option<&[i64]>,
-    search: Option<&str>,
-    enable_chinese_search: bool,
-    descending: bool,
-    start: i64,
-    limit: i64,
-    fields: PersonListFields,
-    ids: TaxonomyIds,
-) -> DbResult<PagedResult<PersonRow>> {
-    TaxonomyScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy: VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        entity_scope: EntityScope::from_ids(scoped_entity_ids),
-    }
-    .list_person_page(
-        pool,
-        video_item_types,
-        PersonPageQuery {
-            search,
-            enable_chinese_search,
-            descending,
-            by_date: false,
-            favorite: None,
-            start,
-            limit,
-            fields,
-            ids,
-        },
-    )
-    .await
-}
-
 impl TaxonomyScope<'_> {
     pub async fn list_person_page(
         self,
@@ -1039,35 +879,6 @@ impl TaxonomyScope<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn list_official_ratings_scoped(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    scoped_entity_ids: Option<&[i64]>,
-) -> DbResult<Vec<String>> {
-    TaxonomyScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy: VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        entity_scope: EntityScope::from_ids(scoped_entity_ids),
-    }
-    .list_official_ratings(pool)
-    .await
-}
-
 impl TaxonomyScope<'_> {
     pub async fn list_official_ratings(self, pool: &PgPool) -> DbResult<Vec<String>> {
         if self.is_empty() {
@@ -1081,63 +892,6 @@ impl TaxonomyScope<'_> {
             .order_by(EntCol::OfficialRating, Order::Asc);
         crate::orm::fetch_values(&orm_db(pool), &select).await
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn list_name_prefixes(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    use_pinyin_sort: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<Vec<String>> {
-    list_name_prefixes_scoped(
-        pool,
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        use_pinyin_sort,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn list_name_prefixes_scoped(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    use_pinyin_sort: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    scoped_entity_ids: Option<&[i64]>,
-) -> DbResult<Vec<String>> {
-    TaxonomyScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy: VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        entity_scope: EntityScope::from_ids(scoped_entity_ids),
-    }
-    .list_name_prefixes(pool, use_pinyin_sort)
-    .await
 }
 
 fn prefix_sort_key_sql(use_pinyin_sort: bool) -> &'static str {
@@ -1185,70 +939,10 @@ pub enum DictionaryKind {
     ExtendedVideoTypes,
 }
 
-/// Push dictionary extraction (`DISTINCT` + JSONB unnesting) down into
-/// PostgreSQL so filter-dictionary routes never transfer full-catalog JSONB
-/// payloads into application memory.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_dictionary_values(
-    pool: &PgPool,
-    kind: DictionaryKind,
-    video_item_types: &[&str],
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<Vec<String>> {
-    list_dictionary_values_scoped(
-        pool,
-        kind,
-        video_item_types,
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn list_dictionary_values_scoped(
-    pool: &PgPool,
-    kind: DictionaryKind,
-    video_item_types: &[&str],
-    visible_library_ids: &[i64],
-    include_item_types: Option<&[String]>,
-    parent_id: Option<i64>,
-    recursive: bool,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    scoped_entity_ids: Option<&[i64]>,
-) -> DbResult<Vec<String>> {
-    TaxonomyScope {
-        visible_library_ids,
-        include_item_types,
-        parent_id,
-        recursive,
-        policy: VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        entity_scope: EntityScope::from_ids(scoped_entity_ids),
-    }
-    .list_dictionary_values(pool, kind, video_item_types)
-    .await
-}
-
 impl TaxonomyScope<'_> {
+    /// Push dictionary extraction (`DISTINCT` + JSONB unnesting) down into
+    /// PostgreSQL so filter-dictionary routes never transfer full-catalog JSONB
+    /// payloads into application memory.
     pub async fn list_dictionary_values(
         self,
         pool: &PgPool,

@@ -1,103 +1,46 @@
 use super::*;
 
-pub fn template_to_dto(value: CoverTemplate) -> CoverTemplateDto {
-    match value {
-        CoverTemplate::DiagonalCollage => CoverTemplateDto::DiagonalCollage,
-        CoverTemplate::LayeredFan => CoverTemplateDto::LayeredFan,
-        CoverTemplate::HeroBackdrop => CoverTemplateDto::HeroBackdrop,
-        CoverTemplate::GridCollage => CoverTemplateDto::GridCollage,
-    }
+macro_rules! map_enum_fn {
+    ($vis:vis $fn_name:ident: $src:ident -> $dst:ident { $($variant:ident),+ $(,)? }) => {
+        $vis fn $fn_name(value: $src) -> $dst {
+            match value {
+                $($src::$variant => $dst::$variant,)+
+            }
+        }
+    };
+    ($to_fn:ident, $from_fn:ident: $domain:ident <-> $dto:ident { $($variant:ident),+ $(,)? }) => {
+        map_enum_fn!(pub $to_fn: $domain -> $dto { $($variant),+ });
+        map_enum_fn!(pub $from_fn: $dto -> $domain { $($variant),+ });
+    };
 }
 
-pub fn template_from_dto(value: CoverTemplateDto) -> CoverTemplate {
-    match value {
-        CoverTemplateDto::DiagonalCollage => CoverTemplate::DiagonalCollage,
-        CoverTemplateDto::LayeredFan => CoverTemplate::LayeredFan,
-        CoverTemplateDto::HeroBackdrop => CoverTemplate::HeroBackdrop,
-        CoverTemplateDto::GridCollage => CoverTemplate::GridCollage,
+map_enum_fn!(template_to_dto, template_from_dto: CoverTemplate <-> CoverTemplateDto {
+    DiagonalCollage, LayeredFan, HeroBackdrop, GridCollage,
+});
+map_enum_fn!(aspect_ratio_to_dto, aspect_ratio_from_dto: CoverAspectRatio <-> CoverAspectRatioDto {
+    Landscape16x9, Portrait2x3,
+});
+map_enum_fn!(
+    selection_mode_to_dto,
+    selection_mode_from_dto: CoverSelectionMode <-> CoverSelectionModeDto {
+        TopRated, RecentlyAdded, Random,
     }
-}
-
-pub fn aspect_ratio_to_dto(value: CoverAspectRatio) -> CoverAspectRatioDto {
-    match value {
-        CoverAspectRatio::Landscape16x9 => CoverAspectRatioDto::Landscape16x9,
-        CoverAspectRatio::Portrait2x3 => CoverAspectRatioDto::Portrait2x3,
-    }
-}
-
-pub fn aspect_ratio_from_dto(value: CoverAspectRatioDto) -> CoverAspectRatio {
-    match value {
-        CoverAspectRatioDto::Landscape16x9 => CoverAspectRatio::Landscape16x9,
-        CoverAspectRatioDto::Portrait2x3 => CoverAspectRatio::Portrait2x3,
-    }
-}
-
-pub fn selection_mode_to_dto(value: CoverSelectionMode) -> CoverSelectionModeDto {
-    match value {
-        CoverSelectionMode::TopRated => CoverSelectionModeDto::TopRated,
-        CoverSelectionMode::RecentlyAdded => CoverSelectionModeDto::RecentlyAdded,
-        CoverSelectionMode::Random => CoverSelectionModeDto::Random,
-    }
-}
-
-pub fn selection_mode_from_dto(value: CoverSelectionModeDto) -> CoverSelectionMode {
-    match value {
-        CoverSelectionModeDto::TopRated => CoverSelectionMode::TopRated,
-        CoverSelectionModeDto::RecentlyAdded => CoverSelectionMode::RecentlyAdded,
-        CoverSelectionModeDto::Random => CoverSelectionMode::Random,
-    }
-}
-
-pub fn color_mode_to_dto(value: CoverColorMode) -> CoverColorModeDto {
-    match value {
-        CoverColorMode::AutoPalette => CoverColorModeDto::AutoPalette,
-        CoverColorMode::Custom => CoverColorModeDto::Custom,
-    }
-}
-
-pub fn color_mode_from_dto(value: CoverColorModeDto) -> CoverColorMode {
-    match value {
-        CoverColorModeDto::AutoPalette => CoverColorMode::AutoPalette,
-        CoverColorModeDto::Custom => CoverColorMode::Custom,
-    }
-}
-
-pub fn font_scale_to_dto(value: CoverFontScale) -> CoverFontScaleDto {
-    match value {
-        CoverFontScale::Compact => CoverFontScaleDto::Compact,
-        CoverFontScale::Standard => CoverFontScaleDto::Standard,
-        CoverFontScale::Large => CoverFontScaleDto::Large,
-    }
-}
-
-pub fn font_scale_from_dto(value: CoverFontScaleDto) -> CoverFontScale {
-    match value {
-        CoverFontScaleDto::Compact => CoverFontScale::Compact,
-        CoverFontScaleDto::Standard => CoverFontScale::Standard,
-        CoverFontScaleDto::Large => CoverFontScale::Large,
-    }
-}
-
-pub fn image_format_to_dto(value: CoverImageFormat) -> CoverImageFormatDto {
-    match value {
-        CoverImageFormat::Jpeg => CoverImageFormatDto::Jpeg,
-        CoverImageFormat::Webp => CoverImageFormatDto::Webp,
-    }
-}
-
-pub fn image_format_from_dto(value: CoverImageFormatDto) -> CoverImageFormat {
-    match value {
-        CoverImageFormatDto::Jpeg => CoverImageFormat::Jpeg,
-        CoverImageFormatDto::Webp => CoverImageFormat::Webp,
-    }
-}
-
-pub fn target_kind_to_dto(value: CoverTargetKind) -> CoverTargetKindDto {
-    match value {
-        CoverTargetKind::Library => CoverTargetKindDto::Library,
-        CoverTargetKind::Collection => CoverTargetKindDto::Collection,
-    }
-}
+);
+map_enum_fn!(color_mode_to_dto, color_mode_from_dto: CoverColorMode <-> CoverColorModeDto {
+    AutoPalette, Custom,
+});
+map_enum_fn!(font_scale_to_dto, font_scale_from_dto: CoverFontScale <-> CoverFontScaleDto {
+    Compact, Standard, Large,
+});
+map_enum_fn!(image_format_to_dto, image_format_from_dto: CoverImageFormat <-> CoverImageFormatDto {
+    Jpeg, Webp,
+});
+map_enum_fn!(pub target_kind_to_dto: CoverTargetKind -> CoverTargetKindDto {
+    Library, Collection,
+});
+map_enum_fn!(batch_status_to_dto: BatchItemStatus -> CoverBatchItemStatusDto {
+    Generated, SkippedManual, SkippedExcluded, Failed,
+});
 
 pub fn font_info_to_dto(info: CoverFontInfo) -> CoverFontInfoDto {
     CoverFontInfoDto {
@@ -177,57 +120,53 @@ pub fn build_config_response(
     }
 }
 
+fn parse_optional_item_ids(
+    values: Option<&[String]>,
+    field_name: &str,
+) -> AppResult<Option<Vec<i64>>> {
+    values
+        .map(|ids| parse_positive_item_ids(ids, field_name))
+        .transpose()
+}
+
+macro_rules! override_params_from_request {
+    ($req:expr) => {{
+        let req = $req;
+        Ok::<CoverOverrideParams, crate::AppError>(CoverOverrideParams {
+            target_key: req.target_key,
+            template: req.template.map(template_from_dto),
+            aspect_ratio: req.aspect_ratio.map(aspect_ratio_from_dto),
+            title: req.title,
+            subtitle: req.subtitle,
+            font: req.font,
+            english_font: req.english_font,
+            font_scale: req.font_scale.map(font_scale_from_dto),
+            selection_mode: req.selection_mode.map(selection_mode_from_dto),
+            color_mode: req.color_mode.map(color_mode_from_dto),
+            bg_color: req.bg_color,
+            output_format: req.output_format.map(image_format_from_dto),
+            pinned_item_ids: parse_optional_item_ids(
+                req.pinned_item_ids.as_deref(),
+                "PinnedItemIds",
+            )?,
+            excluded_item_ids: parse_optional_item_ids(
+                req.excluded_item_ids.as_deref(),
+                "ExcludedItemIds",
+            )?,
+            random_seed: req.random_seed,
+        })
+    }};
+}
+
 pub fn preview_request_to_params(req: CoverPreviewRequest) -> AppResult<CoverOverrideParams> {
-    let pinned_item_ids = req
-        .pinned_item_ids
-        .as_deref()
-        .map(|ids| parse_positive_item_ids(ids, "PinnedItemIds"))
-        .transpose()?;
-    let excluded_item_ids = req
-        .excluded_item_ids
-        .as_deref()
-        .map(|ids| parse_positive_item_ids(ids, "ExcludedItemIds"))
-        .transpose()?;
-    Ok(CoverOverrideParams {
-        target_key: req.target_key,
-        template: req.template.map(template_from_dto),
-        aspect_ratio: req.aspect_ratio.map(aspect_ratio_from_dto),
-        title: req.title,
-        subtitle: req.subtitle,
-        font: req.font,
-        english_font: req.english_font,
-        font_scale: req.font_scale.map(font_scale_from_dto),
-        selection_mode: req.selection_mode.map(selection_mode_from_dto),
-        color_mode: req.color_mode.map(color_mode_from_dto),
-        bg_color: req.bg_color,
-        output_format: req.output_format.map(image_format_from_dto),
-        pinned_item_ids,
-        excluded_item_ids,
-        random_seed: req.random_seed,
-    })
+    override_params_from_request!(req)
 }
 
 pub fn generate_request_to_params(req: CoverGenerateRequest) -> AppResult<GenerateCoverParams> {
-    let preview = CoverPreviewRequest {
-        target_key: req.target_key,
-        template: req.template,
-        aspect_ratio: req.aspect_ratio,
-        title: req.title,
-        subtitle: req.subtitle,
-        font: req.font,
-        english_font: req.english_font,
-        font_scale: req.font_scale,
-        selection_mode: req.selection_mode,
-        color_mode: req.color_mode,
-        bg_color: req.bg_color,
-        output_format: req.output_format,
-        pinned_item_ids: req.pinned_item_ids,
-        excluded_item_ids: req.excluded_item_ids,
-        random_seed: req.random_seed,
-    };
+    let save_config = req.save_config;
     Ok(GenerateCoverParams {
-        overrides: preview_request_to_params(preview)?,
-        save_config: req.save_config,
+        overrides: override_params_from_request!(req)?,
+        save_config,
     })
 }
 
@@ -248,12 +187,7 @@ pub fn batch_outcome_to_dto(outcome: BatchGenerateOutcome) -> CoverBatchGenerate
         .map(|item| CoverBatchItemResultDto {
             target_key: item.target_key,
             name: item.name,
-            status: match item.status {
-                BatchItemStatus::Generated => CoverBatchItemStatusDto::Generated,
-                BatchItemStatus::SkippedManual => CoverBatchItemStatusDto::SkippedManual,
-                BatchItemStatus::SkippedExcluded => CoverBatchItemStatusDto::SkippedExcluded,
-                BatchItemStatus::Failed => CoverBatchItemStatusDto::Failed,
-            },
+            status: batch_status_to_dto(item.status),
             image_tag: item.image_tag,
             error: item.error,
         })

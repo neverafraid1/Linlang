@@ -577,16 +577,6 @@ fn missing_run_identity(id: &str, key: &str, state: &str) -> DbError {
     ))
 }
 
-pub async fn stored_triggers(pool: &PgPool, id: &str) -> DbResult<Option<Value>> {
-    ScheduledTasks::find_by_id(id)
-        .select_only()
-        .column(Column::Triggers)
-        .into_tuple::<Value>()
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)
-}
-
 pub async fn set_schedule(
     pool: &PgPool,
     id: &str,

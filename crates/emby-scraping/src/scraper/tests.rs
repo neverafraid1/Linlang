@@ -1010,7 +1010,7 @@ mod decoupling_unit_tests {
             tags: vec!["Remote".into()],
             ..Default::default()
         };
-        let combined = merge(&[(0, local.clone()), (1, remote.clone())]);
+        let combined = merge(vec![(0, local.clone()), (1, remote.clone())]);
         assert!(combined.overview.is_none());
         assert!(combined.tags.is_empty());
         assert_eq!(combined.tagline.as_deref(), Some("Allowed"));
@@ -1022,7 +1022,7 @@ mod decoupling_unit_tests {
             lock_data: true,
             ..local
         };
-        let result = merge(&[(0, locked), (1, remote)]);
+        let result = merge(vec![(0, locked), (1, remote)]);
         assert!(result.lock_data);
         assert!(result.tagline.is_none());
         assert_eq!(result.title.as_deref(), Some("Local"));
@@ -1058,7 +1058,7 @@ mod decoupling_unit_tests {
             }],
             ..Default::default()
         };
-        let merged = merge(&[(0, nfo_to_metadata_result(nfo)), (1, tmdb)]);
+        let merged = merge(vec![(0, nfo_to_metadata_result(nfo)), (1, tmdb)]);
         assert_eq!(merged.collection_id.as_deref(), Some("55"));
         assert_eq!(merged.collection_name.as_deref(), Some("Collection"));
         assert_eq!(merged.production_locations, ["Japan"]);
@@ -1238,6 +1238,7 @@ mod decoupling_unit_tests {
             provider_guard: None,
             preserved_field_lock: false,
             queue_settlement: QueueSettlement::Manual(None),
+            library_roots: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -1808,6 +1809,7 @@ mod decoupling_unit_tests {
             provider_guard: None,
             preserved_field_lock: false,
             queue_settlement: QueueSettlement::Manual(None),
+            library_roots: tokio::sync::OnceCell::new(),
         };
         let tvdb = ScrapeSource {
             name: "TheTvDb",
@@ -1833,7 +1835,7 @@ mod decoupling_unit_tests {
             .await?;
         assert!(outcome.is_none());
         assert_eq!(results.len(), 1);
-        let merged = merge(&results);
+        let merged = merge(results);
         assert_eq!(merged.title.as_deref(), Some("TheMovieDb #111"));
         assert_eq!(merged.provider_ids["Tmdb"], "111");
         assert!(!identity.ids.contains_key("Tvdb"));
@@ -2756,7 +2758,7 @@ mod decoupling_unit_tests {
             let mut results = vec![(0, nfo.clone())];
             drop_conflicting_locked_nfo(&mut results, &row, locked);
             results.push((1, result.clone()));
-            let merged = merge(&results);
+            let merged = merge(results);
             assert_eq!(merged.title.as_deref(), Some("Local title"));
             assert_eq!(merged.provider_ids["Bangumi"], "400602:1");
         }
@@ -2820,7 +2822,7 @@ mod decoupling_unit_tests {
                     identity.canonicalize_accepted_provider_ids(&lookup, &detail.provider_ids);
                 assert!(!identity.replaces_bindings());
 
-                let merged = merge(&[(1, detail)]);
+                let merged = merge(vec![(1, detail)]);
                 assert_eq!(
                     merged.provider_ids.get("Bangumi").map(String::as_str),
                     Some(expected_coord)

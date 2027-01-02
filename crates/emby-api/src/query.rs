@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    num::IntErrorKind,
+};
 
 use crate::error::ApiError;
 use axum::{
@@ -130,21 +134,19 @@ pub async fn omit_empty_query_parameters(mut request: Request<Body>, next: Next)
     let matched_path = request
         .extensions()
         .get::<MatchedPath>()
-        .map(|path| path.as_str().to_owned());
-    let normalized =
-        match normalize_emby_query_parameters(query, request.method(), matched_path.as_deref()) {
-            Ok(query) => query,
-            Err(message) => {
-                return ApiError::PlainText {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    message,
-                }
-                .into_response();
+        .map(MatchedPath::as_str);
+    let normalized = match normalize_emby_query_parameters(query, request.method(), matched_path) {
+        Ok(Cow::Borrowed(_)) => return next.run(request).await,
+        Ok(Cow::Owned(normalized)) if normalized == query => return next.run(request).await,
+        Ok(Cow::Owned(normalized)) => normalized,
+        Err(message) => {
+            return ApiError::PlainText {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message,
             }
-        };
-    if normalized == query {
-        return next.run(request).await;
-    }
+            .into_response();
+        }
+    };
 
     let path_and_query = if normalized.is_empty() {
         request.uri().path().to_string()
@@ -161,11 +163,118 @@ pub async fn omit_empty_query_parameters(mut request: Request<Body>, next: Next)
     next.run(request).await
 }
 
-fn normalize_emby_query_parameters(
+enum SliceList<T: 'static> {
+    Empty,
+    One(&'static [T]),
+    Two(&'static [T], &'static [T]),
+    Many(Vec<&'static [T]>),
+}
+
+impl<T: Copy + 'static> SliceList<T> {
+    fn push(&mut self, slice: &'static [T]) {
+        if slice.is_empty() {
+            return;
+        }
+        *self = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::One(slice),
+            Self::One(a) => Self::Two(a, slice),
+            Self::Two(a, b) => Self::Many(vec![a, b, slice]),
+            Self::Many(mut list) => {
+                list.push(slice);
+                Self::Many(list)
+            }
+        };
+    }
+
+    fn find(&self, mut predicate: impl FnMut(T) -> bool) -> Option<T> {
+        let find_in = |s: &'static [T], pred: &mut dyn FnMut(T) -> bool| {
+            s.iter().copied().find(|&item| pred(item))
+        };
+        match self {
+            Self::Empty => None,
+            Self::One(a) => find_in(a, &mut predicate),
+            Self::Two(a, b) => find_in(a, &mut predicate).or_else(|| find_in(b, &mut predicate)),
+            Self::Many(list) => list.iter().find_map(|s| find_in(s, &mut predicate)),
+        }
+    }
+}
+
+fn is_canonical_decimal_integer(raw: &str, kind: IntegerQueryKind) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty()
+        || bytes[0] == b'+'
+        || (bytes[0] == b'0' && bytes.len() > 1)
+        || bytes.starts_with(b"-0")
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, &b)| b.is_ascii_digit() || (idx == 0 && b == b'-'))
+    {
+        return false;
+    }
+    match kind {
+        IntegerQueryKind::Int32 => raw.parse::<i32>().is_ok(),
+        IntegerQueryKind::Int64 => raw.parse::<i64>().is_ok(),
+    }
+}
+
+fn can_pass_through_emby_query(
     query: &str,
+    is_internal_admin_route: bool,
+    boolean_parameters: &SliceList<&'static str>,
+    integer_parameters: &SliceList<IntegerQueryParameter>,
+) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let mut seen_names = [""; 32];
+    for (seen_len, part) in query.split('&').enumerate() {
+        let Some((raw_name, raw_value)) = part.split_once('=') else {
+            return false;
+        };
+        if raw_name.is_empty()
+            || raw_value.is_empty()
+            || raw_name.bytes().any(|b| b == b'+' || b == b'%')
+            || seen_len >= seen_names.len()
+            || seen_names[..seen_len]
+                .iter()
+                .any(|prev| prev.eq_ignore_ascii_case(raw_name))
+        {
+            return false;
+        }
+        seen_names[seen_len] = raw_name;
+
+        if let Some(parameter) = canonical_integer_query_parameter(integer_parameters, raw_name) {
+            if parameter.name != raw_name
+                || !is_canonical_decimal_integer(raw_value, parameter.kind)
+            {
+                return false;
+            }
+            continue;
+        }
+        if let Some(canonical_bool) =
+            canonical_boolean_query_parameter(boolean_parameters, raw_name)
+        {
+            if canonical_bool != raw_name || (raw_value != "true" && raw_value != "false") {
+                return false;
+            }
+            continue;
+        }
+        if !is_internal_admin_route
+            && let Some(canonical_name) = canonical_query_parameter_name(raw_name)
+            && canonical_name != raw_name
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_emby_query_parameters<'a>(
+    query: &'a str,
     method: &Method,
     matched_path: Option<&str>,
-) -> Result<String, String> {
+) -> Result<Cow<'a, str>, String> {
     // ASP.NET's binder joins repeated numeric values with commas, parses
     // parameter names case-insensitively, and reports a plain-text 500 for
     // malformed or overflowing values. Validate and canonicalize those values
@@ -180,9 +289,18 @@ fn normalize_emby_query_parameters(
     });
     let boolean_parameters = boolean_query_parameters(method, route_shape.as_deref());
     let integer_parameters = integer_query_parameters(method, route_shape.as_deref());
+    if can_pass_through_emby_query(
+        query,
+        is_internal_admin_route,
+        &boolean_parameters,
+        &integer_parameters,
+    ) {
+        return Ok(Cow::Borrowed(query));
+    }
+
     // Record numeric groups in first-seen order, including empty first
     // occurrences. Numeric binding errors take precedence over booleans.
-    let mut groups = Vec::<(IntegerQueryParameter, Vec<String>)>::new();
+    let mut groups = Vec::<(IntegerQueryParameter, Vec<Cow<'a, str>>)>::new();
     let mut positions = HashMap::<&'static str, usize>::new();
     let mut parts = Vec::new();
     for part in query.split('&') {
@@ -214,7 +332,12 @@ fn normalize_emby_query_parameters(
     let mut normalized_integers = HashMap::new();
     for (parameter, values) in groups {
         if !values.is_empty() {
-            let value = normalize_integer_query_value(&values.join(","), parameter.kind)?;
+            let joined: Cow<'_, str> = if values.len() == 1 {
+                Cow::Borrowed(values[0].as_ref())
+            } else {
+                Cow::Owned(values.join(","))
+            };
+            let value = normalize_integer_query_value(&joined, parameter.kind)?;
             normalized_integers.insert(parameter.name, value);
         }
     }
@@ -273,42 +396,69 @@ fn normalize_emby_query_parameters(
         values.push(format!("{canonical_name}={normalized}"));
     }
 
-    Ok(values.join("&"))
+    Ok(Cow::Owned(values.join("&")))
 }
 
-fn normalize_integer_query_value(value: &str, kind: IntegerQueryKind) -> Result<String, String> {
-    let parsed_value = value.trim();
+fn dotnet_int_error_message(raw: &str, kind: &IntErrorKind, type_name: &str) -> String {
     match kind {
-        IntegerQueryKind::Int32 => parsed_value
-            .parse::<i32>()
-            .map(|value| value.to_string())
-            .map_err(|error| match error.kind() {
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                    "Value was either too large or too small for an Int32.".into()
-                }
-                _ => format!("The input string '{value}' was not in a correct format."),
-            }),
-        IntegerQueryKind::Int64 => parsed_value
-            .parse::<i64>()
-            .map(|value| value.to_string())
-            .map_err(|error| match error.kind() {
-                std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                    "Value was either too large or too small for an Int64.".into()
-                }
-                _ => format!("The input string '{value}' was not in a correct format."),
-            }),
+        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+            format!("Value was either too large or too small for an {type_name}.")
+        }
+        _ => format!("The input string '{raw}' was not in a correct format."),
     }
 }
 
+pub(crate) fn parse_dotnet_i32_str(raw: &str) -> Result<i32, String> {
+    raw.trim()
+        .parse::<i32>()
+        .map_err(|error| dotnet_int_error_message(raw, error.kind(), "Int32"))
+}
+
+pub(crate) fn parse_dotnet_i64_str(raw: &str) -> Result<i64, String> {
+    raw.trim()
+        .parse::<i64>()
+        .map_err(|error| dotnet_int_error_message(raw, error.kind(), "Int64"))
+}
+
+pub(crate) fn parse_dotnet_i32(raw: &str) -> Result<i32, ApiError> {
+    parse_dotnet_i32_str(raw).map_err(|message| ApiError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+    })
+}
+
+pub(crate) fn parse_dotnet_i64(raw: &str) -> Result<i64, ApiError> {
+    parse_dotnet_i64_str(raw).map_err(|message| ApiError::PlainText {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+    })
+}
+
+pub(crate) fn parse_dotnet_optional_i32(value: Option<&str>) -> Result<Option<i32>, ApiError> {
+    value.map(parse_dotnet_i32).transpose()
+}
+
+fn normalize_integer_query_value(value: &str, kind: IntegerQueryKind) -> Result<String, String> {
+    match kind {
+        IntegerQueryKind::Int32 => parse_dotnet_i32_str(value).map(|v| v.to_string()),
+        IntegerQueryKind::Int64 => parse_dotnet_i64_str(value).map(|v| v.to_string()),
+    }
+}
+
+fn cmp_ascii_lowercase_key(lowercase_key: &str, candidate: &str) -> std::cmp::Ordering {
+    lowercase_key
+        .bytes()
+        .cmp(candidate.bytes().map(|b| b.to_ascii_lowercase()))
+}
+
 fn canonical_query_parameter_name(value: &str) -> Option<&'static str> {
-    let lower = value.to_ascii_lowercase();
-    if let Ok(index) =
-        OPENAPI_QUERY_PARAMETER_NAMES.binary_search_by_key(&lower.as_str(), |(key, _)| *key)
+    if let Ok(index) = OPENAPI_QUERY_PARAMETER_NAMES
+        .binary_search_by(|(key, _)| cmp_ascii_lowercase_key(key, value))
     {
         return Some(OPENAPI_QUERY_PARAMETER_NAMES[index].1);
     }
     if let Ok(index) =
-        EXTRA_CANONICAL_QUERY_NAMES.binary_search_by_key(&lower.as_str(), |(key, _)| *key)
+        EXTRA_CANONICAL_QUERY_NAMES.binary_search_by(|(key, _)| cmp_ascii_lowercase_key(key, value))
     {
         return Some(EXTRA_CANONICAL_QUERY_NAMES[index].1);
     }
@@ -316,23 +466,17 @@ fn canonical_query_parameter_name(value: &str) -> Option<&'static str> {
 }
 
 fn canonical_boolean_query_parameter(
-    parameters: &[&'static str],
+    parameters: &SliceList<&'static str>,
     value: &str,
 ) -> Option<&'static str> {
-    parameters
-        .iter()
-        .copied()
-        .find(|name| name.eq_ignore_ascii_case(value))
+    parameters.find(|name| name.eq_ignore_ascii_case(value))
 }
 
 fn canonical_integer_query_parameter(
-    parameters: &[IntegerQueryParameter],
+    parameters: &SliceList<IntegerQueryParameter>,
     value: &str,
 ) -> Option<IntegerQueryParameter> {
-    parameters
-        .iter()
-        .copied()
-        .find(|parameter| parameter.name.eq_ignore_ascii_case(value))
+    parameters.find(|parameter| parameter.name.eq_ignore_ascii_case(value))
 }
 
 fn query_spec_method(method: &Method) -> &str {
@@ -343,29 +487,38 @@ fn query_spec_method(method: &Method) -> &str {
     }
 }
 
-fn boolean_query_parameters(method: &Method, shape: Option<&str>) -> Vec<&'static str> {
+fn boolean_query_parameters(method: &Method, shape: Option<&str>) -> SliceList<&'static str> {
     let Some(shape) = shape else {
-        return Vec::new();
+        return SliceList::Empty;
     };
     let spec_method = query_spec_method(method);
-    OPENAPI_BOOLEAN_QUERY_ROUTES
+    let mut out = SliceList::Empty;
+    for route in OPENAPI_BOOLEAN_QUERY_ROUTES
         .iter()
         .chain(IMPLEMENTED_BOOLEAN_QUERY_ROUTES)
-        .filter(|route| route.method == spec_method && route.shape == shape)
-        .flat_map(|route| route.parameters.iter().copied())
-        .collect()
+    {
+        if route.method == spec_method && route.shape == shape {
+            out.push(route.parameters);
+        }
+    }
+    out
 }
 
-fn integer_query_parameters(method: &Method, shape: Option<&str>) -> Vec<IntegerQueryParameter> {
+fn integer_query_parameters(
+    method: &Method,
+    shape: Option<&str>,
+) -> SliceList<IntegerQueryParameter> {
     let Some(shape) = shape else {
-        return Vec::new();
+        return SliceList::Empty;
     };
     let spec_method = query_spec_method(method);
-    OPENAPI_INTEGER_QUERY_ROUTES
-        .iter()
-        .filter(|route| route.method == spec_method && route.shape == shape)
-        .flat_map(|route| route.parameters.iter().copied())
-        .collect()
+    let mut out = SliceList::Empty;
+    for route in OPENAPI_INTEGER_QUERY_ROUTES {
+        if route.method == spec_method && route.shape == shape {
+            out.push(route.parameters);
+        }
+    }
+    out
 }
 
 fn strip_emby_route_prefix(path: &str) -> &str {
@@ -374,9 +527,13 @@ fn strip_emby_route_prefix(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-fn path_template_shape(path: &str) -> String {
-    let mut shape = String::with_capacity(path.len());
-    let mut chars = path.trim_end_matches('/').chars();
+fn path_template_shape(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim_end_matches('/');
+    if !trimmed.contains('{') {
+        return Cow::Borrowed(trimmed);
+    }
+    let mut shape = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars();
     while let Some(ch) = chars.next() {
         if ch != '{' {
             shape.push(ch);
@@ -389,14 +546,22 @@ fn path_template_shape(path: &str) -> String {
             }
         }
     }
-    shape
+    Cow::Owned(shape)
 }
 
-fn decode_form_component(value: &str) -> String {
-    let form_value = value.replace('+', " ");
-    urlencoding::decode(&form_value)
-        .unwrap_or_else(|_| value.into())
-        .into_owned()
+fn decode_form_component(value: &str) -> Cow<'_, str> {
+    if !value.bytes().any(|b| b == b'+' || b == b'%') {
+        return Cow::Borrowed(value);
+    }
+    if !value.contains('+') {
+        return urlencoding::decode(value).unwrap_or(Cow::Borrowed(value));
+    }
+    let replaced = value.replace('+', " ");
+    match urlencoding::decode(&replaced) {
+        Ok(Cow::Borrowed(_)) => Cow::Owned(replaced),
+        Ok(Cow::Owned(decoded)) => Cow::Owned(decoded),
+        Err(_) => Cow::Borrowed(value),
+    }
 }
 
 /// Parses a nullable signed integer query parameter through the same path used
@@ -417,17 +582,10 @@ pub fn parse_emby_optional_i32_query_parameter(
         .map(|(_raw_name, raw_value)| decode_form_component(raw_value))
         .collect::<Vec<_>>()
         .join(",");
-    let value = joined.trim();
-    if value.is_empty() {
+    if joined.trim().is_empty() {
         return Ok(None);
     }
-    value
-        .parse::<i32>()
-        .map(Some)
-        .map_err(|_| ApiError::PlainText {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("The input string '{joined}' was not in a correct format."),
-        })
+    parse_dotnet_i32(&joined).map(Some)
 }
 
 /// Returns the raw query values as Emby's model binder exposes them to string
@@ -830,5 +988,13 @@ mod tests {
             .is_err(),
             "HEAD must validate integer parameters using GET route specs"
         );
+    }
+
+    #[test]
+    fn canonical_query_preflight_borrows_without_allocating() {
+        use std::borrow::Cow;
+        let query = "StartIndex=0&Limit=20&Recursive=true&Fields=Overview,Genres";
+        let result = normalize_emby_query_parameters(query, &Method::GET, Some("/Items"));
+        assert!(matches!(result, Ok(Cow::Borrowed(s)) if s == query));
     }
 }

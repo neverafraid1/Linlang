@@ -737,17 +737,17 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     emby_db::repo::items::delete(&pool, movie_versions[1])
         .await
         .unwrap();
-    let fallback = emby_db::repo::playstate::get_resume_item_page(
+    let fallback = emby_db::repo::playstate::get_resume_item_page_with_policy(
         &pool,
         user_id,
         &[lib_id],
         None,
+        None,
         Some(&[String::from("movie")]),
-        None,
-        None,
-        false,
+        Default::default(),
         0,
         1,
+        Default::default(),
     )
     .await
     .unwrap();

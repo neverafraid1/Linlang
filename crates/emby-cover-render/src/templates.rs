@@ -1,15 +1,16 @@
 //! High-craft commercial streaming cover layout templates for both
 //! Landscape 16:9 (1920x1080) and Portrait 2:3 (1000x1500).
 
+use fast_image_resize::Resizer;
 use image::DynamicImage;
 use tiny_skia::{GradientStop, Pixmap, PixmapPaint, Transform};
 
 use crate::draw::{
     CardPlacement, TextAlign, TextStyle, build_card_shadow, build_rounded_card,
-    draw_blurred_cover_backdrop, draw_transformed_card, fill_cinematic_backdrop,
-    fill_gradient_rounded_rect, fill_linear_gradient, fill_poster_aura_backdrop_refs,
-    fill_radial_gradient, fill_rounded_rect, prepare_text_block, resize_cover_pixmap, rgba,
-    stroke_rounded_rect_gradient,
+    build_rounded_card_mask, build_rounded_card_with_mask, draw_blurred_cover_backdrop,
+    draw_transformed_card, fill_cinematic_backdrop, fill_gradient_rounded_rect,
+    fill_linear_gradient, fill_poster_aura_backdrop_refs, fill_radial_gradient, fill_rounded_rect,
+    prepare_text_block, resize_cover_pixmap, rgba, stroke_rounded_rect_gradient,
 };
 use crate::fonts::LoadedCoverFonts;
 use crate::palette::CoverPalette;
@@ -121,12 +122,14 @@ fn render_diagonal_collage_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderCo
         ],
     );
 
-    draw_left_centered_typography(
+    draw_typography(
         canvas,
         ctx,
-        LeftTypographySpec {
-            left_x: 108.0,
-            center_y: 540.0,
+        TypographySpec {
+            anchor: TypographyAnchor::LeftCentered {
+                left_x: 108.0,
+                center_y: 540.0,
+            },
             max_width: 800.0,
             title_size: 186.0,
             title_min_size: 96.0,
@@ -181,19 +184,21 @@ fn render_diagonal_collage_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderCon
         ],
     );
 
-    draw_bottom_typography(
+    draw_typography(
         canvas,
         ctx,
-        BottomTypographySpec {
-            left_x: 76.0,
-            bottom_y: 1406.0,
+        TypographySpec {
+            anchor: TypographyAnchor::BottomLeft {
+                left_x: 76.0,
+                bottom_y: 1406.0,
+                accent_above: false,
+            },
             max_width: 848.0,
             title_size: 136.0,
             title_min_size: 72.0,
             subtitle_size: 35.0,
             subtitle_tracking: 7.5,
             accent_width: 84.0,
-            accent_above: false,
         },
     );
 }
@@ -260,12 +265,14 @@ fn render_layered_fan_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderContext
         ],
     );
 
-    draw_left_centered_typography(
+    draw_typography(
         canvas,
         ctx,
-        LeftTypographySpec {
-            left_x: 108.0,
-            center_y: 540.0,
+        TypographySpec {
+            anchor: TypographyAnchor::LeftCentered {
+                left_x: 108.0,
+                center_y: 540.0,
+            },
             max_width: 760.0,
             title_size: 186.0,
             title_min_size: 96.0,
@@ -333,12 +340,14 @@ fn render_layered_fan_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderContext<
         ],
     );
 
-    draw_centered_bottom_typography(
+    draw_typography(
         canvas,
         ctx,
-        CenteredBottomTypographySpec {
-            center_x: 500.0,
-            bottom_y: 1408.0,
+        TypographySpec {
+            anchor: TypographyAnchor::BottomCentered {
+                center_x: 500.0,
+                bottom_y: 1408.0,
+            },
             max_width: 856.0,
             title_size: 132.0,
             title_min_size: 70.0,
@@ -385,19 +394,21 @@ fn render_hero_backdrop_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderConte
     // OR whenever >= 2 posters are available, plus an atmospheric placeholder when empty.
     draw_floating_hero_card_landscape(canvas, ctx, has_backdrop);
 
-    draw_bottom_typography(
+    draw_typography(
         canvas,
         ctx,
-        BottomTypographySpec {
-            left_x: 108.0,
-            bottom_y: 976.0,
+        TypographySpec {
+            anchor: TypographyAnchor::BottomLeft {
+                left_x: 108.0,
+                bottom_y: 976.0,
+                accent_above: true,
+            },
             max_width: 1060.0,
             title_size: 192.0,
             title_min_size: 98.0,
             subtitle_size: 48.0,
             subtitle_tracking: 8.5,
             accent_width: 100.0,
-            accent_above: true,
         },
     );
 }
@@ -575,19 +586,21 @@ fn render_hero_backdrop_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderContex
         ],
     );
 
-    draw_bottom_typography(
+    draw_typography(
         canvas,
         ctx,
-        BottomTypographySpec {
-            left_x: 76.0,
-            bottom_y: 1408.0,
+        TypographySpec {
+            anchor: TypographyAnchor::BottomLeft {
+                left_x: 76.0,
+                bottom_y: 1408.0,
+                accent_above: true,
+            },
             max_width: 848.0,
             title_size: 138.0,
             title_min_size: 74.0,
             subtitle_size: 36.0,
             subtitle_tracking: 7.5,
             accent_width: 86.0,
-            accent_above: true,
         },
     );
 }
@@ -634,12 +647,14 @@ fn render_grid_collage_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderContex
         ],
     );
 
-    draw_left_centered_typography(
+    draw_typography(
         canvas,
         ctx,
-        LeftTypographySpec {
-            left_x: 104.0,
-            center_y: 540.0,
+        TypographySpec {
+            anchor: TypographyAnchor::LeftCentered {
+                left_x: 104.0,
+                center_y: 540.0,
+            },
             max_width: 720.0,
             title_size: 180.0,
             title_min_size: 94.0,
@@ -673,19 +688,21 @@ fn render_grid_collage_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderContext
         ],
     );
 
-    draw_bottom_typography(
+    draw_typography(
         canvas,
         ctx,
-        BottomTypographySpec {
-            left_x: 76.0,
-            bottom_y: 1410.0,
+        TypographySpec {
+            anchor: TypographyAnchor::BottomLeft {
+                left_x: 76.0,
+                bottom_y: 1410.0,
+                accent_above: false,
+            },
             max_width: 848.0,
             title_size: 132.0,
             title_min_size: 72.0,
             subtitle_size: 35.0,
             subtitle_tracking: 7.5,
             accent_width: 84.0,
-            accent_above: false,
         },
     );
 }
@@ -709,18 +726,42 @@ struct TiltedGridSpec {
     border_alpha: u8,
 }
 
+fn for_each_tilted_grid_slot(spec: &TiltedGridSpec, mut visit: impl FnMut(usize, usize, f32, f32)) {
+    let step_x = spec.card_w as f32 + spec.gap;
+    let step_y = spec.card_h as f32 + spec.gap;
+    let rad = spec.angle_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let mut slot = 0usize;
+    for row in 0..3 {
+        for col in 0..3 {
+            let local_x = (col as f32 - 1.0) * step_x;
+            let local_y = (row as f32 - 1.0) * step_y + (col as f32 - 1.0) * spec.col_stagger;
+            let cx = spec.origin.0 + local_x * cos_a - local_y * sin_a;
+            let cy = spec.origin.1 + local_x * sin_a + local_y * cos_a;
+            visit(slot, col, cx, cy);
+            slot += 1;
+        }
+    }
+}
+
 fn draw_tilted_grid(canvas: &mut Pixmap, posters: &[DecodedPoster], spec: &TiltedGridSpec) {
+    let Some(mask) = build_rounded_card_mask(spec.card_w, spec.card_h, spec.radius) else {
+        return;
+    };
+    let mut resizer = Resizer::new();
     let unique_count = posters.len().min(9);
     let cards: Vec<Pixmap> = posters
         .iter()
         .take(unique_count)
         .filter_map(|p| {
-            build_rounded_card(
+            build_rounded_card_with_mask(
                 p.pixels(),
                 spec.card_w,
                 spec.card_h,
                 spec.radius,
                 spec.border_alpha,
+                &mask,
+                &mut resizer,
             )
         })
         .collect();
@@ -737,38 +778,24 @@ fn draw_tilted_grid(canvas: &mut Pixmap, posters: &[DecodedPoster], spec: &Tilte
     );
     let shadow_ref = shadow.as_ref().map(|(pm, pad)| (pm, *pad));
 
-    let step_x = spec.card_w as f32 + spec.gap;
-    let step_y = spec.card_h as f32 + spec.gap;
-    let rad = spec.angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
-
     // Prioritize hero poster[0] on the center focal slot (row=1, col=1).
     const POSTER_ORDER: [usize; 9] = [4, 1, 2, 3, 0, 5, 6, 7, 8];
-    let mut slot = 0usize;
-    for row in 0..3 {
-        for col in 0..3 {
-            let local_x = (col as f32 - 1.0) * step_x;
-            let local_y = (row as f32 - 1.0) * step_y + (col as f32 - 1.0) * spec.col_stagger;
-            let cx = spec.origin.0 + local_x * cos_a - local_y * sin_a;
-            let cy = spec.origin.1 + local_x * sin_a + local_y * cos_a;
-            let card = &cards[POSTER_ORDER[slot] % cards.len()];
-            let opacity = if col == 0 { spec.left_col_opacity } else { 1.0 };
-            draw_transformed_card(
-                canvas,
-                card,
-                shadow_ref,
-                &CardPlacement {
-                    center_x: cx,
-                    center_y: cy,
-                    angle_deg: spec.angle_deg,
-                    opacity,
-                    shadow_offset: spec.shadow_offset,
-                },
-            );
-            slot += 1;
-        }
-    }
+    for_each_tilted_grid_slot(spec, |slot, col, cx, cy| {
+        let card = &cards[POSTER_ORDER[slot] % cards.len()];
+        let opacity = if col == 0 { spec.left_col_opacity } else { 1.0 };
+        draw_transformed_card(
+            canvas,
+            card,
+            shadow_ref,
+            &CardPlacement {
+                center_x: cx,
+                center_y: cy,
+                angle_deg: spec.angle_deg,
+                opacity,
+                shadow_offset: spec.shadow_offset,
+            },
+        );
+    });
 }
 
 struct FanShowcaseSpec {
@@ -816,6 +843,8 @@ fn draw_fan_showcase(
         return;
     }
 
+    let mut resizer = Resizer::new();
+
     // Tier 1: Outer perspective wings when >= 4 posters exist.
     if posters.len() >= 4 {
         let right_outer = if posters.len() >= 5 {
@@ -838,6 +867,7 @@ fn draw_fan_showcase(
                 shadow_opacity: 130,
                 border_alpha: 56,
             },
+            &mut resizer,
         );
     }
 
@@ -862,6 +892,7 @@ fn draw_fan_showcase(
             shadow_opacity: 165,
             border_alpha: 78,
         },
+        &mut resizer,
     );
 
     // Tier 3: Towering center hero poster card.
@@ -873,13 +904,18 @@ fn draw_fan_showcase(
         spec.hero_shadow_opacity,
     );
     let hero_shadow_ref = hero_shadow.as_ref().map(|(pm, pad)| (pm, *pad));
-    if let Some(hero_card) = build_rounded_card(
-        posters[0].pixels(),
-        spec.hero_size.0,
-        spec.hero_size.1,
-        spec.hero_radius,
-        112,
-    ) {
+    if let Some(hero_mask) =
+        build_rounded_card_mask(spec.hero_size.0, spec.hero_size.1, spec.hero_radius)
+        && let Some(hero_card) = build_rounded_card_with_mask(
+            posters[0].pixels(),
+            spec.hero_size.0,
+            spec.hero_size.1,
+            spec.hero_radius,
+            112,
+            &hero_mask,
+            &mut resizer,
+        )
+    {
         draw_transformed_card(
             canvas,
             &hero_card,
@@ -895,7 +931,10 @@ fn draw_fan_showcase(
     }
 }
 
-fn draw_fan_wing_pair(canvas: &mut Pixmap, spec: &FanWingPairSpec<'_>) {
+fn draw_fan_wing_pair(canvas: &mut Pixmap, spec: &FanWingPairSpec<'_>, resizer: &mut Resizer) {
+    let Some(mask) = build_rounded_card_mask(spec.size.0, spec.size.1, spec.radius) else {
+        return;
+    };
     let shadow = build_card_shadow(
         spec.size.0,
         spec.size.1,
@@ -905,12 +944,14 @@ fn draw_fan_wing_pair(canvas: &mut Pixmap, spec: &FanWingPairSpec<'_>) {
     );
     let shadow_ref = shadow.as_ref().map(|(pm, pad)| (pm, *pad));
 
-    if let Some(left_card) = build_rounded_card(
+    if let Some(left_card) = build_rounded_card_with_mask(
         spec.left_img,
         spec.size.0,
         spec.size.1,
         spec.radius,
         spec.border_alpha,
+        &mask,
+        resizer,
     ) {
         draw_transformed_card(
             canvas,
@@ -926,12 +967,14 @@ fn draw_fan_wing_pair(canvas: &mut Pixmap, spec: &FanWingPairSpec<'_>) {
         );
     }
 
-    if let Some(right_card) = build_rounded_card(
+    if let Some(right_card) = build_rounded_card_with_mask(
         spec.right_img,
         spec.size.0,
         spec.size.1,
         spec.radius,
         spec.border_alpha,
+        &mask,
+        resizer,
     ) {
         draw_transformed_card(
             canvas,
@@ -1099,22 +1142,45 @@ fn draw_bento_mosaic_landscape(
         return;
     }
 
+    let gallery_mask = build_rounded_card_mask(260, 390, 18.0);
+    let bleed_mask = build_rounded_card_mask(436, 280, 20.0);
+    let hero_mask = build_rounded_card_mask(436, 654, 24.0);
+    let mut resizer = Resizer::new();
     let gallery_shadow = build_card_shadow(260, 390, 18.0, 18, 148);
     let bleed_shadow = build_card_shadow(436, 280, 20.0, 18, 140);
     let hero_shadow = build_card_shadow(436, 654, 24.0, 28, 185);
 
     for slot in slots {
         let src = posters[slot.poster_idx % posters.len()].pixels();
-        let Some(card) = build_rounded_card(src, slot.w, slot.h, slot.radius, slot.border_alpha)
-        else {
+        let (mask_opt, shadow_ref) = if slot.is_hero {
+            (
+                hero_mask.as_ref(),
+                hero_shadow.as_ref().map(|(pm, pad)| (pm, *pad)),
+            )
+        } else if slot.w == 436 {
+            (
+                bleed_mask.as_ref(),
+                bleed_shadow.as_ref().map(|(pm, pad)| (pm, *pad)),
+            )
+        } else {
+            (
+                gallery_mask.as_ref(),
+                gallery_shadow.as_ref().map(|(pm, pad)| (pm, *pad)),
+            )
+        };
+        let Some(mask) = mask_opt else {
             continue;
         };
-        let shadow_ref = if slot.is_hero {
-            hero_shadow.as_ref().map(|(pm, pad)| (pm, *pad))
-        } else if slot.w == 436 {
-            bleed_shadow.as_ref().map(|(pm, pad)| (pm, *pad))
-        } else {
-            gallery_shadow.as_ref().map(|(pm, pad)| (pm, *pad))
+        let Some(card) = build_rounded_card_with_mask(
+            src,
+            slot.w,
+            slot.h,
+            slot.radius,
+            slot.border_alpha,
+            mask,
+            &mut resizer,
+        ) else {
+            continue;
         };
         let shadow_offset = if slot.is_hero {
             (0.0, 22.0)
@@ -1174,13 +1240,25 @@ fn draw_staggered_masonry_portrait(
         return;
     }
 
+    let Some(mask) = build_rounded_card_mask(card_w, card_h, radius) else {
+        return;
+    };
+    let mut resizer = Resizer::new();
     let shadow = build_card_shadow(card_w, card_h, radius, 22, 165);
     let shadow_ref = shadow.as_ref().map(|(pm, pad)| (pm, *pad));
 
     for (cx, cy, idx, opacity) in slots {
         let src = posters[idx % posters.len()].pixels();
         let border_alpha = if idx == 0 { 96 } else { 72 };
-        if let Some(card) = build_rounded_card(src, card_w, card_h, radius, border_alpha) {
+        if let Some(card) = build_rounded_card_with_mask(
+            src,
+            card_w,
+            card_h,
+            radius,
+            border_alpha,
+            &mask,
+            &mut resizer,
+        ) {
             draw_transformed_card(
                 canvas,
                 &card,
@@ -1244,30 +1322,20 @@ fn draw_empty_diagonal_motif(canvas: &mut Pixmap, palette: &CoverPalette, spec: 
     else {
         return;
     };
-    let step_x = spec.card_w as f32 + spec.gap;
-    let step_y = spec.card_h as f32 + spec.gap;
-    let rad = spec.angle_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    for row in 0..3 {
-        for col in 0..3 {
-            let local_x = (col as f32 - 1.0) * step_x;
-            let local_y = (row as f32 - 1.0) * step_y + (col as f32 - 1.0) * spec.col_stagger;
-            let cx = spec.origin.0 + local_x * cos_a - local_y * sin_a;
-            let cy = spec.origin.1 + local_x * sin_a + local_y * cos_a;
-            draw_transformed_card(
-                canvas,
-                &card,
-                None,
-                &CardPlacement {
-                    center_x: cx,
-                    center_y: cy,
-                    angle_deg: spec.angle_deg,
-                    opacity: if col == 0 { 0.58 } else { 0.78 },
-                    shadow_offset: (0.0, 0.0),
-                },
-            );
-        }
-    }
+    for_each_tilted_grid_slot(spec, |_, col, cx, cy| {
+        draw_transformed_card(
+            canvas,
+            &card,
+            None,
+            &CardPlacement {
+                center_x: cx,
+                center_y: cy,
+                angle_deg: spec.angle_deg,
+                opacity: if col == 0 { 0.58 } else { 0.78 },
+                shadow_offset: (0.0, 0.0),
+            },
+        );
+    });
 }
 
 fn draw_empty_fan_motif(canvas: &mut Pixmap, palette: &CoverPalette, spec: &FanShowcaseSpec) {
@@ -1347,9 +1415,25 @@ fn draw_empty_fan_motif(canvas: &mut Pixmap, palette: &CoverPalette, spec: &FanS
 // Shared Cinema Typography & Glowing Accent Ornaments
 // =============================================================================
 
-struct LeftTypographySpec {
-    left_x: f32,
-    center_y: f32,
+#[derive(Clone, Copy)]
+enum TypographyAnchor {
+    LeftCentered {
+        left_x: f32,
+        center_y: f32,
+    },
+    BottomLeft {
+        left_x: f32,
+        bottom_y: f32,
+        accent_above: bool,
+    },
+    BottomCentered {
+        center_x: f32,
+        bottom_y: f32,
+    },
+}
+
+struct TypographySpec {
+    anchor: TypographyAnchor,
     max_width: f32,
     title_size: f32,
     title_min_size: f32,
@@ -1358,23 +1442,33 @@ struct LeftTypographySpec {
     accent_width: f32,
 }
 
-fn draw_left_centered_typography(
-    canvas: &mut Pixmap,
-    ctx: &TemplateRenderContext<'_>,
-    spec: LeftTypographySpec,
-) {
+fn draw_typography(canvas: &mut Pixmap, ctx: &TemplateRenderContext<'_>, spec: TypographySpec) {
+    let (align, anchor_x, centered_accent, accent_above, accent_h) = match spec.anchor {
+        TypographyAnchor::LeftCentered { left_x, .. } => {
+            (TextAlign::Left, left_x, false, false, 8.0_f32)
+        }
+        TypographyAnchor::BottomLeft {
+            left_x,
+            accent_above,
+            ..
+        } => (TextAlign::Left, left_x, false, accent_above, 8.0_f32),
+        TypographyAnchor::BottomCentered { center_x, .. } => {
+            (TextAlign::Center, center_x, true, true, 7.0_f32)
+        }
+    };
+
     let scale = ctx.font_scale.multiplier();
     let title_style = make_title_style(
         spec.title_size * scale,
         spec.title_min_size * scale,
         spec.max_width,
-        TextAlign::Left,
+        align,
     );
     let subtitle_style = make_subtitle_style(
         spec.subtitle_size * scale,
         spec.subtitle_tracking,
         spec.max_width,
-        TextAlign::Left,
+        align,
     );
 
     let title_block = prepare_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
@@ -1383,171 +1477,61 @@ fn draw_left_centered_typography(
         prepare_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
     let subtitle_m = subtitle_block.metrics;
 
-    let accent_h = 8.0_f32;
-    let gap_title_accent = if title_m.line_count > 0 { 28.0 } else { 0.0 };
-    let gap_accent_sub = if subtitle_m.line_count > 0 { 26.0 } else { 0.0 };
-    let total_h = title_m.height + gap_title_accent + accent_h + gap_accent_sub + subtitle_m.height;
-    let mut cursor_y = (spec.center_y - total_h * 0.5).max(72.0);
-
-    if title_m.line_count > 0 {
-        title_block.draw(canvas, spec.left_x, cursor_y);
-        cursor_y += title_m.height + gap_title_accent;
-    }
-
-    draw_accent_ornament(
-        canvas,
-        spec.left_x,
-        cursor_y,
-        spec.accent_width,
-        accent_h,
-        ctx.palette,
-        false,
-    );
-    cursor_y += accent_h + gap_accent_sub;
-
-    if subtitle_m.line_count > 0 {
-        subtitle_block.draw(canvas, spec.left_x, cursor_y);
-    }
-}
-
-struct BottomTypographySpec {
-    left_x: f32,
-    bottom_y: f32,
-    max_width: f32,
-    title_size: f32,
-    title_min_size: f32,
-    subtitle_size: f32,
-    subtitle_tracking: f32,
-    accent_width: f32,
-    accent_above: bool,
-}
-
-fn draw_bottom_typography(
-    canvas: &mut Pixmap,
-    ctx: &TemplateRenderContext<'_>,
-    spec: BottomTypographySpec,
-) {
-    let scale = ctx.font_scale.multiplier();
-    let title_style = make_title_style(
-        spec.title_size * scale,
-        spec.title_min_size * scale,
-        spec.max_width,
-        TextAlign::Left,
-    );
-    let subtitle_style = make_subtitle_style(
-        spec.subtitle_size * scale,
-        spec.subtitle_tracking,
-        spec.max_width,
-        TextAlign::Left,
-    );
-
-    let title_block = prepare_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
-    let title_m = title_block.metrics;
-    let subtitle_block =
-        prepare_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
-    let subtitle_m = subtitle_block.metrics;
-    let accent_h = 8.0_f32;
-    let gap_1 = 24.0_f32;
-    let gap_2 = if subtitle_m.line_count > 0 { 22.0 } else { 0.0 };
+    let (gap_1, gap_2) = match spec.anchor {
+        TypographyAnchor::LeftCentered { .. } => (
+            if title_m.line_count > 0 { 28.0 } else { 0.0 },
+            if subtitle_m.line_count > 0 { 26.0 } else { 0.0 },
+        ),
+        TypographyAnchor::BottomLeft { .. } | TypographyAnchor::BottomCentered { .. } => {
+            (24.0, if subtitle_m.line_count > 0 { 22.0 } else { 0.0 })
+        }
+    };
     let total_h = title_m.height + accent_h + subtitle_m.height + gap_1 + gap_2;
-    let mut cursor_y = (spec.bottom_y - total_h).max(56.0);
+    let mut cursor_y = match spec.anchor {
+        TypographyAnchor::LeftCentered { center_y, .. } => (center_y - total_h * 0.5).max(72.0),
+        TypographyAnchor::BottomLeft { bottom_y, .. } => (bottom_y - total_h).max(56.0),
+        TypographyAnchor::BottomCentered { bottom_y, .. } => (bottom_y - total_h).max(820.0),
+    };
+    let accent_x = if centered_accent {
+        anchor_x - spec.accent_width * 0.5
+    } else {
+        anchor_x
+    };
 
-    if spec.accent_above {
+    if accent_above {
         draw_accent_ornament(
             canvas,
-            spec.left_x,
+            accent_x,
             cursor_y,
             spec.accent_width,
             accent_h,
             ctx.palette,
-            false,
+            centered_accent,
         );
         cursor_y += accent_h + gap_1;
         if title_m.line_count > 0 {
-            title_block.draw(canvas, spec.left_x, cursor_y);
+            title_block.draw(canvas, anchor_x, cursor_y);
             cursor_y += title_m.height + gap_2;
         }
     } else {
         if title_m.line_count > 0 {
-            title_block.draw(canvas, spec.left_x, cursor_y);
+            title_block.draw(canvas, anchor_x, cursor_y);
             cursor_y += title_m.height + gap_1;
         }
         draw_accent_ornament(
             canvas,
-            spec.left_x,
+            accent_x,
             cursor_y,
             spec.accent_width,
             accent_h,
             ctx.palette,
-            false,
+            centered_accent,
         );
         cursor_y += accent_h + gap_2;
     }
 
     if subtitle_m.line_count > 0 {
-        subtitle_block.draw(canvas, spec.left_x, cursor_y);
-    }
-}
-
-struct CenteredBottomTypographySpec {
-    center_x: f32,
-    bottom_y: f32,
-    max_width: f32,
-    title_size: f32,
-    title_min_size: f32,
-    subtitle_size: f32,
-    subtitle_tracking: f32,
-    accent_width: f32,
-}
-
-fn draw_centered_bottom_typography(
-    canvas: &mut Pixmap,
-    ctx: &TemplateRenderContext<'_>,
-    spec: CenteredBottomTypographySpec,
-) {
-    let scale = ctx.font_scale.multiplier();
-    let title_style = make_title_style(
-        spec.title_size * scale,
-        spec.title_min_size * scale,
-        spec.max_width,
-        TextAlign::Center,
-    );
-    let subtitle_style = make_subtitle_style(
-        spec.subtitle_size * scale,
-        spec.subtitle_tracking,
-        spec.max_width,
-        TextAlign::Center,
-    );
-
-    let title_block = prepare_text_block(ctx.title, &ctx.fonts.title_chain, &title_style);
-    let title_m = title_block.metrics;
-    let subtitle_block =
-        prepare_text_block(ctx.subtitle, &ctx.fonts.subtitle_chain, &subtitle_style);
-    let subtitle_m = subtitle_block.metrics;
-    let accent_h = 7.0_f32;
-    let gap_1 = 24.0_f32;
-    let gap_2 = if subtitle_m.line_count > 0 { 22.0 } else { 0.0 };
-    let total_h = accent_h + gap_1 + title_m.height + gap_2 + subtitle_m.height;
-    let mut cursor_y = (spec.bottom_y - total_h).max(820.0);
-
-    draw_accent_ornament(
-        canvas,
-        spec.center_x - spec.accent_width * 0.5,
-        cursor_y,
-        spec.accent_width,
-        accent_h,
-        ctx.palette,
-        true,
-    );
-    cursor_y += accent_h + gap_1;
-
-    if title_m.line_count > 0 {
-        title_block.draw(canvas, spec.center_x, cursor_y);
-        cursor_y += title_m.height + gap_2;
-    }
-
-    if subtitle_m.line_count > 0 {
-        subtitle_block.draw(canvas, spec.center_x, cursor_y);
+        subtitle_block.draw(canvas, anchor_x, cursor_y);
     }
 }
 

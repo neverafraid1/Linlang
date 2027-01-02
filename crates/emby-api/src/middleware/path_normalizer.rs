@@ -28,7 +28,10 @@ include!(concat!(env!("OUT_DIR"), "/registered_api_routes.rs"));
 
 #[derive(Debug, Default)]
 struct RouteTrieNode {
-    literals: HashMap<String, (&'static str, RouteTrieNode)>,
+    exact_literals: HashMap<&'static str, usize>,
+    lower_literals: HashMap<Box<[u8]>, usize>,
+    literal_children: Vec<(&'static str, RouteTrieNode)>,
+    max_literal_len: usize,
     affixes: Vec<AffixEdge>,
     param: Option<Box<RouteTrieNode>>,
     wildcard: bool,
@@ -88,12 +91,20 @@ impl RouteTrieNode {
         };
         match parse_segment_pattern(first) {
             SegmentPattern::Literal(literal) => {
-                let key = literal.to_ascii_lowercase();
-                let entry = self
-                    .literals
-                    .entry(key)
-                    .or_insert_with(|| (literal, RouteTrieNode::default()));
-                entry.1.insert_segments(rest);
+                let lower = literal.as_bytes().to_ascii_lowercase().into_boxed_slice();
+                let idx = if let Some(&existing) = self.lower_literals.get(&lower) {
+                    self.exact_literals.entry(literal).or_insert(existing);
+                    existing
+                } else {
+                    let idx = self.literal_children.len();
+                    self.exact_literals.insert(literal, idx);
+                    self.lower_literals.insert(lower, idx);
+                    self.max_literal_len = self.max_literal_len.max(literal.len());
+                    self.literal_children
+                        .push((literal, RouteTrieNode::default()));
+                    idx
+                };
+                self.literal_children[idx].1.insert_segments(rest);
             }
             SegmentPattern::Affix { prefix, suffix } => {
                 if let Some(existing) = self.affixes.iter_mut().find(|edge| {
@@ -122,6 +133,66 @@ impl RouteTrieNode {
         }
     }
 
+    fn lookup_literal(&self, segment: &str) -> Option<(&'static str, &Self)> {
+        if let Some(&idx) = self.exact_literals.get(segment) {
+            let (canonical, ref child) = self.literal_children[idx];
+            return Some((canonical, child));
+        }
+        if segment.len() > self.max_literal_len {
+            return None;
+        }
+        let bytes = segment.as_bytes();
+        let idx = if bytes.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            self.lower_literals.get(&buf[..bytes.len()]).copied()
+        } else {
+            let lower = bytes.to_ascii_lowercase();
+            self.lower_literals.get(lower.as_slice()).copied()
+        }?;
+        let (canonical, ref child) = self.literal_children[idx];
+        Some((canonical, child))
+    }
+
+    /// Zero-allocation preflight check returning:
+    /// - `None`: `remaining` does not match any registered route under `self`
+    /// - `Some(false)`: matches and every segment already has canonical casing
+    /// - `Some(true)`: matches and at least one segment needs canonicalization
+    fn check_canonical(&self, remaining: &str) -> Option<bool> {
+        if remaining.is_empty() {
+            return self.is_terminal.then_some(false);
+        }
+        let (first, rest) = remaining.split_once('/').unwrap_or((remaining, ""));
+
+        if let Some((canonical, child)) = self.lookup_literal(first)
+            && let Some(child_changed) = child.check_canonical(rest)
+        {
+            return Some(canonical != first || child_changed);
+        }
+
+        for edge in &self.affixes {
+            if let Some(seg_changed) = check_affix(first, edge.prefix, edge.suffix)
+                && let Some(child_changed) = edge.child.check_canonical(rest)
+            {
+                return Some(seg_changed || child_changed);
+            }
+        }
+
+        if let Some(child) = &self.param
+            && let Some(child_changed) = child.check_canonical(rest)
+        {
+            return Some(child_changed);
+        }
+
+        if self.wildcard {
+            return Some(false);
+        }
+
+        None
+    }
+
     fn canonicalize<'a>(
         &self,
         segments: &[&'a str],
@@ -134,11 +205,10 @@ impl RouteTrieNode {
 
         // 1. Exact case-insensitive static literal match takes highest priority
         //    (e.g. `/Users/authenticatebyname` beats `/Users/{user_id}`).
-        let lower = first.to_ascii_lowercase();
-        if let Some((canonical, child)) = self.literals.get(&lower) {
+        if let Some((canonical, child)) = self.lookup_literal(first) {
             let prev_len = out.len();
             let prev_changed = *changed;
-            if *canonical != first {
+            if canonical != first {
                 *changed = true;
             }
             out.push(Cow::Borrowed(canonical));
@@ -192,11 +262,7 @@ impl RouteTrieNode {
     }
 }
 
-fn match_affix<'a>(
-    segment: &'a str,
-    prefix: &'static str,
-    suffix: &'static str,
-) -> Option<(Cow<'a, str>, bool)> {
+fn check_affix(segment: &str, prefix: &'static str, suffix: &'static str) -> Option<bool> {
     let min_len = prefix.len() + suffix.len();
     if segment.len() <= min_len {
         return None;
@@ -210,9 +276,19 @@ fn match_affix<'a>(
     if !actual_prefix.eq_ignore_ascii_case(prefix) || !actual_suffix.eq_ignore_ascii_case(suffix) {
         return None;
     }
-    if actual_prefix == prefix && actual_suffix == suffix {
+    Some(actual_prefix != prefix || actual_suffix != suffix)
+}
+
+fn match_affix<'a>(
+    segment: &'a str,
+    prefix: &'static str,
+    suffix: &'static str,
+) -> Option<(Cow<'a, str>, bool)> {
+    let seg_changed = check_affix(segment, prefix, suffix)?;
+    if !seg_changed {
         return Some((Cow::Borrowed(segment), false));
     }
+    let suffix_start = segment.len() - suffix.len();
     let middle = &segment[prefix.len()..suffix_start];
     Some((Cow::Owned(format!("{prefix}{middle}{suffix}")), true))
 }
@@ -242,18 +318,21 @@ pub(crate) fn canonicalize_emby_path(path: &str) -> Cow<'_, str> {
     let had_trailing_slash = trimmed.len() != rest.len();
 
     let inner = trimmed.strip_prefix('/').unwrap_or(trimmed);
-    let segments: Vec<&str> = inner.split('/').collect();
-    if segments.iter().any(|segment| segment.is_empty()) {
+    if inner.starts_with('/') || inner.contains("//") {
         return Cow::Borrowed(path);
     }
 
+    let Some(trie_changed) = ROUTE_TRIE.check_canonical(inner) else {
+        return Cow::Borrowed(path);
+    };
+    if !prefix_changed && !had_trailing_slash && !trie_changed {
+        return Cow::Borrowed(path);
+    }
+
+    let segments: Vec<&str> = inner.split('/').collect();
     let mut out = Vec::with_capacity(segments.len());
     let mut changed = prefix_changed || had_trailing_slash;
-    if !ROUTE_TRIE.canonicalize(&segments, &mut out, &mut changed) {
-        return Cow::Borrowed(path);
-    }
-
-    if !changed {
+    if !ROUTE_TRIE.canonicalize(&segments, &mut out, &mut changed) || !changed {
         return Cow::Borrowed(path);
     }
 

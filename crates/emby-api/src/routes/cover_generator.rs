@@ -5,8 +5,9 @@ use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Extension, FromRequest, Multipart, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware::from_fn,
     response::Response,
     routing::{delete, get, post},
 };
@@ -26,7 +27,7 @@ use emby_dto::admin::cover_generator::{
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 
-use crate::{access::require_admin, middleware::auth::AuthenticatedUser};
+use crate::access::require_admin_layer;
 use emby_app::image_store::ImageStore;
 
 /// Allow headroom above `MAX_FONT_FILE_BYTES` (25 MiB) for multipart boundaries
@@ -58,6 +59,7 @@ pub fn router() -> Router<ImageStore> {
             delete(delete_font),
         )
         .merge(font_routes)
+        .route_layer(from_fn(require_admin_layer))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -78,9 +80,7 @@ struct JsonFontUploadPayload {
 
 async fn get_config(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<Json<CoverGeneratorConfigResponse>> {
-    require_admin(&auth)?;
     let cfg = load_config(&state).await?;
     let targets = list_targets(&state, &cfg).await?;
     let fonts = list_available_cover_fonts(state.data_dir()).await?;
@@ -89,10 +89,8 @@ async fn get_config(
 
 async fn update_config(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<UpdateCoverGeneratorConfigRequest>,
 ) -> ApiResult<Json<CoverGeneratorConfigResponse>> {
-    require_admin(&auth)?;
     let cfg = save_updated_config(&state, body).await?;
     let targets = list_targets(&state, &cfg).await?;
     let fonts = list_available_cover_fonts(state.data_dir()).await?;
@@ -101,10 +99,8 @@ async fn update_config(
 
 async fn preview_cover(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverPreviewRequest>,
 ) -> ApiResult<Response> {
-    require_admin(&auth)?;
     let params = preview_request_to_params(body)?;
     let rendered = preview_target_cover(&state, params).await?;
 
@@ -132,10 +128,8 @@ async fn preview_cover(
 
 async fn generate_cover(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverGenerateRequest>,
 ) -> ApiResult<Json<CoverGenerateResponse>> {
-    require_admin(&auth)?;
     let params = generate_request_to_params(body)?;
     let outcome = generate_and_apply_cover(&state, params).await?;
     Ok(Json(generated_outcome_to_dto(outcome)))
@@ -143,30 +137,22 @@ async fn generate_cover(
 
 async fn generate_batch(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Json(body): Json<CoverBatchGenerateRequest>,
 ) -> ApiResult<Json<CoverBatchGenerateResponse>> {
-    require_admin(&auth)?;
     let outcome = generate_batch_covers(&state, body.target_keys, body.force, None, None).await?;
     Ok(Json(batch_outcome_to_dto(outcome)))
 }
 
-async fn list_fonts(
-    State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
-) -> ApiResult<Json<Vec<CoverFontInfoDto>>> {
-    require_admin(&auth)?;
+async fn list_fonts(State(state): State<ImageStore>) -> ApiResult<Json<Vec<CoverFontInfoDto>>> {
     let fonts = list_available_cover_fonts(state.data_dir()).await?;
     Ok(Json(fonts.into_iter().map(font_info_to_dto).collect()))
 }
 
 async fn upload_font(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<FontUploadQuery>,
     request: Request,
 ) -> ApiResult<Json<CoverFontUploadResponse>> {
-    require_admin(&auth)?;
     let (filename, bytes) = extract_font_upload(&query, request).await?;
     let saved = save_custom_font(state.data_dir(), &filename, bytes).await?;
     Ok(Json(CoverFontUploadResponse {
@@ -176,10 +162,8 @@ async fn upload_font(
 
 async fn delete_font(
     State(state): State<ImageStore>,
-    Extension(auth): Extension<AuthenticatedUser>,
     Path(filename): Path<String>,
 ) -> ApiResult<StatusCode> {
-    require_admin(&auth)?;
     delete_custom_font(&state, &filename).await?;
     Ok(StatusCode::NO_CONTENT)
 }

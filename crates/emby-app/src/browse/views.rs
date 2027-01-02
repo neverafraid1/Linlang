@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
-use crate::browse::access::{UserAccessContext, parse_emby_path_user_id};
+use crate::browse::access::{UserAccessContext, authorized_path_user_id};
 use crate::browse::{
     ItemListOptions,
     params::{
@@ -23,7 +23,7 @@ use crate::library_helpers::ensure_system_boxsets_library_for_state;
 use crate::resource_ids::parse_media_id;
 use emby_catalog::libraries::{library_primary_image_tags, library_view_item};
 use emby_catalog::{
-    feeds::{ResumePage, latest_item_types, resume_item_page},
+    feeds::{ResumePage, resume_item_page},
     projection::{ItemProjection, apply_image_options_to_values},
 };
 
@@ -44,8 +44,7 @@ pub async fn get_user_views(
     user_id_str: String,
     q: ViewsQuery,
 ) -> AppResult<Value> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    require_user_view_scope(&auth, user_id)?;
+    let user_id = authorized_path_user_id(&auth, &user_id_str, "views")?;
 
     let include_hidden = q.include_hidden == Some(true);
     let (libs, _, _) = ordered_user_view_libraries(&state, user_id, include_hidden, true).await?;
@@ -81,14 +80,9 @@ pub struct LibraryDisplayPreferencesBody {
     display_order: Vec<String>,
 }
 
+#[cfg(test)]
 fn require_user_view_scope(auth: &AuthenticatedUser, user_id: Uuid) -> AppResult<()> {
-    if auth.is_admin || auth.user_id == user_id {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(
-            "Cannot access another user's views".into(),
-        ))
-    }
+    crate::browse::access::require_user_scope(auth, user_id, "views").map(|_| ())
 }
 
 struct ViewOrder {
@@ -222,8 +216,7 @@ pub async fn get_library_display_preferences(
     auth: AuthenticatedUser,
     user_id_str: String,
 ) -> AppResult<Value> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    require_user_view_scope(&auth, user_id)?;
+    let user_id = authorized_path_user_id(&auth, &user_id_str, "views")?;
     let (items, shown_ids, _) = ordered_user_view_libraries(&state, user_id, true, false).await?;
     let display_order = items.iter().map(|library| library.id).collect::<Vec<_>>();
     Ok(json!({
@@ -270,8 +263,7 @@ pub async fn update_library_display_preferences(
     user_id_str: String,
     body: LibraryDisplayPreferencesBody,
 ) -> AppResult<()> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    require_user_view_scope(&auth, user_id)?;
+    let user_id = authorized_path_user_id(&auth, &user_id_str, "views")?;
     let _ = ensure_system_boxsets_library_for_state(&state.libraries).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
@@ -418,8 +410,7 @@ pub async fn get_home_sections(
     auth: AuthenticatedUser,
     user_id_str: String,
 ) -> AppResult<Vec<Value>> {
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    require_user_view_scope(&auth, user_id)?;
+    let user_id = authorized_path_user_id(&auth, &user_id_str, "views")?;
 
     let (libs, _, _) = ordered_user_view_libraries(&state, user_id, false, true).await?;
 
@@ -777,8 +768,7 @@ pub async fn get_section_items(
     q: SectionItemsQuery,
 ) -> AppResult<Value> {
     let pool = &state.db;
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    require_user_view_scope(&auth, user_id)?;
+    let user_id = authorized_path_user_id(&auth, &user_id_str, "views")?;
 
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(16).max(0);
@@ -858,84 +848,27 @@ pub async fn get_section_items(
         let Some(lib) = emby_db::repo::libraries::get_by_id(pool, lib.id).await? else {
             return Ok(page(Vec::new(), 0));
         };
-        let options = ItemListOptions {
-            projection: ItemProjection::Latest,
-            include_tv_counts: true,
-            ..options
-        };
-        let virtual_config = lib.virtual_library_config()?;
-        if let Some(vcfg) = &virtual_config
-            && vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList
-        {
-            let filters = emby_catalog::charts::ExternalListEvalFilters {
-                start_index: start,
-                limit: Some(limit),
-                ..Default::default()
-            };
-            let (items, total) = crate::browse::charts::evaluate_external_list_for_library(
-                &state,
-                lib.id,
-                vcfg.external_list_id,
-                &access,
+        let (items, total) = crate::browse::items::query::latest_library_items(
+            &state,
+            crate::browse::items::query::LatestLibraryRequest {
+                library: &lib,
+                access: &access,
                 user_id,
-                &filters,
-                options,
-            )
-            .await?;
-            return Ok(page(items, total));
-        }
-        let query = if let Some(vcfg) = virtual_config {
-            let mut query = ItemQuery {
-                enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
-                user_id: Some(user_id),
+                include_item_types: None,
+                is_played: None,
+                group_items: true,
                 start_index: start,
-                limit: Some(limit),
+                limit,
                 skip_total_count: q.enable_total_record_count == Some(false),
-                collapse_media_versions: true,
-                ..Default::default()
-            };
-            access.apply_to_item_query(&mut query);
-            emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
-                pool,
-                &lib,
-                &vcfg,
-                &access,
-                Some(user_id),
-                &mut query,
-                false,
-            )
-            .await?;
-            query
-        } else {
-            let item_types = latest_item_types(Some(&lib.r#type), false, &[], true);
-            let sort_by = if item_types.iter().any(|item_type| item_type == "Series") {
-                "DateLastContentAdded,DateCreated"
-            } else {
-                "DateCreated"
-            };
-            let mut query = ItemQuery {
-                enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
-                library_id: Some(lib.id),
-                item_types: Some(item_types),
-                sort_by: Some(sort_by.into()),
-                sort_order: Some("Descending".into()),
-                start_index: start,
-                limit: Some(limit),
-                skip_total_count: q.enable_total_record_count == Some(false),
-                collapse_media_versions: true,
-                ..Default::default()
-            };
-            access.apply_to_item_query(&mut query);
-            query.library_ids = None;
-            query
-        };
-        let mut query = query;
-        query.fields = options.media_fields(Some(&query));
-        let result = emby_db::repo::items::query_items(pool, &query).await?;
-        let items = options
-            .finalize_rows(&state, result.items, user_id, &[], &access, None)
-            .await?;
-        return Ok(page(items, result.total_count as i32));
+                options: ItemListOptions {
+                    projection: ItemProjection::Latest,
+                    include_tv_counts: true,
+                    ..options
+                },
+            },
+        )
+        .await?;
+        return Ok(page(items, total));
     }
 
     Ok(empty_items_value())
@@ -948,12 +881,7 @@ pub async fn get_user_suggestions(
     q: SuggestionsQuery,
 ) -> AppResult<Value> {
     let pool = &state.db;
-    let user_id = parse_emby_path_user_id(&user_id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's suggestions".into(),
-        ));
-    }
+    let user_id = authorized_path_user_id(&auth, &user_id_str, "suggestions")?;
 
     let (include_types, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),

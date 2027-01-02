@@ -13,7 +13,7 @@ use emby_dto::admin::{BackgroundTriggerResponse, EnhancementsPayload, LibraryEnh
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::access::{AdminUser, require_admin_layer};
+use crate::access::require_admin_layer;
 use emby_app::resource_ids::parse_media_id;
 #[derive(Clone)]
 pub(crate) struct EnhancementRoutes {
@@ -47,7 +47,6 @@ pub(crate) fn router() -> Router<EnhancementRoutes> {
 
 async fn get_enhancements(
     State(state): State<EnhancementRoutes>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<EnhancementsPayload>> {
     Ok(Json(
         emby_app::enhancements::load_enhancements_payload(&state.service).await?,
@@ -63,7 +62,6 @@ struct IncomingEnhancementsPatch {
 
 async fn update_enhancements(
     State(state): State<EnhancementRoutes>,
-    _admin: AdminUser,
     Json(body): Json<IncomingEnhancementsPatch>,
 ) -> ApiResult<Json<EnhancementsPayload>> {
     let mut resolved_patches: Vec<(i64, LibraryEnhancementPatch)> = Vec::new();
@@ -91,7 +89,6 @@ async fn update_enhancements(
 
 async fn rebuild_search_index(
     State(state): State<EnhancementRoutes>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<BackgroundTriggerResponse>> {
     Ok(Json(emby_app::enhancements::trigger_search_index_rebuild(
         &state.service,
@@ -100,7 +97,6 @@ async fn rebuild_search_index(
 
 async fn trigger_catch_up_refresh(
     State(state): State<EnhancementRoutes>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<BackgroundTriggerResponse>> {
     Ok(Json(
         emby_app::enhancements::trigger_catch_up_refresh(state.task_service()?).await?,

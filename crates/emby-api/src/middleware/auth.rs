@@ -354,16 +354,17 @@ fn extract_token(req: &Request<Body>) -> Option<String> {
 type ParsedHeader = std::sync::OnceLock<EmbyAuthHeader>;
 
 pub(crate) fn is_token_query_key(k: &str) -> bool {
-    matches!(
-        k.to_ascii_lowercase().as_str(),
-        "api_key"
-            | "apikey"
-            | "token"
-            | "access_token"
-            | "accesstoken"
-            | "x-emby-token"
-            | "x-mediabrowser-token"
-    )
+    [
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "accesstoken",
+        "x-emby-token",
+        "x-mediabrowser-token",
+    ]
+    .iter()
+    .any(|candidate| k.eq_ignore_ascii_case(candidate))
 }
 
 fn request_token(req: &Request<Body>, header: &ParsedHeader) -> Option<String> {
@@ -441,7 +442,7 @@ fn extract_device_info_with_networks(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
     is_behind_proxy: bool,
-    local_networks: &[String],
+    local_networks: &[emby_app::runtime::ParsedNetwork],
     parsed: EmbyAuthHeader,
     query_device_id: Option<String>,
 ) -> RequestDeviceInfo {
@@ -576,7 +577,7 @@ impl WsNetworkEvidence {
 
     fn client_ip(
         &self,
-        network: &emby_app::runtime::ClientNetworkConfig,
+        network: &emby_app::runtime::ClientNetworkPolicy,
     ) -> Option<std::net::IpAddr> {
         crate::access::resolve_client_network_with_networks(
             &self.headers,
@@ -593,7 +594,6 @@ pub async fn auth_middleware(
     mut req: Request<Body>,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
     let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -601,15 +601,15 @@ pub async fn auth_middleware(
 
     // Skip auth for public endpoints, while still enforcing server-wide remote
     // access controls (`EnableRemoteAccess` / `RemoteIPFilter`) fail-closed.
-    if is_public(&path) {
+    if is_public(req.uri().path()) {
         if let Some(denied) = remote_access_denial(&state, req.headers(), peer_ip, None).await {
             return denied;
         }
-        debug!("Public endpoint, skipping auth: {path}");
+        debug!("Public endpoint, skipping auth: {}", req.uri().path());
         return next.run(req).await;
     }
 
-    if is_archive_trigger(req.method(), &path) {
+    if is_archive_trigger(req.method(), req.uri().path()) {
         for (name, value) in req.headers_mut().iter_mut() {
             if name == axum::http::header::AUTHORIZATION || name == "x-linlang-archive-secret" {
                 value.set_sensitive(true);
@@ -648,7 +648,7 @@ pub async fn auth_middleware(
         }
     };
 
-    tracing::debug!(%path, "auth_middleware: authenticating request");
+    tracing::debug!(path = %req.uri().path(), "auth_middleware: authenticating request");
 
     let uri = req.uri();
     let headers = req.headers();
@@ -706,7 +706,7 @@ pub async fn auth_middleware(
         token,
         session_id: session.session_id,
     });
-    if is_websocket_path(&path)
+    if is_websocket_path(req.uri().path())
         || req.headers().contains_key(axum::http::header::UPGRADE)
         || req.method() == axum::http::Method::CONNECT
     {
@@ -1470,10 +1470,13 @@ mod tests {
         let evidence = WsNetworkEvidence::capture(&headers, peer);
         assert!(
             evidence
-                .client_ip(&ClientNetworkConfig {
-                    is_behind_proxy: true,
-                    ..Default::default()
-                })
+                .client_ip(
+                    &ClientNetworkConfig {
+                        is_behind_proxy: true,
+                        ..Default::default()
+                    }
+                    .to_policy()
+                )
                 .is_none()
         );
         Ok(())

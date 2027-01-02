@@ -566,24 +566,28 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         tag_blocking_mode_inclusive: false,
         ..Default::default()
     };
-    let filtered = taxonomy::list_person_page_scoped(
+    let filtered = taxonomy::TaxonomyScope {
+        visible_library_ids: libraries,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        policy,
+        entity_scope: taxonomy::EntityScope::All,
+    }
+    .list_person_page(
         &pool,
         &["Movie"],
-        libraries,
-        None,
-        None,
-        true,
-        policy.parental_rating_limit,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-        None,
-        None,
-        false,
-        false,
-        0,
-        10,
-        Default::default(),
-        Default::default(),
+        taxonomy::PersonPageQuery {
+            search: None,
+            enable_chinese_search: false,
+            descending: false,
+            by_date: false,
+            favorite: None,
+            start: 0,
+            limit: 10,
+            fields: Default::default(),
+            ids: Default::default(),
+        },
     )
     .await?
     .items;

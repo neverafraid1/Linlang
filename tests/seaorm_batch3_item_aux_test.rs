@@ -214,15 +214,18 @@ async fn live_counts_unrestricted_vs_filtered_and_user_taste_profile_episode_rol
         .await?;
     let tags = [" SPACE ".to_owned(), " ".to_owned()];
     let counts = async |favorite, rating, tagged: Option<bool>| -> Result<_> {
-        let mut rows = items::count_by_type_for_user_in_libraries(
+        let mut rows = items::count_by_type_for_user_in_libraries_with_policy(
             &pool,
             None,
             Some(&libraries),
             Some(user),
             favorite,
-            rating,
-            tagged.map(|_| tags.as_slice()),
-            tagged.unwrap_or(false),
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: rating,
+                blocked_tags: tagged.map(|_| tags.as_slice()),
+                tag_blocking_mode_inclusive: tagged.unwrap_or(false),
+                ..Default::default()
+            },
         )
         .await?;
         rows.sort();

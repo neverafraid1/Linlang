@@ -112,20 +112,6 @@ pub fn http_client(timeout_ms: u64, key: &str) -> Result<Client, &'static str> {
         .map_err(|_| "Cannot initialize HTTP client")
 }
 
-fn signature(data: &[u8]) -> Option<&'static str> {
-    if data.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else {
-        None
-    }
-}
-
 fn is_non_image_content_type(content_type: Option<&str>) -> bool {
     let Some(raw) = content_type else {
         return false;
@@ -147,12 +133,9 @@ fn is_non_image_content_type(content_type: Option<&str>) -> bool {
         )
 }
 
-pub async fn read_asset(mut response: Response) -> Result<(Vec<u8>, &'static str), &'static str> {
+pub async fn read_asset(response: Response) -> Result<(Vec<u8>, &'static str), &'static str> {
     if response.status() != StatusCode::OK {
         return Err("Asset request failed");
-    }
-    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
-        return Err("Asset too large");
     }
     let non_image_content_type = is_non_image_content_type(
         response
@@ -160,15 +143,16 @@ pub async fn read_asset(mut response: Response) -> Result<(Vec<u8>, &'static str
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "Asset read failed")? {
-        if chunk.len() > LIMIT - bytes.len() {
-            return Err("Asset too large");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    let mime = match signature(&bytes) {
-        Some(mime) => mime,
+    let bytes = crate::provider::read_bounded_bytes("Posterizarr", response, LIMIT, None, |_| {
+        MetadataError::ValidationError("Asset too large".into())
+    })
+    .await
+    .map_err(|err| match err {
+        MetadataError::ValidationError(_) => "Asset too large",
+        _ => "Asset read failed",
+    })?;
+    let mime = match crate::images::detect_raster_image_signature(&bytes) {
+        Some((_, mime)) => mime,
         None if non_image_content_type => return Err("Asset response is not an image"),
         None => return Err("Invalid raster image"),
     };
@@ -426,10 +410,19 @@ mod tests {
 
     #[test]
     fn raster_signatures_and_kinds() {
-        assert_eq!(signature(b"RIFF1234WEBP"), Some("image/webp"));
-        assert_eq!(signature(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
-        assert_eq!(signature(b"\xff\xd8\xff"), Some("image/jpeg"));
-        assert_eq!(signature(b"<html>"), None);
+        assert_eq!(
+            crate::detect_raster_image_signature(b"RIFF1234WEBP"),
+            Some(("webp", "image/webp"))
+        );
+        assert_eq!(
+            crate::detect_raster_image_signature(b"\x89PNG\r\n\x1a\n"),
+            Some(("png", "image/png"))
+        );
+        assert_eq!(
+            crate::detect_raster_image_signature(b"\xff\xd8\xff"),
+            Some(("jpg", "image/jpeg"))
+        );
+        assert_eq!(crate::detect_raster_image_signature(b"<html>"), None);
         assert_eq!(asset(MediaType::Season, "Backdrop"), None);
         assert_eq!(
             asset(MediaType::Series, "Backdrop"),

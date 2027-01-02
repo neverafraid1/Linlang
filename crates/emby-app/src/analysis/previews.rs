@@ -1,5 +1,6 @@
 //! Background extraction for Emby's video preview thumbnail task.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -16,6 +17,7 @@ use emby_db::{
     repo::{items, libraries, tasks},
 };
 use emby_media::bif::BifGenerateParams;
+use emby_media::local_file::{LocalProbeRootPolicy, open_media_in_policy};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -27,6 +29,8 @@ use emby_core::library_options::library_option_bool;
 const VIDEO_ITEM_TYPES: [&str; 3] = ["Movie", "Episode", "Video"];
 const PREVIEW_QUERY_PAGE_SIZE: i64 = 100;
 const CHAPTER_CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+type PolicyCache = Mutex<HashMap<(i64, bool), Arc<LocalProbeRootPolicy>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewMode {
@@ -142,6 +146,7 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
     let succeeded = Arc::new(AtomicI64::new(0));
     let failed = Arc::new(AtomicI64::new(0));
     let progress_throttle = ProgressThrottle::new();
+    let policy_cache = PolicyCache::default();
 
     for (library_id, mode) in libraries {
         let chapter_flush = ChapterFlushAccumulator::new(library_id);
@@ -176,6 +181,7 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
             let succeeded_ref = Arc::clone(&succeeded);
             let failed_ref = Arc::clone(&failed);
             let chapter_flush_ref = &chapter_flush;
+            let policy_cache_ref = &policy_cache;
             stream::iter(page)
                 .for_each_concurrent(concurrency, |row| {
                     let cancel_rx = cancel_rx.clone();
@@ -187,7 +193,14 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
                         if *cancel_rx.borrow() {
                             return;
                         }
-                        let outcome = extract_item_preview(analysis, &row, mode, Some(&cancel_rx)).await;
+                        let outcome = extract_item_preview(
+                            analysis,
+                            &row,
+                            mode,
+                            Some(&cancel_rx),
+                            policy_cache_ref,
+                        )
+                        .await;
                         if *cancel_rx.borrow() {
                             return;
                         }
@@ -276,6 +289,7 @@ pub async fn extract_new_video_previews(
     };
     let concurrency = analysis.budget.analysis_gate.limit().clamp(1, 4);
     let chapter_flush = ChapterFlushAccumulator::new(library_id);
+    let policy_cache = PolicyCache::default();
     let mut chunk_error: Option<anyhow::Error> = None;
     for ids in item_ids.chunks(256) {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -299,6 +313,7 @@ pub async fn extract_new_video_previews(
                 }
             };
         let chapter_flush_ref = &chapter_flush;
+        let policy_cache_ref = &policy_cache;
         stream::iter(rows)
             .for_each_concurrent(concurrency, |row| {
                 let cancel_rx = cancel_rx.clone();
@@ -306,7 +321,14 @@ pub async fn extract_new_video_previews(
                     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                         return;
                     }
-                    let outcome = extract_item_preview(analysis, &row, mode, cancel_rx.as_ref()).await;
+                    let outcome = extract_item_preview(
+                        analysis,
+                        &row,
+                        mode,
+                        cancel_rx.as_ref(),
+                        policy_cache_ref,
+                    )
+                    .await;
                     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                         return;
                     }
@@ -334,11 +356,45 @@ pub async fn extract_new_video_previews(
     Ok(())
 }
 
+async fn authorize_preview_local_input(
+    analysis: &Analysis,
+    policy_cache: &PolicyCache,
+    library_id: i64,
+    is_local_strm: bool,
+    input: &str,
+) -> crate::AppResult<std::path::PathBuf> {
+    let key = (library_id, is_local_strm);
+    let cached = lock_unpoisoned(policy_cache).get(&key).cloned();
+    let policy = match cached {
+        Some(policy) => policy,
+        None => {
+            let loaded = Arc::new(
+                crate::delivery::load_library_read_policy(
+                    &analysis.db,
+                    library_id,
+                    is_local_strm,
+                    analysis.cloud.as_deref(),
+                    None,
+                )
+                .await?,
+            );
+            lock_unpoisoned(policy_cache)
+                .entry(key)
+                .or_insert_with(|| Arc::clone(&loaded))
+                .clone()
+        }
+    };
+    Ok(open_media_in_policy(Path::new(input), &policy)
+        .await?
+        .canonical_path)
+}
+
 async fn extract_item_preview(
     analysis: &Analysis,
     row: &MediaItemRow,
     mode: PreviewMode,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+    policy_cache: &PolicyCache,
 ) -> Result<bool> {
     let Some(input) = media_input(row) else {
         debug!(item_id = %row.id, "Skipping video preview extraction without a media path");
@@ -383,10 +439,9 @@ async fn extract_item_preview(
                 .path
                 .as_deref()
                 .is_some_and(|p| emby_core::media_info::is_strm_file(Path::new(p)));
-        let verified = crate::delivery::authorize_local_media_target(
-            &analysis.db,
-            analysis.cloud.as_deref(),
-            None,
+        let verified = authorize_preview_local_input(
+            analysis,
+            policy_cache,
             row.library_id,
             is_local_strm,
             &input,

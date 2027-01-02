@@ -114,19 +114,15 @@ impl Default for MediaItemFields {
 pub use crate::repo::pagination::{
     PagedResult, SortClause, SortDirection, SortKey, SortSpec, derived_total_from_page,
 };
-pub use counts::{
-    count_by_type_for_user_in_libraries, count_by_type_for_user_in_libraries_with_policy,
-};
+pub use counts::count_by_type_for_user_in_libraries_with_policy;
 pub use episodes::{
     EpisodeAnchor, can_use_episode_browse_fast_path, query_anchored_episode_page,
     query_episode_page,
 };
 pub use hierarchy::{
-    TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series,
-    get_next_up_for_series_projected, get_next_up_for_series_with_policy, get_next_up_global,
-    get_next_up_global_scoped, get_next_up_global_scoped_projected, get_next_up_global_with_policy,
-    get_series_backdrop_tags, get_series_child_people, get_tv_folder_avg_runtimes,
-    get_tv_folder_child_paths, get_tv_folder_counts,
+    TvFolderCountRow, get_library_root_entity_counts, get_next_up_for_series_with_policy,
+    get_next_up_global_with_policy, get_series_backdrop_tags, get_series_child_people,
+    get_tv_folder_avg_runtimes, get_tv_folder_child_paths, get_tv_folder_counts,
 };
 pub use lookup::{
     CatchUpEpisodeRow, CoverCandidate, DeleteCandidateRow, EmbyImportMarkers, MarkerEpisodeRow,
@@ -145,9 +141,8 @@ pub use lookup::{
     get_by_presentation_ids, get_entity_official_rating, get_episode_ids_by_seasons,
     get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
     get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
-    get_similar_items, get_similar_items_projected, get_similar_items_with_policy,
-    get_visible_ancestors_projected, get_visible_by_ids_projected, is_version_locked,
-    item_type_for_version, list_episode_intros, list_library_paths_under_prefix,
+    get_similar_items_with_policy, get_visible_ancestors_projected, get_visible_by_ids_projected,
+    is_version_locked, item_type_for_version, list_episode_intros, list_library_paths_under_prefix,
     list_library_physical_paths_after, list_library_video_items_after, list_marker_episodes,
     list_marker_series, list_recent_episodes_for_catch_up_page, list_scoped_physical_paths_after,
     locked_hierarchy_targets, migration_targets_by_paths, now_playing_titles,

@@ -21,7 +21,7 @@ use emby_library::reconcile::{LibraryIndexer, MountUnavailable, RemovalSink, Sca
 use emby_library::targets::resolve_library_scan_targets_and_sidecars;
 use emby_metadata::provider::ProviderBundle;
 use emby_scanner::scanner::ScanTarget;
-use emby_scraping::queue::MetadataWorkQueue;
+use emby_scraping::{LibraryScrapePlan, queue::MetadataWorkQueue};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,7 +101,8 @@ pub struct LibraryScan {
     pub(super) detect_markers_after_scan: bool,
     pub(super) extract_previews_after_scan: bool,
     pub(super) central_mediainfo_dir_exists: bool,
-    read_series_local_metadata: bool,
+    pub(super) defer_movie_collection_sync: bool,
+    pub(super) scrape_plan: LibraryScrapePlan,
     pub(super) tvdb_available: bool,
     pub(super) enhancements: EnhancementConfig,
     pub(super) provider_bundle: ProviderBundle,
@@ -432,17 +433,20 @@ impl LibraryScan {
                 .await
                 .unwrap_or(false);
 
+        let delete_policy = LibraryDeletePolicy::parse(&lib.options, &lib.paths)?;
         let cancel_rx = cancel_rx.unwrap_or_else(|| state.jobs.subscribe_job_shutdown());
         let (metadata_lang, provider_bundle) = emby_scraping::resume::scan_providers(
             &rt.scrape_settings(&state.providers),
             opts,
             cancel_rx.clone(),
         )?;
-        let read_series_local_metadata =
-            emby_scraping::scraper::ScrapeOptions::from_library_options(opts, "Series")
-                .read_local_metadata;
+        let defer_movie_collection_sync =
+            emby_core::library_options::is_movie_collection_type(&lib.r#type)
+                && library_option_bool(opts, "ImportCollections", false);
+        let scrape_plan = LibraryScrapePlan::from_library_options(opts)?
+            .with_scan_context(&lib.name, defer_movie_collection_sync);
         Ok(Self {
-            delete_policy: LibraryDeletePolicy::parse(&lib.options, &lib.paths)?,
+            delete_policy,
             protection: Arc::clone(protection),
             delete_settings_ready: ensure_delete_settings(state).await,
             scan_start_generation,
@@ -462,7 +466,8 @@ impl LibraryScan {
             detect_markers_after_scan,
             extract_previews_after_scan,
             central_mediainfo_dir_exists,
-            read_series_local_metadata,
+            defer_movie_collection_sync,
+            scrape_plan,
             tvdb_available: crate::runtime::non_empty_config_value(rt.tvdb_api_key.clone())
                 .is_some(),
             enhancements: rt.enhancements.clone().sanitized(),
@@ -475,7 +480,7 @@ impl LibraryScan {
     fn indexer(&self) -> LibraryIndexer<'_> {
         LibraryIndexer {
             managed_subtitles_dir: &self.managed_subtitles_dir,
-            read_series_local_metadata: self.read_series_local_metadata,
+            read_series_local_metadata: self.scrape_plan.series_reads_local_metadata(),
             delete_settings_ready: self.delete_settings_ready,
             skip_enrichment: self.skip_enrichment,
             refresh_metadata: self.refresh_metadata,

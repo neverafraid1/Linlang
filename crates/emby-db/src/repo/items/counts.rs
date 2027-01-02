@@ -16,34 +16,7 @@ use sea_orm::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-#[allow(clippy::too_many_arguments)]
-pub async fn count_by_type_for_user_in_libraries(
-    pool: &PgPool,
-    library_id: Option<i64>,
-    library_ids: Option<&[i64]>,
-    user_id: Option<Uuid>,
-    is_favorite: Option<bool>,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<Vec<(String, i64)>> {
-    count_by_type_for_user_in_libraries_with_policy(
-        pool,
-        library_id,
-        library_ids,
-        user_id,
-        is_favorite,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-    )
-    .await
-}
-
-/// Policy-aware variant of [`count_by_type_for_user_in_libraries`] enforcing
+/// Count visible items by type for a user across libraries, enforcing
 /// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
 pub async fn count_by_type_for_user_in_libraries_with_policy(
     pool: &PgPool,

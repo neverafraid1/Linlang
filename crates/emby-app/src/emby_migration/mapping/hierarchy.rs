@@ -260,14 +260,15 @@ pub fn hierarchy_target(source_item: &Value, context: &LibraryImportContext) -> 
 
 fn build_prefetched_hierarchy_insert(
     library_id: i64,
-    source_item: &Value,
+    source_item: &mut Value,
     source_server_id: &str,
     path: Option<String>,
     series_id: Option<i64>,
     season_number: Option<i32>,
     fallback_name: &str,
 ) -> items::MediaItemInsert {
-    let name = string_field(source_item, "Name").unwrap_or_else(|| fallback_name.to_owned());
+    let name = take_string_field(source_item, "Name").unwrap_or_else(|| fallback_name.to_owned());
+    take_field(source_item, "People");
     let item_type = if series_id.is_some() {
         "Season"
     } else {
@@ -491,7 +492,7 @@ async fn ensure_direct_episode_hierarchy(
         let row = if let Some(series) = prefetched {
             build_prefetched_hierarchy_insert(
                 library_id,
-                &context.prefetched.folder(series).await?,
+                &mut context.prefetched.folder(series).await?,
                 source_server_id,
                 series_folder_path,
                 None,
@@ -558,7 +559,7 @@ async fn ensure_direct_episode_hierarchy(
         let row = if let Some(prefetched) = season.prefetched(context) {
             build_prefetched_hierarchy_insert(
                 library_id,
-                &context.prefetched.folder(prefetched).await?,
+                &mut context.prefetched.folder(prefetched).await?,
                 source_server_id,
                 insert_season_path,
                 Some(series_id),
@@ -604,7 +605,7 @@ async fn ensure_direct_episode_hierarchy(
 
 pub(in crate::emby_migration) async fn import_new_physical_item(
     import: PhysicalImport<'_>,
-    source_item: &Value,
+    source_item: &mut Value,
     target_path: &str,
     context: &mut LibraryImportContext,
     pending: &mut PendingHierarchy,
@@ -626,7 +627,7 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         Some("Episode") => "Episode",
         _ => "Video",
     };
-    let name = string_field(source_item, "Name")
+    let name = take_string_field(source_item, "Name")
         .or_else(|| {
             target_fs_path
                 .file_stem()
@@ -636,6 +637,7 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         .unwrap_or_else(|| "未命名媒体".into());
     let (index_number, index_number_end, _) = import_span(source_item, item_type, None)?;
     let (people, credits) = import_credits(source_item, source_server_id, import.people)?;
+    take_field(source_item, "People");
     let mut row = items::MediaItemInsert {
         library_id,
         item_type: item_type.to_owned(),
@@ -965,7 +967,7 @@ mod tests {
         });
         let row = build_prefetched_hierarchy_insert(
             7,
-            &source,
+            &mut source.clone(),
             "server",
             Some("/tv/A".into()),
             None,
@@ -1014,7 +1016,7 @@ mod tests {
         });
         let row = build_prefetched_hierarchy_insert(
             7,
-            &source,
+            &mut source.clone(),
             "server",
             None,
             Some(19),

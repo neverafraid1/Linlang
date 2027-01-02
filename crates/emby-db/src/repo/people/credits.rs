@@ -8,6 +8,7 @@ use sea_orm::{
 };
 use serde_json::Value;
 use sqlx::PgPool;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
@@ -73,30 +74,32 @@ pub(super) fn provider_ids(ids: &Value) -> DbResult<BTreeMap<String, String>> {
         .as_object()
         .ok_or_else(|| DbError::ValidationError("Invalid person provider IDs".into()))?;
     let mut result = BTreeMap::new();
-    for (name, value) in fields {
-        let mut name = name.trim().to_ascii_lowercase();
+    for (raw_name, value) in fields {
+        let trimmed_name = raw_name.trim();
         // Official homepage URLs belong strictly in `external_urls`, never as
         // globally unique person identities in `person_provider_ids`.
-        if name == "official website" {
+        if trimmed_name.eq_ignore_ascii_case("official website") {
             continue;
         }
-        if name == "tvdbperson" {
-            name = "tvdb".into();
-        }
-        let id = value
-            .as_str()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| DbError::ValidationError(format!("Invalid {name} person ID")))?;
-        let id = if name == "imdb" {
-            id.to_ascii_lowercase()
-        } else {
-            id.to_owned()
-        };
-        if name.is_empty()
-            || result
-                .insert(name, id.clone())
-                .is_some_and(|previous| previous != id)
+        let raw_id = value.as_str().ok_or_else(|| {
+            DbError::ValidationError(format!(
+                "Invalid {} person ID",
+                trimmed_name.to_ascii_lowercase()
+            ))
+        })?;
+        let (name, id) = normalize_provider_pair(trimmed_name, raw_id).ok_or_else(|| {
+            if trimmed_name.is_empty() {
+                DbError::ValidationError("Invalid or conflicting person provider".into())
+            } else {
+                DbError::ValidationError(format!(
+                    "Invalid {} person ID",
+                    trimmed_name.to_ascii_lowercase()
+                ))
+            }
+        })?;
+        if result
+            .insert(name, id.clone())
+            .is_some_and(|previous| previous != id)
         {
             return Err(DbError::ValidationError(
                 "Invalid or conflicting person provider".into(),
@@ -198,9 +201,10 @@ async fn canonical_keys(
     profiles: &BTreeMap<String, Profile>,
 ) -> DbResult<BTreeMap<String, String>> {
     let keys = profiles.keys().cloned().collect::<Vec<_>>();
-    let (providers, external): (Vec<_>, Vec<_>) = profiles
+    let (providers, external): (Vec<String>, Vec<String>) = profiles
         .values()
-        .flat_map(|profile| profile.providers.clone())
+        .flat_map(|profile| &profile.providers)
+        .map(|(provider, external_id)| (provider.clone(), external_id.clone()))
         .unzip();
     if providers.is_empty() {
         return Ok(keys.into_iter().map(|key| (key.clone(), key)).collect());
@@ -219,20 +223,22 @@ async fn canonical_keys(
         [keys.into(), providers.into(), external.into()],
     );
     let mut known = BTreeSet::new();
-    let mut owners = HashMap::<ProviderId, String>::new();
+    let mut owners = HashMap::<(Cow<'_, str>, Cow<'_, str>), String>::new();
     for row in tx.query_all_raw(stmt).await.map_err(orm_err)? {
         let (key, provider, id): (String, Option<String>, Option<String>) =
             row.try_get_many_by_index().map_err(orm_err)?;
         if let (Some(provider), Some(id)) = (provider, id) {
-            owners.insert((provider, id), key.clone());
+            owners.insert((Cow::Owned(provider), Cow::Owned(id)), key.clone());
         }
         known.insert(key);
     }
     let mut resolved = BTreeMap::new();
     for (key, profile) in profiles {
         let mut owner = known.get(key).cloned();
-        for pair in profile.providers.clone() {
-            if let Some(found) = owners.get(&pair) {
+        for (provider, id) in &profile.providers {
+            if let Some(found) =
+                owners.get(&(Cow::Borrowed(provider.as_str()), Cow::Borrowed(id.as_str())))
+            {
                 if owner.as_ref().is_some_and(|old| old != found) {
                     return Err(DbError::Conflict(
                         "Provider IDs refer to different people".into(),
@@ -242,8 +248,11 @@ async fn canonical_keys(
             }
         }
         let owner = owner.unwrap_or_else(|| key.clone());
-        for pair in profile.providers.clone() {
-            owners.insert(pair, owner.clone());
+        for (provider, id) in &profile.providers {
+            owners.insert(
+                (Cow::Borrowed(provider.as_str()), Cow::Borrowed(id.as_str())),
+                owner.clone(),
+            );
         }
         resolved.insert(key.clone(), owner);
     }
@@ -893,7 +902,7 @@ pub(crate) async fn replace_credits(
     value: &Value,
     known: &[ResolvedCredit],
 ) -> DbResult<bool> {
-    let mut credits: Vec<Credit> = serde_json::from_value(value.clone())
+    let mut credits: Vec<Credit> = serde::Deserialize::deserialize(value)
         .map_err(|err| DbError::ValidationError(format!("Invalid credits: {err}")))?;
     reuse_local_credits(tx, entity_id, &mut credits).await?;
     let trusted: BTreeSet<_> = known.iter().map(|p| p.identity_key.as_str()).collect();
@@ -1044,6 +1053,22 @@ mod tests {
         assert_eq!(parsed.get("tvdb").map(String::as_str), Some("5678"));
         assert!(!parsed.contains_key("official website"));
         assert!(normalize_provider_pair("Official Website", "https://example.com").is_none());
+        assert!(matches!(
+            provider_ids(&json!({"": "123"})),
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            provider_ids(&json!({"Tmdb": 123})),
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            provider_ids(&json!({"Tmdb": "   "})),
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            provider_ids(&json!({"Tvdb": "1", "TvdbPerson": "2"})),
+            Err(DbError::ValidationError(_))
+        ));
         Ok(())
     }
 

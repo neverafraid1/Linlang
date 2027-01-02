@@ -335,10 +335,9 @@ pub(crate) fn estimate_dto_bytes(dto: &BaseItemDto) -> usize {
         .sum::<usize>();
     bytes += dto.provider_ids.as_ref().map_or(0, str_map_bytes);
     bytes += str_map_bytes(&dto.image_tags);
-    bytes += dto
-        .user_data
-        .as_ref()
-        .map_or(0, |value| value.to_string().len() + 64);
+    bytes += dto.user_data.as_ref().map_or(0, |value| {
+        crate::media::estimate_json_value_bytes(value) + 64
+    });
     bytes
 }
 

@@ -689,6 +689,17 @@ impl StreamState {
         user_id_str: &str,
         request_meta: HlsRequestMetadata,
     ) -> crate::AppResult<Option<ReusableHlsSession>> {
+        let epochs_match = || {
+            request_meta.access_epoch
+                == self
+                    .catalog_access()
+                    .authorization
+                    .visible_library_ids_epoch()
+                && request_meta.catalog_epoch == self.media_cache.media_read_cache_epoch()
+        };
+        if !epochs_match() || !self.execution.has_hls_session(&session_id) {
+            return Ok(None);
+        }
         let candidate_params = build_transcode_params_without_item(
             self,
             q,
@@ -699,13 +710,7 @@ impl StreamState {
             Some(session_id.clone()),
         )
         .await?;
-        if request_meta.access_epoch
-            != self
-                .catalog_access()
-                .authorization
-                .visible_library_ids_epoch()
-            || request_meta.catalog_epoch != self.media_cache.media_read_cache_epoch()
-        {
+        if !epochs_match() {
             return Ok(None);
         }
         let Some(handle) = self.execution.try_reuse_hls_session(
@@ -925,5 +930,80 @@ mod tests {
                 .await,
             Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
         ));
+    }
+
+    #[tokio::test]
+    async fn match_reusable_hls_short_circuits_before_building_transcode_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "/bin/true".into(),
+            ffprobe_path: "/bin/true".into(),
+            transcode_dir: dir.path().join("transcodes"),
+            cache_dir: dir.path().join("cache"),
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            server_id: "s4-4-short-circuit".into(),
+            web_dir: None,
+        };
+        let app = crate::runtime::ServiceFactory::isolated(config).unwrap();
+        app.db.close().await;
+        // Leave encoder defaults unseeded with closed DB so reaching
+        // `build_transcode_params_without_item` would fail on DB lookup.
+        let services = app.isolated_wiring().finish();
+
+        let valid_meta = HlsRequestMetadata {
+            requested_item_id: "1".into(),
+            media_source_id: None,
+            access_epoch: services
+                .streams
+                .catalog_access()
+                .authorization
+                .visible_library_ids_epoch(),
+            catalog_epoch: services.streams.media_cache.media_read_cache_epoch(),
+        };
+
+        // Missing HLS session short-circuits cleanly without constructing TranscodeParams.
+        assert!(
+            services
+                .streams
+                .match_reusable_hls(
+                    &StreamQuery::default(),
+                    "h264".into(),
+                    "aac".into(),
+                    "missing-session".into(),
+                    "dev-1".into(),
+                    "user-1",
+                    valid_meta.clone(),
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Stale epoch also short-circuits before constructing TranscodeParams.
+        let stale_meta = HlsRequestMetadata {
+            access_epoch: valid_meta.access_epoch.wrapping_add(1),
+            ..valid_meta
+        };
+        assert!(
+            services
+                .streams
+                .match_reusable_hls(
+                    &StreamQuery::default(),
+                    "h264".into(),
+                    "aac".into(),
+                    "missing-session".into(),
+                    "dev-1".into(),
+                    "user-1",
+                    stale_meta,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

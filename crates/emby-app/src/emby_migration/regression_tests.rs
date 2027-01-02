@@ -932,9 +932,9 @@ fn library_aliases_and_playlist_members_fail_closed() -> anyhow::Result<()> {
         json!({"Id":"x"}),
         json!({"Type":"Movie"}),
     ] {
-        assert!(playlist_member(&bad).is_none());
+        assert!(playlist_member(bad).is_none());
     }
-    assert!(playlist_member(&json!({"Type":"Audio","Id":"track"})).is_some());
+    assert!(playlist_member(json!({"Type":"Audio","Id":"track"})).is_some());
     Ok(())
 }
 

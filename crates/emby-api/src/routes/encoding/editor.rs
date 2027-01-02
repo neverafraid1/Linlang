@@ -64,6 +64,25 @@ pub(super) async fn save_encoding_options(
     body: &[u8],
 ) -> ApiResult<()> {
     require_admin(auth)?;
+    persist_encoding_options(
+        state,
+        setting_key,
+        defaults,
+        type_name,
+        parameter_name,
+        body,
+    )
+    .await
+}
+
+pub(super) async fn persist_encoding_options(
+    state: &CodecState,
+    setting_key: &'static str,
+    defaults: &Value,
+    type_name: &str,
+    parameter_name: &str,
+    body: &[u8],
+) -> ApiResult<()> {
     if body.is_empty() {
         return Err(ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,

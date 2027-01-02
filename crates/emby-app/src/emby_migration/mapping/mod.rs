@@ -170,6 +170,25 @@ pub(super) fn string_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub(super) fn take_field(value: &mut Value, key: &str) -> Option<Value> {
+    value.as_object_mut()?.remove(key)
+}
+
+pub(super) fn take_string_field(value: &mut Value, key: &str) -> Option<String> {
+    let raw = match value.as_object_mut()?.get_mut(key)? {
+        Value::String(s) => std::mem::take(s),
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == raw.len() {
+        return Some(raw);
+    }
+    Some(trimmed.to_owned())
+}
+
 pub(super) fn usize_field(value: &Value, key: &str) -> Option<usize> {
     value
         .get(key)
@@ -836,9 +855,9 @@ mod tests {
     #[test]
     fn incomplete_media_uses_fallbacks_only_for_inserts() {
         let mut item = json!({"Size": 42, "RunTimeTicks": 1000, "Width": 640});
-        assert!(prepare_media_info(&item, Some(1), &[]).is_none());
+        assert!(prepare_media_info(&mut item.clone(), Some(1), &[]).is_none());
 
-        let file = media_info_for_insert(&item, Path::new("video.MKV"), &[]);
+        let file = media_info_for_insert(&mut item.clone(), Path::new("video.MKV"), &[]);
         assert_eq!(file.container.as_deref(), Some("mkv"));
         assert_eq!(file.size, Some(42));
         assert_eq!(file.run_time_ticks, Some(1000));
@@ -848,13 +867,13 @@ mod tests {
 
         item["Container"] = json!("mp4");
         let path = Path::new("video.strm");
-        let placeholder = media_info_for_insert(&item, path, &[]);
+        let placeholder = media_info_for_insert(&mut item.clone(), path, &[]);
         assert_eq!(placeholder.container.as_deref(), Some("strm"));
         assert_eq!(placeholder.size, Some(0));
 
         item["Bitrate"] = json!(2000);
         item["MediaStreams"] = json!([{"Type": "Video"}]);
-        let probed = media_info_for_insert(&item, path, &[]);
+        let probed = media_info_for_insert(&mut item, path, &[]);
         assert_eq!(probed.container.as_deref(), Some("mp4"));
         assert_eq!(probed.size, Some(42));
     }

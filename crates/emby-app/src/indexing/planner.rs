@@ -8,12 +8,33 @@ use emby_library::hierarchy::HierarchyItem;
 use emby_library::ingestion::{Added, Existing, Folder, IndexBatchSink};
 use emby_library::mount::ScanReadError;
 use emby_library::source::SourceResolverPort;
-use emby_scraping::queue::{
-    MetadataPlan, MetadataWorkQueue, ProbePlan, QueuedMetadataItem,
-    item_needs_image_scrape_with_backdrops, item_needs_tvdb_crosswalk,
+use emby_scraping::{
+    LibraryScrapePlan,
+    queue::{
+        MetadataPlan, MetadataWorkQueue, ProbePlan, QueuedMetadataItem,
+        item_needs_image_scrape_with_backdrops,
+    },
 };
 use std::path::{Path, PathBuf};
 use tracing::debug;
+
+pub fn needs_metadata_or_artwork_with_plan(
+    item: &HierarchyItem,
+    item_type: &str,
+    scrape_plan: &LibraryScrapePlan,
+    local_images: &[PathBuf],
+    is_incremental_scan: bool,
+) -> bool {
+    item.needs_scrape
+        || ((!is_incremental_scan || !local_images.is_empty())
+            && scrape_plan.item_needs_image_scrape_with_backdrops(
+                item_type,
+                None,
+                &item.image_tags,
+                &item.backdrop_image_tags,
+                local_images,
+            ))
+}
 
 pub fn needs_metadata_or_artwork(
     item: &HierarchyItem,
@@ -22,16 +43,26 @@ pub fn needs_metadata_or_artwork(
     local_images: &[PathBuf],
     is_incremental_scan: bool,
 ) -> bool {
-    item.needs_scrape
-        || ((!is_incremental_scan || !local_images.is_empty())
-            && item_needs_image_scrape_with_backdrops(
-                item_type,
-                None,
-                &item.image_tags,
-                &item.backdrop_image_tags,
-                lib_opts,
-                local_images,
-            ))
+    if let Ok(scrape_plan) = LibraryScrapePlan::from_library_options(lib_opts) {
+        needs_metadata_or_artwork_with_plan(
+            item,
+            item_type,
+            &scrape_plan,
+            local_images,
+            is_incremental_scan,
+        )
+    } else {
+        item.needs_scrape
+            || ((!is_incremental_scan || !local_images.is_empty())
+                && item_needs_image_scrape_with_backdrops(
+                    item_type,
+                    None,
+                    &item.image_tags,
+                    &item.backdrop_image_tags,
+                    lib_opts,
+                    local_images,
+                ))
+    }
 }
 
 type FolderLocalAssets = (Option<PathBuf>, Vec<PathBuf>);
@@ -79,7 +110,7 @@ fn existing_item_plan(
     content_changed: bool,
     episode_identity_reset: bool,
 ) -> (ProbePlan, bool) {
-    let opts = &scan.opts;
+    let scrape_plan = &scan.scrape_plan;
     // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
     // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
     let has_sibling_sidecar = scan.enhancements.prefer_strm_mediainfo_sidecar
@@ -95,18 +126,16 @@ fn existing_item_plan(
         has_offline_sidecar,
     );
     let missing_images = episode_identity_reset
-        || item_needs_image_scrape_with_backdrops(
+        || scrape_plan.item_needs_image_scrape_with_backdrops(
             &existing.r#type,
             Some(discovered.media_path.as_path()),
             &existing.image_tags,
             &existing.backdrop_image_tags,
-            opts,
             &discovered.image_paths,
         );
-    let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
+    let missing_tvdb_crosswalk = scrape_plan.item_needs_tvdb_crosswalk(
         &existing.r#type,
         &existing.provider_ids,
-        opts,
         scan.tvdb_available,
     );
     // A replacement cannot reuse its old sidecar. For unchanged media,
@@ -157,10 +186,10 @@ impl IndexBatchSink for Planner<'_> {
             nfo,
             images,
         } = folder;
-        let needed = needs_metadata_or_artwork(
+        let needed = needs_metadata_or_artwork_with_plan(
             item,
             kind,
-            &self.scan.opts,
+            &self.scan.scrape_plan,
             &images,
             self.scan.is_incremental_scan && !self.scan.manual_metadata_refresh,
         );

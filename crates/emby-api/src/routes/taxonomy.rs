@@ -6,9 +6,8 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Body,
     extract::{Extension, Path, Query, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -150,20 +149,11 @@ async fn get_genre_image(
 }
 
 fn missing_genre_image_response(name: &str, image_type: &str, include_body: bool) -> Response {
-    let message = format!("{name} does not have an image of type {image_type}");
-    let builder = Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .header(header::CONTENT_TYPE, "text/plain")
-        .header(header::CONTENT_LENGTH, message.len().to_string());
-    if include_body {
-        builder
-            .body(Body::from(message))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    } else {
-        builder
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-    }
+    crate::router::plain_text_response(
+        StatusCode::NOT_FOUND,
+        format!("{name} does not have an image of type {image_type}"),
+        include_body,
+    )
 }
 
 async fn list_genres(

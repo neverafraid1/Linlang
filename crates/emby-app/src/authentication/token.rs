@@ -24,7 +24,7 @@ pub struct RequestDeviceInfo {
 impl RequestDeviceInfo {
     // Check before merging stored device defaults. Only the request endpoint
     // identifies this caller, including on a cache hit.
-    fn check_remote_ip(&self, network: &crate::runtime::ClientNetworkConfig) -> AppResult<()> {
+    fn check_remote_ip(&self, network: &crate::runtime::ClientNetworkPolicy) -> AppResult<()> {
         let ip = self
             .remote_end_point
             .as_deref()
@@ -205,7 +205,7 @@ impl Accounts {
     async fn accept_cached_token(
         &self,
         session: SessionCache,
-        device: impl FnOnce(bool, &[String]) -> RequestDeviceInfo,
+        device: impl FnOnce(bool, &[crate::runtime::ParsedNetwork]) -> RequestDeviceInfo,
     ) -> Result<SessionCache, TokenError> {
         if device_is_disabled(self, &session.device_id).await? {
             return Err(TokenError::DeviceDisabled);
@@ -228,7 +228,7 @@ impl Accounts {
         &self,
         token: &str,
         device_id: impl FnOnce() -> Option<String>,
-        device: impl FnOnce(bool, &[String]) -> RequestDeviceInfo,
+        device: impl FnOnce(bool, &[crate::runtime::ParsedNetwork]) -> RequestDeviceInfo,
     ) -> Result<SessionCache, TokenError> {
         // Cached password sessions need device headers only for an active IP filter.
         let device_id =
@@ -408,7 +408,7 @@ impl Accounts {
     pub async fn user_name(&self, id: Uuid) -> AppResult<Option<String>> {
         Ok(emby_db::repo::users::get_name_by_id(&self.db, id).await?)
     }
-    pub async fn network_settings(&self) -> AppResult<crate::runtime::ClientNetworkConfig> {
+    pub async fn network_settings(&self) -> AppResult<crate::runtime::ClientNetworkPolicy> {
         self.runtime_config.client_network(&self.db).await
     }
 

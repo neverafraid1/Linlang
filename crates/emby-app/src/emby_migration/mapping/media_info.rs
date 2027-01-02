@@ -1,10 +1,11 @@
 use super::*;
 
-pub(super) fn extract_sanitized_chapters(source_item: &Value) -> AppResult<Option<Value>> {
+pub(super) fn extract_sanitized_chapters(source_item: &mut Value) -> AppResult<Option<Value>> {
     let Some(mut chapters) = source_item
-        .get("Chapters")
+        .as_object_mut()
+        .and_then(|object| object.get_mut("Chapters"))
         .filter(|value| value.is_array())
-        .cloned()
+        .map(Value::take)
     else {
         return Ok(None);
     };
@@ -37,15 +38,14 @@ pub(super) struct PreparedMediaInfo {
 }
 
 pub(super) fn prepare_media_info(
-    source_item: &Value,
+    source_item: &mut Value,
     target_id: Option<i64>,
     mappings: &[PathMapping],
 ) -> Option<PreparedMediaInfo> {
-    let mut media_sources = source_item
-        .get("MediaSources")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut media_sources = match take_field(source_item, "MediaSources") {
+        Some(Value::Array(sources)) => sources,
+        _ => Vec::new(),
+    };
     // GroupItems=false returns one item per file. Some servers also include
     // other versions in MediaSources. Never turn those into aliases of this file.
     if media_sources.len() > 1 {
@@ -103,12 +103,13 @@ pub(super) fn prepare_media_info(
         }
     }
     let top_level_streams = source_item
-        .get("MediaStreams")
-        .filter(|value| value.is_array());
+        .as_object_mut()
+        .and_then(|object| object.get_mut("MediaStreams"))
+        .filter(|value| value.is_array() && streams_have_audio_or_video(value))
+        .map(Value::take);
     // Nested streams were already remapped with their source. Only raw
     // top-level streams still need path translation.
-    let streams = if let Some(top) = top_level_streams.filter(|v| streams_have_audio_or_video(v)) {
-        let mut streams = top.clone();
+    let streams = if let Some(mut streams) = top_level_streams {
         remap_media_stream_paths(&mut streams, mappings);
         streams
     } else {
@@ -165,7 +166,7 @@ pub(super) fn prepare_media_info(
 
 pub(super) async fn fill_file_fields(
     row: &mut items::MediaItemInsert,
-    source: &Value,
+    source: &mut Value,
     path: &str,
     mappings: &[PathMapping],
     root: &Path,
@@ -189,7 +190,7 @@ pub(super) async fn fill_file_fields(
 }
 
 pub(super) fn media_info_for_insert(
-    source_item: &Value,
+    source_item: &mut Value,
     target_path: &Path,
     mappings: &[PathMapping],
 ) -> PreparedMediaInfo {
@@ -342,7 +343,7 @@ mod tests {
                 {"StartPositionTicks":0}, {"StartPositionTicks":ticks}
             ]})
         };
-        let chapters = extract_sanitized_chapters(&source(json!("9000000000")))?
+        let chapters = extract_sanitized_chapters(&mut source(json!("9000000000")))?
             .ok_or("missing fixture value")?;
         let decoded: Vec<emby_dto::media_source::ChapterInfo> = serde_json::from_value(chapters)?;
         assert_eq!(decoded.len(), 2);
@@ -355,7 +356,7 @@ mod tests {
             json!("9223372036854775808"),
             json!(null),
         ] {
-            assert!(extract_sanitized_chapters(&source(bad)).is_err());
+            assert!(extract_sanitized_chapters(&mut source(bad)).is_err());
         }
         Ok(())
     }
@@ -363,13 +364,13 @@ mod tests {
     #[test]
     fn ungrouped_import_keeps_only_the_current_files_streams()
     -> Result<(), Box<dyn std::error::Error>> {
-        let row = json!({"Id":"8", "Path":"/movies/UHD.mkv", "RunTimeTicks":72_000_000_000_i64, "MediaSources":[
+        let mut row = json!({"Id":"8", "Path":"/movies/UHD.mkv", "RunTimeTicks":72_000_000_000_i64, "MediaSources":[
             {"ItemId":"7","Path":"/movies/HD.mkv","Size":10,"Bitrate":10,
              "MediaStreams":[{"Type":"Video","Codec":"h264"}]},
             {"ItemId":"8","Path":"/movies/UHD.mkv","Size":20,"Bitrate":20,"RunTimeTicks":0,
              "MediaStreams":[{"Type":"Video","Codec":"hevc"}]}
         ]});
-        let info = prepare_media_info(&row, Some(42), &[]).ok_or("missing fixture value")?;
+        let info = prepare_media_info(&mut row, Some(42), &[]).ok_or("missing fixture value")?;
         assert_eq!(
             info.sources
                 .as_array()
@@ -394,7 +395,8 @@ mod tests {
              "MediaStreams":[{"Type":"Video","Codec":"hevc"}]}
         ]});
         for target in [None, Some(42)] {
-            let info = prepare_media_info(&item, target, &[]).ok_or("missing fixture value")?;
+            let info = prepare_media_info(&mut item.clone(), target, &[])
+                .ok_or("missing fixture value")?;
             assert_eq!(
                 info.sources
                     .as_array()
@@ -412,10 +414,10 @@ mod tests {
     #[test]
     fn strm_import_keeps_a_single_resolved_url() -> Result<(), Box<dyn std::error::Error>> {
         let url = "https://cdn.example.invalid/movie.mkv";
-        let item = json!({"Id":"8", "Path":"/movies/Movie.strm", "MediaSources":[{
+        let mut item = json!({"Id":"8", "Path":"/movies/Movie.strm", "MediaSources":[{
             "Path":url,"Size":10,"Bitrate":10,"MediaStreams":[{"Type":"Video","Codec":"h264"}]
         }]});
-        let info = prepare_media_info(&item, Some(42), &[]).ok_or("missing fixture value")?;
+        let info = prepare_media_info(&mut item, Some(42), &[]).ok_or("missing fixture value")?;
         assert_eq!(info.sources[0]["Path"], url);
         assert_eq!(info.sources[0]["ItemId"], "42");
         assert_eq!(info.size, Some(10));
@@ -437,7 +439,8 @@ mod tests {
             to: "/mnt".into(),
         }];
         for id in [None, Some(42)] {
-            let media = prepare_media_info(&item, id, &mappings).ok_or("missing fixture value")?;
+            let media = prepare_media_info(&mut item.clone(), id, &mappings)
+                .ok_or("missing fixture value")?;
             assert_eq!(media.streams[2]["Path"], "/mnt/subs/a.srt");
             assert_eq!(media.streams, media.sources[0]["MediaStreams"]);
         }

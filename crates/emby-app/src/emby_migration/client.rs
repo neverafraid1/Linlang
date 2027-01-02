@@ -31,6 +31,7 @@ pub(super) static SOURCE_IMAGE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
 static PREVIEW_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
 pub(super) const MAX_SOURCE_JSON_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PREALLOCATED_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_PAGINATION_PAGES: usize = 2_000;
 const MAX_CONSECUTIVE_PLAYBACK_HISTORY_TIMEOUTS: usize = 2;
 pub(super) const MAX_SOURCE_ITEM_TARGETS_CACHE: usize = 100_000;
@@ -197,6 +198,37 @@ fn classify_source_transport_error(
     )))
 }
 
+async fn read_bounded_response_bytes<E>(
+    response: reqwest::Response,
+    max_bytes: usize,
+    on_too_large: impl Fn() -> E,
+    mut on_chunk_error: impl FnMut(reqwest::Error) -> E,
+) -> Result<Vec<u8>, E> {
+    let content_length = response.content_length();
+    if content_length.is_some_and(|len| len > max_bytes as u64) {
+        return Err(on_too_large());
+    }
+    let initial_cap = content_length
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| {
+            len.min(max_bytes).min(MAX_PREALLOCATED_RESPONSE_BYTES)
+        });
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(&mut on_chunk_error)?;
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|size| size > max_bytes)
+        {
+            return Err(on_too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl SourceEmby {
     pub fn new(server_url: &str, api_key: &str) -> AppResult<Self> {
         let api_key = api_key.trim();
@@ -285,16 +317,11 @@ impl SourceEmby {
                 classify_source_http_status(operation, response.status(), &self.base_url),
             ));
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_SOURCE_JSON_BYTES as u64)
-        {
-            return Err(JsonFetchError::TooLarge);
-        }
-        let mut stream = response.bytes_stream();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
+        let bytes = read_bounded_response_bytes(
+            response,
+            MAX_SOURCE_JSON_BYTES,
+            || JsonFetchError::TooLarge,
+            |error| {
                 let is_timeout = error.is_timeout();
                 tracing::warn!(operation, error = %error.without_url(), "Source Emby body read error");
                 if is_timeout {
@@ -304,16 +331,9 @@ impl SourceEmby {
                         "读取源 Emby {operation} 响应失败"
                     )))
                 }
-            })?;
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|size| size > MAX_SOURCE_JSON_BYTES)
-            {
-                return Err(JsonFetchError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+            },
+        )
+        .await?;
         serde_json::from_slice::<Value>(&bytes).map_err(|error| {
             tracing::warn!(operation, %error, "Source Emby returned invalid JSON");
             JsonFetchError::Other(AppError::BadGateway(format!(
@@ -357,7 +377,7 @@ impl SourceEmby {
     ) -> AppResult<Vec<T>>
     where
         F: FnMut(usize) -> AppResult<Url>,
-        M: FnMut(&Value) -> AppResult<T>,
+        M: FnMut(Value) -> Option<T>,
     {
         let mut out = Vec::new();
         let mut cursor = SourcePageCursor::new(operation);
@@ -367,12 +387,7 @@ impl SourceEmby {
                     let url = build_url(start);
                     async move { self.list_page(url?, operation).await }
                 },
-                |items| {
-                    items
-                        .iter()
-                        .map(&mut map_item)
-                        .collect::<AppResult<Vec<T>>>()
-                },
+                |items| Ok(items.into_iter().filter_map(&mut map_item).collect()),
             )
             .await?
         {
@@ -394,7 +409,7 @@ impl SourceEmby {
     where
         F: FnMut(usize) -> AppResult<Url>,
     {
-        self.fetch_paginated_mapped(operation, build_url, |item| Ok(item.clone()))
+        self.fetch_paginated_mapped(operation, build_url, Some)
             .await
     }
 
@@ -671,6 +686,28 @@ impl SourceEmby {
         Ok(out)
     }
 
+    fn user_items_page_url(
+        &self,
+        source_user_id: &str,
+        start: usize,
+        extra_query: &[(&str, &str)],
+    ) -> AppResult<Url> {
+        let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("Recursive", "true")
+                .append_pair("EnableImages", "false")
+                .append_pair("EnableTotalRecordCount", "true")
+                .append_pair("StartIndex", &start.to_string())
+                .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+            for &(key, value) in extra_query {
+                pairs.append_pair(key, value);
+            }
+        }
+        Ok(url)
+    }
+
     /// Queries one slice of a source user's item states (played / resumable /
     /// favorites) using Emby 4.8+ compatible `UserDataPlayCount,UserDataLastPlayedDate`
     /// fields and converts each page immediately into compact DTOs.
@@ -679,58 +716,41 @@ impl SourceEmby {
         source_user_id: &str,
         kind: UserStateQueryKind,
     ) -> AppResult<Vec<SourceUserItemState>> {
-        let op = match kind {
-            UserStateQueryKind::Played => "user played items",
-            UserStateQueryKind::Resumable => "user resumable items",
-            UserStateQueryKind::Favorites => "user favorite items",
+        const USER_STATE_FIELDS: &str = "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,RunTimeTicks,UserDataPlayCount,UserDataLastPlayedDate";
+        let (op, filter_key, filter_val, item_types) = match kind {
+            UserStateQueryKind::Played => (
+                "user played items",
+                "IsPlayed",
+                "true",
+                "Movie,Episode,Video",
+            ),
+            UserStateQueryKind::Resumable => (
+                "user resumable items",
+                "Filters",
+                "IsResumable",
+                "Movie,Episode,Video",
+            ),
+            UserStateQueryKind::Favorites => (
+                "user favorite items",
+                "IsFavorite",
+                "true",
+                "Movie,Episode,Video,Series,Season",
+            ),
         };
-        let parsed = self
-            .fetch_paginated_mapped(
-                op,
-                |start| {
-                    let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
-                    let mut pairs = url.query_pairs_mut();
-                    pairs
-                        .append_pair("Recursive", "true")
-                        .append_pair("GroupItems", "false")
-                        .append_pair("GroupItemsIntoCollections", "false")
-                        .append_pair("EnableUserData", "true")
-                        .append_pair("EnableImages", "false")
-                        .append_pair("EnableTotalRecordCount", "true")
-                        .append_pair(
-                            "Fields",
-                            "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,RunTimeTicks,UserDataPlayCount,UserDataLastPlayedDate",
-                        )
-                        .append_pair("StartIndex", &start.to_string())
-                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
-                    match kind {
-                        UserStateQueryKind::Played => {
-                            pairs
-                                .append_pair("IsPlayed", "true")
-                                .append_pair("IncludeItemTypes", "Movie,Episode,Video");
-                        }
-                        UserStateQueryKind::Resumable => {
-                            pairs
-                                .append_pair("Filters", "IsResumable")
-                                .append_pair("IncludeItemTypes", "Movie,Episode,Video");
-                        }
-                        UserStateQueryKind::Favorites => {
-                            pairs
-                                .append_pair("IsFavorite", "true")
-                                .append_pair(
-                                    "IncludeItemTypes",
-                                    "Movie,Episode,Video,Series,Season",
-                                );
-                        }
-                    }
-                    drop(pairs);
-                    Ok(url)
-                },
-                |item| Ok(parse_source_user_item_state(item)),
-            )
-            .await?;
-
-        Ok(parsed.into_iter().flatten().collect())
+        let extra = [
+            ("GroupItems", "false"),
+            ("GroupItemsIntoCollections", "false"),
+            ("EnableUserData", "true"),
+            ("Fields", USER_STATE_FIELDS),
+            (filter_key, filter_val),
+            ("IncludeItemTypes", item_types),
+        ];
+        self.fetch_paginated_mapped(
+            op,
+            |start| self.user_items_page_url(source_user_id, start, &extra),
+            parse_source_user_item_state,
+        )
+        .await
     }
 
     /// Queries the user's favorite BoxSets independently so both Emby and
@@ -739,57 +759,37 @@ impl SourceEmby {
         &self,
         source_user_id: &str,
     ) -> AppResult<Vec<String>> {
-        let parsed = self
-            .fetch_paginated_mapped(
-                "user favorite collections",
-                |start| {
-                    let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
-                    url.query_pairs_mut()
-                        .append_pair("Recursive", "true")
-                        .append_pair("IncludeItemTypes", "BoxSet")
-                        .append_pair("IsFavorite", "true")
-                        .append_pair("EnableUserData", "true")
-                        .append_pair("EnableImages", "false")
-                        .append_pair("EnableTotalRecordCount", "true")
-                        .append_pair("StartIndex", &start.to_string())
-                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
-                    Ok(url)
-                },
-                |item| Ok(string_field(item, "Id")),
-            )
-            .await?;
-        Ok(parsed.into_iter().flatten().collect())
+        const EXTRA: &[(&str, &str)] = &[
+            ("IncludeItemTypes", "BoxSet"),
+            ("IsFavorite", "true"),
+            ("EnableUserData", "true"),
+        ];
+        self.fetch_paginated_mapped(
+            "user favorite collections",
+            |start| self.user_items_page_url(source_user_id, start, EXTRA),
+            |mut item| take_string_field(&mut item, "Id"),
+        )
+        .await
     }
 
     pub(super) async fn user_playlists(
         &self,
         source_user_id: &str,
     ) -> AppResult<Vec<SourcePlaylistSummary>> {
-        let parsed = self
-            .fetch_paginated_mapped(
-                "user playlists",
-                |start| {
-                    let mut url = self.endpoint(&["Users", source_user_id, "Items"])?;
-                    url.query_pairs_mut()
-                        .append_pair("Recursive", "true")
-                        .append_pair("IncludeItemTypes", "Playlist")
-                        .append_pair("Fields", "MediaType")
-                        .append_pair("EnableImages", "false")
-                        .append_pair("EnableTotalRecordCount", "true")
-                        .append_pair("StartIndex", &start.to_string())
-                        .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
-                    Ok(url)
-                },
-                |item| {
-                    Ok(string_field(item, "Id").map(|id| SourcePlaylistSummary {
-                        id,
-                        name: string_field(item, "Name").unwrap_or_else(|| "未命名播放列表".into()),
-                        media_type: string_field(item, "MediaType"),
-                    }))
-                },
-            )
-            .await?;
-        Ok(parsed.into_iter().flatten().collect())
+        const EXTRA: &[(&str, &str)] = &[("IncludeItemTypes", "Playlist"), ("Fields", "MediaType")];
+        self.fetch_paginated_mapped(
+            "user playlists",
+            |start| self.user_items_page_url(source_user_id, start, EXTRA),
+            |mut item| {
+                take_string_field(&mut item, "Id").map(|id| SourcePlaylistSummary {
+                    id,
+                    name: take_string_field(&mut item, "Name")
+                        .unwrap_or_else(|| "未命名播放列表".into()),
+                    media_type: take_string_field(&mut item, "MediaType"),
+                })
+            },
+        )
+        .await
     }
 
     /// Returns `(valid_members, malformed_count)` so incomplete DTOs
@@ -799,7 +799,8 @@ impl SourceEmby {
         source_user_id: &str,
         playlist_id: &str,
     ) -> AppResult<(Vec<SourceMediaDescriptor>, usize)> {
-        let parsed = self
+        let mut malformed = 0usize;
+        let members = self
             .fetch_paginated_mapped(
                 "playlist items",
                 |start| {
@@ -813,17 +814,15 @@ impl SourceEmby {
                         .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
                     Ok(url)
                 },
-                |item| Ok(playlist_member(item)),
+                |item| {
+                    let member = playlist_member(item);
+                    if member.is_none() {
+                        malformed += 1;
+                    }
+                    member
+                },
             )
             .await?;
-        let mut members = Vec::with_capacity(parsed.len());
-        let mut malformed = 0usize;
-        for entry in parsed {
-            match entry {
-                Some(m) => members.push(m),
-                None => malformed += 1,
-            }
-        }
         Ok((members, malformed))
     }
 
@@ -951,43 +950,25 @@ impl SourceEmby {
         if !response.status().is_success() {
             return Err(ImageFetchError::http(response.status(), &self.base_url));
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > max_bytes as u64)
-        {
-            return Err(AppError::ValidationError(format!(
-                "Source image exceeds {max_bytes} bytes"
-            ))
-            .into());
-        }
         let content_type = response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut stream = response.bytes_stream();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| ImageFetchError {
+        let bytes = read_bounded_response_bytes(
+            response,
+            max_bytes,
+            || AppError::ValidationError(format!("Source image exceeds {max_bytes} bytes")).into(),
+            |error| ImageFetchError {
                 retryable: crate::error::transient_http_transport(&error),
                 error: if error.is_timeout() {
                     AppError::GatewayTimeout("读取源 Emby 图片响应超时".into())
                 } else {
                     AppError::BadGateway("读取源 Emby 图片响应失败".into())
                 },
-            })?;
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|size| size > max_bytes)
-            {
-                return Err(AppError::ValidationError(format!(
-                    "Source image exceeds {max_bytes} bytes"
-                ))
-                .into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+            },
+        )
+        .await?;
         // Some stale Emby image records return HTTP 200 with an empty body.
         // Treat that exactly like a missing optional image instead of storing
         // the SHA-256 tag of an invalid zero-byte blob.
@@ -1001,8 +982,8 @@ impl SourceEmby {
     }
 }
 
-pub(super) fn playlist_member(item: &Value) -> Option<SourceMediaDescriptor> {
-    match string_field(item, "Type")?.as_str() {
+pub(super) fn playlist_member(item: Value) -> Option<SourceMediaDescriptor> {
+    match item.get("Type").and_then(Value::as_str).map(str::trim)? {
         // Recognized non-video members are intentionally ignored later.
         "Movie" | "Episode" | "Video" | "Audio" | "MusicAlbum" | "MusicArtist" | "MusicVideo"
         | "Photo" | "PhotoAlbum" | "AudioBook" | "Book" | "Trailer" | "Series" | "Season"
@@ -1115,7 +1096,7 @@ pub(super) struct CollectionMembers {
 impl CollectionMembers {
     fn extend(&mut self, page: SourcePage) {
         for item in page.items {
-            match SourceMediaDescriptor::from_value(&item) {
+            match SourceMediaDescriptor::from_value(item) {
                 Some(descriptor) => self.descriptors.push(descriptor),
                 None => self.malformed += 1,
             }
@@ -1373,31 +1354,30 @@ impl MigrationImportCache {
     }
 }
 
-fn parse_source_user_item_state(item: &Value) -> Option<SourceUserItemState> {
-    let ud = item.get("UserData")?;
-    let played = ud.get("Played").and_then(Value::as_bool).unwrap_or(false);
-    let play_count = i32_field(ud, "PlayCount").unwrap_or(0).max(0);
-    let playback_position_ticks = i64_field(ud, "PlaybackPositionTicks").unwrap_or(0).max(0);
-    let is_favorite = ud
-        .get("IsFavorite")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let last_played_date = date_field(ud, "LastPlayedDate");
-    let rating = f32_field(ud, "Rating");
-    let hide_from_resume = ud.get("HideFromResume").and_then(Value::as_bool);
-    if !played
-        && play_count == 0
-        && playback_position_ticks == 0
-        && !is_favorite
-        && last_played_date.is_none()
-        && rating.is_none()
-        && hide_from_resume.is_none()
-    {
-        return None;
-    }
-    Some(SourceUserItemState {
-        media: SourceMediaDescriptor::from_value(item)?,
-        watch: playstate::WatchStateSnapshot {
+fn parse_source_user_item_state(item: Value) -> Option<SourceUserItemState> {
+    let watch = {
+        let ud = item.get("UserData")?;
+        let played = ud.get("Played").and_then(Value::as_bool).unwrap_or(false);
+        let play_count = i32_field(ud, "PlayCount").unwrap_or(0).max(0);
+        let playback_position_ticks = i64_field(ud, "PlaybackPositionTicks").unwrap_or(0).max(0);
+        let is_favorite = ud
+            .get("IsFavorite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let last_played_date = date_field(ud, "LastPlayedDate");
+        let rating = f32_field(ud, "Rating");
+        let hide_from_resume = ud.get("HideFromResume").and_then(Value::as_bool);
+        if !played
+            && play_count == 0
+            && playback_position_ticks == 0
+            && !is_favorite
+            && last_played_date.is_none()
+            && rating.is_none()
+            && hide_from_resume.is_none()
+        {
+            return None;
+        }
+        playstate::WatchStateSnapshot {
             played,
             play_count,
             playback_position_ticks,
@@ -1405,7 +1385,11 @@ fn parse_source_user_item_state(item: &Value) -> Option<SourceUserItemState> {
             last_played_date,
             rating,
             hide_from_resume,
-        },
+        }
+    };
+    Some(SourceUserItemState {
+        media: SourceMediaDescriptor::from_value(item)?,
+        watch,
     })
 }
 
@@ -1573,9 +1557,9 @@ mod tests {
             "Id": "42",
             "UserData": {"PlayCount": -1, "PlaybackPositionTicks": -1}
         });
-        assert!(parse_source_user_item_state(&item).is_none());
+        assert!(parse_source_user_item_state(item.clone()).is_none());
         item["UserData"]["HideFromResume"] = json!(false);
-        let Some(state) = parse_source_user_item_state(&item) else {
+        let Some(state) = parse_source_user_item_state(item) else {
             panic!("explicit HideFromResume must survive");
         };
         assert_eq!(state.media.source_item_id, "42");

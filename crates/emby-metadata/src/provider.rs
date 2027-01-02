@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use emby_core::concurrency::until_cancelled;
 pub use emby_core::outbound::OutboundPolicy;
-use reqwest::header::{HeaderMap, HeaderName, LOCATION, RETRY_AFTER};
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::sync::{SemaphorePermit, watch};
@@ -20,18 +20,25 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 mod cache;
 mod limiter;
+mod outbound;
 mod resources;
 use cache::ProviderResponseCache;
 pub(crate) use cache::get_artwork_response_with_policy;
 pub use limiter::ProviderRateLimiter;
+pub use outbound::{
+    DisallowedOutboundAddressError, MAX_ARTWORK_REDIRECTS, OutboundHttpError,
+    ValidatingDnsResolver, configure_outbound_client_builder, filter_resolved_outbound_addrs,
+    find_disallowed_outbound_address_error, read_bounded_bytes, read_outbound_bytes,
+    resolve_and_validate_outbound_host, send_readonly_outbound_request, validate_outbound_hostname,
+    validate_outbound_url,
+};
+use outbound::{is_dns_policy_rejection, transient_transport};
 pub use resources::{ProviderBundle, ProviderConfig, ProviderResources, TvdbTokenCache};
 
 static RESPONSE_CACHE: LazyLock<Arc<ProviderResponseCache>> = LazyLock::new(Arc::default);
 
 pub(crate) const MAX_METADATA_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_TVDB_LOGIN_JSON_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_ARTWORK_REDIRECTS: usize = 5;
-const DNS_POLICY_BLOCKED_MSG: &str = "DNS resolution targeted a non-public IP address";
 
 /// Validate that a provider external identifier is strictly ASCII digits so
 /// untrusted input cannot inject path traversal (`..`, `/`) or query/fragment
@@ -47,47 +54,6 @@ pub(crate) fn validate_numeric_external_id<'a>(
         )));
     }
     Ok(trimmed)
-}
-
-fn filter_resolved_outbound_addrs(
-    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
-    policy: OutboundPolicy,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    let mut allowed = Vec::new();
-    for addr in addrs {
-        if !emby_core::outbound::is_allowed_outbound_ip(addr.ip(), policy) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                DNS_POLICY_BLOCKED_MSG,
-            ));
-        }
-        allowed.push(addr);
-    }
-    if allowed.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "DNS resolution returned no addresses",
-        ));
-    }
-    Ok(allowed)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ValidatingDnsResolver {
-    policy: OutboundPolicy,
-}
-
-impl reqwest::dns::Resolve for ValidatingDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        let policy = self.policy;
-        Box::pin(async move {
-            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let allowed = filter_resolved_outbound_addrs(resolved, policy)?;
-            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
-            Ok(addrs)
-        })
-    }
 }
 
 fn client_init_error() -> MetadataError {
@@ -133,18 +99,18 @@ pub fn shared_http_client_with_policy(
         }
     }
 
-    let mut builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(20));
+    let mut builder = configure_outbound_client_builder(
+        Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(20)),
+        proxy.is_some(),
+        timeout,
+        policy,
+    );
     if let Some(proxy) = proxy {
         let proxy = reqwest::Proxy::all(proxy).map_err(|_| client_init_error())?;
         builder = builder.proxy(proxy);
-    } else {
-        let resolver: Arc<dyn reqwest::dns::Resolve> = Arc::new(ValidatingDnsResolver { policy });
-        builder = builder.no_proxy().dns_resolver(resolver);
     }
     let client = builder.build().map_err(|_| client_init_error())?;
     let mut write_guard = clients
@@ -192,35 +158,6 @@ pub(crate) fn classify_upstream_http_status(
     }
 }
 
-// A connect error may indicate a certificate or configuration failure.
-// Inspect the transport cause instead of retrying all connect failures.
-fn transient_transport(error: &reqwest::Error) -> bool {
-    let mut cause = std::error::Error::source(error);
-    while let Some(source) = cause {
-        if let Some(io) = source.downcast_ref::<std::io::Error>()
-            && crate::error::is_transient_io(io.kind())
-        {
-            return true;
-        }
-        cause = source.source();
-    }
-    false
-}
-
-fn is_dns_policy_rejection(error: &reqwest::Error) -> bool {
-    let mut cause = std::error::Error::source(error);
-    while let Some(source) = cause {
-        if let Some(io) = source.downcast_ref::<std::io::Error>()
-            && io.kind() == std::io::ErrorKind::PermissionDenied
-            && io.to_string().contains(DNS_POLICY_BLOCKED_MSG)
-        {
-            return true;
-        }
-        cause = source.source();
-    }
-    false
-}
-
 /// Map an upstream metadata provider transport error without exposing URL query
 /// secrets (such as TMDB/FanArt `api_key=...`).
 pub(crate) fn classify_upstream_request_error(
@@ -251,121 +188,6 @@ pub(crate) fn classify_upstream_request_error(
     }
 }
 
-fn classify_upstream_body_error(provider_name: &str, error: reqwest::Error) -> MetadataError {
-    let is_timeout = error.is_timeout();
-    let transient = transient_transport(&error) || error.is_body();
-    tracing::warn!(
-        provider = provider_name,
-        error = %error.without_url(),
-        "Metadata provider response body read failed"
-    );
-    if is_timeout {
-        MetadataError::GatewayTimeout(format!("请求 {provider_name} 超时，请检查网络或代理设置"))
-    } else {
-        let message = format!("读取 {provider_name} 响应数据中断，请稍后重试");
-        if transient {
-            MetadataError::TransientGateway(message)
-        } else {
-            MetadataError::BadGateway(message)
-        }
-    }
-}
-
-/// Stream an HTTP response body into memory while enforcing a hard byte limit.
-/// Checks any declared `Content-Length` upfront and enforces the cumulative
-/// byte limit chunk-by-chunk so responses without `Content-Length` (chunked
-/// transfer encoding) cannot exhaust memory.
-pub(crate) async fn read_bounded_bytes(
-    provider_name: &str,
-    mut response: Response,
-    max_bytes: usize,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-    too_large_error: impl FnOnce(usize) -> MetadataError,
-) -> ProviderResult<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|declared| declared > max_bytes as u64)
-    {
-        return Err(too_large_error(max_bytes));
-    }
-    let capacity = response
-        .content_length()
-        .and_then(|n| usize::try_from(n).ok())
-        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
-    let mut bytes = Vec::with_capacity(capacity);
-    loop {
-        let next = until_cancelled(cancel_rx, response.chunk())
-            .await
-            .ok_or_else(|| MetadataError::Cancelled(format!("{provider_name} 请求已取消")))?;
-        let Some(chunk) =
-            next.map_err(|error| classify_upstream_body_error(provider_name, error))?
-        else {
-            break;
-        };
-        if bytes
-            .len()
-            .checked_add(chunk.len())
-            .is_none_or(|total| total > max_bytes)
-        {
-            return Err(too_large_error(max_bytes));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
-fn validate_outbound_url(raw: &str, policy: OutboundPolicy) -> ProviderResult<reqwest::Url> {
-    let validated =
-        emby_core::outbound::validate_outbound_http_url(raw, policy).map_err(|reason| {
-            MetadataError::ValidationError(format!("Invalid outbound URL: {reason}"))
-        })?;
-    reqwest::Url::parse(validated.as_str())
-        .map_err(|_| MetadataError::ValidationError("Invalid outbound URL".into()))
-}
-
-fn is_followable_redirect(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    )
-}
-
-fn is_sensitive_redirect_header(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "x-api-key"
-            | "x-emby-token"
-            | "x-mediabrowser-token"
-            | "api-key"
-            | "apikey"
-    )
-}
-
-fn strip_sensitive_headers_on_origin_change(
-    headers: &mut HeaderMap,
-    from: &reqwest::Url,
-    to: &reqwest::Url,
-) {
-    if from.origin() == to.origin() {
-        return;
-    }
-    let to_remove: Vec<_> = headers
-        .keys()
-        .filter(|name| is_sensitive_redirect_header(name))
-        .cloned()
-        .collect();
-    for name in to_remove {
-        headers.remove(&name);
-    }
-}
-
 /// Send an HTTP GET request while manually validating every redirect hop
 /// against `policy` (up to [`MAX_ARTWORK_REDIRECTS`]). Preserves legitimate
 /// `http -> https` CDN upgrades and strips sensitive headers across origin
@@ -374,48 +196,32 @@ pub(crate) async fn send_get_with_redirects(
     provider_name: &str,
     client: &Client,
     initial_url: &str,
-    mut headers: HeaderMap,
+    headers: HeaderMap,
     policy: OutboundPolicy,
 ) -> ProviderResult<Response> {
-    let mut current = validate_outbound_url(initial_url, policy)?;
-    for hop in 0..=MAX_ARTWORK_REDIRECTS {
-        let mut request = client.get(current.clone());
-        if !headers.is_empty() {
-            request = request.headers(headers.clone());
+    match send_readonly_outbound_request(
+        client,
+        Method::GET,
+        initial_url,
+        headers,
+        policy,
+        MAX_ARTWORK_REDIRECTS,
+        None,
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(OutboundHttpError::Connect { transient, .. })
+        | Err(OutboundHttpError::Transport { transient, .. }) => {
+            let message = format!("无法连接 {provider_name}，请检查网络或代理设置");
+            if transient {
+                Err(MetadataError::TransientGateway(message))
+            } else {
+                Err(MetadataError::BadGateway(message))
+            }
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| classify_upstream_request_error(provider_name, error))?;
-        if !is_followable_redirect(response.status()) {
-            return Ok(response);
-        }
-        if hop == MAX_ARTWORK_REDIRECTS {
-            return Err(MetadataError::ValidationError(format!(
-                "{provider_name} 重定向次数超过上限（{MAX_ARTWORK_REDIRECTS} 次）"
-            )));
-        }
-        let location = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                MetadataError::BadGateway(format!(
-                    "{provider_name} 重定向响应缺少有效的 Location 头"
-                ))
-            })?;
-        let resolved = current.join(location).map_err(|_| {
-            MetadataError::ValidationError(format!("{provider_name} 重定向目标 URL 无效"))
-        })?;
-        let next = validate_outbound_url(resolved.as_str(), policy)?;
-        strip_sensitive_headers_on_origin_change(&mut headers, &current, &next);
-        current = next;
+        Err(other) => Err(other.into_metadata_error(provider_name)),
     }
-    Err(MetadataError::ValidationError(format!(
-        "{provider_name} 重定向次数超过上限（{MAX_ARTWORK_REDIRECTS} 次）"
-    )))
 }
 
 const MAX_RETRIES: u32 = 3;
@@ -1325,7 +1131,7 @@ mod tests {
     #[tokio::test]
     async fn send_get_with_redirects_validates_hops_and_strips_cross_origin_secrets()
     -> anyhow::Result<()> {
-        use reqwest::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
+        use reqwest::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
@@ -1488,6 +1294,92 @@ mod tests {
         })
         .await?;
         assert_eq!(bytes, b"hello");
+
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readonly_outbound_supports_head_and_rejects_post_and_local_hostnames()
+    -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "api.localhost",
+            "nas.local",
+            "metadata.internal",
+            "metadata.goog",
+            "metadata.aliyuncs.com",
+            "postgres",
+            "localhost.localdomain",
+            "[::1]",
+            "127.0.0.1",
+        ] {
+            let err = resolve_and_validate_outbound_host(host, OutboundPolicy::PublicOnly)
+                .await
+                .unwrap_err();
+            assert!(
+                find_disallowed_outbound_address_error(&err).is_some(),
+                "{host} must fail with DisallowedOutboundAddressError"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            for hop in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_test_http_head(&mut stream).await;
+                assert!(req.starts_with("HEAD "), "expected HEAD request: {req}");
+                let reply = if hop == 0 {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 128\r\nConnection: close\r\n\r\n"
+                };
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = shared_http_client_with_policy(
+            None,
+            Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+
+        let post_err = send_readonly_outbound_request(
+            &client,
+            Method::POST,
+            &format!("http://{addr}/start"),
+            HeaderMap::new(),
+            OutboundPolicy::AllowLoopbackForTests,
+            2,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(post_err, OutboundHttpError::Validation(_)));
+
+        let head_resp = send_readonly_outbound_request(
+            &client,
+            Method::HEAD,
+            &format!("http://{addr}/start"),
+            HeaderMap::new(),
+            OutboundPolicy::AllowLoopbackForTests,
+            2,
+            None,
+        )
+        .await?;
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("128")
+        );
 
         server.await?;
         Ok(())

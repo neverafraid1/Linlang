@@ -217,8 +217,10 @@ impl ArchiveService {
         }
     }
 
-    pub(super) async fn publish(&self, job: &ArchiveJobRow, plan: &mut Plan) -> AppResult<()> {
-        self.index.media_cache.invalidate_media_read_cache().await;
+    pub(super) async fn verified_committed_item(
+        &self,
+        job: &ArchiveJobRow,
+    ) -> AppResult<MediaItemRow> {
         let id = job
             .target_version_id
             .ok_or_else(|| conflict("Missing committed version"))?;
@@ -232,6 +234,13 @@ impl ArchiveService {
         {
             return Err(conflict("Archive version already changed"));
         }
+        Ok(row)
+    }
+
+    pub(super) async fn publish(&self, job: &ArchiveJobRow, plan: &mut Plan) -> AppResult<()> {
+        self.index.media_cache.invalidate_media_read_cache().await;
+        let row = self.verified_committed_item(job).await?;
+        let id = row.id;
         let library_id = row.library_id;
         let changed = [id.to_string()];
         let (added, updated) = if plan.summary.is_some() {

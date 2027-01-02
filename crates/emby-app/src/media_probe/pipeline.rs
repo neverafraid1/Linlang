@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 /// Execution mode for local media probes, decided uniformly at the pipeline
 /// boundary from CloudDrive2 mount ownership and kernel mount-table inspection
@@ -9,8 +10,11 @@ pub(crate) enum LocalProbeExecution {
     IsolatedWorker,
 }
 
-pub(crate) fn unescape_mountinfo_field(raw: &str) -> String {
+fn unescape_mountinfo_str(raw: &str) -> Cow<'_, str> {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return Cow::Borrowed(raw);
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -29,7 +33,14 @@ pub(crate) fn unescape_mountinfo_field(raw: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(crate) fn unescape_mountinfo_field(raw: &str) -> Cow<'_, Path> {
+    match unescape_mountinfo_str(raw) {
+        Cow::Borrowed(s) => Cow::Borrowed(Path::new(s)),
+        Cow::Owned(s) => Cow::Owned(PathBuf::from(s)),
+    }
 }
 
 fn lexically_normalize_absolute(path: &Path) -> Option<PathBuf> {
@@ -65,8 +76,8 @@ pub(crate) fn mountinfo_fstype_for_path(mountinfo: &str, path: &Path) -> Option<
         let Some(fstype) = right.split_whitespace().next() else {
             continue;
         };
-        let mount_point = PathBuf::from(unescape_mountinfo_field(raw_mount_point));
-        if normalized.starts_with(&mount_point) {
+        let mount_point = unescape_mountinfo_field(raw_mount_point);
+        if normalized.starts_with(mount_point.as_ref()) {
             let depth = mount_point.as_os_str().len();
             if best.as_ref().is_none_or(|(best_len, _)| depth >= *best_len) {
                 best = Some((depth, fstype.to_owned()));
@@ -201,16 +212,6 @@ fn app_error_to_media_error(error: crate::AppError) -> MediaError {
     }
 }
 
-fn local_open_error_to_media_error(error: crate::delivery::LocalFileOpenError) -> MediaError {
-    match error {
-        crate::delivery::LocalFileOpenError::OutsideAllowedRoots(msg) => MediaError::Forbidden(msg),
-        crate::delivery::LocalFileOpenError::NotFound => {
-            MediaError::NotFound("File not found".into())
-        }
-        crate::delivery::LocalFileOpenError::Io(err) => MediaError::IoError(err),
-    }
-}
-
 #[derive(Debug)]
 pub(super) enum PreparedLiveProbe {
     Remote {
@@ -255,13 +256,12 @@ pub(super) async fn prepare_live_probe(
         });
     }
 
-    let canon_policy = crate::delivery::canonicalize_read_policy(&raw_policy)
-        .await
-        .map_err(app_error_to_media_error)?;
-    let verified =
-        crate::delivery::open_verified_file_in_policy(Path::new(resolved_target), &canon_policy)
-            .await
-            .map_err(local_open_error_to_media_error)?;
+    let canon_policy = emby_media::local_file::canonicalize_read_policy(&raw_policy).await?;
+    let verified = emby_media::local_file::open_verified_file_in_policy(
+        Path::new(resolved_target),
+        &canon_policy,
+    )
+    .await?;
     let canonical_input = verified.canonical_path.to_string_lossy().into_owned();
     drop(verified);
 

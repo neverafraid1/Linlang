@@ -3,10 +3,9 @@
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{
-        DefaultBodyLimit, Extension, FromRequest, Multipart, Path as AxumPath, Request, State,
-    },
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware::from_fn,
     response::Response,
     routing::{get, post},
 };
@@ -21,7 +20,7 @@ use emby_app::{
 };
 use emby_dto::admin::{BackupListResponse, BackupStatus, UploadedBackup};
 
-use crate::{access::require_admin, middleware::auth::AuthenticatedUser};
+use crate::access::require_admin_layer;
 
 const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
@@ -34,13 +33,10 @@ pub fn router() -> Router<BackupContext> {
         )
         .route("/Linlang/Backups/{name}", get(download_backup))
         .route("/Linlang/Backups/{name}/Restore", post(start_restore))
+        .route_layer(from_fn(require_admin_layer))
 }
 
-async fn get_backups(
-    State(state): State<BackupContext>,
-    Extension(auth): Extension<AuthenticatedUser>,
-) -> ApiResult<Json<BackupListResponse>> {
-    require_admin(&auth)?;
+async fn get_backups(State(state): State<BackupContext>) -> ApiResult<Json<BackupListResponse>> {
     let backups = backup::list_backups(&state).await?;
     Ok(Json(BackupListResponse {
         status: state.status_snapshot(),
@@ -50,19 +46,15 @@ async fn get_backups(
 
 async fn start_backup(
     State(state): State<BackupContext>,
-    Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<(StatusCode, Json<BackupStatus>)> {
-    require_admin(&auth)?;
     let status = backup::spawn_backup_job(state)?;
     Ok((StatusCode::ACCEPTED, Json(status)))
 }
 
 async fn upload_backup(
     State(state): State<BackupContext>,
-    Extension(auth): Extension<AuthenticatedUser>,
     request: Request,
 ) -> ApiResult<(StatusCode, Json<UploadedBackup>)> {
-    require_admin(&auth)?;
     let mut shutdown = state.shutdown_signal();
     let uploaded = backup::upload(state, move |mut file| async move {
         let size = tokio::select! {
@@ -132,10 +124,8 @@ async fn write_upload<E: std::fmt::Display>(
 
 async fn download_backup(
     State(state): State<BackupContext>,
-    Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<Response> {
-    require_admin(&auth)?;
     let file = backup::open_backup(&state, &name).await?;
     let size = file.metadata().await?.len();
     let mut response = Response::new(Body::from_stream(ReaderStream::with_capacity(
@@ -170,10 +160,8 @@ fn ensure_restore_control_available(state: &BackupContext) -> ApiResult<()> {
 
 async fn start_restore(
     State(state): State<BackupContext>,
-    Extension(auth): Extension<AuthenticatedUser>,
     AxumPath(name): AxumPath<String>,
 ) -> ApiResult<(StatusCode, Json<BackupStatus>)> {
-    require_admin(&auth)?;
     ensure_restore_control_available(&state)?;
     let status = backup::spawn_restore_job(state, name).await?;
     Ok((StatusCode::ACCEPTED, Json(status)))

@@ -430,6 +430,17 @@ struct HlsSessionInfo {
     outcome_tx: watch::Sender<ProcessOutcome>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HlsParamsMatchMode {
+    /// Full equality on all fields (accounting for `fell_back_to_software`).
+    Full,
+    /// Fast in-memory playlist refresh: skips source-probe-derived fields and
+    /// clears candidate hardware selection when the tracked session is `AudioOnly`.
+    FastReuse,
+    /// Read-only `HEAD` probe: ignores `play_session_id`.
+    IgnorePlaySessionId,
+}
+
 impl HlsSessionInfo {
     fn handle(&self, plan: &PlaybackPlan) -> HlsSessionHandle {
         HlsSessionHandle {
@@ -441,12 +452,89 @@ impl HlsSessionInfo {
         }
     }
 
-    fn matches_params(&self, mut candidate: TranscodeParams) -> bool {
-        if self.fell_back_to_software {
-            candidate.hw_accel = self.params.hw_accel;
-            candidate.hw_gpu_scale = self.params.hw_gpu_scale;
+    fn matches_params(&self, candidate: &TranscodeParams, mode: HlsParamsMatchMode) -> bool {
+        let TranscodeParams {
+            input,
+            logical_input,
+            content_revision,
+            tracks,
+            video_codec,
+            audio_codec,
+            max_width,
+            max_height,
+            video_bitrate,
+            enforce_video_bitrate_ceiling,
+            audio_bitrate,
+            audio_channels,
+            audio_sample_rate,
+            container,
+            start_time_secs,
+            video_stream_index,
+            audio_stream_index,
+            hw_accel,
+            hw_gpu_scale,
+            source_video_codec,
+            source_video_bit_depth,
+            source_video_profile,
+            video_preset,
+            video_constant_rate_factor,
+            video_use_abr_mode,
+            video_thread_count,
+            video_profile_limit,
+            video_x264_options,
+            hls_segment_duration,
+            hls_timestamp_map,
+            play_session_id,
+            copy_timestamps,
+        } = &self.params;
+
+        let mut cand_hw = (candidate.hw_accel, candidate.hw_gpu_scale);
+        if mode == HlsParamsMatchMode::FastReuse
+            && *tracks == crate::playback::plan::TrackInventory::AudioOnly
+        {
+            cand_hw = (None, None);
         }
-        self.params == candidate
+        if self.fell_back_to_software {
+            cand_hw = (*hw_accel, *hw_gpu_scale);
+        }
+
+        let source_matches = mode == HlsParamsMatchMode::FastReuse
+            || (input == &candidate.input
+                && logical_input == &candidate.logical_input
+                && *content_revision == candidate.content_revision
+                && *tracks == candidate.tracks
+                && source_video_codec == &candidate.source_video_codec
+                && *source_video_bit_depth == candidate.source_video_bit_depth
+                && source_video_profile == &candidate.source_video_profile);
+
+        let session_matches = mode == HlsParamsMatchMode::IgnorePlaySessionId
+            || play_session_id == &candidate.play_session_id;
+
+        source_matches
+            && session_matches
+            && (*hw_accel, *hw_gpu_scale) == cand_hw
+            && video_codec == &candidate.video_codec
+            && audio_codec == &candidate.audio_codec
+            && *max_width == candidate.max_width
+            && *max_height == candidate.max_height
+            && *video_bitrate == candidate.video_bitrate
+            && *enforce_video_bitrate_ceiling == candidate.enforce_video_bitrate_ceiling
+            && *audio_bitrate == candidate.audio_bitrate
+            && *audio_channels == candidate.audio_channels
+            && *audio_sample_rate == candidate.audio_sample_rate
+            && container == &candidate.container
+            && *start_time_secs == candidate.start_time_secs
+            && *video_stream_index == candidate.video_stream_index
+            && *audio_stream_index == candidate.audio_stream_index
+            && video_preset == &candidate.video_preset
+            && *video_constant_rate_factor == candidate.video_constant_rate_factor
+            && *video_use_abr_mode == candidate.video_use_abr_mode
+            && *video_thread_count == candidate.video_thread_count
+            && video_profile_limit == &candidate.video_profile_limit
+            && video_x264_options == &candidate.video_x264_options
+            && *hls_segment_duration == candidate.hls_segment_duration
+            && *hls_timestamp_map == candidate.hls_timestamp_map
+            && *copy_timestamps == candidate.copy_timestamps
     }
 }
 

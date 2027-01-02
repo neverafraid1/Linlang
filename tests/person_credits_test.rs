@@ -1063,9 +1063,11 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
 
     // 5. Fast and scoped pages agree on the number of visible people.
     let visible = [lib_a, lib_b];
-    let fast_total = taxonomy::count_person_taxonomy_fast(&pool, &visible)
-        .await
-        .unwrap();
+    let fast_total =
+        taxonomy::list_person_page_fast(&pool, &visible, false, 0, 0, Default::default())
+            .await
+            .unwrap()
+            .total_count;
     assert_eq!(fast_total, 8);
     let fast_page =
         taxonomy::list_person_page_fast(&pool, &visible, false, 1, 2, Default::default())
@@ -1080,24 +1082,28 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         [key_alice_2.as_str(), series_key.as_str()]
     );
     let video_types = ["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
-    let scoped_empty_page = taxonomy::list_person_page_scoped(
+    let scoped_empty_page = taxonomy::TaxonomyScope {
+        visible_library_ids: &visible,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        policy: Default::default(),
+        entity_scope: taxonomy::EntityScope::All,
+    }
+    .list_person_page(
         &pool,
         &video_types,
-        &visible,
-        None,
-        None,
-        true,
-        None,
-        None,
-        false,
-        None,
-        None,
-        false,
-        false,
-        10,
-        2,
-        Default::default(),
-        Default::default(),
+        taxonomy::PersonPageQuery {
+            search: None,
+            enable_chinese_search: false,
+            descending: false,
+            by_date: false,
+            favorite: None,
+            start: 10,
+            limit: 2,
+            fields: Default::default(),
+            ids: Default::default(),
+        },
     )
     .await
     .unwrap();
@@ -1354,28 +1360,32 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                 let mut conn = capture.acquire().await.unwrap();
                 conn.clear_cached_statements().await.unwrap();
             }
-            let page = taxonomy::list_person_page_scoped(
+            let page = taxonomy::TaxonomyScope {
+                visible_library_ids: &visible,
+                include_item_types: None,
+                parent_id: None,
+                recursive: true,
+                policy: Default::default(),
+                entity_scope: taxonomy::EntityScope::All,
+            }
+            .list_person_page(
                 &capture,
                 &["Movie", "Series", "Season", "Episode", "Video", "Trailer"],
-                &visible,
-                None,
-                None,
-                true,
-                None,
-                None,
-                false,
-                None,
-                None,
-                false,
-                descending,
-                offset,
-                50,
-                emby_db::repo::people::PersonListFields {
-                    skip_total_count,
-                    skip_images,
-                    ..Default::default()
+                taxonomy::PersonPageQuery {
+                    search: None,
+                    enable_chinese_search: false,
+                    descending,
+                    by_date: false,
+                    favorite: None,
+                    start: offset,
+                    limit: 50,
+                    fields: emby_db::repo::people::PersonListFields {
+                        skip_total_count,
+                        skip_images,
+                        ..Default::default()
+                    },
+                    ids: Default::default(),
                 },
-                Default::default(),
             )
             .await
             .unwrap();
@@ -1461,27 +1471,31 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             .clear_cached_statements()
             .await
             .unwrap();
-        let scoped = taxonomy::list_person_page_scoped(
+        let scoped = taxonomy::TaxonomyScope {
+            visible_library_ids: &[movies, archive],
+            include_item_types: None,
+            parent_id: Some(movies),
+            recursive: true,
+            policy: Default::default(),
+            entity_scope: taxonomy::EntityScope::All,
+        }
+        .list_person_page(
             &capture,
             &["Movie"],
-            &[movies, archive],
-            None,
-            Some(movies),
-            true,
-            None,
-            None,
-            false,
-            None,
-            None,
-            false,
-            false,
-            1999,
-            2,
-            emby_db::repo::people::PersonListFields {
-                skip_total_count: true,
-                ..Default::default()
+            taxonomy::PersonPageQuery {
+                search: None,
+                enable_chinese_search: false,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 1999,
+                limit: 2,
+                fields: emby_db::repo::people::PersonListFields {
+                    skip_total_count: true,
+                    ..Default::default()
+                },
+                ids: Default::default(),
             },
-            Default::default(),
         )
         .await
         .unwrap();
@@ -1491,15 +1505,17 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
         assert!(!statements[0].to_ascii_uppercase().contains("COUNT("));
 
         assert_eq!(
-            taxonomy::count_person_taxonomy_fast(&capture, &visible)
+            taxonomy::list_person_page_fast(&capture, &visible, false, 0, 0, Default::default())
                 .await
-                .unwrap(),
+                .unwrap()
+                .total_count,
             2000
         );
         assert_eq!(
-            taxonomy::count_person_taxonomy_fast(&capture, &[archive])
+            taxonomy::list_person_page_fast(&capture, &[archive], false, 0, 0, Default::default())
                 .await
-                .unwrap(),
+                .unwrap()
+                .total_count,
             2500
         );
     })
@@ -1521,9 +1537,10 @@ async fn person_counts_distinguish_identities_and_names_across_visible_libraries
         items::insert(&pool, &b).await.unwrap();
         for (visible, expected) in [(vec![lib_a], 1), (vec![lib_b], 2), (vec![lib_a, lib_b], 3)] {
             assert_eq!(
-                taxonomy::count_person_taxonomy_fast(&pool, &visible)
+                taxonomy::list_person_page_fast(&pool, &visible, false, 0, 0, Default::default())
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .total_count,
                 expected
             );
         }
@@ -1556,9 +1573,17 @@ async fn person_counts_distinguish_identities_and_names_across_visible_libraries
             .await
             .unwrap();
         assert_eq!(
-            emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
-                .await
-                .unwrap(),
+            emby_db::repo::taxonomy::list_person_page_fast(
+                &pool,
+                &[lib_a, lib_b],
+                false,
+                0,
+                0,
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .total_count,
             3
         );
     })

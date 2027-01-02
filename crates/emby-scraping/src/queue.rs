@@ -426,6 +426,274 @@ pub fn has_empty_local_artwork_slot(
     .is_empty()
 }
 
+fn remote_primary_image_enabled(
+    has_matching_type_options: bool,
+    opts: &crate::scraper::ScrapeOptions,
+) -> bool {
+    has_matching_type_options
+        && opts.image_limit("Primary") > 0
+        && (!opts.image_fetchers_configured || !opts.image_fetcher_order.is_empty())
+}
+
+fn movie_tvdb_metadata_enabled_from_options(lib_opts: &serde_json::Value) -> bool {
+    let Some(type_options) = crate::scraper::matching_type_options(lib_opts, "Movie") else {
+        return true;
+    };
+    let (fetchers, configured) = crate::scraper::configured_fetcher_order(
+        type_options,
+        "MetadataFetcherOrder",
+        "MetadataFetchers",
+    );
+    !configured
+        || fetchers
+            .iter()
+            .any(|fetcher| fetcher.eq_ignore_ascii_case("TheTvDb"))
+}
+
+fn needs_image_scrape_with_remote_flag(
+    item_type: &str,
+    media_path: Option<&Path>,
+    image_tags: &serde_json::Value,
+    backdrop_image_tags: &serde_json::Value,
+    local_image_paths: &[PathBuf],
+    remote_primary_enabled: impl FnOnce() -> bool,
+) -> bool {
+    let has_primary = image_tags
+        .get("Primary")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|tag| !tag.is_empty());
+    if has_primary {
+        return has_empty_local_artwork_slot(
+            item_type,
+            media_path,
+            image_tags,
+            backdrop_image_tags,
+            local_image_paths,
+        );
+    }
+    if !local_image_paths.is_empty() {
+        return true;
+    }
+    remote_primary_enabled()
+}
+
+fn needs_tvdb_crosswalk_with_flag(
+    item_type: &str,
+    provider_ids: &serde_json::Value,
+    tvdb_available: bool,
+    movie_tvdb_enabled: impl FnOnce() -> bool,
+) -> bool {
+    if !tvdb_available || !item_type.eq_ignore_ascii_case("Movie") {
+        return false;
+    }
+    let Some(provider_ids) = provider_ids.as_object() else {
+        return false;
+    };
+    if provider_ids
+        .get("Tvdb")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        return false;
+    }
+    let has_stable_identity = ["Tmdb", "Imdb"].iter().any(|provider| {
+        provider_ids
+            .get(*provider)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    });
+    if !has_stable_identity {
+        return false;
+    }
+    movie_tvdb_enabled()
+}
+
+/// Library-scoped scrape plan validated once per scan/job, pre-building the
+/// five canonical [`crate::scraper::ScrapeOptions`] variants and O(1) decision
+/// flags used by scan planning and post-scan enrichment.
+#[derive(Debug, Clone)]
+pub struct LibraryScrapePlan {
+    validated_opts: serde_json::Value,
+    library_name: Option<String>,
+    defer_movie_collection_sync: bool,
+    movie: crate::scraper::ScrapeOptions,
+    series: crate::scraper::ScrapeOptions,
+    season: crate::scraper::ScrapeOptions,
+    episode: crate::scraper::ScrapeOptions,
+    video: crate::scraper::ScrapeOptions,
+    movie_remote_primary: bool,
+    series_remote_primary: bool,
+    season_remote_primary: bool,
+    episode_remote_primary: bool,
+    video_remote_primary: bool,
+    movie_tvdb_crosswalk: bool,
+    series_reads_local_metadata: bool,
+}
+
+impl LibraryScrapePlan {
+    /// Validate `lib_opts` exactly once and pre-compute per-type [`crate::scraper::ScrapeOptions`]
+    /// together with O(1) planner predicates.
+    pub fn from_library_options(
+        lib_opts: &serde_json::Value,
+    ) -> crate::execution::ScrapeResult<Self> {
+        crate::scraper::validate_options(lib_opts)?;
+        let build = |kind: &str| {
+            let opts = crate::scraper::ScrapeOptions::from_validated_options(lib_opts, kind);
+            let has_type_opts = crate::scraper::matching_type_options(lib_opts, kind).is_some();
+            let remote_primary = remote_primary_image_enabled(has_type_opts, &opts);
+            (opts, remote_primary)
+        };
+        let (movie, movie_remote_primary) = build("Movie");
+        let (series, series_remote_primary) = build("Series");
+        let (season, season_remote_primary) = build("Season");
+        let (episode, episode_remote_primary) = build("Episode");
+        let (video, video_remote_primary) = build("Video");
+        let series_reads_local_metadata = series.read_local_metadata;
+        let movie_tvdb_crosswalk = movie_tvdb_metadata_enabled_from_options(lib_opts);
+
+        Ok(Self {
+            validated_opts: lib_opts.clone(),
+            library_name: None,
+            defer_movie_collection_sync: false,
+            movie,
+            series,
+            season,
+            episode,
+            video,
+            movie_remote_primary,
+            series_remote_primary,
+            season_remote_primary,
+            episode_remote_primary,
+            video_remote_primary,
+            movie_tvdb_crosswalk,
+            series_reads_local_metadata,
+        })
+    }
+
+    /// Attach scan-scoped context (`library_name` and movie collection-sync
+    /// deferral) once across all pre-built [`crate::scraper::ScrapeOptions`].
+    pub fn with_scan_context(
+        mut self,
+        library_name: impl Into<String>,
+        defer_movie_collection_sync: bool,
+    ) -> Self {
+        let name = library_name.into();
+        for opts in [
+            &mut self.movie,
+            &mut self.series,
+            &mut self.season,
+            &mut self.episode,
+            &mut self.video,
+        ] {
+            opts.library_name = Some(name.clone());
+        }
+        self.movie.defer_collection_sync = defer_movie_collection_sync;
+        self.library_name = Some(name);
+        self.defer_movie_collection_sync = defer_movie_collection_sync;
+        self
+    }
+
+    pub fn series_reads_local_metadata(&self) -> bool {
+        self.series_reads_local_metadata
+    }
+
+    pub fn movie_tvdb_crosswalk_enabled(&self) -> bool {
+        self.movie_tvdb_crosswalk
+    }
+
+    pub fn remote_primary_enabled(&self, item_type: &str) -> bool {
+        if item_type.eq_ignore_ascii_case("Movie") {
+            self.movie_remote_primary
+        } else if item_type.eq_ignore_ascii_case("Series") {
+            self.series_remote_primary
+        } else if item_type.eq_ignore_ascii_case("Season") {
+            self.season_remote_primary
+        } else if item_type.eq_ignore_ascii_case("Episode") {
+            self.episode_remote_primary
+        } else if item_type.eq_ignore_ascii_case("Video") {
+            self.video_remote_primary
+        } else {
+            let has_type_opts =
+                crate::scraper::matching_type_options(&self.validated_opts, item_type).is_some();
+            if !has_type_opts {
+                return false;
+            }
+            let opts = crate::scraper::ScrapeOptions::from_validated_options(
+                &self.validated_opts,
+                item_type,
+            );
+            remote_primary_image_enabled(true, &opts)
+        }
+    }
+
+    pub fn for_item_type(&self, item_type: &str) -> crate::scraper::ScrapeOptions {
+        if item_type.eq_ignore_ascii_case("Movie") {
+            self.movie.clone()
+        } else if item_type.eq_ignore_ascii_case("Series") {
+            self.series.clone()
+        } else if item_type.eq_ignore_ascii_case("Season") {
+            self.season.clone()
+        } else if item_type.eq_ignore_ascii_case("Episode") {
+            self.episode.clone()
+        } else if item_type.eq_ignore_ascii_case("Video") {
+            self.video.clone()
+        } else {
+            let mut opts = crate::scraper::ScrapeOptions::from_validated_options(
+                &self.validated_opts,
+                item_type,
+            );
+            opts.library_name.clone_from(&self.library_name);
+            opts.defer_collection_sync =
+                self.defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
+            opts
+        }
+    }
+
+    pub fn item_needs_image_scrape(
+        &self,
+        item_type: &str,
+        image_tags: &serde_json::Value,
+        local_image_paths: &[PathBuf],
+    ) -> bool {
+        self.item_needs_image_scrape_with_backdrops(
+            item_type,
+            None,
+            image_tags,
+            &serde_json::Value::Null,
+            local_image_paths,
+        )
+    }
+
+    pub fn item_needs_image_scrape_with_backdrops(
+        &self,
+        item_type: &str,
+        media_path: Option<&Path>,
+        image_tags: &serde_json::Value,
+        backdrop_image_tags: &serde_json::Value,
+        local_image_paths: &[PathBuf],
+    ) -> bool {
+        needs_image_scrape_with_remote_flag(
+            item_type,
+            media_path,
+            image_tags,
+            backdrop_image_tags,
+            local_image_paths,
+            || self.remote_primary_enabled(item_type),
+        )
+    }
+
+    pub fn item_needs_tvdb_crosswalk(
+        &self,
+        item_type: &str,
+        provider_ids: &serde_json::Value,
+        tvdb_available: bool,
+    ) -> bool {
+        needs_tvdb_crosswalk_with_flag(item_type, provider_ids, tvdb_available, || {
+            self.movie_tvdb_crosswalk
+        })
+    }
+}
+
 #[cfg(test)]
 pub fn item_needs_image_scrape(
     item_type: &str,
@@ -451,35 +719,25 @@ pub fn item_needs_image_scrape_with_backdrops(
     lib_opts: &serde_json::Value,
     local_image_paths: &[PathBuf],
 ) -> bool {
-    let has_primary = image_tags
-        .get("Primary")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|tag| !tag.is_empty());
-    if has_primary {
-        return has_empty_local_artwork_slot(
-            item_type,
-            media_path,
-            image_tags,
-            backdrop_image_tags,
-            local_image_paths,
-        );
-    }
-    if !local_image_paths.is_empty() {
-        return true;
-    }
-
-    if crate::scraper::matching_type_options(lib_opts, item_type).is_none() {
-        return false;
-    }
-    // Delegate directly to `ScrapeOptions` so partial `ImageOptions` overrides
-    // (e.g. customizing only Backdrop limits) follow the exact same rule as
-    // `scrape_item_full`: unlisted image types retain their Emby defaults, and
-    // only an explicit `Primary` entry with `Limit: 0` disables poster scraping.
-    let scrape_opts = crate::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
-    if scrape_opts.image_limit("Primary") == 0 {
-        return false;
-    }
-    !scrape_opts.image_fetchers_configured || !scrape_opts.image_fetcher_order.is_empty()
+    needs_image_scrape_with_remote_flag(
+        item_type,
+        media_path,
+        image_tags,
+        backdrop_image_tags,
+        local_image_paths,
+        || {
+            if crate::scraper::matching_type_options(lib_opts, item_type).is_none() {
+                return false;
+            }
+            // Delegate directly to `ScrapeOptions` so partial `ImageOptions` overrides
+            // (e.g. customizing only Backdrop limits) follow the exact same rule as
+            // `scrape_item_full`: unlisted image types retain their Emby defaults, and
+            // only an explicit `Primary` entry with `Limit: 0` disables poster scraping.
+            let scrape_opts =
+                crate::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
+            remote_primary_image_enabled(true, &scrape_opts)
+        },
+    )
 }
 
 pub fn item_needs_tvdb_crosswalk(
@@ -488,41 +746,9 @@ pub fn item_needs_tvdb_crosswalk(
     lib_opts: &serde_json::Value,
     tvdb_available: bool,
 ) -> bool {
-    if !tvdb_available || !item_type.eq_ignore_ascii_case("Movie") {
-        return false;
-    }
-    let Some(provider_ids) = provider_ids.as_object() else {
-        return false;
-    };
-    if provider_ids
-        .get("Tvdb")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| !id.trim().is_empty())
-    {
-        return false;
-    }
-    let has_stable_identity = ["Tmdb", "Imdb"].iter().any(|provider| {
-        provider_ids
-            .get(*provider)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty())
-    });
-    if !has_stable_identity {
-        return false;
-    }
-
-    let Some(type_options) = crate::scraper::matching_type_options(lib_opts, item_type) else {
-        return true;
-    };
-    let (fetchers, configured) = crate::scraper::configured_fetcher_order(
-        type_options,
-        "MetadataFetcherOrder",
-        "MetadataFetchers",
-    );
-    !configured
-        || fetchers
-            .iter()
-            .any(|fetcher| fetcher.eq_ignore_ascii_case("TheTvDb"))
+    needs_tvdb_crosswalk_with_flag(item_type, provider_ids, tvdb_available, || {
+        movie_tvdb_metadata_enabled_from_options(lib_opts)
+    })
 }
 
 #[cfg(test)]
@@ -970,5 +1196,79 @@ mod tests {
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(first.name, "Movie 0");
         assert_eq!(first.observed_version_path.as_deref(), Some("/media/0.mkv"));
+    }
+
+    #[test]
+    fn library_scrape_plan_validates_once_and_matches_per_item_predicates() {
+        assert!(matches!(
+            LibraryScrapePlan::from_library_options(&serde_json::json!({
+                "TypeOptions": [{"Type": "Movie", "MetadataFetchers": ["UnknownProvider"]}]
+            })),
+            Err(crate::execution::ScrapeError::ValidationError(_))
+        ));
+
+        let opts = serde_json::json!({
+            "DisabledLocalMetadataReaders": ["Nfo"],
+            "TypeOptions": [
+                {
+                    "Type": "Movie",
+                    "MetadataFetcherOrder": ["TheMovieDb", "TheTvDb"],
+                    "MetadataFetchers": ["TheMovieDb"],
+                    "ImageFetcherOrder": ["TheMovieDb", "Posterizarr"],
+                    "ImageFetchers": ["TheMovieDb", "Posterizarr"],
+                    "ImageOptions": [{"Type": "Primary", "Limit": 1}]
+                },
+                {
+                    "Type": "Episode",
+                    "ImageFetcherOrder": ["TheMovieDb"],
+                    "ImageFetchers": ["TheMovieDb"],
+                    "ImageOptions": [{"Type": "Primary", "Limit": 0}]
+                }
+            ]
+        });
+
+        let plan = LibraryScrapePlan::from_library_options(&opts)
+            .unwrap()
+            .with_scan_context("Movies & TV", true);
+        assert!(!plan.series_reads_local_metadata());
+        assert!(!plan.movie_tvdb_crosswalk_enabled());
+        assert!(plan.remote_primary_enabled("Movie"));
+        assert!(!plan.remote_primary_enabled("Episode"));
+
+        let movie_opts = plan.for_item_type("Movie");
+        assert_eq!(movie_opts.library_name.as_deref(), Some("Movies & TV"));
+        assert!(movie_opts.defer_collection_sync);
+        assert!(
+            movie_opts
+                .image_fetcher_order
+                .contains(&"Posterizarr".to_string())
+        );
+
+        // Non-Movie types never inherit Movie's Posterizarr opt-in or movie collection deferral.
+        let series_opts = plan.for_item_type("Series");
+        assert_eq!(series_opts.library_name.as_deref(), Some("Movies & TV"));
+        assert!(!series_opts.defer_collection_sync);
+        assert!(
+            !series_opts
+                .image_fetcher_order
+                .contains(&"Posterizarr".to_string())
+        );
+
+        // Uncommon fallback types (e.g. BoxSet) also preserve scan context without re-validating.
+        let boxset_opts = plan.for_item_type("BoxSet");
+        assert_eq!(boxset_opts.library_name.as_deref(), Some("Movies & TV"));
+        assert!(!boxset_opts.defer_collection_sync);
+
+        for kind in ["Movie", "Series", "Season", "Episode", "Video", "BoxSet"] {
+            assert_eq!(
+                plan.item_needs_image_scrape(kind, &serde_json::json!({}), &[]),
+                item_needs_image_scrape(kind, &serde_json::json!({}), &opts, &[]),
+                "image scrape mismatch for {kind}"
+            );
+        }
+        assert_eq!(
+            plan.item_needs_tvdb_crosswalk("Movie", &serde_json::json!({"Tmdb": "123"}), true,),
+            item_needs_tvdb_crosswalk("Movie", &serde_json::json!({"Tmdb": "123"}), &opts, true,)
+        );
     }
 }

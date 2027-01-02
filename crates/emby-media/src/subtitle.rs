@@ -259,12 +259,24 @@ pub fn parse_cues(content: &str, from: SubtitleFormat) -> MediaResult<Vec<Subtit
     }
 }
 
-fn normalize_subtitle_text(content: &str) -> String {
-    content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(content)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
+/// Strip optional UTF-8 BOM and normalize `\r\n` / `\r` line endings to `\n`,
+/// borrowing `s` with zero heap allocation whenever no `\r` is present.
+pub(crate) fn normalize_lf(s: &str) -> std::borrow::Cow<'_, str> {
+    let stripped = s.strip_prefix('\u{feff}').unwrap_or(s);
+    let Some(first_cr) = stripped.find('\r') else {
+        return std::borrow::Cow::Borrowed(stripped);
+    };
+    let mut out = String::with_capacity(stripped.len());
+    out.push_str(&stripped[..first_cr]);
+    let mut rest = &stripped[first_cr..];
+    while let Some(cr) = rest.find('\r') {
+        out.push_str(&rest[..cr]);
+        out.push('\n');
+        let after_cr = &rest[cr + 1..];
+        rest = after_cr.strip_prefix('\n').unwrap_or(after_cr);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 // Both SRT and WebVTT end a cue at the next blank line or end of input.
@@ -281,7 +293,7 @@ fn read_cue_text<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
 // ============================================================
 
 fn parse_srt(content: &str) -> MediaResult<Vec<SubtitleCue>> {
-    let normalized = normalize_subtitle_text(content);
+    let normalized = normalize_lf(content);
     let mut cues = Vec::new();
     let mut lines = normalized.lines();
 
@@ -298,12 +310,11 @@ fn parse_srt(content: &str) -> MediaResult<Vec<SubtitleCue>> {
         };
 
         // Timestamp line
-        let ts_line = match lines.next() {
-            Some(l) => l.trim().to_string(),
-            None => break,
+        let Some(ts_line) = lines.next().map(str::trim) else {
+            break;
         };
 
-        let (start_ms, end_ms) = parse_srt_timestamp(&ts_line).map_err(|e| {
+        let (start_ms, end_ms) = parse_srt_timestamp(ts_line).map_err(|e| {
             MediaError::ValidationError(format!("Invalid SRT timestamp '{ts_line}': {e}"))
         })?;
 
@@ -330,21 +341,19 @@ fn parse_srt_timestamp(s: &str) -> Result<(u64, u64), String> {
 }
 
 fn srt_ts_to_ms(s: &str) -> Result<u64, String> {
-    // Format: HH:MM:SS,mmm
-    let s = s.replace(',', ".");
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 3 {
-        return Err(format!("Invalid timestamp: {s}"));
-    }
-    let h: u64 = parts[0]
-        .parse()
-        .map_err(|_| format!("Bad hours: {}", parts[0]))?;
-    let m: u64 = parts[1]
-        .parse()
-        .map_err(|_| format!("Bad minutes: {}", parts[1]))?;
-    let (seconds, fraction) = parts[2]
-        .split_once('.')
-        .map_or((parts[2], None), |(seconds, fraction)| {
+    // Format: HH:MM:SS,mmm (or HH:MM:SS.mmm)
+    let (h_str, rest) = s
+        .split_once(':')
+        .ok_or_else(|| format!("Invalid timestamp: {s}"))?;
+    let (m_str, sec_part) = rest
+        .split_once(':')
+        .filter(|(_, tail)| !tail.contains(':'))
+        .ok_or_else(|| format!("Invalid timestamp: {s}"))?;
+    let h: u64 = h_str.parse().map_err(|_| format!("Bad hours: {h_str}"))?;
+    let m: u64 = m_str.parse().map_err(|_| format!("Bad minutes: {m_str}"))?;
+    let (seconds, fraction) = sec_part
+        .split_once([',', '.'])
+        .map_or((sec_part, None), |(seconds, fraction)| {
             (seconds, Some(fraction))
         });
     let sec: u64 = seconds
@@ -354,7 +363,7 @@ fn srt_ts_to_ms(s: &str) -> Result<u64, String> {
         .map(fraction_to_milliseconds)
         .transpose()?
         .unwrap_or(0);
-    checked_timestamp_ms(h, m, sec, ms, &s)
+    checked_timestamp_ms(h, m, sec, ms, s)
 }
 
 fn ms_to_srt_ts(ms: u64) -> String {
@@ -386,7 +395,7 @@ fn render_srt(cues: &[SubtitleCue]) -> String {
 // ============================================================
 
 fn parse_vtt(content: &str) -> MediaResult<Vec<SubtitleCue>> {
-    let normalized = normalize_subtitle_text(content);
+    let normalized = normalize_lf(content);
     let mut lines = normalized.lines().peekable();
 
     if lines
@@ -460,24 +469,23 @@ fn parse_vtt_timestamp(line: &str) -> Result<(u64, u64), String> {
 }
 
 fn vtt_ts_to_ms(timestamp: &str) -> Result<u64, String> {
-    let parts: Vec<&str> = timestamp.split(':').collect();
-    let (hours, minutes, seconds) = match parts.as_slice() {
-        [minutes, seconds] => (0, parse_time_component(minutes, "minutes")?, *seconds),
-        [hours, minutes, seconds] => (
-            parse_time_component(hours, "hours")?,
-            parse_time_component(minutes, "minutes")?,
-            *seconds,
+    let (first, rest) = timestamp
+        .split_once(':')
+        .ok_or_else(|| format!("Invalid timestamp: {timestamp}"))?;
+    let (hours, minutes, sec_part) = match rest.split_once(':') {
+        None => (0, parse_time_component(first, "minutes")?, rest),
+        Some((mid, tail)) if !tail.contains(':') => (
+            parse_time_component(first, "hours")?,
+            parse_time_component(mid, "minutes")?,
+            tail,
         ),
-        _ => return Err(format!("Invalid timestamp: {timestamp}")),
+        Some(_) => return Err(format!("Invalid timestamp: {timestamp}")),
     };
 
-    let (seconds, fraction) = seconds
+    let (seconds, fraction) = sec_part
         .split_once('.')
         .ok_or_else(|| format!("Missing milliseconds: {timestamp}"))?;
     let seconds = parse_time_component(seconds, "seconds")?;
-    if minutes > 59 || seconds > 59 {
-        return Err(format!("Timestamp component out of range: {timestamp}"));
-    }
     let milliseconds = fraction_to_milliseconds(fraction)?;
 
     checked_timestamp_ms(hours, minutes, seconds, milliseconds, timestamp)
@@ -583,15 +591,53 @@ fn strip_ascii_prefix_ignore_case<'a>(line: &'a str, prefix: &str) -> Option<&'a
     .then(|| &line[prefix.len()..])
 }
 
-const DEFAULT_ASS_EVENT_FORMAT: &[&str] = &[
-    "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
-];
+#[derive(Clone, Copy)]
+struct AssEventFormat {
+    start_idx: Option<usize>,
+    end_idx: Option<usize>,
+    text_idx: Option<usize>,
+    field_count: usize,
+}
+
+impl AssEventFormat {
+    // Default layout: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    const DEFAULT: Self = Self {
+        start_idx: Some(1),
+        end_idx: Some(2),
+        text_idx: Some(9),
+        field_count: 10,
+    };
+
+    fn parse(spec: &str) -> Self {
+        let mut start_idx = None;
+        let mut end_idx = None;
+        let mut text_idx = None;
+        let mut field_count = 0usize;
+        for raw in spec.split(',') {
+            let field = raw.trim();
+            if field.eq_ignore_ascii_case("start") && start_idx.is_none() {
+                start_idx = Some(field_count);
+            } else if field.eq_ignore_ascii_case("end") && end_idx.is_none() {
+                end_idx = Some(field_count);
+            } else if field.eq_ignore_ascii_case("text") && text_idx.is_none() {
+                text_idx = Some(field_count);
+            }
+            field_count += 1;
+        }
+        Self {
+            start_idx,
+            end_idx,
+            text_idx,
+            field_count,
+        }
+    }
+}
 
 fn parse_ass(content: &str) -> MediaResult<Vec<SubtitleCue>> {
-    let normalized = normalize_subtitle_text(content);
+    let normalized = normalize_lf(content);
     let mut cues = Vec::new();
     let mut in_events = false;
-    let mut format_indices: Vec<String> = Vec::new();
+    let mut active_format = AssEventFormat::DEFAULT;
 
     for line in normalized.lines() {
         let line = line.trim();
@@ -607,37 +653,36 @@ fn parse_ass(content: &str) -> MediaResult<Vec<SubtitleCue>> {
             continue;
         }
         if let Some(format) = strip_ascii_prefix_ignore_case(line, "Format:") {
-            format_indices = format
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
+            active_format = AssEventFormat::parse(format);
             continue;
         }
         if let Some(dialogue) = strip_ascii_prefix_ignore_case(line, "Dialogue:") {
-            let active_format: Vec<&str> = if format_indices.is_empty() {
-                DEFAULT_ASS_EVENT_FORMAT.to_vec()
-            } else {
-                format_indices.iter().map(String::as_str).collect()
+            let (Some(start_idx), Some(end_idx)) = (active_format.start_idx, active_format.end_idx)
+            else {
+                continue;
             };
-            let fields: Vec<&str> = dialogue.splitn(active_format.len(), ',').collect();
-            let get = |name: &str| -> Option<&str> {
-                active_format
-                    .iter()
-                    .position(|f| *f == name)
-                    .and_then(|i| fields.get(i).copied())
+            let mut raw_start = None;
+            let mut raw_end = None;
+            let mut raw_text = "";
+            for (idx, value) in dialogue.splitn(active_format.field_count, ',').enumerate() {
+                if idx == start_idx {
+                    raw_start = Some(value);
+                }
+                if idx == end_idx {
+                    raw_end = Some(value);
+                }
+                if active_format.text_idx == Some(idx) {
+                    raw_text = value;
+                }
+            }
+            let (Some(start_str), Some(end_str)) = (raw_start, raw_end) else {
+                continue;
             };
-
-            let start = match get("start").and_then(|s| ass_ts_to_ms(s).ok()) {
-                Some(v) => v,
-                None => continue,
+            let (Ok(start), Ok(end)) = (ass_ts_to_ms(start_str), ass_ts_to_ms(end_str)) else {
+                continue;
             };
-            let end = match get("end").and_then(|s| ass_ts_to_ms(s).ok()) {
-                Some(v) => v,
-                None => continue,
-            };
-            let text = get("text").unwrap_or("").to_string();
-            // Strip ASS override tags like {\an8}
-            let text = strip_ass_tags(&text);
+            // Strip ASS override tags like {\an8} and convert \N/\n/\h in a single pass.
+            let text = strip_ass_tags(raw_text);
 
             cues.push(SubtitleCue {
                 index: cues.len() + 1,
@@ -653,15 +698,19 @@ fn parse_ass(content: &str) -> MediaResult<Vec<SubtitleCue>> {
 
 fn ass_ts_to_ms(s: &str) -> Result<u64, String> {
     // Format: H:MM:SS.cc (centiseconds)
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() != 3 {
-        return Err(format!("Invalid ASS timestamp: {s}"));
-    }
-    let h: u64 = parts[0].parse().map_err(|_| "bad h".to_string())?;
-    let m: u64 = parts[1].parse().map_err(|_| "bad m".to_string())?;
-    let (seconds, fraction) = parts[2]
+    let trimmed = s.trim();
+    let (h_str, rest) = trimmed
+        .split_once(':')
+        .ok_or_else(|| format!("Invalid ASS timestamp: {s}"))?;
+    let (m_str, sec_part) = rest
+        .split_once(':')
+        .filter(|(_, tail)| !tail.contains(':'))
+        .ok_or_else(|| format!("Invalid ASS timestamp: {s}"))?;
+    let h: u64 = h_str.parse().map_err(|_| "bad h".to_string())?;
+    let m: u64 = m_str.parse().map_err(|_| "bad m".to_string())?;
+    let (seconds, fraction) = sec_part
         .split_once('.')
-        .map_or((parts[2], None), |(seconds, fraction)| {
+        .map_or((sec_part, None), |(seconds, fraction)| {
             (seconds, Some(fraction))
         });
     let sec: u64 = seconds.parse().map_err(|_| "bad s".to_string())?;
@@ -673,20 +722,42 @@ fn ass_ts_to_ms(s: &str) -> Result<u64, String> {
 }
 
 fn strip_ass_tags(s: &str) -> String {
-    // Remove {…} override blocks and \N line breaks
-    let mut out = String::new();
+    // Remove {…} override blocks and convert \N, \n, \h in a single pass.
+    let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
+    let mut pending_backslash = false;
     for ch in s.chars() {
         match ch {
             '{' => in_tag = true,
             '}' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+            _ if in_tag => {}
+            '\\' => {
+                if pending_backslash {
+                    out.push('\\');
+                }
+                pending_backslash = true;
+            }
+            'N' | 'n' if pending_backslash => {
+                pending_backslash = false;
+                out.push('\n');
+            }
+            'h' if pending_backslash => {
+                pending_backslash = false;
+                out.push(' ');
+            }
+            _ => {
+                if pending_backslash {
+                    pending_backslash = false;
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
         }
     }
-    out.replace("\\N", "\n")
-        .replace("\\n", "\n")
-        .replace("\\h", " ")
+    if pending_backslash {
+        out.push('\\');
+    }
+    out
 }
 
 fn render_ass(cues: &[SubtitleCue]) -> String {
@@ -880,6 +951,22 @@ mod tests {
         let reparsed = parse_vtt(&rendered).unwrap();
         assert_eq!(reparsed.len(), 1);
         assert_eq!(reparsed[0].text, "First para\nSecond para");
+    }
+
+    #[test]
+    fn normalize_lf_borrows_lf_input_and_single_pass_ass_tag_stripping_handles_escapes() {
+        assert!(matches!(
+            normalize_lf("\u{feff}line1\nline2\n"),
+            std::borrow::Cow::Borrowed("line1\nline2\n")
+        ));
+        assert_eq!(
+            normalize_lf("\u{feff}a\r\nb\rc\r\r\nd").as_ref(),
+            "a\nb\nc\n\nd"
+        );
+        assert_eq!(
+            strip_ass_tags("{\\an8}A\\\\NB\\hC\\nD{\\i1}\\"),
+            "A\\\nB C\nD\\"
+        );
     }
 }
 

@@ -253,76 +253,11 @@ const RESUME_DATA_FILTER_SQL: &str = "user_item_data.playback_position_ticks > 0
     AND user_item_data.last_played_date IS NOT NULL";
 
 /// Reads one page of resumable items after applying the user's library,
-/// parental-rating, and tag visibility policy in PostgreSQL.
+/// parental-rating, tag, and unrated visibility policy in PostgreSQL.
 ///
 /// Selects at most ONE deterministic visible entity per `user_item_data.content_id`
 /// so a title existing in multiple visible libraries (e.g. 1080p + 4K libraries)
 /// never occupies duplicate Continue Watching slots.
-#[allow(clippy::too_many_arguments)]
-pub async fn get_resume_item_page(
-    pool: &PgPool,
-    user_id: Uuid,
-    library_ids: &[i64],
-    parent_id: Option<i64>,
-    include_item_types: Option<&[String]>,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    start_index: i64,
-    limit: i64,
-) -> DbResult<Vec<MediaItemRow>> {
-    get_resume_item_page_projected(
-        pool,
-        user_id,
-        library_ids,
-        parent_id,
-        include_item_types,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        start_index,
-        limit,
-        Default::default(),
-    )
-    .await
-}
-
-/// Read only the requested payload columns for [`get_resume_item_page`].
-#[allow(clippy::too_many_arguments)]
-pub async fn get_resume_item_page_projected(
-    pool: &PgPool,
-    user_id: Uuid,
-    library_ids: &[i64],
-    parent_id: Option<i64>,
-    include_item_types: Option<&[String]>,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    start_index: i64,
-    limit: i64,
-    fields: crate::repo::items::MediaItemFields,
-) -> DbResult<Vec<MediaItemRow>> {
-    get_resume_item_page_with_policy(
-        pool,
-        user_id,
-        library_ids,
-        parent_id,
-        None,
-        include_item_types,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        start_index,
-        limit,
-        fields,
-    )
-    .await
-}
-
-/// Policy- and virtual-library-scope-aware variant of [`get_resume_item_page_projected`].
 ///
 /// When `scoped_entity_ids` is `Some`, only entities in that resolved scope
 /// (such as a virtual library's matching movies and episodes of matching series)
@@ -426,36 +361,7 @@ pub async fn get_resume_item_page_with_policy(
     fetch_media_items_from_statement(&orm_db(pool), statement, fields).await
 }
 
-/// Counts the exact same deduplicated visible resume scope as [`get_resume_item_page`].
-#[allow(clippy::too_many_arguments)]
-pub async fn count_resume_items(
-    pool: &PgPool,
-    user_id: Uuid,
-    library_ids: &[i64],
-    parent_id: Option<i64>,
-    include_item_types: Option<&[String]>,
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<i64> {
-    count_resume_items_with_policy(
-        pool,
-        user_id,
-        library_ids,
-        parent_id,
-        None,
-        include_item_types,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-    )
-    .await
-}
-
-/// Policy- and virtual-library-scope-aware variant of [`count_resume_items`].
+/// Counts the exact same deduplicated visible resume scope as [`get_resume_item_page_with_policy`].
 #[allow(clippy::too_many_arguments)]
 pub async fn count_resume_items_with_policy(
     pool: &PgPool,

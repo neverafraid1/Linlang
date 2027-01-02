@@ -419,7 +419,7 @@ impl Delivery {
         self
     }
 
-    async fn resolve_base_library_policy(
+    async fn resolve_raw_base_library_policy(
         &self,
         library_id: i64,
         include_local_strm_roots: bool,
@@ -440,9 +440,9 @@ impl Delivery {
                     raw.excluded_roots = self.test_other_library_roots.clone();
                 }
             }
-            return canonicalize_read_policy(&raw).await;
+            return Ok(raw);
         }
-        load_library_read_policy(
+        load_raw_library_read_policy(
             &self.accounts.db,
             library_id,
             include_local_strm_roots,
@@ -450,6 +450,17 @@ impl Delivery {
             Some(&self.direct_link),
         )
         .await
+    }
+
+    async fn resolve_base_library_policy(
+        &self,
+        library_id: i64,
+        include_local_strm_roots: bool,
+    ) -> AppResult<LocalProbeRootPolicy> {
+        let raw = self
+            .resolve_raw_base_library_policy(library_id, include_local_strm_roots)
+            .await?;
+        canonicalize_read_policy(&raw).await
     }
 
     /// Open a local media file (or local STRM target) and validate via its
@@ -466,7 +477,9 @@ impl Delivery {
         let policy = self
             .resolve_base_library_policy(row.library_id, row.is_local_strm())
             .await?;
-        open_media_in_policy(Path::new(path), &policy).await
+        open_media_in_policy(Path::new(path), &policy)
+            .await
+            .map_err(AppError::from)
     }
 
     /// Authorize before consulting any redirect cache. Keep the opened file
@@ -495,6 +508,27 @@ impl Delivery {
             .map(|verified| verified.canonical_path)
     }
 
+    /// Fast path for extracted local cache artifacts under
+    /// `{cache_dir}/{folder}/{item_id}` (`"subtitles"` or `"attachments"`),
+    /// verifying regular-file type and canonical containment via the opened FD
+    /// with zero database queries and zero library/FUSE mount canonicalization.
+    pub async fn open_cached_item_file(
+        &self,
+        folder: &str,
+        item_id: i64,
+        path: &Path,
+    ) -> AppResult<VerifiedLocalFile> {
+        if !matches!(folder, "subtitles" | "attachments") {
+            return Err(AppError::Forbidden("Invalid cache artifact folder".into()));
+        }
+        let raw_root = self.cache_dir.join(folder).join(item_id.to_string());
+        let policy =
+            canonicalize_read_policy(&LocalProbeRootPolicy::direct_only(vec![raw_root])).await?;
+        open_verified_file_in_roots(path, &policy.direct_roots)
+            .await
+            .map_err(AppError::from)
+    }
+
     /// Open an external, managed, or cached-extracted subtitle file for an
     /// item, verifying regular-file type and canonical containment via the
     /// opened file descriptor.
@@ -504,21 +538,16 @@ impl Delivery {
         item_id: i64,
         path: &str,
     ) -> AppResult<VerifiedLocalFile> {
-        let mut roots = self
-            .resolve_base_library_policy(library_id, false)
-            .await?
-            .direct_roots;
-        push_canonical_root(
-            &mut roots,
-            &self.data_dir.join("subtitles").join(item_id.to_string()),
-        )
-        .await?;
-        push_canonical_root(
-            &mut roots,
-            &self.cache_dir.join("subtitles").join(item_id.to_string()),
-        )
-        .await?;
-        open_verified_file_in_roots(Path::new(path), &roots)
+        let item_dir = item_id.to_string();
+        let mut raw = self
+            .resolve_raw_base_library_policy(library_id, false)
+            .await?;
+        raw.direct_roots
+            .push(self.data_dir.join("subtitles").join(&item_dir));
+        raw.direct_roots
+            .push(self.cache_dir.join("subtitles").join(&item_dir));
+        let policy = canonicalize_read_policy(&raw).await?;
+        open_verified_file_in_roots(Path::new(path), &policy.direct_roots)
             .await
             .map_err(AppError::from)
     }
@@ -532,16 +561,13 @@ impl Delivery {
         item_id: i64,
         path: &str,
     ) -> AppResult<VerifiedLocalFile> {
-        let mut roots = self
-            .resolve_base_library_policy(library_id, false)
-            .await?
-            .direct_roots;
-        push_canonical_root(
-            &mut roots,
-            &self.cache_dir.join("attachments").join(item_id.to_string()),
-        )
-        .await?;
-        open_verified_file_in_roots(Path::new(path), &roots)
+        let mut raw = self
+            .resolve_raw_base_library_policy(library_id, false)
+            .await?;
+        raw.direct_roots
+            .push(self.cache_dir.join("attachments").join(item_id.to_string()));
+        let policy = canonicalize_read_policy(&raw).await?;
+        open_verified_file_in_roots(Path::new(path), &policy.direct_roots)
             .await
             .map_err(AppError::from)
     }
@@ -555,16 +581,13 @@ impl Delivery {
         item_id: i64,
         path: &Path,
     ) -> AppResult<Option<PathBuf>> {
-        let mut roots = self
-            .resolve_base_library_policy(library_id, false)
-            .await?
-            .direct_roots;
-        push_canonical_root(
-            &mut roots,
-            &self.data_dir.join("subtitles").join(item_id.to_string()),
-        )
-        .await?;
-        authorize_file_delete_in_roots(path, &roots).await
+        let mut raw = self
+            .resolve_raw_base_library_policy(library_id, false)
+            .await?;
+        raw.direct_roots
+            .push(self.data_dir.join("subtitles").join(item_id.to_string()));
+        let policy = canonicalize_read_policy(&raw).await?;
+        authorize_file_delete_in_roots(path, &policy.direct_roots).await
     }
 }
 
@@ -660,30 +683,16 @@ async fn resolve_prefix_symlinks(raw_prefix: &str, stop_parents: &[PathBuf]) -> 
     None
 }
 
-/// An opened regular file whose canonical path has been verified via the opened
-/// file descriptor against an explicit list of canonicalized allowed roots.
-#[derive(Debug)]
-pub struct VerifiedLocalFile {
-    pub file: tokio::fs::File,
-    pub metadata: std::fs::Metadata,
-    pub canonical_path: PathBuf,
-}
-
-/// Error classification for opened-FD local file security checks.
-#[derive(Debug)]
-pub enum LocalFileOpenError {
-    /// Relative path, empty allowed roots, or symlink/path escape outside allowed roots.
-    OutsideAllowedRoots(String),
-    /// Missing file or non-regular entry (directory, FIFO, socket, device).
-    NotFound,
-    /// Underlying OS / storage I/O error (e.g. FUSE EIO, EACCES inside authorized root).
-    Io(std::io::Error),
-}
+pub use emby_media::local_file::{
+    LocalFileOpenError, VerifiedLocalFile, open_media_in_policy, open_verified_file_in_policy,
+    open_verified_file_in_roots,
+};
 
 impl From<LocalFileOpenError> for AppError {
     fn from(error: LocalFileOpenError) -> Self {
         match error {
-            LocalFileOpenError::OutsideAllowedRoots(message) => AppError::Forbidden(message),
+            LocalFileOpenError::OutsideAllowedRoots(message)
+            | LocalFileOpenError::PlaylistOrManifest(message) => AppError::Forbidden(message),
             LocalFileOpenError::NotFound => AppError::NotFound("File not found".into()),
             LocalFileOpenError::Io(io_err) => AppError::IoError(io_err),
         }
@@ -692,202 +701,6 @@ impl From<LocalFileOpenError> for AppError {
 
 fn canonical_path_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
-}
-
-#[cfg(unix)]
-fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    a.len() == b.len() && a.modified().ok() == b.modified().ok()
-}
-
-async fn resolve_opened_file_canonical_path(
-    file: &tokio::fs::File,
-    original_path: &Path,
-    opened_meta: &std::fs::Metadata,
-) -> Result<PathBuf, LocalFileOpenError> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
-        if let Ok(resolved) = tokio::fs::read_link(&fd_link).await {
-            if resolved
-                .to_str()
-                .is_some_and(|text| text.ends_with(" (deleted)"))
-            {
-                return Err(LocalFileOpenError::NotFound);
-            }
-            if resolved.is_absolute() {
-                return Ok(resolved);
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = file;
-
-    let canonical = tokio::fs::canonicalize(original_path)
-        .await
-        .map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                LocalFileOpenError::NotFound
-            } else {
-                LocalFileOpenError::Io(err)
-            }
-        })?;
-    let canon_meta = tokio::fs::metadata(&canonical).await.map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            LocalFileOpenError::NotFound
-        } else {
-            LocalFileOpenError::Io(err)
-        }
-    })?;
-    if !same_file_identity(opened_meta, &canon_meta) {
-        return Err(LocalFileOpenError::OutsideAllowedRoots(
-            "File changed during path verification".into(),
-        ));
-    }
-    Ok(canonical)
-}
-
-/// Open `path` for read and verify via the opened file descriptor that:
-/// 1. `path` is absolute and `policy` has at least one allowed root,
-/// 2. the opened object is a regular file (rejecting directories, FIFOs, sockets),
-/// 3. the opened object's kernel-resolved canonical path satisfies `policy.allows`
-///    (blocking leaf symlink escapes, parent symlink escapes, cross-library root
-///    escapes through shared STRM prefixes, and TOCTOU races).
-pub async fn open_verified_file_in_policy(
-    path: &Path,
-    policy: &LocalProbeRootPolicy,
-) -> Result<VerifiedLocalFile, LocalFileOpenError> {
-    if !path.is_absolute() {
-        return Err(LocalFileOpenError::OutsideAllowedRoots(
-            "File path must be absolute".into(),
-        ));
-    }
-
-    // Fast pre-check via stat/canonicalize so missing files (including files
-    // under a removed library directory) return `NotFound` and special files or
-    // out-of-root targets are never even passed to `open()`.
-    let pre_meta = match tokio::fs::metadata(path).await {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err(LocalFileOpenError::NotFound),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            if policy.is_empty() || path_known_outside_policy(path, policy).await {
-                return Err(LocalFileOpenError::OutsideAllowedRoots(
-                    "File path is outside authorized storage roots".into(),
-                ));
-            }
-            return Err(LocalFileOpenError::Io(err));
-        }
-        Err(err) => return Err(LocalFileOpenError::Io(err)),
-    };
-    if !pre_meta.is_file() {
-        return Err(LocalFileOpenError::NotFound);
-    }
-    if policy.is_empty() {
-        return Err(LocalFileOpenError::OutsideAllowedRoots(
-            "No authorized storage roots available".into(),
-        ));
-    }
-    if let Ok(canon) = tokio::fs::canonicalize(path).await
-        && !policy.allows(&canon)
-    {
-        tracing::warn!(
-            path = %path.display(),
-            resolved = %canon.display(),
-            "Rejected local file read outside authorized roots"
-        );
-        return Err(LocalFileOpenError::OutsideAllowedRoots(
-            "File path is outside authorized storage roots".into(),
-        ));
-    }
-
-    let mut options = tokio::fs::File::options();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-
-    let file = match options.open(path).await {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err(LocalFileOpenError::NotFound),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            if path_known_outside_policy(path, policy).await {
-                return Err(LocalFileOpenError::OutsideAllowedRoots(
-                    "File path is outside authorized storage roots".into(),
-                ));
-            }
-            return Err(LocalFileOpenError::Io(err));
-        }
-        Err(err) => return Err(LocalFileOpenError::Io(err)),
-    };
-
-    let metadata = file.metadata().await.map_err(LocalFileOpenError::Io)?;
-    if !metadata.is_file() {
-        return Err(LocalFileOpenError::NotFound);
-    }
-
-    let canonical_path = resolve_opened_file_canonical_path(&file, path, &metadata).await?;
-    if !policy.allows(&canonical_path) {
-        tracing::warn!(
-            path = %path.display(),
-            resolved = %canonical_path.display(),
-            "Rejected local file read outside authorized roots"
-        );
-        return Err(LocalFileOpenError::OutsideAllowedRoots(
-            "File path is outside authorized storage roots".into(),
-        ));
-    }
-
-    Ok(VerifiedLocalFile {
-        file,
-        metadata,
-        canonical_path,
-    })
-}
-
-async fn open_media_in_policy(
-    path: &Path,
-    policy: &LocalProbeRootPolicy,
-) -> AppResult<VerifiedLocalFile> {
-    use emby_media::strm::{LOCAL_HEADER_BYTES, validate_local_media};
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-    validate_local_media(path, &[])?;
-    let mut verified = open_verified_file_in_policy(path, policy).await?;
-    let mut header = Vec::new();
-    (&mut verified.file)
-        .take(LOCAL_HEADER_BYTES)
-        .read_to_end(&mut header)
-        .await?;
-    validate_local_media(&verified.canonical_path, &header)?;
-    verified.file.rewind().await?;
-    Ok(verified)
-}
-
-/// Open `path` for read and verify via the opened file descriptor that it lies
-/// within `allowed_roots`.
-pub async fn open_verified_file_in_roots(
-    path: &Path,
-    allowed_roots: &[PathBuf],
-) -> Result<VerifiedLocalFile, LocalFileOpenError> {
-    let policy = LocalProbeRootPolicy::direct_only(allowed_roots.to_vec());
-    open_verified_file_in_policy(path, &policy).await
-}
-
-async fn path_known_outside_policy(path: &Path, policy: &LocalProbeRootPolicy) -> bool {
-    if let Ok(canon) = tokio::fs::canonicalize(path).await {
-        return !policy.allows(&canon);
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(canon_parent) = tokio::fs::canonicalize(parent).await
-    {
-        return !policy.allows(&canon_parent);
-    }
-    false
 }
 
 /// Authorize a file unlink using parent canonical containment (suitable for
@@ -937,22 +750,6 @@ pub async fn authorize_file_delete_in_roots(
         ));
     }
     Ok(exists.then(|| canon_parent.join(file_name)))
-}
-
-async fn push_canonical_root(out: &mut Vec<PathBuf>, candidate: &Path) -> AppResult<()> {
-    if !candidate.is_absolute() {
-        return Ok(());
-    }
-    match tokio::fs::canonicalize(candidate).await {
-        Ok(canon) => {
-            if !out.contains(&canon) {
-                out.push(canon);
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(AppError::IoError(err)),
-    }
 }
 
 /// Fail-closed parser for the optional library option `AllowedLocalStrmRoots`.
@@ -1132,25 +929,9 @@ pub async fn load_raw_library_read_policy(
 pub async fn canonicalize_read_policy(
     raw: &LocalProbeRootPolicy,
 ) -> AppResult<LocalProbeRootPolicy> {
-    let mut direct_roots = Vec::with_capacity(raw.direct_roots.len());
-    for root in &raw.direct_roots {
-        push_canonical_root(&mut direct_roots, root).await?;
-    }
-    let mut shared_roots = Vec::with_capacity(raw.shared_roots.len());
-    for root in &raw.shared_roots {
-        push_canonical_root(&mut shared_roots, root).await?;
-    }
-    let mut excluded_roots = Vec::with_capacity(raw.excluded_roots.len());
-    if !shared_roots.is_empty() {
-        for root in &raw.excluded_roots {
-            push_canonical_root(&mut excluded_roots, root).await?;
-        }
-    }
-    Ok(LocalProbeRootPolicy {
-        direct_roots,
-        shared_roots,
-        excluded_roots,
-    })
+    emby_media::local_file::canonicalize_read_policy(raw)
+        .await
+        .map_err(AppError::IoError)
 }
 
 /// Load canonicalized authorized read root policy for a library.

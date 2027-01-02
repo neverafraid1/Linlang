@@ -10,7 +10,6 @@ use emby_core::webhook::{UserWebhookKind, WebhookEvent};
 use emby_db::models::{MediaItemRow, UserNotificationRow};
 pub use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +32,8 @@ use super::queue::{
     SeriesGroupKey, TelegramDeliveryJob,
 };
 use super::telegram::batching::{
-    ArchiveBatch, ReadyTelegramJob, RecentSeriesMessage, SeriesBatchKey, TelegramCoalescer,
-    TelegramEnqueueItem, TelegramItemKind,
+    ArchiveBatch, BulkDigestUnit, ReadyTelegramJob, RecentSeriesMessage, SeriesBatchKey,
+    TelegramCoalescer, TelegramEnqueueItem, TelegramItemKind,
 };
 use super::telegram::config::telegram_outbound_policy;
 use super::telegram::dispatch::{
@@ -44,7 +43,7 @@ use super::telegram::dispatch::{
 use super::telegram::rate_limit::ChatThrottle;
 use super::{EndpointTarget, NotificationEndpoint, WebhookTarget};
 use crate::http_client::{HttpClientSnapshot, ProxyHttpClientCache};
-use crate::webhooks::catalog::{DEFAULT_SERVER_NAME, NOTIFIER_KEY};
+use crate::webhooks::catalog::DEFAULT_SERVER_NAME;
 use tokio::time::Instant as Deadline;
 
 const DELIVERY_LOG_CAPACITY: usize = 50;
@@ -65,163 +64,6 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
     "upgrade",
     "proxy-authorization",
 ];
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct WebhookConfig {
-    pub id: Uuid,
-    pub updated_at: DateTime<Utc>,
-    pub friendly_name: String,
-    pub enabled: bool,
-    pub user_id: Option<Uuid>,
-    pub user_ids: HashSet<Uuid>,
-    pub device_ids: HashSet<String>,
-    pub library_ids: HashSet<i64>,
-    pub event_ids: HashSet<String>,
-    pub is_self_notification: bool,
-    pub group_items: bool,
-    pub url: String,
-    pub enable_multipart_form_data: bool,
-    pub custom_headers: HashMap<String, String>,
-}
-
-fn event_filter_dimensions(event_id: &str) -> (bool, bool) {
-    let lower = event_id.to_ascii_lowercase();
-    let user_scoped =
-        lower.starts_with("playback.") || lower.starts_with("item.") || lower.starts_with("user.");
-    let device_scoped = lower.starts_with("playback.")
-        || lower.starts_with("item.")
-        || matches!(
-            lower.as_str(),
-            "user.authenticated" | "user.authenticationfailed"
-        );
-    (user_scoped, device_scoped)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct StoredOptions {
-    #[serde(alias = "url")]
-    url: String,
-    #[serde(alias = "enableMultipartFormData", default = "default_multipart")]
-    enable_multipart_form_data: Value,
-}
-
-fn default_multipart() -> Value {
-    Value::Bool(true)
-}
-
-impl WebhookConfig {
-    /// Validate one complete persisted endpoint before displaying it, copying
-    /// secrets on an edit, or publishing it to the delivery workers.
-    pub fn from_row(row: &UserNotificationRow) -> AppResult<Self> {
-        let invalid =
-            || crate::AppError::InternalError(format!("Invalid stored webhook {}", row.id));
-        if !row.options.is_object() {
-            return Err(invalid());
-        }
-        let options: StoredOptions =
-            serde_json::from_value(row.options.clone()).map_err(|_| invalid())?;
-        let url = options.url;
-        if row.notifier_key != NOTIFIER_KEY
-            || url.trim() != url
-            || validate_webhook_url(&url).is_err()
-            || row
-                .device_ids
-                .iter()
-                .chain(&row.event_ids)
-                .any(|v| v.trim().is_empty())
-        {
-            return Err(invalid());
-        }
-        let enable_multipart_form_data = match options.enable_multipart_form_data {
-            Value::Bool(value) => value,
-            Value::String(value) if value.eq_ignore_ascii_case("false") => false,
-            Value::String(value) if value.eq_ignore_ascii_case("true") => true,
-            _ => return Err(invalid()),
-        };
-        let custom_headers: HashMap<String, String> =
-            serde_json::from_value(row.custom_headers.clone()).map_err(|_| invalid())?;
-        if validate_custom_headers(&custom_headers).map_err(|_| invalid())? != custom_headers {
-            return Err(invalid());
-        }
-
-        Ok(Self {
-            id: row.id,
-            updated_at: row.updated_at,
-            friendly_name: row.friendly_name.clone(),
-            enabled: row.enabled,
-            user_id: row.user_id,
-            user_ids: row.user_ids.iter().copied().collect(),
-            device_ids: row
-                .device_ids
-                .iter()
-                .map(|d| d.trim().to_ascii_lowercase())
-                .collect(),
-            library_ids: row.library_ids.iter().copied().collect(),
-            event_ids: row
-                .event_ids
-                .iter()
-                .map(|e| e.trim().to_ascii_lowercase())
-                .collect(),
-            is_self_notification: row.is_self_notification,
-            group_items: row.group_items,
-            url,
-            enable_multipart_form_data,
-            custom_headers,
-        })
-    }
-
-    pub fn matches_event(
-        &self,
-        event_id: &str,
-        user_id: Option<Uuid>,
-        library_id: Option<i64>,
-        device_id: Option<&str>,
-    ) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if !self.event_ids.contains(&event_id.to_ascii_lowercase()) {
-            return false;
-        }
-        if event_id
-            .split_once('.')
-            .is_some_and(|(category, _)| category.eq_ignore_ascii_case("archive"))
-            && library_id.is_none()
-        {
-            return false;
-        }
-        let (user_scoped, device_scoped) = event_filter_dimensions(event_id);
-        if user_scoped || user_id.is_some() {
-            if self.is_self_notification {
-                if user_id.is_none() || self.user_id != user_id {
-                    return false;
-                }
-            } else if !self.user_ids.is_empty()
-                && !user_id.is_some_and(|ev_user_id| self.user_ids.contains(&ev_user_id))
-            {
-                return false;
-            }
-        }
-        if library_id.is_some_and(|id| !self.matches_library(id)) {
-            return false;
-        }
-        let normalized_device = device_id
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(str::to_ascii_lowercase);
-        let device_blocked = (device_scoped || normalized_device.is_some())
-            && !self.device_ids.is_empty()
-            && !normalized_device
-                .as_deref()
-                .is_some_and(|ev_device| self.device_ids.contains(ev_device));
-        !device_blocked
-    }
-
-    fn matches_library(&self, library_id: i64) -> bool {
-        self.library_ids.is_empty() || self.library_ids.contains(&library_id)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mutation {
@@ -337,12 +179,12 @@ impl DispatchState {
         let ext_ep = self.coalescer.endpoint_pending_units(id);
         let ext_global = self.coalescer.pending_units();
         match ready {
-            ReadyTelegramJob::SeriesBatch {
+            ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
                 library_id,
                 series_entity_id,
                 version_ids,
                 overflow_count,
-            } => self.queues.push_or_merge_telegram_series(
+            }) => self.queues.push_or_merge_telegram_series(
                 SeriesBatchKey {
                     endpoint_id: id,
                     updated_at: rev,
@@ -1083,22 +925,27 @@ impl WebhookService {
         live: bool,
     ) -> Result<reqwest::Response, (&'static str, bool)> {
         let url = validate_webhook_url(&webhook.url).map_err(|_| ("Invalid webhook URL", false))?;
-        let headers = build_header_map(&webhook.custom_headers)
-            .map_err(|_| ("Invalid webhook headers", false))?;
         let client = self.http_client(&url).await?;
-        let mut req = client.post(url).headers(headers);
+        let mut req = client.post(url);
+        if !webhook.header_map.is_empty() {
+            req = req.headers(webhook.header_map.clone());
+        }
         if webhook.enable_multipart_form_data {
-            let part = reqwest::multipart::Part::text(body.json.clone())
-                .mime_str("application/json; charset=utf-8")
-                .map_err(|_| ("Cannot encode multipart webhook", false))?;
+            let len = body.json.len() as u64;
+            let part = reqwest::multipart::Part::stream_with_length(
+                reqwest::Body::from(body.json.clone()),
+                len,
+            )
+            .mime_str("application/json; charset=utf-8")
+            .map_err(|_| ("Cannot encode multipart webhook", false))?;
             req = req.multipart(reqwest::multipart::Form::new().part("data", part));
         } else {
             req = req
                 .header(
                     reqwest::header::CONTENT_TYPE,
-                    "application/json; charset=utf-8",
+                    HeaderValue::from_static("application/json; charset=utf-8"),
                 )
-                .body(body.json.clone());
+                .body(reqwest::Body::from(body.json.clone()));
         }
         if live
             && self
@@ -1236,7 +1083,7 @@ impl WebhookService {
                 };
                 build_playback_payload(
                     kind,
-                    &row,
+                    row,
                     load_user_dto(&self.db, user_id).await?,
                     load_session_dto(&self.db, session_id).await?,
                     PlaybackDetails {
@@ -1265,7 +1112,7 @@ impl WebhookService {
                 };
                 build_user_data_payload(
                     kind,
-                    &row,
+                    row,
                     load_user_dto(&self.db, Some(user_id)).await?,
                     is_favorite,
                     &server_name,
@@ -1369,9 +1216,9 @@ impl WebhookService {
         let server_name = current_server_name(self).await;
         let server_id = &self.server_id;
         let payload = if count == 1 {
-            build_library_new_item_payload(&row, &server_name, server_id)
+            build_library_new_item_payload(row, &server_name, server_id)
         } else {
-            build_group_payload(&row, count, &server_name, server_id)
+            build_group_payload(row, count, &server_name, server_id)
         };
         if let Some(body) = EncodedPayload::new(&payload) {
             state.queues.push(
@@ -1429,20 +1276,24 @@ fn telegram_room(state: &DispatchState, id: Uuid) -> bool {
     )
 }
 
-fn enqueue_telegram_item(
-    state: &mut DispatchState,
-    subscribers: &[Arc<NotificationEndpoint>],
-    row: &MediaItemRow,
-) {
-    let Some(item_type) = TelegramItemKind::from_media_type(&row.r#type) else {
-        return;
-    };
-    let item = TelegramEnqueueItem {
+fn telegram_item_from_row(row: &MediaItemRow) -> Option<TelegramEnqueueItem> {
+    let item_type = TelegramItemKind::from_media_type(&row.r#type)?;
+    Some(TelegramEnqueueItem {
         version_id: row.id,
         entity_id: row.entity_id,
         library_id: row.library_id,
         item_type,
         series_entity_id: row.series_entity_id,
+    })
+}
+
+fn enqueue_telegram_item(
+    state: &mut DispatchState,
+    subscribers: &[Arc<NotificationEndpoint>],
+    item: Option<TelegramEnqueueItem>,
+) {
+    let Some(item) = item else {
+        return;
     };
     let now = Deadline::now();
     for endpoint in subscribers {
@@ -1459,29 +1310,39 @@ fn enqueue_telegram_item(
 fn enqueue_webhook_item(
     state: &mut DispatchState,
     subscribers: &[Arc<NotificationEndpoint>],
-    row: &MediaItemRow,
+    row: MediaItemRow,
     server_name: &str,
     server_id: &str,
 ) {
+    let row_id = row.id;
+    let row_library_id = row.library_id;
+    let group_series_id = (row.r#type == "Episode").then_some(row.series_id).flatten();
+    let mut row = Some(row);
     let mut direct = None;
     for cfg in subscribers {
         if cfg.group_items
-            && row.r#type == "Episode"
-            && let Some(series_id) = row.series_id
+            && let Some(series_id) = group_series_id
         {
             let key = SeriesGroupKey {
                 endpoint_id: cfg.id,
                 updated_at: cfg.updated_at,
-                library_id: row.library_id,
+                library_id: row_library_id,
                 series_id,
             };
             state
                 .queues
-                .group(&mut state.groups, key, row.id, &state.coalescer);
+                .group(&mut state.groups, key, row_id, &state.coalescer);
             continue;
         }
         let body = direct.get_or_insert_with(|| {
-            EncodedPayload::new(&build_library_new_item_payload(row, server_name, server_id))
+            row.take()
+                .and_then(|item| {
+                    EncodedPayload::new(&build_library_new_item_payload(
+                        item,
+                        server_name,
+                        server_id,
+                    ))
+                })
                 .map(Arc::new)
         });
         if let Some(body) = body {
@@ -1535,8 +1396,9 @@ async fn enqueue_new_items(
             }
         };
         for row in rows {
-            enqueue_webhook_item(state, webhooks, &row, &server_name, &service.server_id);
-            enqueue_telegram_item(state, telegram, &row);
+            let telegram_item = telegram_item_from_row(&row);
+            enqueue_webhook_item(state, webhooks, row, &server_name, &service.server_id);
+            enqueue_telegram_item(state, telegram, telegram_item);
         }
     }
 }
@@ -1855,7 +1717,7 @@ pub fn validate_custom_headers(
     Ok(clean)
 }
 
-fn build_header_map(headers: &HashMap<String, String>) -> Result<HeaderMap, String> {
+pub(super) fn build_header_map(headers: &HashMap<String, String>) -> Result<HeaderMap, String> {
     let validated = validate_custom_headers(headers)?;
     let mut map = HeaderMap::new();
     for (name, value) in validated {
@@ -1884,7 +1746,7 @@ pub fn redact_webhook_url(raw: &str) -> String {
 
 #[cfg(test)]
 pub(super) fn sample_config() -> NotificationEndpoint {
-    WebhookConfig {
+    NotificationEndpoint {
         id: Uuid::new_v4(),
         updated_at: Utc::now(),
         friendly_name: "Test".into(),
@@ -1899,11 +1761,13 @@ pub(super) fn sample_config() -> NotificationEndpoint {
             .collect(),
         is_self_notification: false,
         group_items: true,
-        url: "http://192.168.1.10:3000/api/v1/webhook/?token=secret".into(),
-        enable_multipart_form_data: true,
-        custom_headers: HashMap::new(),
+        target: EndpointTarget::Webhook(WebhookTarget {
+            url: "http://192.168.1.10:3000/api/v1/webhook/?token=secret".into(),
+            enable_multipart_form_data: true,
+            custom_headers: HashMap::new(),
+            header_map: HeaderMap::new(),
+        }),
     }
-    .into()
 }
 
 #[cfg(test)]
@@ -1962,6 +1826,8 @@ mod tests {
     };
     use emby_core::webhook::{ItemUserDataWebhookKind, PlaybackWebhookKind};
 
+    use serde_json::Value;
+
     fn review_event(library_id: i64, task: u128) -> WebhookEvent {
         WebhookEvent::ArchiveNeedsConfirmation {
             library_id,
@@ -2012,7 +1878,7 @@ mod tests {
             let Some(DeliveryJob::Webhook(body)) = http_jobs.next() else {
                 panic!("missing committed wash")
             };
-            let payload: Value = serde_json::from_str(&body.json)?;
+            let payload: Value = serde_json::from_slice(&body.json)?;
             let item = &payload["Item"];
             assert_eq!(item["Id"], "11");
             assert_eq!(item["CommittedContentRevision"], revision);
@@ -2352,7 +2218,11 @@ mod tests {
         assert_eq!(jobs.len(), 2);
         assert_ne!(jobs[0].edit_key(&ep), jobs[1].edit_key(&ep));
         assert!(jobs.iter().any(|job| matches!(
-            job, TelegramDeliveryJob::SeriesBatch { version_ids, .. } if version_ids == &[11, 12]
+            job,
+            TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
+                version_ids,
+                ..
+            })) if version_ids == &[11, 12]
         )));
         assert!(jobs.iter().any(|job| matches!(
             job, TelegramDeliveryJob::Archive(batch) if batch.series_message(None, Deadline::now()).total_count == 2
@@ -2542,7 +2412,9 @@ mod tests {
         assert!(matches!(
             jobs.next(),
             Some(DeliveryJob::Telegram {
-                job: TelegramDeliveryJob::SeriesBatch { version_ids, .. },
+                job: TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(
+                    BulkDigestUnit::SeriesBatch { version_ids, .. }
+                )),
                 ..
             }) if version_ids.as_slice() == [11, 12]
         ));
@@ -2550,7 +2422,9 @@ mod tests {
             assert!(matches!(
                 jobs.next(),
                 Some(DeliveryJob::Telegram {
-                    job: TelegramDeliveryJob::Movie { version_id, .. },
+                    job: TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(
+                        BulkDigestUnit::Movie { version_id, .. }
+                    )),
                     ..
                 }) if *version_id == id
             ));

@@ -3,7 +3,9 @@
 use super::{
     LocalProbeRootPolicy, MEDIA_PROBE_TIMEOUT, MediaError, MediaFacts, MediaResult, probe_sync,
 };
-use std::io::ErrorKind;
+use crate::local_file::{
+    LocalFileOpenError, canonicalize_read_policy_sync, open_media_in_policy_sync,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -19,193 +21,18 @@ enum Reply {
     Failed(String),
 }
 
-enum WorkerAuthError {
-    Forbidden(String),
-    Missing,
-    Io(std::io::Error),
-}
-
-// runtime-guard: allow-blocking(isolated-probe-subprocess)
-fn push_canonical_root_sync(out: &mut Vec<PathBuf>, candidate: &Path) -> std::io::Result<()> {
-    if !candidate.is_absolute() {
-        return Ok(());
-    }
-    match std::fs::canonicalize(candidate) {
-        Ok(canon) => {
-            if !out.contains(&canon) {
-                out.push(canon);
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-// runtime-guard: allow-blocking(isolated-probe-subprocess)
-fn canonicalize_policy_sync(raw: &LocalProbeRootPolicy) -> std::io::Result<LocalProbeRootPolicy> {
-    let mut direct_roots = Vec::with_capacity(raw.direct_roots.len());
-    for root in &raw.direct_roots {
-        push_canonical_root_sync(&mut direct_roots, root)?;
-    }
-    let mut shared_roots = Vec::with_capacity(raw.shared_roots.len());
-    for root in &raw.shared_roots {
-        push_canonical_root_sync(&mut shared_roots, root)?;
-    }
-    let mut excluded_roots = Vec::with_capacity(raw.excluded_roots.len());
-    if !shared_roots.is_empty() {
-        for root in &raw.excluded_roots {
-            push_canonical_root_sync(&mut excluded_roots, root)?;
-        }
-    }
-    Ok(LocalProbeRootPolicy {
-        direct_roots,
-        shared_roots,
-        excluded_roots,
-    })
-}
-
-#[cfg(unix)]
-fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    a.len() == b.len() && a.modified().ok() == b.modified().ok()
-}
-
-// runtime-guard: allow-blocking(isolated-probe-subprocess)
-fn path_known_outside_policy_sync(path: &Path, policy: &LocalProbeRootPolicy) -> bool {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return !policy.allows(&canon);
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(canon_parent) = std::fs::canonicalize(parent)
-    {
-        return !policy.allows(&canon_parent);
-    }
-    false
-}
-
-// runtime-guard: allow-blocking(isolated-probe-subprocess)
-fn resolve_opened_fd_canonical_sync(
-    file: &std::fs::File,
-    original_path: &Path,
-    opened_meta: &std::fs::Metadata,
-) -> Result<PathBuf, WorkerAuthError> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
-        if let Ok(resolved) = std::fs::read_link(&fd_link) {
-            if resolved
-                .to_str()
-                .is_some_and(|text| text.ends_with(" (deleted)"))
-            {
-                return Err(WorkerAuthError::Missing);
-            }
-            if resolved.is_absolute() {
-                return Ok(resolved);
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = file;
-
-    let canonical = std::fs::canonicalize(original_path).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            WorkerAuthError::Missing
-        } else {
-            WorkerAuthError::Io(err)
-        }
-    })?;
-    let canon_meta = std::fs::metadata(&canonical).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            WorkerAuthError::Missing
-        } else {
-            WorkerAuthError::Io(err)
-        }
-    })?;
-    if !same_file_identity(opened_meta, &canon_meta) {
-        return Err(WorkerAuthError::Forbidden(
-            "File changed during path verification".into(),
-        ));
-    }
-    Ok(canonical)
-}
-
 // runtime-guard: allow-blocking(isolated-probe-subprocess)
 fn authorize_local_probe_target_sync(
     path: &Path,
     raw_policy: &LocalProbeRootPolicy,
-) -> Result<PathBuf, WorkerAuthError> {
+) -> Result<PathBuf, LocalFileOpenError> {
     if !path.is_absolute() {
-        return Err(WorkerAuthError::Forbidden(
+        return Err(LocalFileOpenError::OutsideAllowedRoots(
             "File path must be absolute".into(),
         ));
     }
-    let policy = canonicalize_policy_sync(raw_policy).map_err(WorkerAuthError::Io)?;
-    let pre_meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err(WorkerAuthError::Missing),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            if policy.is_empty() || path_known_outside_policy_sync(path, &policy) {
-                return Err(WorkerAuthError::Forbidden(
-                    "File path is outside authorized storage roots".into(),
-                ));
-            }
-            return Err(WorkerAuthError::Io(err));
-        }
-        Err(err) => return Err(WorkerAuthError::Io(err)),
-    };
-    if !pre_meta.is_file() {
-        return Err(WorkerAuthError::Missing);
-    }
-    if policy.is_empty() {
-        return Err(WorkerAuthError::Forbidden(
-            "No authorized storage roots available".into(),
-        ));
-    }
-    if let Ok(canon) = std::fs::canonicalize(path)
-        && !policy.allows(&canon)
-    {
-        return Err(WorkerAuthError::Forbidden(
-            "File path is outside authorized storage roots".into(),
-        ));
-    }
-
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err(WorkerAuthError::Missing),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            if path_known_outside_policy_sync(path, &policy) {
-                return Err(WorkerAuthError::Forbidden(
-                    "File path is outside authorized storage roots".into(),
-                ));
-            }
-            return Err(WorkerAuthError::Io(err));
-        }
-        Err(err) => return Err(WorkerAuthError::Io(err)),
-    };
-    let opened_meta = file.metadata().map_err(WorkerAuthError::Io)?;
-    if !opened_meta.is_file() {
-        return Err(WorkerAuthError::Missing);
-    }
-    let canonical_path = resolve_opened_fd_canonical_sync(&file, path, &opened_meta)?;
-    if !policy.allows(&canonical_path) {
-        return Err(WorkerAuthError::Forbidden(
-            "File path is outside authorized storage roots".into(),
-        ));
-    }
-    crate::strm::validate_local_media(path, &[])
-        .and_then(|()| super::native::validate_probe_file(&canonical_path, file))
-        .map_err(|error| match error {
-            MediaError::IoError(error) => WorkerAuthError::Io(error),
-            other => WorkerAuthError::Forbidden(other.to_string()),
-        })?;
-    Ok(canonical_path)
+    let policy = canonicalize_read_policy_sync(raw_policy)?;
+    Ok(open_media_in_policy_sync(path, &policy)?.canonical_path)
 }
 
 fn load_probe_auth_policy_from_env() -> Result<Option<LocalProbeRootPolicy>, String> {
@@ -231,15 +58,18 @@ pub fn run_local_probe_worker() -> Result<(), String> {
     let probe_path = match load_probe_auth_policy_from_env() {
         Ok(Some(policy)) => match authorize_local_probe_target_sync(Path::new(&path), &policy) {
             Ok(canonical) => canonical.to_string_lossy().into_owned(),
-            Err(WorkerAuthError::Forbidden(reason)) => {
+            Err(
+                LocalFileOpenError::OutsideAllowedRoots(reason)
+                | LocalFileOpenError::PlaylistOrManifest(reason),
+            ) => {
                 return serde_json::to_writer(std::io::stdout().lock(), &Reply::Forbidden(reason))
                     .map_err(|e| e.to_string());
             }
-            Err(WorkerAuthError::Missing) => {
+            Err(LocalFileOpenError::NotFound) => {
                 return serde_json::to_writer(std::io::stdout().lock(), &Reply::Missing)
                     .map_err(|e| e.to_string());
             }
-            Err(WorkerAuthError::Io(err)) => {
+            Err(LocalFileOpenError::Io(err)) => {
                 return serde_json::to_writer(
                     std::io::stdout().lock(),
                     &Reply::Failed(err.to_string()),
@@ -375,7 +205,7 @@ mod tests {
         let policy = LocalProbeRootPolicy::direct_only(vec![dir.path().to_path_buf()]);
         assert!(matches!(
             authorize_local_probe_target_sync(&movie, &policy),
-            Err(WorkerAuthError::Forbidden(_))
+            Err(LocalFileOpenError::PlaylistOrManifest(_))
         ));
         Ok(())
     }
@@ -407,6 +237,11 @@ mod tests {
         let escaping_link = lib_b.join("escape.mkv");
         std::os::unix::fs::symlink(&secret_file, &escaping_link).unwrap();
 
+        let fifo = lib_b.join("pipe.mkv");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our owned tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
         let policy = LocalProbeRootPolicy {
             direct_roots: vec![lib_b.clone()],
             shared_roots: vec![cd2_root.clone()],
@@ -417,19 +252,23 @@ mod tests {
         assert!(authorize_local_probe_target_sync(&shared_file, &policy).is_ok());
         assert!(matches!(
             authorize_local_probe_target_sync(&lib_a_file, &policy),
-            Err(WorkerAuthError::Forbidden(_))
+            Err(LocalFileOpenError::OutsideAllowedRoots(_))
         ));
         assert!(matches!(
             authorize_local_probe_target_sync(&escaping_link, &policy),
-            Err(WorkerAuthError::Forbidden(_))
+            Err(LocalFileOpenError::OutsideAllowedRoots(_))
         ));
         assert!(matches!(
             authorize_local_probe_target_sync(&lib_b.join("missing.mkv"), &policy),
-            Err(WorkerAuthError::Missing)
+            Err(LocalFileOpenError::NotFound)
         ));
         assert!(matches!(
             authorize_local_probe_target_sync(&lib_b, &policy),
-            Err(WorkerAuthError::Missing)
+            Err(LocalFileOpenError::NotFound)
+        ));
+        assert!(matches!(
+            authorize_local_probe_target_sync(&fifo, &policy),
+            Err(LocalFileOpenError::NotFound)
         ));
     }
 }

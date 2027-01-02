@@ -1293,3 +1293,69 @@ async fn read_bounded_local_image_rejects_non_regular_files_after_fd_open_on_uni
         );
     }
 }
+
+#[test]
+fn prepare_effective_render_config_resolves_without_mutating_or_dropping_siblings() {
+    let mut cfg = CoverGeneratorConfig {
+        default_output_format: CoverImageFormat::Jpeg,
+        excluded_target_keys: vec!["library:5".into()],
+        ..CoverGeneratorConfig::default()
+    };
+    cfg.targets.insert(
+        "library:5".into(),
+        CoverTargetConfig {
+            template: Some(CoverTemplate::LayeredFan),
+            pinned_item_ids: vec![11, 12],
+            excluded: true,
+            ..CoverTargetConfig::default()
+        },
+    );
+
+    let no_override =
+        prepare_effective_render_config(&cfg, CoverTargetKind::Library, 5, "华语电影", None);
+    assert!(no_override.saved_overrides.is_none());
+    assert_eq!(no_override.resolved.template, CoverTemplate::LayeredFan);
+    assert_eq!(no_override.resolved.subtitle, "CHINESE MOVIES");
+    assert_eq!(no_override.resolved.pinned_item_ids, vec![11, 12]);
+    assert!(no_override.resolved.excluded);
+
+    let title_only = CoverOverrideParams {
+        target_key: "library:5".into(),
+        template: None,
+        aspect_ratio: None,
+        title: Some("自定义标题".into()),
+        subtitle: None,
+        font: None,
+        english_font: None,
+        font_scale: None,
+        selection_mode: None,
+        color_mode: None,
+        bg_color: None,
+        output_format: Some(CoverImageFormat::Webp),
+        pinned_item_ids: None,
+        excluded_item_ids: Some(vec![12, 99]),
+        random_seed: None,
+    };
+    let with_override = prepare_effective_render_config(
+        &cfg,
+        CoverTargetKind::Library,
+        5,
+        "华语电影",
+        Some(&title_only),
+    );
+    assert_eq!(with_override.resolved.title, "自定义标题");
+    // Title-only override freezes the original default subtitle instead of MEDIA LIBRARY.
+    assert_eq!(with_override.resolved.subtitle, "CHINESE MOVIES");
+    assert_eq!(with_override.resolved.output_format, CoverImageFormat::Webp);
+    // Pinned ID 12 wins over excluded ID 12 after normalization.
+    assert_eq!(with_override.resolved.pinned_item_ids, vec![11, 12]);
+    assert_eq!(with_override.resolved.excluded_item_ids, vec![99]);
+    assert!(with_override.resolved.excluded);
+    assert_eq!(
+        with_override
+            .saved_overrides
+            .as_ref()
+            .and_then(|ov| ov.subtitle.as_deref()),
+        Some("CHINESE MOVIES")
+    );
+}

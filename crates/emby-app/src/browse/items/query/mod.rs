@@ -35,8 +35,8 @@ use super::projection::{
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
 use crate::browse::access::{
-    UserAccessContext, authorized_item_path_user_id, parse_emby_query_user_id, require_admin,
-    require_item_access, visible_library_ids,
+    UserAccessContext, authorized_item_path_user_id, authorized_optional_query_user_id,
+    authorized_query_user_id, require_admin, require_item_access, visible_library_ids,
 };
 use crate::browse::parent::{
     ResolvedParent, apply_parent_or_library_filter_detailed, resolve_box_set_parent_scope,
@@ -49,14 +49,11 @@ use crate::resource_ids::{
 };
 use emby_catalog::SearchSortFlags;
 use emby_catalog::feeds::{ResumePage, latest_item_types, resume_item_page};
-use emby_catalog::user_data::attach_user_data;
-use emby_catalog::{
-    item_dto::stable_numeric_id,
-    people::{
-        allows_virtual_people, excluded_person_ids, find_person_item_dto_for_user,
-        person_record_from_stored, person_record_to_dto, virtual_people_page,
-    },
+use emby_catalog::people::{
+    allows_virtual_people, excluded_person_ids, find_person_item_dto_for_user,
+    person_record_from_stored, person_record_to_dto, virtual_people_page,
 };
+use emby_catalog::user_data::attach_user_data;
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ItemsQuery {
@@ -420,56 +417,76 @@ fn playlist_sort_key(name: &str, enable_pinyin_sort: bool) -> String {
     }
 }
 
-fn playlist_name_matches_bounds(name: &str, q: &ItemsQuery, enable_pinyin_sort: bool) -> bool {
-    let sort_key = playlist_sort_key(name, enable_pinyin_sort);
-    if let Some(prefix) = q
-        .name_starts_with
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let matched = if enable_pinyin_sort && prefix == "#" {
-            !sort_key
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphabetic())
-        } else {
-            sort_key.starts_with(&prefix.to_lowercase())
-        };
-        if !matched {
-            return false;
-        }
-    }
-    if let Some(bound) = q
-        .name_starts_with_or_greater
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && sort_key < playlist_sort_key(bound, enable_pinyin_sort)
-    {
-        return false;
-    }
-    if let Some(bound) = q
-        .name_less_than
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && sort_key >= playlist_sort_key(bound, enable_pinyin_sort)
-    {
-        return false;
-    }
-    true
+enum PlaylistPrefixBound {
+    NonAlphabetic,
+    Prefix(String),
 }
 
-fn playlist_has_name_bounds(q: &ItemsQuery) -> bool {
-    [
-        q.name_starts_with.as_deref(),
-        q.name_starts_with_or_greater.as_deref(),
-        q.name_less_than.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|v| !v.trim().is_empty())
+struct PlaylistNameBounds {
+    starts_with: Option<PlaylistPrefixBound>,
+    min_sort_key: Option<String>,
+    max_sort_key: Option<String>,
+    enable_pinyin_sort: bool,
+}
+
+impl PlaylistNameBounds {
+    fn from_query(q: &ItemsQuery, enable_pinyin_sort: bool) -> Option<Self> {
+        fn non_empty(opt: Option<&str>) -> Option<&str> {
+            opt.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let starts_with = non_empty(q.name_starts_with.as_deref()).map(|prefix| {
+            if enable_pinyin_sort && prefix == "#" {
+                PlaylistPrefixBound::NonAlphabetic
+            } else {
+                PlaylistPrefixBound::Prefix(prefix.to_lowercase())
+            }
+        });
+        let min_sort_key = non_empty(q.name_starts_with_or_greater.as_deref())
+            .map(|bound| playlist_sort_key(bound, enable_pinyin_sort));
+        let max_sort_key = non_empty(q.name_less_than.as_deref())
+            .map(|bound| playlist_sort_key(bound, enable_pinyin_sort));
+        if starts_with.is_none() && min_sort_key.is_none() && max_sort_key.is_none() {
+            return None;
+        }
+        Some(Self {
+            starts_with,
+            min_sort_key,
+            max_sort_key,
+            enable_pinyin_sort,
+        })
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        let sort_key = playlist_sort_key(name, self.enable_pinyin_sort);
+        if let Some(ref prefix) = self.starts_with {
+            let matched = match prefix {
+                PlaylistPrefixBound::NonAlphabetic => !sort_key
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic()),
+                PlaylistPrefixBound::Prefix(lower_prefix) => sort_key.starts_with(lower_prefix),
+            };
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(ref min_key) = self.min_sort_key
+            && &sort_key < min_key
+        {
+            return false;
+        }
+        if let Some(ref max_key) = self.max_sort_key
+            && &sort_key >= max_key
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+fn playlist_name_matches_bounds(name: &str, q: &ItemsQuery, enable_pinyin_sort: bool) -> bool {
+    PlaylistNameBounds::from_query(q, enable_pinyin_sort).is_none_or(|b| b.matches(name))
 }
 
 async fn playlist_membership_filter(
@@ -601,18 +618,15 @@ async fn execute_playlist_items_query(
     if versions.as_ref().is_some_and(Vec::is_empty) {
         return Ok(empty_items_value());
     }
-    let bounds = |name: &str| playlist_name_matches_bounds(name, q, flags.enable_pinyin_sort);
+    let precomputed_bounds = PlaylistNameBounds::from_query(q, flags.enable_pinyin_sort);
+    let bounds = |name: &str| precomputed_bounds.as_ref().is_none_or(|b| b.matches(name));
     let (rows, total) = emby_catalog::playlists::folders(
         &state.db,
         flags,
         emby_catalog::playlists::FolderQuery {
             owner_user_id: ctx.visibility_user_id,
             authorized_versions: versions.as_deref(),
-            name_filter: if playlist_has_name_bounds(q) {
-                Some(&bounds)
-            } else {
-                None
-            },
+            name_filter: precomputed_bounds.is_some().then_some(&bounds),
             start_index: q.start_index.unwrap_or(0),
             limit: q.limit,
             requested_ids: &request.ids.resources,
@@ -1187,15 +1201,8 @@ pub async fn query_items(
     // every downstream branch so it cannot subtly suppress virtual people or
     // change pagination while appearing to be ignored.
     q.library_id = None;
-    let requested_user_id = parse_emby_query_user_id(q.user_id.as_deref())?;
-    if let Some(user_id) = requested_user_id
-        && !auth.is_admin
-        && auth.user_id != user_id
-    {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's items".into(),
-        ));
-    }
+    let requested_user_id =
+        authorized_optional_query_user_id(&auth, q.user_id.as_deref(), "items")?;
     execute_items_query(
         &state,
         ItemsQueryContext {
@@ -1215,15 +1222,7 @@ pub async fn get_item_counts(
     auth: AuthenticatedUser,
     q: ItemCountsQuery,
 ) -> AppResult<Value> {
-    let user_id = parse_emby_query_user_id(q.user_id.as_deref())?;
-    if let Some(user_id) = user_id
-        && !auth.is_admin
-        && auth.user_id != user_id
-    {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's item counts".into(),
-        ));
-    }
+    let user_id = authorized_optional_query_user_id(&auth, q.user_id.as_deref(), "item counts")?;
     if q.is_favorite.is_some() && user_id.is_none() {
         return Err(AppError::FavoriteCountsWithoutUser);
     }
@@ -1288,12 +1287,7 @@ pub async fn get_item_prefixes(
     q: ItemsQuery,
 ) -> AppResult<Value> {
     let pool = &state.db;
-    let user_id = parse_emby_query_user_id(q.user_id.as_deref())?.unwrap_or(auth.user_id);
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot access another user's item prefixes".into(),
-        ));
-    }
+    let user_id = authorized_query_user_id(&auth, q.user_id.as_deref(), "item prefixes")?;
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let recursive = q.recursive.unwrap_or(true);
     let include_types = normalize_prefix_include_types(q.include_item_types.as_deref());
@@ -1508,6 +1502,16 @@ mod query_unit_tests {
             &hash_q,
             false
         ));
+
+        let range_q = ItemsQuery {
+            name_starts_with_or_greater: Some("B".into()),
+            name_less_than: Some("M".into()),
+            ..Default::default()
+        };
+        assert!(!playlist_name_matches_bounds("Alpha", &range_q, false));
+        assert!(playlist_name_matches_bounds("Bravo", &range_q, false));
+        assert!(playlist_name_matches_bounds("Lima", &range_q, false));
+        assert!(!playlist_name_matches_bounds("Mike", &range_q, false));
 
         // Unavailable media/metadata predicates exclude playlists fail-closed.
         let hd_q = ItemsQuery {

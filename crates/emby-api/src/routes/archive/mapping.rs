@@ -23,6 +23,16 @@ pub(super) fn decode<T: DeserializeOwned>(data: Value) -> ApiResult<T> {
     })
 }
 
+fn decode_str<T: DeserializeOwned>(raw: &str) -> ApiResult<T> {
+    use serde::de::{IntoDeserializer, value::Error as ValueError};
+    T::deserialize(IntoDeserializer::<ValueError>::into_deserializer(raw)).map_err(|_| {
+        ApiError::InternalError(format!(
+            "Invalid archive document for {}",
+            std::any::type_name::<T>()
+        ))
+    })
+}
+
 // Domain documents and wire types share a JSON schema, without an emby-dto
 // dependency on the archive engine. A schema mismatch is a server error.
 pub(super) fn convert<T: DeserializeOwned>(data: impl Serialize) -> ApiResult<T> {
@@ -178,9 +188,9 @@ pub(super) fn job_view(row: ArchiveJobRow) -> ApiResult<ArchiveJob> {
         source_mtime: row.source_mtime,
         first_seen_at: row.first_seen_at,
         observe_after_at: row.observe_after_at,
-        status: decode(Value::String(row.status))?,
+        status: decode_str(&row.status)?,
         decision: row.decision,
-        media_type: row.media_type.map(convert).transpose()?,
+        media_type: row.media_type.as_deref().map(decode_str).transpose()?,
         provider_ids: row.provider_ids.map(decode).transpose()?,
         season_number: row.season_number,
         episode_start: row.episode_start,

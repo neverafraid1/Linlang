@@ -1,8 +1,5 @@
 //! Admin CRUD, sync and presets for external lists.
-use crate::{
-    access::{AdminUser, require_admin_layer},
-    error::ApiResult,
-};
+use crate::{access::require_admin_layer, error::ApiResult};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -42,20 +39,17 @@ pub fn router() -> Router<LibraryAdmin> {
 }
 async fn list_external_lists(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
 ) -> ApiResult<Json<ExternalListListResponse>> {
     Ok(Json(admin::list_external_lists(&state).await?))
 }
 async fn create_external_list(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Json(body): Json<CreateExternalListRequest>,
 ) -> ApiResult<Json<ExternalListDto>> {
     Ok(Json(admin::create_external_list(&state, body).await?))
 }
 async fn update_external_list(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Path(id_str): Path<String>,
     Json(body): Json<UpdateExternalListRequest>,
 ) -> ApiResult<Json<ExternalListDto>> {
@@ -65,7 +59,6 @@ async fn update_external_list(
 }
 async fn delete_external_list(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Path(id_str): Path<String>,
     Query(q): Query<DeleteExternalListQuery>,
 ) -> ApiResult<impl IntoResponse> {
@@ -74,16 +67,13 @@ async fn delete_external_list(
 }
 async fn sync_external_list_handler(
     State(state): State<LibraryAdmin>,
-    _admin: AdminUser,
     Path(id_str): Path<String>,
 ) -> ApiResult<Json<ExternalListSyncResponse>> {
     Ok(Json(
         admin::sync_external_list_handler(&state, id_str).await?,
     ))
 }
-async fn get_external_list_presets(
-    _admin: AdminUser,
-) -> ApiResult<Json<ExternalListPresetsResponse>> {
+async fn get_external_list_presets() -> ApiResult<Json<ExternalListPresetsResponse>> {
     Ok(Json(admin::get_external_list_presets()?))
 }
 

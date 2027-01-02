@@ -388,25 +388,6 @@ impl ItemQuery {
         shift_pg_placeholders_impl(sql, offset)
     }
 
-    /// Expands an unbounded pure virtual-library query into its visible
-    /// playable entity IDs inside SQL (direct non-folders plus playable
-    /// episodes under matched Series/Seasons) without materializing the outer
-    /// catalog IDs in application memory.
-    pub async fn expand_playable_entity_ids(
-        &self,
-        pool: &PgPool,
-        visible_library_ids: &[i64],
-        policy: crate::repo::VisibilityPolicy<'_>,
-    ) -> DbResult<Vec<i64>> {
-        super::lookup::expand_playable_scope_for_virtual_query(
-            pool,
-            self,
-            visible_library_ids,
-            policy,
-        )
-        .await
-    }
-
     /// Expands an unbounded pure virtual-library query into only the entity IDs
     /// that are both playable within the virtual library and currently
     /// resumable for `user_id`, pushing the virtual rule into PostgreSQL as a

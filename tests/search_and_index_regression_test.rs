@@ -404,27 +404,33 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     );
 
     // Taxonomy search returns the matching profile and the scoped count together.
-    let tax_on = emby_db::repo::taxonomy::list_person_page_scoped(
-        &pool,
-        &["Movie"],
-        &[lib_id],
-        None,
-        None,
-        true,
-        None,
-        None,
-        false,
-        None,
-        Some("zxc"),
-        true,
-        false,
-        0,
-        20,
-        Default::default(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let lib_scope = [lib_id];
+    let tax_scope = emby_db::repo::taxonomy::TaxonomyScope {
+        visible_library_ids: &lib_scope,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        policy: Default::default(),
+        entity_scope: emby_db::repo::taxonomy::EntityScope::All,
+    };
+    let tax_on = tax_scope
+        .list_person_page(
+            &pool,
+            &["Movie"],
+            emby_db::repo::taxonomy::PersonPageQuery {
+                search: Some("zxc"),
+                enable_chinese_search: true,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 20,
+                fields: Default::default(),
+                ids: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
     assert!(
         tax_on
             .items
@@ -432,27 +438,24 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
             .any(|person| person.name == trad_actor_name),
         "taxonomy people search (chinese=true) should match pinyin zxc: {tax_on:?}"
     );
-    let tax_off = emby_db::repo::taxonomy::list_person_page_scoped(
-        &pool,
-        &["Movie"],
-        &[lib_id],
-        None,
-        None,
-        true,
-        None,
-        None,
-        false,
-        None,
-        Some("zxc"),
-        false,
-        false,
-        0,
-        20,
-        Default::default(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let tax_off = tax_scope
+        .list_person_page(
+            &pool,
+            &["Movie"],
+            emby_db::repo::taxonomy::PersonPageQuery {
+                search: Some("zxc"),
+                enable_chinese_search: false,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 20,
+                fields: Default::default(),
+                ids: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
     assert!(
         tax_off.items.is_empty() && tax_off.total_count == 0,
         "taxonomy people search (chinese=false) must not leak pinyin zxc: {tax_off:?}"
@@ -733,20 +736,24 @@ async fn test_pg19_short_search_across_repositories() {
 
     // list_values supplies the unfiltered, library-scoped names. The searchable
     // people taxonomy applies the same search to individual profiles.
-    let mut values = taxonomy::list_values(
-        &pool,
-        taxonomy::TaxonomyKind::People,
-        &["Movie"],
-        &[library_id],
-        None,
-        None,
-        true,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
+    let lib_ids = [library_id];
+    let lib_tax_scope = taxonomy::TaxonomyScope {
+        visible_library_ids: &lib_ids,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        policy: Default::default(),
+        entity_scope: taxonomy::EntityScope::All,
+    };
+    let mut values = lib_tax_scope
+        .list_values(
+            &pool,
+            taxonomy::TaxonomyKind::People,
+            &["Movie"],
+            Default::default(),
+        )
+        .await
+        .unwrap();
     values.sort_unstable();
     assert_eq!(values, vec!["D", "D.", "X", "谍影", "龍", "龙"]);
 
@@ -801,27 +808,24 @@ async fn test_pg19_short_search_across_repositories() {
             })
             .collect();
         assert_eq!(filtered_values, expected, "taxonomy list_values {case}");
-        let rows = taxonomy::list_person_page_scoped(
-            &pool,
-            &["Movie"],
-            &[library_id],
-            None,
-            None,
-            true,
-            None,
-            None,
-            false,
-            None,
-            Some(term),
-            chinese,
-            false,
-            0,
-            20,
-            Default::default(),
-            Default::default(),
-        )
-        .await
-        .unwrap();
+        let rows = lib_tax_scope
+            .list_person_page(
+                &pool,
+                &["Movie"],
+                taxonomy::PersonPageQuery {
+                    search: Some(term),
+                    enable_chinese_search: chinese,
+                    descending: false,
+                    by_date: false,
+                    favorite: None,
+                    start: 0,
+                    limit: 20,
+                    fields: Default::default(),
+                    ids: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(rows.total_count, expected.len() as i64, "taxonomy {case}");
         let names = sorted_names(rows.items.into_iter().map(|row| row.name));
         assert_eq!(names, expected, "taxonomy {case}");
@@ -1734,15 +1738,13 @@ async fn test_pg19_catalog_count_and_movie_people_plans() {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let totals = items::count_by_type_for_user_in_libraries(
+        let totals = items::count_by_type_for_user_in_libraries_with_policy(
             &capture,
             None,
             Some(&visible),
             None,
             None,
-            None,
-            None,
-            false,
+            Default::default(),
         )
         .await
         .unwrap()
@@ -1773,24 +1775,29 @@ async fn test_pg19_catalog_count_and_movie_people_plans() {
         crate::common::report_query_plan("Catalog counts", &sql, &counts);
         assert_eq!(counts[0]["Plan"]["Actual Rows"].as_f64(), Some(3.0));
         clear_search_statements(&capture).await;
-        let page = taxonomy::list_person_page_scoped(
+        let movie_types = ["mOvIE".to_owned()];
+        let page = taxonomy::TaxonomyScope {
+            visible_library_ids: &visible,
+            include_item_types: Some(&movie_types),
+            parent_id: None,
+            recursive: true,
+            policy: Default::default(),
+            entity_scope: taxonomy::EntityScope::All,
+        }
+        .list_person_page(
             &capture,
             &["Movie", "Series", "Episode"],
-            &visible,
-            Some(&["mOvIE".into()]),
-            None,
-            true,
-            None,
-            None,
-            false,
-            None,
-            None,
-            false,
-            false,
-            0,
-            50,
-            Default::default(),
-            Default::default(),
+            taxonomy::PersonPageQuery {
+                search: None,
+                enable_chinese_search: false,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 50,
+                fields: Default::default(),
+                ids: Default::default(),
+            },
         )
         .await
         .unwrap();
@@ -2180,8 +2187,17 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     );
     check_page!(
         "Home Resume",
-        playstate::get_resume_item_page(
-            &capture, user, &visible, None, None, None, None, false, 0, 20,
+        playstate::get_resume_item_page_with_policy(
+            &capture,
+            user,
+            &visible,
+            None,
+            None,
+            None,
+            Default::default(),
+            0,
+            20,
+            Default::default(),
         ),
         [
             user,
@@ -2257,15 +2273,21 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     let actor = "actor 1024";
     let pattern = format!("%{actor}%");
     let video_types: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+    let visible_tax_scope = taxonomy::TaxonomyScope {
+        visible_library_ids: &visible,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        policy: Default::default(),
+        entity_scope: taxonomy::EntityScope::All,
+    };
     for (label, kind, expected) in [
         ("Sparse genres", taxonomy::TaxonomyKind::Genres, "Drama"),
         ("Sparse studios", taxonomy::TaxonomyKind::Studios, "Studio"),
     ] {
         let dictionary = check_page!(
             label,
-            taxonomy::list_values(
-                &capture, kind, video_types, &visible, None, None, true, None, None, false,
-            ),
+            visible_tax_scope.list_values(&capture, kind, video_types, Default::default()),
             [
                 video_types, &visible, None::<Vec<String>>, None::<i64>, true,
                 None::<i32>, None::<Vec<String>>, false, None::<Vec<i64>>,
@@ -2279,24 +2301,20 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
 
     let person = check_page!(
         "/Persons search",
-        taxonomy::list_person_page_scoped(
+        visible_tax_scope.list_person_page(
             &capture,
             video_types,
-            &visible,
-            None,
-            None,
-            true,
-            None,
-            None,
-            false,
-            None,
-            Some(actor),
-            false,
-            false,
-            0,
-            20,
-            Default::default(),
-            Default::default(),
+            taxonomy::PersonPageQuery {
+                search: Some(actor),
+                enable_chinese_search: false,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 20,
+                fields: Default::default(),
+                ids: Default::default(),
+            },
         ),
         [
             &visible,
@@ -2315,9 +2333,20 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     assert_eq!(person.get::<String, _>("name"), "Actor 1024");
     let by_surname = check_page!(
         "/Persons single Han character",
-        taxonomy::list_person_page_scoped(
-            &capture, video_types, &visible, None, None, true, None, None, false,
-            None, Some("周"), true, false, 0, 20, Default::default(), Default::default(),
+        visible_tax_scope.list_person_page(
+            &capture,
+            video_types,
+            taxonomy::PersonPageQuery {
+                search: Some("周"),
+                enable_chinese_search: true,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 20,
+                fields: Default::default(),
+                ids: Default::default(),
+            },
         ),
         [&visible, video_types, "周", "%周%", 0_i64, 20_i64],
         1,
@@ -2329,15 +2358,27 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     let page_ids = vec![person.get::<i64, _>("id")];
     let targeted = check_page!(
         "/Persons by ID without images",
-        taxonomy::list_person_page_scoped(
-            &capture, video_types, &visible, None, None, true, None, None, false,
-            None, None, false, false, 0, 1,
-            people::PersonListFields {
-                skip_total_count: true,
-                skip_images: true,
-                ..Default::default()
+        visible_tax_scope.list_person_page(
+            &capture,
+            video_types,
+            taxonomy::PersonPageQuery {
+                search: None,
+                enable_chinese_search: false,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 1,
+                fields: people::PersonListFields {
+                    skip_total_count: true,
+                    skip_images: true,
+                    ..Default::default()
+                },
+                ids: taxonomy::TaxonomyIds {
+                    include: Some(page_ids.clone()),
+                    ..Default::default()
+                },
             },
-            taxonomy::TaxonomyIds { include: Some(page_ids.clone()), ..Default::default() },
         ),
         [&visible, &page_ids, 0_i64, 1_i64],
         1,
@@ -2354,11 +2395,29 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         1,
         credit_index,
     );
+    let restricted_scope = taxonomy::TaxonomyScope {
+        policy: VisibilityPolicy {
+            parental_rating_limit: Some(100),
+            ..Default::default()
+        },
+        ..visible_tax_scope
+    };
     let restricted = check_page!(
         "/Persons search with rating limit",
-        taxonomy::list_person_page_scoped(
-            &capture, video_types, &visible, None, None, true, Some(100), None, false,
-            None, Some(actor), false, false, 0, 20, Default::default(), Default::default(),
+        restricted_scope.list_person_page(
+            &capture,
+            video_types,
+            taxonomy::PersonPageQuery {
+                search: Some(actor),
+                enable_chinese_search: false,
+                descending: false,
+                by_date: false,
+                favorite: None,
+                start: 0,
+                limit: 20,
+                fields: Default::default(),
+                ids: Default::default(),
+            },
         ),
         [&visible, 100_i32, video_types, actor, &pattern, 0_i64, 20_i64],
         1,
@@ -3712,25 +3771,19 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     assert_eq!(http_full["Items"][0]["Genres"].as_array().unwrap().len(), 2);
 
     // Both the page and count use live, visible credits.
-    assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a])
+    let fast_person_count = async |libs: &[i64]| -> i64 {
+        emby_db::repo::taxonomy::list_person_page_fast(&pool, libs, false, 0, 0, Default::default())
             .await
-            .unwrap(),
-        1
-    );
+            .unwrap()
+            .total_count
+    };
+    assert_eq!(fast_person_count(&[lib_a]).await, 1);
     assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-            .await
-            .unwrap(),
+        fast_person_count(&[lib_b]).await,
         2,
         "people with matching display names in lib_b retain separate IDs"
     );
-    assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
-            .await
-            .unwrap(),
-        3
-    );
+    assert_eq!(fast_person_count(&[lib_a, lib_b]).await, 3);
 
     let mut tx = pool.begin().await.unwrap();
     let count_plan = explain_plan(
@@ -3755,21 +3808,11 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-            .await
-            .unwrap(),
-        2
-    );
+    assert_eq!(fast_person_count(&[lib_b]).await, 2);
 
     // Removing the last film removes these names from the visible catalog.
     items::delete(&pool, m_b_id).await.unwrap();
-    assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(fast_person_count(&[lib_b]).await, 0);
 
     // Two simultaneous first credits for one person must resolve to one profile.
     let race_actor_key = format!("tmdb:race-actor-{suffix}");
@@ -3795,9 +3838,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     assert_eq!(credits, (2, 1));
 
     assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-            .await
-            .unwrap(),
+        fast_person_count(&[lib_b]).await,
         1,
         "concurrent people + person_credits insert must never drop presence count"
     );
@@ -3833,12 +3874,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     };
     let (tx1, tx2) = tokio::join!(remove(race_ent_1), remove(race_ent_2));
     tx1.commit().await.unwrap();
-    assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-            .await
-            .unwrap(),
-        1
-    );
+    assert_eq!(fast_person_count(&[lib_b]).await, 1);
     tx2.commit().await.unwrap();
     let remaining: i64 =
         sqlx::query_scalar("SELECT count(*) FROM person_credits WHERE entity_id=ANY($1)")
@@ -3847,12 +3883,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
             .await
             .unwrap();
     assert_eq!(remaining, 0);
-    assert_eq!(
-        emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(fast_person_count(&[lib_b]).await, 0);
     let (_, people_total_after) = emby_db::repo::people::people_page(
         &pool,
         &[lib_b],

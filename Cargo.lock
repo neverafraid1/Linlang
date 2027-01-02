@@ -1305,6 +1305,7 @@ dependencies = [
  "emby-core",
  "ffmpeg-sys-next",
  "futures-util",
+ "libc",
  "notify",
  "reqwest",
  "rusty-chromaprint",

@@ -107,31 +107,6 @@ pub(super) struct TmdbListPage {
     item_count: Option<u64>,
 }
 
-enum TmdbPageParseError {
-    Permanent(String),
-    Transient(String),
-}
-
-impl TmdbPageParseError {
-    #[cfg(test)]
-    fn into_string(self) -> String {
-        match self {
-            Self::Permanent(msg) | Self::Transient(msg) => msg,
-        }
-    }
-
-    fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
-        match self {
-            Self::Permanent(msg) => {
-                SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
-            }
-            Self::Transient(msg) => {
-                SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
-            }
-        }
-    }
-}
-
 fn transient_tmdb_status(obj: &Map<String, Value>) -> bool {
     // https://developer.themoviedb.org/docs/errors
     matches!(
@@ -151,12 +126,12 @@ fn tmdb_error_envelope(obj: &Map<String, Value>) -> bool {
         || obj.contains_key("status_message")
 }
 
-fn tmdb_status_message_error(obj: &Map<String, Value>, message: &str) -> TmdbPageParseError {
+fn tmdb_status_message_error(obj: &Map<String, Value>, message: &str) -> ProviderParseError {
     let text = format!("TMDB 返回错误: {message}");
     if transient_tmdb_status(obj) {
-        TmdbPageParseError::Transient(text)
+        ProviderParseError::Transient(text)
     } else {
-        TmdbPageParseError::Permanent(text)
+        ProviderParseError::Permanent(text)
     }
 }
 
@@ -164,11 +139,11 @@ fn parse_tmdb_list_page_classified(
     body: &str,
     collection_type: &str,
     requested_page: i32,
-) -> Result<TmdbListPage, TmdbPageParseError> {
+) -> Result<TmdbListPage, ProviderParseError> {
     let root: Value = serde_json::from_str(body)
-        .map_err(|err| TmdbPageParseError::Permanent(format!("TMDB 榜单 JSON 解析失败: {err}")))?;
+        .map_err(|err| ProviderParseError::Permanent(format!("TMDB 榜单 JSON 解析失败: {err}")))?;
     let Some(obj) = root.as_object() else {
-        return Err(TmdbPageParseError::Permanent(
+        return Err(ProviderParseError::Permanent(
             "TMDB 榜单响应不是有效的 JSON 对象".into(),
         ));
     };
@@ -184,7 +159,7 @@ fn parse_tmdb_list_page_classified(
         .or_else(|| obj.get("results"))
         .and_then(Value::as_array)
     else {
-        return Err(TmdbPageParseError::Permanent(
+        return Err(ProviderParseError::Permanent(
             "TMDB 榜单响应缺少 items 数组".into(),
         ));
     };
@@ -196,19 +171,19 @@ fn parse_tmdb_list_page_classified(
             .map(|value| {
                 value
                     .as_u64()
-                    .ok_or_else(|| TmdbPageParseError::Permanent(format!("TMDB 榜单 {key} 无效")))
+                    .ok_or_else(|| ProviderParseError::Permanent(format!("TMDB 榜单 {key} 无效")))
             })
             .transpose()
     };
     if count("page")?.is_some_and(|page| page != requested_page as u64) {
-        return Err(TmdbPageParseError::Permanent(format!(
+        return Err(ProviderParseError::Permanent(format!(
             "TMDB 榜单响应与请求的第 {requested_page} 页不符"
         )));
     }
     let item_count = count("item_count")?.or(count("total_results")?);
     let pages = count("total_pages")?;
     if raw_items.is_empty() && (item_count.is_some_and(|n| n > 0) || pages.is_some_and(|n| n > 1)) {
-        return Err(TmdbPageParseError::Permanent(
+        return Err(ProviderParseError::Permanent(
             "TMDB 榜单页为空，与来源声明的条目数或页数不符".into(),
         ));
     }
@@ -222,14 +197,14 @@ fn parse_tmdb_list_page_classified(
 
     let raw_count = raw_items.len() as u64;
     if item_count.is_some_and(|n| n < raw_count || (total_pages == 1 && n != raw_count)) {
-        return Err(TmdbPageParseError::Permanent(
+        return Err(ProviderParseError::Permanent(
             "TMDB 榜单条目数与来源声明不符".into(),
         ));
     }
     let mut items = Vec::with_capacity(raw_items.len());
     for (index, entry) in raw_items.iter().enumerate() {
         let mut parsed = parse_tmdb_list_entry(entry).ok_or_else(|| {
-            TmdbPageParseError::Permanent(format!("TMDB 榜单第 {} 条记录无效", index + 1))
+            ProviderParseError::Permanent(format!("TMDB 榜单第 {} 条记录无效", index + 1))
         })?;
         if matches_collection_type(&parsed.media_type, collection_type) {
             parsed.position = (items.len() + 1) as i32;
@@ -252,7 +227,7 @@ pub(super) fn parse_tmdb_list_page(
     requested_page: i32,
 ) -> Result<TmdbListPage, String> {
     parse_tmdb_list_page_classified(body, collection_type, requested_page)
-        .map_err(TmdbPageParseError::into_string)
+        .map_err(ProviderParseError::into_string)
 }
 
 async fn acquire_tmdb_permit<'a>(
@@ -286,11 +261,7 @@ pub(super) async fn fetch_tmdb_list_items(
         secrets,
         ..
     } = request;
-    let raw_id = if !list.source_list_id.trim().is_empty() {
-        list.source_list_id.as_str()
-    } else {
-        list.source_url.as_str()
-    };
+    let raw_id = non_empty_trimmed(Some(&list.source_list_id)).unwrap_or(&list.source_url);
     let list_id = normalize_tmdb_list_id(raw_id).map_err(|msg| {
         SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(msg)))
     })?;
@@ -359,7 +330,7 @@ pub(super) async fn fetch_tmdb_list_items(
         }
     }
 
-    let normalized_lang = (!language.trim().is_empty()).then(|| language.trim().to_owned());
+    let normalized_lang = non_empty_owned(Some(language));
     let mut items = collector.finish();
     for item in &mut items {
         if has_non_empty_text(Some(&item.title)) && has_non_empty_text(item.overview.as_deref()) {
@@ -370,7 +341,7 @@ pub(super) async fn fetch_tmdb_list_items(
 }
 
 fn has_non_empty_text(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|s| !s.is_empty())
+    non_empty_trimmed(value).is_some()
 }
 
 fn has_non_empty_genres(value: &Value) -> bool {
@@ -396,22 +367,12 @@ pub(super) fn merge_existing_enriched_metadata(
         HashMap::with_capacity(existing.len());
 
     for row in existing {
-        if let Some(tmdb) = row
-            .tmdb_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(tmdb) = non_empty_trimmed(row.tmdb_id.as_deref()) {
             by_tmdb
                 .entry((row.media_type.as_str(), tmdb))
                 .or_insert(row);
         }
-        if let Some(imdb) = row
-            .imdb_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(imdb) = non_empty_trimmed(row.imdb_id.as_deref()) {
             by_imdb
                 .entry((row.media_type.as_str(), imdb.to_ascii_lowercase()))
                 .or_insert(row);
@@ -740,8 +701,7 @@ pub(super) fn apply_tmdb_enrichment(
     if has_non_empty_genres(&enrichment.genres) {
         item.genres = enrichment.genres;
     }
-    item.enriched_language =
-        (supplied && !language.trim().is_empty()).then(|| language.trim().to_owned());
+    item.enriched_language = supplied.then(|| non_empty_owned(Some(language))).flatten();
 }
 
 #[derive(Clone, Copy)]
@@ -1017,7 +977,7 @@ mod status_tests {
         ] {
             assert!(matches!(
                 parse_tmdb_list_page_classified(body, "movies", 1),
-                Err(TmdbPageParseError::Permanent(_))
+                Err(ProviderParseError::Permanent(_))
             ));
         }
         for code in [3, 7, 9, 11, 24, 25, 43, 46, 999] {

@@ -177,7 +177,7 @@ pub fn resolve_episode_range_end(
     if stem.is_empty() {
         return start_episode;
     }
-    parse_episode_range_from_stem(stem, season, start_episode).unwrap_or(start_episode)
+    parse_episode_range_end_for_stem(stem, Some(season), start_episode).unwrap_or(start_episode)
 }
 
 /// Parses an optional inclusive ending episode number (`> start`) directly from
@@ -187,16 +187,52 @@ pub fn parse_episode_range_end_for_stem(
     season: Option<i32>,
     start: i32,
 ) -> Option<i32> {
-    if start < 0 || stem.trim().is_empty() {
+    if start < 0 || season.is_some_and(|s| s < 0) || stem.trim().is_empty() {
         return None;
     }
-    if let Some(season) = season {
-        if season < 0 {
-            return None;
+    let mut prev_ch: Option<char> = None;
+    let mut saw_explicit_s_e_tag = false;
+    let mut ep_only_fallback: Option<i32> = None;
+    for (idx, ch) in stem.char_indices() {
+        let rest = &stem[idx..];
+        let at_word_start = prev_ch.is_none_or(|p| !p.is_ascii_alphanumeric());
+        if ch == '第'
+            && let Some(end) = try_match_cjk_range_at(rest, start)
+        {
+            return Some(end);
         }
-        return parse_episode_range_from_stem(stem, season, start);
+        if at_word_start {
+            match ch {
+                's' | 'S' => {
+                    if starts_with_season_ep_prefix(rest).is_some() {
+                        saw_explicit_s_e_tag = true;
+                    }
+                    if let Some(season) = season
+                        && let Some(end) = try_match_s_e_range_at(rest, season, start)
+                    {
+                        return Some(end);
+                    }
+                }
+                '0'..='9' => {
+                    if let Some(season) = season
+                        && let Some(end) = try_match_x_range_at(rest, season, start)
+                    {
+                        return Some(end);
+                    }
+                }
+                'e' | 'E' if ep_only_fallback.is_none() && !saw_explicit_s_e_tag => {
+                    ep_only_fallback = try_match_ep_only_range_at(rest, start);
+                }
+                _ => {}
+            }
+        }
+        prev_ch = Some(ch);
     }
-    parse_episode_range_without_season(stem, start)
+    if saw_explicit_s_e_tag {
+        None
+    } else {
+        ep_only_fallback
+    }
 }
 
 fn extract_media_filename_stem(path: &str) -> &str {
@@ -212,110 +248,15 @@ fn extract_media_filename_stem(path: &str) -> &str {
     }
 }
 
+const KNOWN_MEDIA_EXTENSIONS: [&str; 18] = [
+    "mkv", "mp4", "avi", "strm", "ts", "m2ts", "mov", "wmv", "flv", "webm", "iso", "rmvb", "mpg",
+    "mpeg", "m4v", "ogm", "vob", "3gp",
+];
+
 fn is_known_media_extension(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mkv"
-            | "mp4"
-            | "avi"
-            | "strm"
-            | "ts"
-            | "m2ts"
-            | "mov"
-            | "wmv"
-            | "flv"
-            | "webm"
-            | "iso"
-            | "rmvb"
-            | "mpg"
-            | "mpeg"
-            | "m4v"
-            | "ogm"
-            | "vob"
-            | "3gp"
-    )
-}
-
-fn parse_episode_range_without_season(stem: &str, start: i32) -> Option<i32> {
-    let mut prev_ch: Option<char> = None;
-    let mut saw_explicit_s_e_tag = false;
-    for (idx, ch) in stem.char_indices() {
-        let rest = &stem[idx..];
-        let at_word_start = prev_ch.is_none_or(|p| !p.is_ascii_alphanumeric());
-        if ch == '第'
-            && let Some(end) = try_match_cjk_range_at(rest, start)
-        {
-            return Some(end);
-        }
-        if at_word_start && matches!(ch, 's' | 'S') && starts_with_season_ep_prefix(rest).is_some()
-        {
-            saw_explicit_s_e_tag = true;
-        }
-        prev_ch = Some(ch);
-    }
-    if saw_explicit_s_e_tag {
-        return None;
-    }
-    prev_ch = None;
-    for (idx, ch) in stem.char_indices() {
-        let at_word_start = prev_ch.is_none_or(|p| !p.is_ascii_alphanumeric());
-        if at_word_start
-            && matches!(ch, 'e' | 'E')
-            && let Some(end) = try_match_ep_only_range_at(&stem[idx..], start)
-        {
-            return Some(end);
-        }
-        prev_ch = Some(ch);
-    }
-    None
-}
-
-/// Parses an inclusive ending episode number (`> start`) from a filename stem
-/// for a known `(season, start)` coordinate pair.
-pub fn parse_episode_range_from_stem(stem: &str, season: i32, start: i32) -> Option<i32> {
-    let mut prev_ch: Option<char> = None;
-    let mut saw_explicit_s_e_tag = false;
-    for (idx, ch) in stem.char_indices() {
-        let rest = &stem[idx..];
-        let at_word_start = prev_ch.is_none_or(|p| !p.is_ascii_alphanumeric());
-        if ch == '第'
-            && let Some(end) = try_match_cjk_range_at(rest, start)
-        {
-            return Some(end);
-        }
-        if at_word_start {
-            if matches!(ch, 's' | 'S') {
-                if starts_with_season_ep_prefix(rest).is_some() {
-                    saw_explicit_s_e_tag = true;
-                }
-                if let Some(end) = try_match_s_e_range_at(rest, season, start) {
-                    return Some(end);
-                }
-            } else if ch.is_ascii_digit()
-                && let Some(end) = try_match_x_range_at(rest, season, start)
-            {
-                return Some(end);
-            }
-        }
-        prev_ch = Some(ch);
-    }
-
-    if saw_explicit_s_e_tag {
-        return None;
-    }
-
-    prev_ch = None;
-    for (idx, ch) in stem.char_indices() {
-        let at_word_start = prev_ch.is_none_or(|p| !p.is_ascii_alphanumeric());
-        if at_word_start
-            && matches!(ch, 'e' | 'E')
-            && let Some(end) = try_match_ep_only_range_at(&stem[idx..], start)
-        {
-            return Some(end);
-        }
-        prev_ch = Some(ch);
-    }
-    None
+    KNOWN_MEDIA_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
 fn starts_with_season_ep_prefix(s: &str) -> Option<(i32, &str)> {
@@ -644,6 +585,26 @@ mod tests {
         assert_eq!(
             resolve_episode_range_end(1, 1, None, Some("/tv/Show/Show.S01E01-S01E02.mkv")),
             2
+        );
+        assert_eq!(
+            resolve_episode_range_end(1, 1, None, Some("/tv/Show/Show.S01E01-E02.MKV")),
+            2
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("E01-E02.S02E01", Some(1), 1),
+            None
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("E01-E02.S02E01", None, 1),
+            None
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("E01-E02.S01E01-E03", Some(1), 1),
+            Some(3)
+        );
+        assert_eq!(
+            parse_episode_range_end_for_stem("E99.E01-E02.E01-E04", None, 1),
+            Some(2)
         );
     }
 }

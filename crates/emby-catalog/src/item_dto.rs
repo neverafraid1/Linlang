@@ -185,90 +185,238 @@ pub fn require_server_playback(source: &mut MediaSourceInfo) {
     }
 }
 
-pub fn row_to_dto_with_server_id(
-    row: emby_db::models::MediaItemRow,
-    server_id: Option<&str>,
-) -> BaseItemDto {
-    let row_id = row.id;
-    let id = row.id.to_string();
-    let item_type = row.r#type.clone();
-    let presentation_unique_key =
-        movie_entity_unique_key(&id, row.entity_id, &item_type, server_id);
-    let parent_id = row
-        .parent_id
-        .or_else(|| (is_video_like(&item_type) || item_type == "Series").then_some(row.library_id));
+/// Bitmask of expensive `BaseItemDto` fields actually retained by a list
+/// projection, allowing `rows_to_list_dtos_with_server_id` to skip synthesizing
+/// `MediaSourceInfo`, hashing `Etag`/`PresentationUniqueKey`, formatting dates,
+/// and cloning unrequested `extra_data` strings while keeping `row_to_dto` intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProjectedDtoMask(u32);
+
+impl ProjectedDtoMask {
+    pub(crate) const MEDIA_SOURCES: Self = Self(1 << 0);
+    pub(crate) const STREAM_FACTS: Self = Self(1 << 1);
+    pub(crate) const HAS_SUBTITLES: Self = Self(1 << 2);
+    pub(crate) const CHAPTERS: Self = Self(1 << 3);
+    pub(crate) const ETAG: Self = Self(1 << 4);
+    pub(crate) const PRESENTATION_UNIQUE_KEY: Self = Self(1 << 5);
+    pub(crate) const DATE_CREATED: Self = Self(1 << 6);
+    pub(crate) const DATE_MODIFIED: Self = Self(1 << 7);
+    pub(crate) const PREMIERE_DATE: Self = Self(1 << 8);
+    pub(crate) const END_DATE: Self = Self(1 << 9);
+    pub(crate) const FILE_NAME: Self = Self(1 << 10);
+    pub(crate) const PATH: Self = Self(1 << 11);
+    pub(crate) const CONTAINER: Self = Self(1 << 12);
+    pub(crate) const GUID: Self = Self(1 << 13);
+    pub(crate) const PARENT_ID: Self = Self(1 << 14);
+    pub(crate) const PROVIDER_IDS: Self = Self(1 << 15);
+    pub(crate) const IMAGES: Self = Self(1 << 16);
+    pub(crate) const PARENT_IMAGES: Self = Self(1 << 17);
+    pub(crate) const SORT_NAME: Self = Self(1 << 18);
+    pub(crate) const FORCED_SORT_NAME: Self = Self(1 << 19);
+    pub(crate) const STATUS: Self = Self(1 << 20);
+    pub(crate) const CRITIC_RATING: Self = Self(1 << 21);
+    pub(crate) const AIR_TIME: Self = Self(1 << 22);
+    pub(crate) const AIR_DAYS: Self = Self(1 << 23);
+    pub(crate) const LOCK_DATA: Self = Self(1 << 24);
+    pub(crate) const PRODUCTION_LOCATIONS: Self = Self(1 << 25);
+    pub(crate) const STUDIOS: Self = Self(1 << 26);
+    pub(crate) const GENRE_ITEMS: Self = Self(1 << 27);
+    pub(crate) const TAG_ITEMS: Self = Self(1 << 28);
+    pub(crate) const DISPLAY_PREFERENCES_ID: Self = Self(1 << 29);
+    pub(crate) const DISPLAY_ORDER: Self = Self(1 << 30);
+    pub(crate) const FULL_DTO: Self = Self(1 << 31);
+    pub(crate) const ALL: Self = Self(u32::MAX);
+
+    pub(crate) fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    pub(crate) fn from_allowed_keys(keys: &std::collections::HashSet<&'static str>) -> Self {
+        let any = |names: &[&str]| names.iter().any(|k| keys.contains(k));
+        let mut bits = 0u32;
+        for (cond, flag) in [
+            (
+                any(&[
+                    "MediaSources",
+                    "MediaStreams",
+                    "Bitrate",
+                    "MimeType",
+                    "MediaSourceCount",
+                ]),
+                Self::MEDIA_SOURCES,
+            ),
+            (keys.contains("RealFrameRate"), Self::STREAM_FACTS),
+            (keys.contains("HasSubtitles"), Self::HAS_SUBTITLES),
+            (keys.contains("Chapters"), Self::CHAPTERS),
+            (keys.contains("Etag"), Self::ETAG),
+            (
+                keys.contains("PresentationUniqueKey"),
+                Self::PRESENTATION_UNIQUE_KEY,
+            ),
+            (keys.contains("DateCreated"), Self::DATE_CREATED),
+            (keys.contains("DateModified"), Self::DATE_MODIFIED),
+            (keys.contains("PremiereDate"), Self::PREMIERE_DATE),
+            (keys.contains("EndDate"), Self::END_DATE),
+            (keys.contains("FileName"), Self::FILE_NAME),
+            (keys.contains("Path"), Self::PATH),
+            (keys.contains("Container"), Self::CONTAINER),
+            (keys.contains("Guid"), Self::GUID),
+            (keys.contains("ParentId"), Self::PARENT_ID),
+            (keys.contains("ProviderIds"), Self::PROVIDER_IDS),
+            (
+                any(&[
+                    "ImageTags",
+                    "BackdropImageTags",
+                    "PrimaryImageAspectRatio",
+                    "PrimaryImageTag",
+                    "PrimaryImageItemId",
+                    "ParentPrimaryImageTag",
+                    "ParentPrimaryImageItemId",
+                ]),
+                Self::IMAGES,
+            ),
+            (
+                any(&[
+                    "SeriesPrimaryImageTag",
+                    "ParentPrimaryImageTag",
+                    "ParentPrimaryImageItemId",
+                    "ParentLogoImageTag",
+                    "ParentLogoItemId",
+                    "ParentBackdropImageTags",
+                    "ParentBackdropItemId",
+                    "ParentThumbImageTag",
+                    "ParentThumbItemId",
+                ]),
+                Self::PARENT_IMAGES,
+            ),
+            (keys.contains("SortName"), Self::SORT_NAME),
+            (keys.contains("ForcedSortName"), Self::FORCED_SORT_NAME),
+            (keys.contains("Status"), Self::STATUS),
+            (keys.contains("CriticRating"), Self::CRITIC_RATING),
+            (keys.contains("AirTime"), Self::AIR_TIME),
+            (keys.contains("AirDays"), Self::AIR_DAYS),
+            (keys.contains("LockData"), Self::LOCK_DATA),
+            (
+                keys.contains("ProductionLocations"),
+                Self::PRODUCTION_LOCATIONS,
+            ),
+            (keys.contains("Studios"), Self::STUDIOS),
+            (keys.contains("GenreItems"), Self::GENRE_ITEMS),
+            (keys.contains("TagItems"), Self::TAG_ITEMS),
+            (
+                keys.contains("DisplayPreferencesId"),
+                Self::DISPLAY_PREFERENCES_ID,
+            ),
+            (keys.contains("DisplayOrder"), Self::DISPLAY_ORDER),
+        ] {
+            if cond {
+                bits |= flag.0;
+            }
+        }
+        Self(bits)
+    }
+}
+
+struct ResolvedMediaFields {
+    media_streams: Vec<MediaStream>,
+    media_sources: Vec<MediaSourceInfo>,
+    chapters: Vec<emby_dto::media_source::ChapterInfo>,
+    kind: SourceKind,
+    real_frame_rate: Option<f32>,
+    has_subtitles: Option<bool>,
+    media_source_count: Option<i32>,
+    bitrate: Option<i32>,
+    mime_type: Option<String>,
+}
+
+fn classify_row_source_kind(row: &emby_db::models::MediaItemRow) -> SourceKind {
+    if !is_strm_item_row(row) {
+        return SourceKind::File;
+    }
+    if strm_row_has_scalar_media_info(row) {
+        return SourceKind::StrmWithMetadata;
+    }
+    let streams_empty = row.media_streams.as_array().is_none_or(Vec::is_empty);
+    let sources_empty = row.media_sources.as_array().is_none_or(Vec::is_empty);
+    if streams_empty && sources_empty {
+        return SourceKind::StrmPlaceholder;
+    }
+    let sources: Vec<MediaSourceInfo> =
+        decode_jsonb_or_default(row.id, "media_sources", &row.media_sources);
+    let streams: Vec<MediaStream> =
+        decode_jsonb_or_default(row.id, "media_streams", &row.media_streams);
+    if strm_item_has_target_media_info(row, &sources, &streams) {
+        SourceKind::StrmWithMetadata
+    } else {
+        SourceKind::StrmPlaceholder
+    }
+}
+
+fn resolve_media_fields(
+    row: &emby_db::models::MediaItemRow,
+    is_video_item: bool,
+    normalized_container: Option<&str>,
+    mask: ProjectedDtoMask,
+) -> ResolvedMediaFields {
+    if !mask.contains(ProjectedDtoMask::MEDIA_SOURCES) {
+        let kind = classify_row_source_kind(row);
+        let chapters = if mask.contains(ProjectedDtoMask::CHAPTERS) {
+            normalized_chapters_for_item(row.id, &row.chapters)
+        } else {
+            Vec::new()
+        };
+        let (real_frame_rate, has_subtitles) = if mask.contains(ProjectedDtoMask::STREAM_FACTS)
+            || mask.contains(ProjectedDtoMask::HAS_SUBTITLES)
+        {
+            let streams: Vec<MediaStream> =
+                decode_jsonb_or_default(row.id, "media_streams", &row.media_streams);
+            let fps = mask
+                .contains(ProjectedDtoMask::STREAM_FACTS)
+                .then(|| {
+                    streams
+                        .iter()
+                        .find(|stream| stream.stream_type == Some(MediaStreamType::Video))
+                        .and_then(|stream| stream.real_frame_rate)
+                })
+                .flatten();
+            let subs = mask.contains(ProjectedDtoMask::HAS_SUBTITLES).then(|| {
+                streams
+                    .iter()
+                    .any(|s| s.stream_type == Some(MediaStreamType::Subtitle))
+            });
+            (fps, subs)
+        } else {
+            (None, None)
+        };
+        return ResolvedMediaFields {
+            media_streams: Vec::new(),
+            media_sources: Vec::new(),
+            chapters,
+            kind,
+            real_frame_rate,
+            has_subtitles,
+            media_source_count: None,
+            bitrate: None,
+            mime_type: None,
+        };
+    }
+
     let MediaDescription {
         media_streams,
         media_sources,
         chapters,
         kind,
-    } = media_description(&row);
-    let run_time_ticks = if kind == SourceKind::StrmPlaceholder {
-        None
-    } else {
-        row.run_time_ticks
-    };
+    } = media_description(row);
     let real_frame_rate = media_streams
         .iter()
         .find(|stream| stream.stream_type == Some(MediaStreamType::Video))
         .and_then(|stream| stream.real_frame_rate);
-    let people = normalize_people_for_item(
-        &item_type,
-        decode_jsonb_or_default(row_id, "people", row.people),
+    let has_subtitles = Some(
+        media_streams
+            .iter()
+            .any(|s| s.stream_type == Some(MediaStreamType::Subtitle)),
     );
-    let has_subtitles = media_streams
-        .iter()
-        .any(|s| s.stream_type == Some(MediaStreamType::Subtitle));
-    let media_source_count = if media_sources.is_empty() {
-        None
-    } else {
-        Some(media_sources.len() as i32)
-    };
-    let image_tags: std::collections::HashMap<String, String> =
-        decode_jsonb_or_default(row_id, "image_tags", row.image_tags);
-    let primary_image_tag = image_tags.get("Primary").cloned();
-    let has_primary_image = primary_image_tag.is_some();
-    let backdrop_image_tags: Vec<String> =
-        decode_jsonb_or_default(row_id, "backdrop_image_tags", row.backdrop_image_tags);
-    let extra = &row.extra_data;
-    let series_name = row.series_name;
-    let season_name = if item_type == "Season" {
-        Some(row.name.clone())
-    } else {
-        row.season_name
-    };
-    let status = extra_string(extra, "Status");
-    let critic_rating = critic_rating(extra);
-    let air_time = trimmed_extra_string(extra, "AirTime");
-    let air_days: Vec<emby_dto::enums::DayOfWeek> = extra_or_default(extra, "AirDays");
-    let forced_sort_name =
-        trimmed_extra_string(extra, "ForcedSortName").or_else(|| row.sort_name.clone());
-    let lock_data = row.is_locked
-        || extra
-            .get("LockData")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    let series_primary_image_tag = extra_string(extra, "SeriesPrimaryImageTag");
-    let series_primary_image_item_id = extra_string(extra, "SeriesPrimaryImageItemId");
-    let parent_backdrop_item_id = extra_string(extra, "ParentBackdropItemId");
-    let parent_logo_item_id = extra_string(extra, "ParentLogoItemId");
-    let parent_logo_image_tag = extra_string(extra, "ParentLogoImageTag");
-    let parent_thumb_item_id = extra_string(extra, "ParentThumbItemId");
-    let parent_thumb_image_tag = extra_string(extra, "ParentThumbImageTag");
-    let (parent_thumb_item_id, parent_thumb_image_tag) = canonical_parent_thumb(
-        parent_thumb_item_id,
-        parent_thumb_image_tag,
-        series_primary_image_tag.as_deref(),
-    );
-    let parent_backdrop_image_tags: Vec<String> =
-        extra_or_default(extra, "ParentBackdropImageTags");
-    let production_locations: Vec<String> = extra_or_default(extra, "ProductionLocations");
-    let file_name = row.path.as_deref().and_then(|p| {
-        std::path::Path::new(p)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
-    });
+    let media_source_count = (!media_sources.is_empty()).then_some(media_sources.len() as i32);
     let bitrate = media_sources
         .iter()
         .filter_map(|s| s.bitrate)
@@ -278,51 +426,306 @@ pub fn row_to_dto_with_server_id(
             media_streams_safe_bitrate_bps(None, &media_streams, row.size, row.run_time_ticks)
                 .and_then(|bps| i32::try_from(bps).ok())
         });
-    let is_video_item = video_item_media_type(&item_type).is_some();
-    let primary_image_aspect_ratio = if item_type == "Episode" {
-        match (row.width, row.height) {
-            (Some(width), Some(height)) if width > 0 && height > 0 => {
-                Some(width as f64 / height as f64)
-            }
-            _ if has_primary_image => Some(16.0 / 9.0),
-            _ => None,
-        }
-    } else if has_primary_image {
-        Some(2.0 / 3.0)
-    } else {
-        match (row.width, row.height) {
-            (Some(width), Some(height)) if width > 0 && height > 0 => {
-                Some(width as f64 / height as f64)
-            }
-            _ => None,
-        }
-    };
-    let normalized_container = normalize_container_name(row.container.as_deref());
     let mime_type = if is_video_item && kind != SourceKind::StrmPlaceholder {
         media_sources
             .first()
             .and_then(|source| source.mime_type.clone())
             .or_else(|| {
-                media_mime_type(normalized_container.as_deref(), row.path.as_deref())
-                    .map(str::to_string)
+                media_mime_type(normalized_container, row.path.as_deref()).map(str::to_string)
             })
     } else {
         None
     };
-    let size = if kind == SourceKind::StrmPlaceholder {
+    ResolvedMediaFields {
+        media_streams,
+        media_sources,
+        chapters,
+        kind,
+        real_frame_rate,
+        has_subtitles,
+        media_source_count,
+        bitrate,
+        mime_type,
+    }
+}
+
+#[derive(Default)]
+struct ResolvedImageFields {
+    image_tags: std::collections::HashMap<String, String>,
+    backdrop_image_tags: Vec<String>,
+    primary_image_tag: Option<String>,
+    primary_image_item_id: Option<String>,
+    primary_image_aspect_ratio: Option<f64>,
+    parent_primary_image_item_id: Option<String>,
+    parent_primary_image_tag: Option<String>,
+    parent_logo_item_id: Option<String>,
+    parent_logo_image_tag: Option<String>,
+    parent_backdrop_item_id: Option<String>,
+    parent_backdrop_image_tags: Vec<String>,
+    parent_thumb_item_id: Option<String>,
+    parent_thumb_image_tag: Option<String>,
+    series_primary_image_tag: Option<String>,
+}
+
+fn compute_primary_aspect_ratio(
+    item_type: &str,
+    width: Option<i32>,
+    height: Option<i32>,
+    has_primary_image: bool,
+) -> Option<f64> {
+    let video_aspect = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some(w as f64 / h as f64),
+        _ => None,
+    };
+    if item_type == "Episode" {
+        video_aspect.or(has_primary_image.then_some(16.0 / 9.0))
+    } else if has_primary_image {
+        Some(2.0 / 3.0)
+    } else {
+        video_aspect
+    }
+}
+
+fn resolve_image_fields(
+    row: &mut emby_db::models::MediaItemRow,
+    id: &str,
+    item_type: &str,
+    mask: ProjectedDtoMask,
+) -> ResolvedImageFields {
+    let mut out = ResolvedImageFields::default();
+    let has_images = mask.contains(ProjectedDtoMask::IMAGES);
+    let has_parent_images = mask.contains(ProjectedDtoMask::PARENT_IMAGES);
+    if !has_images && !has_parent_images {
+        return out;
+    }
+    if has_images {
+        out.image_tags =
+            decode_jsonb_or_default(row.id, "image_tags", std::mem::take(&mut row.image_tags));
+        out.primary_image_tag = out.image_tags.get("Primary").cloned();
+        let has_primary = out.primary_image_tag.is_some();
+        if has_primary {
+            out.primary_image_item_id = Some(id.to_owned());
+        }
+        out.backdrop_image_tags = decode_jsonb_or_default(
+            row.id,
+            "backdrop_image_tags",
+            std::mem::take(&mut row.backdrop_image_tags),
+        );
+        out.primary_image_aspect_ratio =
+            compute_primary_aspect_ratio(item_type, row.width, row.height, has_primary);
+    }
+    if has_parent_images {
+        let extra = &row.extra_data;
+        let series_primary_image_tag = extra_string(extra, "SeriesPrimaryImageTag");
+        let series_primary_image_item_id = extra_string(extra, "SeriesPrimaryImageItemId");
+        let parent_logo_item_id = extra_string(extra, "ParentLogoItemId");
+        let parent_logo_image_tag = extra_string(extra, "ParentLogoImageTag");
+        let (parent_thumb_item_id, parent_thumb_image_tag) = canonical_parent_thumb(
+            extra_string(extra, "ParentThumbItemId"),
+            extra_string(extra, "ParentThumbImageTag"),
+            series_primary_image_tag.as_deref(),
+        );
+        let has_primary = out.primary_image_tag.is_some();
+        out.parent_primary_image_item_id = if has_primary {
+            Some(id.to_owned())
+        } else {
+            series_primary_image_item_id.clone()
+        };
+        out.parent_primary_image_tag = out
+            .primary_image_tag
+            .clone()
+            .or_else(|| series_primary_image_tag.clone());
+        out.parent_logo_item_id = parent_logo_image_tag
+            .as_ref()
+            .and_then(|_| parent_logo_item_id.or(series_primary_image_item_id));
+        out.parent_logo_image_tag = parent_logo_image_tag;
+        out.parent_backdrop_item_id = extra_string(extra, "ParentBackdropItemId");
+        out.parent_backdrop_image_tags = extra_or_default(extra, "ParentBackdropImageTags");
+        out.parent_thumb_item_id = parent_thumb_item_id;
+        out.parent_thumb_image_tag = parent_thumb_image_tag;
+        out.series_primary_image_tag = series_primary_image_tag;
+    }
+    out
+}
+
+struct ResolvedExtraFields {
+    status: Option<String>,
+    critic_rating: Option<f32>,
+    air_time: Option<String>,
+    air_days: Vec<emby_dto::enums::DayOfWeek>,
+    sort_name: Option<String>,
+    forced_sort_name: Option<String>,
+    lock_data: Option<bool>,
+    production_locations: Vec<String>,
+}
+
+fn resolve_extra_fields(
+    extra: &Value,
+    row_sort_name: Option<String>,
+    is_locked: bool,
+    mask: ProjectedDtoMask,
+) -> ResolvedExtraFields {
+    let forced_sort_name = mask
+        .contains(ProjectedDtoMask::FORCED_SORT_NAME)
+        .then(|| trimmed_extra_string(extra, "ForcedSortName").or_else(|| row_sort_name.clone()))
+        .flatten();
+    let sort_name = if mask.contains(ProjectedDtoMask::SORT_NAME) {
+        row_sort_name
+    } else {
+        None
+    };
+    ResolvedExtraFields {
+        status: mask
+            .contains(ProjectedDtoMask::STATUS)
+            .then(|| extra_string(extra, "Status"))
+            .flatten(),
+        critic_rating: mask
+            .contains(ProjectedDtoMask::CRITIC_RATING)
+            .then(|| critic_rating(extra))
+            .flatten(),
+        air_time: mask
+            .contains(ProjectedDtoMask::AIR_TIME)
+            .then(|| trimmed_extra_string(extra, "AirTime"))
+            .flatten(),
+        air_days: if mask.contains(ProjectedDtoMask::AIR_DAYS) {
+            extra_or_default(extra, "AirDays")
+        } else {
+            Vec::new()
+        },
+        sort_name,
+        forced_sort_name,
+        lock_data: mask.contains(ProjectedDtoMask::LOCK_DATA).then(|| {
+            is_locked
+                || extra
+                    .get("LockData")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        }),
+        production_locations: if mask.contains(ProjectedDtoMask::PRODUCTION_LOCATIONS) {
+            extra_or_default(extra, "ProductionLocations")
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn compute_item_etag(
+    id: &str,
+    date_modified: Option<chrono::DateTime<chrono::Utc>>,
+    series_name: &Option<String>,
+    season_name: &Option<String>,
+) -> String {
+    // Parent renames change the displayed metadata without touching the child row.
+    if series_name.is_some() || season_name.is_some() {
+        stable_tag(&format!(
+            "{id}:{date_modified:?}:{series_name:?}:{season_name:?}"
+        ))
+    } else {
+        stable_tag(&format!("{id}:{date_modified:?}"))
+    }
+}
+
+pub fn row_to_dto_with_server_id(
+    row: emby_db::models::MediaItemRow,
+    server_id: Option<&str>,
+) -> BaseItemDto {
+    row_to_dto_with_mask(row, server_id, ProjectedDtoMask::ALL)
+}
+
+pub(crate) fn row_to_dto_with_mask(
+    mut row: emby_db::models::MediaItemRow,
+    server_id: Option<&str>,
+    mask: ProjectedDtoMask,
+) -> BaseItemDto {
+    let row_id = row.id;
+    let id = row_id.to_string();
+    let item_type = row.r#type.clone();
+    let is_video_item = video_item_media_type(&item_type).is_some();
+    let normalized_container = (mask.contains(ProjectedDtoMask::CONTAINER)
+        || mask.contains(ProjectedDtoMask::MEDIA_SOURCES))
+    .then(|| normalize_container_name(row.container.as_deref()))
+    .flatten();
+    let media = resolve_media_fields(&row, is_video_item, normalized_container.as_deref(), mask);
+    let images = resolve_image_fields(&mut row, &id, &item_type, mask);
+    let extra = resolve_extra_fields(&row.extra_data, row.sort_name.take(), row.is_locked, mask);
+
+    let run_time_ticks = if media.kind == SourceKind::StrmPlaceholder {
+        None
+    } else {
+        row.run_time_ticks
+    };
+    let size = if media.kind == SourceKind::StrmPlaceholder {
         Some(0)
     } else {
         row.size
     };
-    let studios = name_long_id_pairs_from_json(&row.studios, "studio");
-    let genre_items = name_long_id_pairs_from_json(&row.genres, "genre");
-    let tag_items = name_long_id_pairs_from_json(&row.tags, "tag");
-    let guid = row
-        .guid
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let parent_id = mask
+        .contains(ProjectedDtoMask::PARENT_ID)
+        .then(|| {
+            row.parent_id
+                .or_else(|| {
+                    (is_video_like(&item_type) || item_type == "Series").then_some(row.library_id)
+                })
+                .map(|pid| pid.to_string())
+        })
+        .flatten();
+    let people = if row.people.as_array().is_some_and(Vec::is_empty) || row.people.is_null() {
+        Vec::new()
+    } else {
+        normalize_people_for_item(
+            &item_type,
+            decode_jsonb_or_default(row_id, "people", row.people),
+        )
+    };
+    let series_name = row.series_name;
+    let season_name = if item_type == "Season" {
+        Some(row.name.clone())
+    } else {
+        row.season_name
+    };
+    let etag = mask
+        .contains(ProjectedDtoMask::ETAG)
+        .then(|| compute_item_etag(&id, row.date_modified, &series_name, &season_name));
+    let presentation_unique_key = mask
+        .contains(ProjectedDtoMask::PRESENTATION_UNIQUE_KEY)
+        .then(|| movie_entity_unique_key(&id, row.entity_id, &item_type, server_id));
+    let file_name = mask
+        .contains(ProjectedDtoMask::FILE_NAME)
+        .then(|| {
+            row.path.as_deref().and_then(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+        })
+        .flatten();
+    let studios = if mask.contains(ProjectedDtoMask::STUDIOS) {
+        name_long_id_pairs_from_json(&row.studios, "studio")
+    } else {
+        Vec::new()
+    };
+    let genre_items = if mask.contains(ProjectedDtoMask::GENRE_ITEMS) {
+        name_long_id_pairs_from_json(&row.genres, "genre")
+    } else {
+        Vec::new()
+    };
+    let tag_items = if mask.contains(ProjectedDtoMask::TAG_ITEMS) {
+        name_long_id_pairs_from_json(&row.tags, "tag")
+    } else {
+        Vec::new()
+    };
+    let guid = mask
+        .contains(ProjectedDtoMask::GUID)
+        .then(|| {
+            row.guid
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
+    let full_dto = mask.contains(ProjectedDtoMask::FULL_DTO);
 
     BaseItemDto {
         id: Some(id.clone()),
@@ -333,22 +736,14 @@ pub fn row_to_dto_with_server_id(
         video_codec: row.video_codec,
         audio_codec: row.audio_codec,
         average_frame_rate: row.average_frame_rate,
-        real_frame_rate,
-        sort_name: row.sort_name,
-        forced_sort_name,
+        real_frame_rate: media.real_frame_rate,
+        sort_name: extra.sort_name,
+        forced_sort_name: extra.forced_sort_name,
         item_type: Some(item_type.clone()),
-        // Parent renames change the displayed metadata without touching the child row.
-        etag: Some(if series_name.is_some() || season_name.is_some() {
-            stable_tag(&format!(
-                "{id}:{:?}:{series_name:?}:{season_name:?}",
-                row.date_modified
-            ))
-        } else {
-            stable_tag(&format!("{id}:{:?}", row.date_modified))
-        }),
-        parent_id: parent_id.map(|id| id.to_string()),
-        series_id: row.series_id.map(|id| id.to_string()),
-        season_id: row.season_id.map(|id| id.to_string()),
+        etag,
+        parent_id,
+        series_id: row.series_id.map(|sid| sid.to_string()),
+        season_id: row.season_id.map(|sid| sid.to_string()),
         series_name,
         season_name,
         index_number: row.index_number,
@@ -356,48 +751,48 @@ pub fn row_to_dto_with_server_id(
         parent_index_number: row.parent_index_number,
         production_year: row.production_year,
         community_rating: row.community_rating,
-        critic_rating,
+        critic_rating: extra.critic_rating,
         official_rating: row.official_rating,
-        production_locations,
+        production_locations: extra.production_locations,
         overview: row.overview,
         run_time_ticks,
         is_folder: Some(row.is_folder),
-        path: row.path,
-        container: normalized_container,
-        mime_type,
-        size,
-        bitrate,
-        file_name,
-        width: row.width,
-        height: row.height,
-        provider_ids: row
-            .provider_ids
-            .is_object()
-            .then(|| normalize_provider_ids(&row.provider_ids)),
-        primary_image_tag: primary_image_tag.clone(),
-        primary_image_item_id: if has_primary_image {
-            Some(id.clone())
+        path: if mask.contains(ProjectedDtoMask::PATH) {
+            row.path
         } else {
             None
         },
-        image_tags,
-        backdrop_image_tags,
-        primary_image_aspect_ratio,
-        date_modified: row.date_modified.map(emby_date),
-        parent_primary_image_item_id: if has_primary_image {
-            Some(id.clone())
+        container: if mask.contains(ProjectedDtoMask::CONTAINER) {
+            normalized_container
         } else {
-            series_primary_image_item_id.clone()
+            None
         },
-        parent_primary_image_tag: primary_image_tag.or_else(|| series_primary_image_tag.clone()),
-        parent_logo_item_id: parent_logo_image_tag
-            .as_ref()
-            .and_then(|_| parent_logo_item_id.or_else(|| series_primary_image_item_id.clone())),
-        parent_logo_image_tag,
-        parent_backdrop_item_id,
-        parent_backdrop_image_tags,
-        parent_thumb_item_id,
-        parent_thumb_image_tag,
+        mime_type: media.mime_type,
+        size,
+        bitrate: media.bitrate,
+        file_name,
+        width: row.width,
+        height: row.height,
+        provider_ids: (mask.contains(ProjectedDtoMask::PROVIDER_IDS)
+            && row.provider_ids.is_object())
+        .then(|| normalize_provider_ids(&row.provider_ids)),
+        primary_image_tag: images.primary_image_tag,
+        primary_image_item_id: images.primary_image_item_id,
+        image_tags: images.image_tags,
+        backdrop_image_tags: images.backdrop_image_tags,
+        primary_image_aspect_ratio: images.primary_image_aspect_ratio,
+        date_modified: mask
+            .contains(ProjectedDtoMask::DATE_MODIFIED)
+            .then(|| row.date_modified.map(emby_date))
+            .flatten(),
+        parent_primary_image_item_id: images.parent_primary_image_item_id,
+        parent_primary_image_tag: images.parent_primary_image_tag,
+        parent_logo_item_id: images.parent_logo_item_id,
+        parent_logo_image_tag: images.parent_logo_image_tag,
+        parent_backdrop_item_id: images.parent_backdrop_item_id,
+        parent_backdrop_image_tags: images.parent_backdrop_image_tags,
+        parent_thumb_item_id: images.parent_thumb_item_id,
+        parent_thumb_image_tag: images.parent_thumb_image_tag,
         genres: decode_jsonb_or_default(row_id, "genres", row.genres),
         genre_items,
         studios,
@@ -412,15 +807,23 @@ pub fn row_to_dto_with_server_id(
         remote_trailers: decode_jsonb_or_default(row_id, "remote_trailers", row.remote_trailers),
         locked_fields: decode_jsonb_or_default(row_id, "locked_fields", row.locked_fields),
         people,
-        chapters,
-        media_streams,
-        media_sources,
-        date_created: Some(emby_date(row.date_created)),
-        premiere_date: row.premiere_date.map(emby_date),
-        end_date: row.end_date.map(emby_date),
-        status,
-        air_time,
-        air_days,
+        chapters: media.chapters,
+        media_streams: media.media_streams,
+        media_sources: media.media_sources,
+        date_created: mask
+            .contains(ProjectedDtoMask::DATE_CREATED)
+            .then(|| emby_date(row.date_created)),
+        premiere_date: mask
+            .contains(ProjectedDtoMask::PREMIERE_DATE)
+            .then(|| row.premiere_date.map(emby_date))
+            .flatten(),
+        end_date: mask
+            .contains(ProjectedDtoMask::END_DATE)
+            .then(|| row.end_date.map(emby_date))
+            .flatten(),
+        status: extra.status,
+        air_time: extra.air_time,
+        air_days: extra.air_days,
         can_delete: Some(matches!(
             item_type.as_str(),
             "Movie" | "Episode" | "Video" | "Trailer" | "Series" | "Season"
@@ -431,20 +834,23 @@ pub fn row_to_dto_with_server_id(
         )),
         local_trailer_count: Some(0),
         part_count: if is_video_item { Some(1) } else { None },
-        lock_data: Some(lock_data),
-        enable_media_source_display: Some(true),
-        has_subtitles: Some(has_subtitles),
+        lock_data: extra.lock_data,
+        enable_media_source_display: full_dto.then_some(true),
+        has_subtitles: media.has_subtitles,
         is_hd: is_emby_hd_width(row.width),
-        display_preferences_id: Some(id.clone()),
-        presentation_unique_key: Some(presentation_unique_key),
-        display_order: (item_type == "Series").then(|| "Aired".into()),
+        display_preferences_id: mask
+            .contains(ProjectedDtoMask::DISPLAY_PREFERENCES_ID)
+            .then(|| id.clone()),
+        presentation_unique_key,
+        display_order: (mask.contains(ProjectedDtoMask::DISPLAY_ORDER) && item_type == "Series")
+            .then(|| "Aired".into()),
         supports_sync: Some(true),
-        media_source_count,
+        media_source_count: media.media_source_count,
         media_type: video_item_media_type(&item_type).map(String::from),
-        series_primary_image_tag,
-        location_type: Some(LocationType::FileSystem),
-        play_access: Some("Full".into()),
-        video_type: video_item_media_type(&item_type).map(|_| "VideoFile".into()),
+        series_primary_image_tag: images.series_primary_image_tag,
+        location_type: full_dto.then_some(LocationType::FileSystem),
+        play_access: full_dto.then(|| "Full".into()),
+        video_type: (full_dto && is_video_item).then(|| "VideoFile".into()),
         ..Default::default()
     }
 }
@@ -762,18 +1168,14 @@ fn is_strm_item_row(row: &emby_db::models::MediaItemRow) -> bool {
             .is_some_and(|path| emby_core::media_info::is_strm_file(Path::new(path)))
 }
 
-fn strm_item_has_target_media_info(
-    row: &emby_db::models::MediaItemRow,
-    sources: &[MediaSourceInfo],
-    streams: &[MediaStream],
-) -> bool {
-    fn has_non_strm_container(value: Option<&str>) -> bool {
-        value
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_some_and(|value| !value.eq_ignore_ascii_case("strm"))
-    }
+fn has_non_strm_container(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|value| !value.eq_ignore_ascii_case("strm"))
+}
 
+fn strm_row_has_scalar_media_info(row: &emby_db::models::MediaItemRow) -> bool {
     row.size.is_some_and(|size| size > 0)
         || row.run_time_ticks.is_some_and(|ticks| ticks > 0)
         || has_non_strm_container(row.container.as_deref())
@@ -787,6 +1189,14 @@ fn strm_item_has_target_media_info(
             .is_some_and(|codec| !codec.trim().is_empty())
         || row.width.is_some_and(|width| width > 0)
         || row.height.is_some_and(|height| height > 0)
+}
+
+fn strm_item_has_target_media_info(
+    row: &emby_db::models::MediaItemRow,
+    sources: &[MediaSourceInfo],
+    streams: &[MediaStream],
+) -> bool {
+    strm_row_has_scalar_media_info(row)
         || !streams.is_empty()
         || sources.iter().any(|source| {
             source.size.is_some_and(|size| size > 0)

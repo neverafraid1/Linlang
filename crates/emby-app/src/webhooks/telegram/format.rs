@@ -374,6 +374,17 @@ fn array(value: &Value) -> &[Value] {
 }
 
 impl MediaSpecSummary {
+    pub fn size_bytes_of(row: &MediaItemRow) -> Option<u64> {
+        row.size
+            .and_then(|size| u64::try_from(size).ok())
+            .filter(|&size| size > 0)
+            .or_else(|| {
+                array(&row.media_sources)
+                    .iter()
+                    .find_map(|source| source["Size"].as_u64().filter(|&size| size > 0))
+            })
+    }
+
     /// Read only the probe fields needed for display, borrowing the JSONB arrays
     /// in source order. An unrelated or unknown field cannot hide another track.
     pub fn from_item(row: &MediaItemRow) -> Self {
@@ -401,22 +412,13 @@ impl MediaSpecSummary {
                 let (_, label) = audio_format(row.audio_codec.as_deref()?, "")?;
                 Some(label.to_owned())
             });
-        let size_bytes = row
-            .size
-            .and_then(|size| u64::try_from(size).ok())
-            .filter(|&size| size > 0)
-            .or_else(|| {
-                sources
-                    .iter()
-                    .find_map(|source| source["Size"].as_u64().filter(|&size| size > 0))
-            });
         Self {
             resolution,
             release_source: stem.and_then(release_source),
             dynamic_range: video.find_map(dynamic_range),
             video_codec,
             audio,
-            size_bytes,
+            size_bytes: Self::size_bytes_of(row),
             release_group: stem.and_then(extract_release_group),
         }
     }
@@ -958,28 +960,138 @@ fn media_effect(rating: Option<f32>) -> TelegramEffect {
     }
 }
 
-fn media_card(
+/// Pre-extracted Telegram card template with specs, external buttons and effect
+/// resolved once so photo captions (`1024`) and text fallbacks (`4096`) share them.
+pub struct PreparedTelegramCard<'a> {
+    body: CardTemplate<'a>,
+    pub buttons: Vec<InlineButton>,
+    pub effect: TelegramEffect,
+}
+
+enum CardTemplate<'a> {
+    Media {
+        base_html: String,
+        overview: Option<&'a str>,
+    },
+    Wash {
+        summary: &'a ArchiveWashNotification,
+        escaped_title: String,
+        subtitle: String,
+        comparison: String,
+    },
+}
+
+impl PreparedTelegramCard<'_> {
+    pub fn render_html(&self, limit: usize) -> String {
+        match &self.body {
+            CardTemplate::Media {
+                base_html,
+                overview,
+            } => {
+                let mut html = base_html.clone();
+                append_synopsis(&mut html, *overview, limit, usize::MAX);
+                truncate_html(&html, limit, usize::MAX)
+            }
+            CardTemplate::Wash {
+                summary,
+                escaped_title,
+                subtitle,
+                comparison,
+            } => {
+                let heading = " · 洗版升级";
+                let fixed =
+                    title_line("♻️", "", summary.year).len() + heading.len() + comparison.len();
+                let room = limit.saturating_sub(fixed);
+                let title = truncate_html(escaped_title, room, room);
+                let mut html = title_line("♻️", &title, summary.year);
+                html.push_str(heading);
+                let room = limit.saturating_sub(html.len() + 1 + comparison.len());
+                let sub = truncate_html(subtitle, room, room);
+                if !sub.is_empty() {
+                    html.push('\n');
+                    html.push_str(&sub);
+                }
+                html.push_str(comparison);
+                append_synopsis(
+                    &mut html,
+                    summary.overview.as_deref().and_then(archive_display_text),
+                    limit,
+                    limit,
+                );
+                truncate_html(&html, limit, limit)
+            }
+        }
+    }
+
+    pub fn render_photo_and_text_html(&self) -> (String, String) {
+        let text_html = self.render_html(TELEGRAM_TEXT_UTF16_LIMIT);
+        let fits_caption = match &self.body {
+            CardTemplate::Media { .. } => {
+                utf16_visible_len(&text_html) <= TELEGRAM_CAPTION_UTF16_LIMIT
+            }
+            CardTemplate::Wash { .. } => {
+                text_html.len() <= TELEGRAM_CAPTION_UTF16_LIMIT
+                    && utf16_visible_len(&text_html) <= TELEGRAM_CAPTION_UTF16_LIMIT
+            }
+        };
+        let caption_html = if fits_caption {
+            text_html.clone()
+        } else {
+            self.render_html(TELEGRAM_CAPTION_UTF16_LIMIT)
+        };
+        (caption_html, text_html)
+    }
+
+    pub fn into_rendered(self, limit: usize) -> RenderedTelegramMessage {
+        let text = self.render_html(limit);
+        RenderedTelegramMessage {
+            text,
+            caption_limit: limit,
+            buttons: self.buttons,
+            effect: Some(self.effect),
+        }
+    }
+}
+
+fn prepare_media_card<'a>(
     kind: MediaKind,
     item: &MediaItemRow,
     title: &str,
     run_time_ticks: Option<i64>,
     rows: &[String],
-    overview: Option<&str>,
-    max_utf16: usize,
-) -> RenderedTelegramMessage {
-    let mut html = card_title(kind, title, item.production_year);
+    overview: Option<&'a str>,
+) -> PreparedTelegramCard<'a> {
+    let mut base_html = card_title(kind, title, item.production_year);
     let subtitle = subtitle(item, run_time_ticks);
     if !subtitle.is_empty() {
-        html.push('\n');
-        html.push_str(&subtitle);
+        base_html.push('\n');
+        base_html.push_str(&subtitle);
     }
-    append_blockquote(&mut html, rows);
-    append_synopsis(&mut html, overview, max_utf16, usize::MAX);
-    RenderedTelegramMessage {
+    append_blockquote(&mut base_html, rows);
+    PreparedTelegramCard {
+        body: CardTemplate::Media {
+            base_html,
+            overview,
+        },
         buttons: kind.buttons(&item.provider_ids),
-        effect: Some(media_effect(item.community_rating)),
-        ..RenderedTelegramMessage::new(&html, max_utf16)
+        effect: media_effect(item.community_rating),
     }
+}
+
+pub fn prepare_movie_card<'a>(
+    movie: &'a MediaItemRow,
+    library_name: Option<&str>,
+) -> PreparedTelegramCard<'a> {
+    let spec = MediaSpecSummary::from_item(movie);
+    let rows = spec_rows(None, &spec, "体积", spec.size_bytes, library_name);
+    prepare_media_card(
+        MediaKind::Movie,
+        movie,
+        &movie.name,
+        movie.run_time_ticks,
+        &rows,
+        movie.overview.as_deref(),
+    )
 }
 
 /// Render a movie with its probed specifications and validated provider links.
@@ -988,17 +1100,7 @@ pub fn render_movie_card(
     library_name: Option<&str>,
     max_utf16: usize,
 ) -> RenderedTelegramMessage {
-    let spec = MediaSpecSummary::from_item(movie);
-    let rows = spec_rows(None, &spec, "体积", spec.size_bytes, library_name);
-    media_card(
-        MediaKind::Movie,
-        movie,
-        &movie.name,
-        movie.run_time_ticks,
-        &rows,
-        movie.overview.as_deref(),
-        max_utf16,
-    )
+    prepare_movie_card(movie, library_name).into_rendered(max_utf16)
 }
 
 fn episode_detail(episode: &MediaItemRow, series_title: &str) -> String {
@@ -1024,14 +1126,12 @@ fn episode_detail(episode: &MediaItemRow, series_title: &str) -> String {
     detail
 }
 
-/// Render a single file, preferring the parent series for the heading and TV link.
-pub fn render_single_episode_card(
-    episode: &MediaItemRow,
-    series: Option<&MediaItemRow>,
+pub fn prepare_single_episode_card_with_spec<'a>(
+    episode: &'a MediaItemRow,
+    series: Option<&'a MediaItemRow>,
+    spec: &MediaSpecSummary,
     library_name: Option<&str>,
-    max_utf16: usize,
-) -> RenderedTelegramMessage {
-    let spec = MediaSpecSummary::from_item(episode);
+) -> PreparedTelegramCard<'a> {
     let show = series.unwrap_or(episode);
     let title = series
         .and_then(|row| display_text(&row.name))
@@ -1048,20 +1148,31 @@ pub fn render_single_episode_card(
         .or_else(|| show.run_time_ticks.filter(|&t| t > 0));
     let rows = spec_rows(
         Some(episode_detail(episode, title)),
-        &spec,
+        spec,
         "体积",
         spec.size_bytes,
         library_name,
     );
-    media_card(
-        MediaKind::Series,
-        show,
-        title,
-        runtime,
-        &rows,
-        overview,
-        max_utf16,
-    )
+    prepare_media_card(MediaKind::Series, show, title, runtime, &rows, overview)
+}
+
+pub fn prepare_single_episode_card<'a>(
+    episode: &'a MediaItemRow,
+    series: Option<&'a MediaItemRow>,
+    library_name: Option<&str>,
+) -> PreparedTelegramCard<'a> {
+    let spec = MediaSpecSummary::from_item(episode);
+    prepare_single_episode_card_with_spec(episode, series, &spec, library_name)
+}
+
+/// Render a single file, preferring the parent series for the heading and TV link.
+pub fn render_single_episode_card(
+    episode: &MediaItemRow,
+    series: Option<&MediaItemRow>,
+    library_name: Option<&str>,
+    max_utf16: usize,
+) -> RenderedTelegramMessage {
+    prepare_single_episode_card(episode, series, library_name).into_rendered(max_utf16)
 }
 
 fn batch_detail(spans: &[EpisodeSpan], total_count: usize) -> String {
@@ -1148,13 +1259,10 @@ fn wash_rows(
     rows
 }
 
-/// Keep the comparison from the committed plan even if the item is washed
-/// again before its queued notification is delivered.
-pub fn render_wash_card(
-    summary: &ArchiveWashNotification,
+pub fn prepare_wash_card<'a>(
+    summary: &'a ArchiveWashNotification,
     batch: Option<(&[EpisodeSpan], usize)>,
-    limit: usize,
-) -> RenderedTelegramMessage {
+) -> PreparedTelegramCard<'a> {
     let title = archive_display_text(&summary.title)
         .or_else(|| {
             summary
@@ -1163,16 +1271,8 @@ pub fn render_wash_card(
                 .and_then(archive_display_text)
         })
         .unwrap_or("未命名");
-    // Reserve the complete comparison before allocating space to escaped
-    // metadata. An HTML byte budget also bounds the visible UTF-16 length.
     let mut comparison = String::new();
     append_blockquote(&mut comparison, &wash_rows(summary, batch));
-    let heading = " · 洗版升级";
-    let fixed = title_line("♻️", "", summary.year).len() + heading.len() + comparison.len();
-    let room = limit.saturating_sub(fixed);
-    let title = truncate_html(&escape_html(title), room, room);
-    let mut html = title_line("♻️", &title, summary.year);
-    html.push_str(heading);
     let subtitle = media_subtitle(
         summary.rating,
         summary
@@ -1181,38 +1281,37 @@ pub fn render_wash_card(
             .filter_map(|genre| archive_display_text(genre)),
         summary.runtime_minutes,
     );
-    let room = limit.saturating_sub(html.len() + 1 + comparison.len());
-    let subtitle = truncate_html(&subtitle, room, room);
-    if !subtitle.is_empty() {
-        html.push('\n');
-        html.push_str(&subtitle);
-    }
-    html.push_str(&comparison);
-    append_synopsis(
-        &mut html,
-        summary.overview.as_deref().and_then(archive_display_text),
-        limit,
-        limit,
-    );
     let kind = if batch.is_some() || matches!(&*summary.media_type, "Episode" | "Series") {
         MediaKind::Series
     } else {
         MediaKind::Movie
     };
     let ids = serde_json::json!({"Tmdb": summary.tmdb_id, "Imdb": summary.imdb_id});
-    RenderedTelegramMessage {
-        text: truncate_html(&html, limit, limit),
-        caption_limit: limit,
+    PreparedTelegramCard {
+        body: CardTemplate::Wash {
+            summary,
+            escaped_title: escape_html(title),
+            subtitle,
+            comparison,
+        },
         buttons: kind.buttons(&ids),
-        effect: Some(media_effect(summary.rating)),
+        effect: media_effect(summary.rating),
     }
 }
 
-/// Render compressed episode ranges and the total batch size, never the sample file size.
-pub fn render_series_batch_card(
-    input: &SeriesBatchCardInput<'_>,
-    max_utf16: usize,
+/// Keep the comparison from the committed plan even if the item is washed
+/// again before its queued notification is delivered.
+pub fn render_wash_card(
+    summary: &ArchiveWashNotification,
+    batch: Option<(&[EpisodeSpan], usize)>,
+    limit: usize,
 ) -> RenderedTelegramMessage {
+    prepare_wash_card(summary, batch).into_rendered(limit)
+}
+
+pub fn prepare_series_batch_card<'a>(
+    input: &'a SeriesBatchCardInput<'a>,
+) -> PreparedTelegramCard<'a> {
     let series = input.series;
     let empty = MediaSpecSummary::default();
     let rows = spec_rows(
@@ -1222,15 +1321,22 @@ pub fn render_series_batch_card(
         Some(input.total_bytes),
         input.library_name,
     );
-    media_card(
+    prepare_media_card(
         MediaKind::Series,
         series,
         &series.name,
         series.run_time_ticks,
         &rows,
         series.overview.as_deref(),
-        max_utf16,
     )
+}
+
+/// Render compressed episode ranges and the total batch size, never the sample file size.
+pub fn render_series_batch_card(
+    input: &SeriesBatchCardInput<'_>,
+    max_utf16: usize,
+) -> RenderedTelegramMessage {
+    prepare_series_batch_card(input).into_rendered(max_utf16)
 }
 
 fn digest_entry(entry: &BulkDigestEntry) -> String {

@@ -646,33 +646,6 @@ pub async fn get_items(pool: &PgPool, playlist_id: i64) -> DbResult<Vec<Playlist
 /// and tag visibility policies have been applied. Building DTOs for every
 /// playlist entry before pagination is prohibitively expensive for large user
 /// playlists.
-#[allow(clippy::too_many_arguments)]
-pub async fn get_visible_items_page(
-    pool: &PgPool,
-    playlist_id: i64,
-    visible_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    start_index: i64,
-    limit: i64,
-) -> DbResult<Vec<VisiblePlaylistItemPageRow>> {
-    get_visible_items_page_with_policy(
-        pool,
-        playlist_id,
-        visible_library_ids,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        start_index,
-        limit,
-    )
-    .await
-}
-
 pub async fn get_visible_items_page_with_policy(
     pool: &PgPool,
     playlist_id: i64,
@@ -781,28 +754,6 @@ pub async fn visible_item_counts(
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().collect())
-}
-
-pub async fn get_visible_item_count(
-    pool: &PgPool,
-    playlist_id: i64,
-    visible_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<i64> {
-    get_visible_item_count_with_policy(
-        pool,
-        playlist_id,
-        visible_library_ids,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-    )
-    .await
 }
 
 pub async fn get_visible_item_count_with_policy(

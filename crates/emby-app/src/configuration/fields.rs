@@ -179,4 +179,28 @@ impl NetworkList {
     pub fn read(self, settings: &Settings) -> DomainResult<Vec<String>> {
         self.decode(settings.get(self.key).map(String::as_str))
     }
+
+    pub fn read_parsed(
+        self,
+        settings: &Settings,
+    ) -> DomainResult<Vec<crate::runtime::ParsedNetwork>> {
+        let Some(raw) = settings
+            .get(self.key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        raw.split(',')
+            .map(str::trim)
+            .map(|entry| {
+                crate::runtime::ParsedNetwork::parse_strict(entry).ok_or_else(|| {
+                    DomainError::InvalidConfiguration(format!(
+                        "Invalid persisted network in {}",
+                        self.key
+                    ))
+                })
+            })
+            .collect()
+    }
 }

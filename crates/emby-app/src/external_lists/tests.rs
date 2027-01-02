@@ -1377,3 +1377,50 @@ fn page_budget_cannot_publish_a_partial_snapshot() -> Result<(), Box<dyn std::er
     assert!(parse_mdblist_json(r#"{"items":[],"total_pages":2}"#, "movies", None).is_err());
     Ok(())
 }
+
+#[test]
+fn dedup_collector_isolates_media_types_and_never_poisons_keys_on_rejected_rows()
+-> emby_db::DbResult<()> {
+    let make = |media_type: &str, title: &str, tmdb: Option<&str>, imdb: Option<&str>| {
+        UpsertExternalListItem {
+            position: 0,
+            media_type: media_type.into(),
+            title: title.into(),
+            original_title: None,
+            production_year: Some(2024),
+            overview: None,
+            community_rating: None,
+            tmdb_id: tmdb.map(str::to_owned),
+            imdb_id: imdb.map(str::to_owned),
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!([]),
+            enriched_language: None,
+        }
+    };
+
+    let mut collector = DedupItemCollector::new(Some(10))?;
+    collector.push_all([
+        make("Movie", "Dune", Some("100"), Some("tt001")),
+        // Duplicate by IMDb (different case) with new TMDB ID "200" -> rejected without poisoning "200".
+        make("Movie", "Dune Dup", Some("200"), Some("TT001")),
+        // Now TMDB "200" with a distinct IMDb ID must still be accepted.
+        make("Movie", "Blade Runner", Some("200"), Some("tt002")),
+        // Same TMDB ID "100" under Series is a distinct media type -> accepted.
+        make("Series", "Dune: Prophecy", Some("100"), None),
+        // Title-only Unicode case-insensitive dedup when both IDs are absent.
+        make("Movie", "Été", None, None),
+        make("Movie", "été", None, None),
+    ]);
+    let items = collector.finish();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].title, "Dune");
+    assert_eq!(items[1].title, "Blade Runner");
+    assert_eq!(items[2].title, "Dune: Prophecy");
+    assert_eq!(items[3].title, "Été");
+    assert_eq!(
+        items.iter().map(|i| i.position).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    Ok(())
+}

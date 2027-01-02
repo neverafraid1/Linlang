@@ -230,17 +230,18 @@ async fn manual_directory_refresh_preserves_scoped_metadata_refresh_without_full
         has_provider_ids: true,
     };
     let opts = effective_library_options(&serde_json::json!({}), "tvshows");
-    assert!(planner::needs_metadata_or_artwork(
+    let scrape_plan = emby_scraping::LibraryScrapePlan::from_library_options(&opts)?;
+    assert!(planner::needs_metadata_or_artwork_with_plan(
         &folder_missing_art,
         "Series",
-        &opts,
+        &scrape_plan,
         &[],
         scoped_incremental_flag,
     ));
-    assert!(!planner::needs_metadata_or_artwork(
+    assert!(!planner::needs_metadata_or_artwork_with_plan(
         &folder_missing_art,
         "Series",
-        &opts,
+        &scrape_plan,
         &[],
         normal_incremental_flag,
     ));

@@ -201,6 +201,21 @@ impl CoverTargetConfig {
         self.last_generated_entity_ids = Some(contributors);
     }
 
+    pub fn is_canonical(&self) -> bool {
+        is_canonical_optional_text(self.title.as_deref(), MAX_TITLE_LEN)
+            && is_canonical_optional_text(self.subtitle.as_deref(), MAX_SUBTITLE_LEN)
+            && self.font.as_deref().is_none_or(is_canonical_font_id)
+            && self
+                .english_font
+                .as_deref()
+                .is_none_or(is_canonical_font_id)
+            && self.bg_color.as_deref().is_none_or(is_canonical_hex_color)
+            && is_canonical_item_ids(&self.pinned_item_ids, &[])
+            && is_canonical_item_ids(&self.excluded_item_ids, &self.pinned_item_ids)
+            && is_canonical_optional_text(self.last_generated_tag.as_deref(), 128)
+            && is_canonical_optional_text(self.last_generated_at.as_deref(), 64)
+    }
+
     pub fn normalized(mut self) -> Self {
         self.title = normalize_optional_text(self.title, MAX_TITLE_LEN, false);
         self.subtitle = normalize_optional_text(self.subtitle, MAX_SUBTITLE_LEN, false);
@@ -326,6 +341,23 @@ pub struct ResolvedCoverTargetConfig {
 }
 
 impl CoverGeneratorConfig {
+    pub fn is_canonical(&self) -> bool {
+        is_canonical_font_id(&self.default_font)
+            && is_canonical_font_id(&self.default_english_font)
+            && is_canonical_hex_color(&self.default_bg_color)
+            && self
+                .excluded_target_keys
+                .iter()
+                .enumerate()
+                .all(|(idx, key)| {
+                    is_canonical_target_key(key) && !self.excluded_target_keys[..idx].contains(key)
+                })
+            && self
+                .targets
+                .iter()
+                .all(|(key, target)| is_canonical_target_key(key) && target.is_canonical())
+    }
+
     pub fn normalized(mut self) -> Self {
         self.default_font = normalize_font_id(&self.default_font, DEFAULT_COVER_FONT);
         self.default_english_font =
@@ -387,6 +419,25 @@ impl CoverGeneratorConfig {
     ) -> ResolvedCoverTargetConfig {
         let target_key = format_cover_target_key(kind, target_id);
         let override_cfg = self.targets.get(&target_key);
+        self.resolve_target_with_override(
+            kind,
+            target_id,
+            default_name,
+            target_key,
+            override_cfg,
+            self.default_output_format,
+        )
+    }
+
+    pub(super) fn resolve_target_with_override(
+        &self,
+        kind: CoverTargetKind,
+        target_id: i64,
+        default_name: &str,
+        target_key: String,
+        override_cfg: Option<&CoverTargetConfig>,
+        output_format: CoverImageFormat,
+    ) -> ResolvedCoverTargetConfig {
         let raw_title = override_cfg
             .and_then(|cfg| cfg.title.as_deref())
             .map(str::trim)
@@ -412,7 +463,11 @@ impl CoverGeneratorConfig {
             .and_then(normalize_hex_color)
             .or_else(|| normalize_hex_color(&self.default_bg_color))
             .unwrap_or_else(|| DEFAULT_COVER_BG_COLOR.to_string());
-        let excluded = self.is_excluded(&target_key);
+        let excluded = override_cfg.is_some_and(|cfg| cfg.excluded)
+            || self
+                .excluded_target_keys
+                .iter()
+                .any(|excluded_key| excluded_key == &target_key);
 
         ResolvedCoverTargetConfig {
             target_key,
@@ -438,7 +493,7 @@ impl CoverGeneratorConfig {
                 .and_then(|cfg| cfg.color_mode)
                 .unwrap_or(self.default_color_mode),
             bg_color,
-            output_format: self.default_output_format,
+            output_format,
             pinned_item_ids: override_cfg
                 .map(|cfg| cfg.pinned_item_ids.clone())
                 .unwrap_or_default(),
@@ -684,7 +739,69 @@ fn normalize_optional_text(
     Some(truncate_trimmed(trimmed, max_len))
 }
 
-fn valid_non_empty_font_id(raw: &str) -> Option<String> {
+fn is_valid_custom_font_filename(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_CUSTOM_FONT_FILENAME_LEN
+        && !raw.chars().any(char::is_control)
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains("..")
+        && raw == raw.trim()
+        && !raw.starts_with('.')
+        && raw.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && (ext.eq_ignore_ascii_case("ttf")
+                    || ext.eq_ignore_ascii_case("otf")
+                    || ext.eq_ignore_ascii_case("ttc"))
+        })
+}
+
+fn is_canonical_font_id(raw: &str) -> bool {
+    if raw.is_empty() || raw != raw.trim() {
+        return false;
+    }
+    if let Some(filename) = raw.strip_prefix(CUSTOM_FONT_PREFIX) {
+        return is_valid_custom_font_filename(filename);
+    }
+    raw.len() <= MAX_CUSTOM_FONT_FILENAME_LEN + 8
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_canonical_hex_color(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'))
+}
+
+fn is_canonical_optional_text(value: Option<&str>, max_len: usize) -> bool {
+    value.is_none_or(|raw| !raw.is_empty() && raw == raw.trim() && raw.chars().count() <= max_len)
+}
+
+fn is_canonical_item_ids(ids: &[i64], disallowed: &[i64]) -> bool {
+    ids.len() <= MAX_ITEM_OVERRIDE_IDS
+        && ids
+            .iter()
+            .enumerate()
+            .all(|(idx, &id)| id > 0 && !ids[..idx].contains(&id) && !disallowed.contains(&id))
+}
+
+fn is_canonical_target_key(key: &str) -> bool {
+    let Some((prefix, raw_id)) = key.split_once(':') else {
+        return false;
+    };
+    matches!(prefix, "library" | "collection")
+        && !raw_id.is_empty()
+        && !raw_id.starts_with('0')
+        && raw_id.bytes().all(|b| b.is_ascii_digit())
+        && raw_id.parse::<i64>().is_ok_and(|id| id > 0)
+}
+
+pub(super) fn valid_non_empty_font_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_CUSTOM_FONT_FILENAME_LEN + 8 {
         return None;
@@ -957,5 +1074,220 @@ mod tests {
         let collection = normalized.resolve_target(CoverTargetKind::Collection, 2, "指环王");
         assert_eq!(collection.aspect_ratio, CoverAspectRatio::Portrait2x3);
         assert_eq!(collection.subtitle, "COLLECTION");
+    }
+
+    fn assert_canonical_equivalence(cfg: &CoverGeneratorConfig, label: &str) {
+        let expected = cfg == &cfg.clone().normalized();
+        assert_eq!(
+            cfg.is_canonical(),
+            expected,
+            "CoverGeneratorConfig::is_canonical mismatch for {label}"
+        );
+    }
+
+    fn assert_target_canonical_equivalence(target: &CoverTargetConfig, label: &str) {
+        let expected = target == &target.clone().normalized();
+        assert_eq!(
+            target.is_canonical(),
+            expected,
+            "CoverTargetConfig::is_canonical mismatch for {label}"
+        );
+    }
+
+    #[test]
+    fn is_canonical_matches_normalized_equality_across_valid_and_mutated_configs() {
+        let base = CoverGeneratorConfig::default();
+        assert!(base.is_canonical());
+        assert_canonical_equivalence(&base, "default");
+
+        let exact_font_limit = "a".repeat(MAX_CUSTOM_FONT_FILENAME_LEN + 8);
+        let exact_custom_font = format!(
+            "custom:{}.OTF",
+            "F".repeat(MAX_CUSTOM_FONT_FILENAME_LEN - 4)
+        );
+        let canonical_target = CoverTargetConfig {
+            template: Some(CoverTemplate::HeroBackdrop),
+            aspect_ratio: Some(CoverAspectRatio::Landscape16x9),
+            title: Some("A   B".to_string()),
+            subtitle: Some("x".repeat(MAX_SUBTITLE_LEN)),
+            font: Some(exact_custom_font),
+            english_font: Some(exact_font_limit),
+            font_scale: Some(CoverFontScale::Compact),
+            selection_mode: Some(CoverSelectionMode::Random),
+            color_mode: Some(CoverColorMode::Custom),
+            bg_color: Some("#0A9FBC".to_string()),
+            pinned_item_ids: (1..=64).collect(),
+            excluded_item_ids: (101..=164).collect(),
+            last_generated_tag: Some("t".repeat(128)),
+            last_generated_at: Some("s".repeat(64)),
+            last_generated_entity_ids: Some(vec![1, 2]),
+            generated_covers: BTreeMap::new(),
+            excluded: true,
+        };
+        assert!(canonical_target.is_canonical());
+        assert_target_canonical_equivalence(&canonical_target, "populated canonical target");
+
+        let mut canonical_cfg = CoverGeneratorConfig {
+            default_font: "custom:思源黑体.ttc".to_string(),
+            default_english_font: "montserrat_2-bold".to_string(),
+            default_bg_color: "#ABCDEF".to_string(),
+            excluded_target_keys: vec!["library:1".to_string(), format!("collection:{}", i64::MAX)],
+            ..CoverGeneratorConfig::default()
+        };
+        canonical_cfg
+            .targets
+            .insert("library:1".to_string(), canonical_target.clone());
+        assert!(canonical_cfg.is_canonical());
+        assert_canonical_equivalence(&canonical_cfg, "populated canonical config");
+
+        type CfgMutation = (&'static str, fn(&mut CoverGeneratorConfig));
+        let cfg_mutations: &[CfgMutation] = &[
+            ("empty default_font", |c| c.default_font = String::new()),
+            ("whitespace default_font", |c| {
+                c.default_font = " smiley-sans".into()
+            }),
+            ("uppercase default_font", |c| {
+                c.default_font = "Smiley-Sans".into()
+            }),
+            ("overlong default_font", |c| {
+                c.default_font = "a".repeat(MAX_CUSTOM_FONT_FILENAME_LEN + 9)
+            }),
+            ("invalid custom default_font traversal", |c| {
+                c.default_font = "custom:../evil.ttf".into()
+            }),
+            ("invalid custom default_font space", |c| {
+                c.default_font = "custom: Font.ttf".into()
+            }),
+            ("invalid custom default_font ext", |c| {
+                c.default_font = "custom:Font.woff2".into()
+            }),
+            ("uppercase custom prefix", |c| {
+                c.default_font = "CUSTOM:Font.ttf".into()
+            }),
+            ("uppercase default_english_font", |c| {
+                c.default_english_font = "Montserrat".into()
+            }),
+            ("lowercase default_bg_color", |c| {
+                c.default_bg_color = "#18223a".into()
+            }),
+            ("padded default_bg_color", |c| {
+                c.default_bg_color = " #182235 ".into()
+            }),
+            ("short default_bg_color", |c| {
+                c.default_bg_color = "#182".into()
+            }),
+            ("invalid default_bg_color", |c| {
+                c.default_bg_color = "bad".into()
+            }),
+            ("duplicate excluded_target_keys", |c| {
+                c.excluded_target_keys = vec!["library:7".into(), "library:7".into()];
+            }),
+            ("leading-zero excluded_target_key", |c| {
+                c.excluded_target_keys = vec!["library:07".into()];
+            }),
+            ("padded excluded_target_key", |c| {
+                c.excluded_target_keys = vec![" library:7".into()];
+            }),
+            ("zero excluded_target_key", |c| {
+                c.excluded_target_keys = vec!["library:0".into()];
+            }),
+            ("overflow excluded_target_key", |c| {
+                c.excluded_target_keys = vec!["library:9223372036854775808".into()];
+            }),
+            ("unknown prefix excluded_target_key", |c| {
+                c.excluded_target_keys = vec!["playlist:1".into()];
+            }),
+            ("non-canonical target map key", |c| {
+                c.targets
+                    .insert("library:03".into(), CoverTargetConfig::default());
+            }),
+            ("padded target map key", |c| {
+                c.targets
+                    .insert(" collection:3".into(), CoverTargetConfig::default());
+            }),
+            ("invalid target map key", |c| {
+                c.targets
+                    .insert("broken".into(), CoverTargetConfig::default());
+            }),
+        ];
+        for &(label, mutate) in cfg_mutations {
+            let mut mutated = canonical_cfg.clone();
+            mutate(&mut mutated);
+            assert!(!mutated.is_canonical(), "expected false for {label}");
+            assert_canonical_equivalence(&mutated, label);
+        }
+
+        type TargetMutation = (&'static str, fn(&mut CoverTargetConfig));
+        let target_mutations: &[TargetMutation] = &[
+            ("empty title", |t| t.title = Some(String::new())),
+            ("blank title", |t| t.title = Some("   ".into())),
+            ("leading-space title", |t| t.title = Some(" Movie".into())),
+            ("trailing-space title", |t| t.title = Some("Movie ".into())),
+            ("unicode-space title", |t| {
+                t.title = Some("\u{3000}电影".into())
+            }),
+            ("overlong title", |t| {
+                t.title = Some("a".repeat(MAX_TITLE_LEN + 1))
+            }),
+            ("truncation-exposed space title", |t| {
+                t.title = Some(format!("{} end", "a".repeat(MAX_TITLE_LEN - 1)));
+            }),
+            ("empty subtitle", |t| t.subtitle = Some(String::new())),
+            ("overlong subtitle", |t| {
+                t.subtitle = Some("b".repeat(MAX_SUBTITLE_LEN + 1))
+            }),
+            ("empty font", |t| t.font = Some(String::new())),
+            ("uppercase font", |t| t.font = Some("Noto-Sans".into())),
+            ("padded english_font", |t| {
+                t.english_font = Some("montserrat ".into())
+            }),
+            ("invalid custom font", |t| {
+                t.font = Some("custom:.hidden.ttf".into())
+            }),
+            ("lowercase bg_color", |t| {
+                t.bg_color = Some("#abcdef".into())
+            }),
+            ("invalid bg_color", |t| t.bg_color = Some("#FFF".into())),
+            ("zero pinned id", |t| t.pinned_item_ids = vec![1, 0]),
+            ("negative pinned id", |t| t.pinned_item_ids = vec![-1]),
+            ("duplicate pinned id", |t| t.pinned_item_ids = vec![4, 4]),
+            ("excess pinned ids", |t| {
+                t.pinned_item_ids = (1..=65).collect()
+            }),
+            ("zero excluded id", |t| t.excluded_item_ids = vec![0]),
+            ("duplicate excluded id", |t| {
+                t.excluded_item_ids = vec![200, 200]
+            }),
+            ("excess excluded ids", |t| {
+                t.excluded_item_ids = (200..=264).collect()
+            }),
+            ("excluded overlaps pinned", |t| {
+                t.pinned_item_ids = vec![10, 20];
+                t.excluded_item_ids = vec![30, 20];
+            }),
+            ("overlong last_generated_tag", |t| {
+                t.last_generated_tag = Some("x".repeat(129))
+            }),
+            ("padded last_generated_tag", |t| {
+                t.last_generated_tag = Some(" tag".into())
+            }),
+            ("overlong last_generated_at", |t| {
+                t.last_generated_at = Some("2".repeat(65))
+            }),
+            ("empty last_generated_at", |t| {
+                t.last_generated_at = Some(String::new())
+            }),
+        ];
+        for &(label, mutate) in target_mutations {
+            let mut mutated_target = canonical_target.clone();
+            mutate(&mut mutated_target);
+            assert!(!mutated_target.is_canonical(), "expected false for {label}");
+            assert_target_canonical_equivalence(&mutated_target, label);
+
+            let mut wrapped = CoverGeneratorConfig::default();
+            wrapped.targets.insert("library:9".into(), mutated_target);
+            assert!(!wrapped.is_canonical(), "expected config false for {label}");
+            assert_canonical_equivalence(&wrapped, label);
+        }
     }
 }

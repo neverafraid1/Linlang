@@ -15,44 +15,64 @@ pub(super) fn parse_for_content(
     let value: Value =
         serde_json::from_slice(raw).map_err(|error| format!("invalid JSON: {error}"))?;
 
-    if let Some(array) = value.as_array() {
-        let first = array
-            .first()
-            .ok_or_else(|| "mediainfo sidecar array is empty".to_string())?;
-        if let (Some(expected), Some(content)) = (expected, first.get("LinlangContent"))
-            && *content != serde_json::json!(expected)
-        {
+    match value {
+        Value::Array(array) => parse_array_sidecar(array, resolved_target, expected),
+        Value::Object(object) => parse_object_sidecar(object, resolved_target),
+        _ => Err("mediainfo sidecar root must be a JSON object or array".to_string()),
+    }
+}
+
+fn parse_array_sidecar(
+    mut array: Vec<Value>,
+    resolved_target: &str,
+    expected: Option<(i64, i64)>,
+) -> Result<ProbeResult, String> {
+    if array.is_empty() {
+        return Err("mediainfo sidecar array is empty".to_string());
+    }
+    let mut first = array.swap_remove(0);
+    if let (Some((exp_id, exp_rev)), Some(content)) = (expected, first.get("LinlangContent")) {
+        let matches_expected = content.as_array().is_some_and(|pair| {
+            pair.len() == 2 && pair[0].as_i64() == Some(exp_id) && pair[1].as_i64() == Some(exp_rev)
+        });
+        if !matches_expected {
             return Err("sidecar belongs to a previous version of this file".into());
         }
-        if let Some(inner) = first.get("MediaSourceInfo") {
-            return parse_emby_media_source_sidecar(inner, resolved_target);
-        }
-        if first.get("MediaStreams").is_some() {
-            return parse_emby_media_source_sidecar(first, resolved_target);
-        }
-        return Err(
-            "unrecognized mediainfo array entry (expected MediaSourceInfo or MediaStreams)"
-                .to_string(),
-        );
     }
-
-    let object = value
-        .as_object()
-        .ok_or_else(|| "mediainfo sidecar root must be a JSON object or array".to_string())?;
-
-    if let Some(inner) = object.get("MediaSourceInfo") {
+    if let Some(obj) = first.as_object_mut()
+        && let Some(inner) = obj.remove("MediaSourceInfo")
+    {
         return parse_emby_media_source_sidecar(inner, resolved_target);
     }
-    if let Some(sources) = object.get("MediaSources").and_then(Value::as_array) {
-        let first = sources
-            .first()
-            .ok_or_else(|| "MediaSources array is empty".to_string())?;
+    if first.get("MediaStreams").is_some() {
         return parse_emby_media_source_sidecar(first, resolved_target);
     }
-    if object.contains_key("MediaStreams") {
-        return parse_emby_media_source_sidecar(&value, resolved_target);
+    Err("unrecognized mediainfo array entry (expected MediaSourceInfo or MediaStreams)".to_string())
+}
+
+fn parse_object_sidecar(
+    mut object: serde_json::Map<String, Value>,
+    resolved_target: &str,
+) -> Result<ProbeResult, String> {
+    if let Some(inner) = object.remove("MediaSourceInfo") {
+        return parse_emby_media_source_sidecar(inner, resolved_target);
     }
-    if object.get("streams").and_then(Value::as_array).is_some() {
+    if let Some(Value::Array(mut sources)) = object
+        .get("MediaSources")
+        .is_some_and(Value::is_array)
+        .then(|| object.remove("MediaSources"))
+        .flatten()
+    {
+        if sources.is_empty() {
+            return Err("MediaSources array is empty".to_string());
+        }
+        return parse_emby_media_source_sidecar(sources.swap_remove(0), resolved_target);
+    }
+    if object.contains_key("MediaStreams") {
+        return parse_emby_media_source_sidecar(Value::Object(object), resolved_target);
+    }
+    let value = Value::Object(object);
+    if value.get("streams").and_then(Value::as_array).is_some() {
         return emby_media::probe::parse_ffprobe(&value)
             .map(|facts| project(facts, resolved_target));
     }
@@ -61,10 +81,10 @@ pub(super) fn parse_for_content(
 }
 
 pub(super) fn parse_emby_media_source_sidecar(
-    value: &Value,
+    value: Value,
     resolved_target: &str,
 ) -> Result<ProbeResult, String> {
-    let mut source_info: MediaSourceInfo = serde_json::from_value(value.clone())
+    let mut source_info: MediaSourceInfo = serde_json::from_value(value)
         .map_err(|error| format!("invalid Emby MediaSourceInfo: {error}"))?;
 
     // Sidecar JSON is untrusted technical metadata only: drop any externally

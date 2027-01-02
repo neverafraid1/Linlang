@@ -43,37 +43,13 @@ impl Default for DirectLinkService {
     }
 }
 
-fn filter_resolved_metadata_addrs(
-    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    let mut allowed = Vec::new();
-    for addr in addrs {
-        if emby_core::outbound::is_blocked_metadata_ip(addr.ip()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "DNS resolution targeted a blocked cloud metadata IP address",
-            ));
-        }
-        allowed.push(addr);
-    }
-    if allowed.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "DNS resolution returned no addresses",
-        ));
-    }
-    Ok(allowed)
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct MetadataBlockingDnsResolver;
 
 impl reqwest::dns::Resolve for MetadataBlockingDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
         Box::pin(async move {
-            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let allowed = filter_resolved_metadata_addrs(resolved)?;
+            let allowed = emby_core::outbound::resolve_non_metadata_addrs(name.as_str(), 0).await?;
             let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
         })
@@ -1046,7 +1022,9 @@ mod tests {
         ] {
             let addr = SocketAddr::new(blocked.parse::<IpAddr>().unwrap(), 80);
             assert_eq!(
-                filter_resolved_metadata_addrs([addr]).unwrap_err().kind(),
+                emby_core::outbound::filter_non_metadata_addrs([addr].into_iter())
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::PermissionDenied,
                 "expected metadata IP to be rejected: {blocked}"
             );
@@ -1057,11 +1035,13 @@ mod tests {
             SocketAddr::new("169.254.169.254".parse().unwrap(), 80),
         ];
         assert_eq!(
-            filter_resolved_metadata_addrs(mixed).unwrap_err().kind(),
+            emby_core::outbound::filter_non_metadata_addrs(mixed.into_iter())
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            filter_resolved_metadata_addrs(std::iter::empty())
+            emby_core::outbound::filter_non_metadata_addrs(std::iter::empty())
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::AddrNotAvailable
@@ -1073,6 +1053,9 @@ mod tests {
             SocketAddr::new("192.168.1.42".parse().unwrap(), 9090),
             SocketAddr::new("1.1.1.1".parse().unwrap(), 443),
         ];
-        assert_eq!(filter_resolved_metadata_addrs(allowed).unwrap(), allowed);
+        assert_eq!(
+            emby_core::outbound::filter_non_metadata_addrs(allowed.into_iter()).unwrap(),
+            allowed
+        );
     }
 }

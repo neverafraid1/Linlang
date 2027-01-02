@@ -54,24 +54,32 @@ pub(super) fn prepare_effective_render_config(
     default_target_name: &str,
     overrides: Option<&CoverOverrideParams>,
 ) -> EffectiveCoverRender {
+    let Some(ov) = overrides else {
+        return EffectiveCoverRender {
+            resolved: cfg.resolve_target(target_kind, target_id, default_target_name),
+            saved_overrides: None,
+        };
+    };
     let target_key = format_cover_target_key(target_kind, target_id);
-    let mut effective_cfg = cfg.clone();
-    let saved_overrides = overrides.map(|ov| {
-        let existing = effective_cfg.targets.get(&target_key);
-        let effective_ov =
-            resolve_effective_overrides(existing, ov, target_kind, default_target_name);
-        let entry = effective_cfg.targets.entry(target_key.clone()).or_default();
-        merge_override_params_into_target_config(entry, &effective_ov);
-        *entry = std::mem::take(entry).normalized();
-        if let Some(format) = effective_ov.output_format {
-            effective_cfg.default_output_format = format;
-        }
-        effective_ov
-    });
-    let resolved = effective_cfg.resolve_target(target_kind, target_id, default_target_name);
+    let existing = cfg.targets.get(&target_key);
+    let effective_ov = resolve_effective_overrides(existing, ov, target_kind, default_target_name);
+    let mut entry = existing.cloned().unwrap_or_default();
+    merge_override_params_into_target_config(&mut entry, &effective_ov);
+    let entry = entry.normalized();
+    let output_format = effective_ov
+        .output_format
+        .unwrap_or(cfg.default_output_format);
+    let resolved = cfg.resolve_target_with_override(
+        target_kind,
+        target_id,
+        default_target_name,
+        target_key,
+        Some(&entry),
+        output_format,
+    );
     EffectiveCoverRender {
         resolved,
-        saved_overrides,
+        saved_overrides: Some(effective_ov),
     }
 }
 

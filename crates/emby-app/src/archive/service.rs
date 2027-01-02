@@ -1,6 +1,6 @@
 use super::{
     config::*,
-    storage::{Storage, relative},
+    storage::{Location, Storage, relative},
     *,
 };
 use crate::{
@@ -17,8 +17,8 @@ use import_sy::{SymediaImportInput, SymediaImportReport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
@@ -142,18 +142,62 @@ impl ResolveRequest {
     }
 }
 
+pub(super) fn disposal_bins(disposal: &ArchiveDisposalConfig) -> BTreeSet<&Path> {
+    let mut dirs = BTreeSet::new();
+    if let DisposalPolicy::RecycleDir { path, .. } = &disposal.replaced_old_disposal {
+        dirs.insert(Path::new(path));
+    }
+    for policy in [
+        &disposal.lower_quality_source_disposal,
+        &disposal.hard_reject_source_disposal,
+    ] {
+        if let SourceDisposalPolicy::RecycleDir { path, .. } = policy {
+            dirs.insert(Path::new(path));
+        }
+    }
+    dirs
+}
+
+fn lexical_clean_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn paths_lexically_overlap(a: &Path, b: &Path) -> bool {
+    match (lexical_clean_path(a), lexical_clean_path(b)) {
+        (Some(a), Some(b)) => a.starts_with(&b) || b.starts_with(&a),
+        _ => false,
+    }
+}
+
 pub(super) struct Task {
     pub id: Uuid,
-    pub config: ArchiveTaskConfig,
+    pub source_path: PathBuf,
+    pub default_library_id: i64,
+    pub default_dest_root: String,
+    pub naming_rule_id: Uuid,
+    pub movie_profile_id: Option<Uuid>,
+    pub tv_profile_id: Option<Uuid>,
     pub targets: BTreeMap<String, CategoryTarget>,
     pub filter: ArchiveFilterConfig,
     pub disposal: ArchiveDisposalConfig,
     pub wash: ArchiveWashConfig,
 }
 impl Task {
-    pub fn decode(id: Uuid, config: ArchiveTaskConfig) -> AppResult<Self> {
-        let filter = ArchiveFilterConfig::parse_persisted(Some(&config.filter_config.to_string()))
-            .map_err(invalid)?;
+    pub fn decode(id: Uuid, config: &ArchiveTaskConfig) -> AppResult<Self> {
+        let filter =
+            ArchiveFilterConfig::parse_persisted_value(&config.filter_config).map_err(invalid)?;
         if config.name.trim().is_empty()
             || filter.fallback_poll_enabled != config.fallback_poll_enabled
             || i64::from(filter.fallback_poll_interval_secs)
@@ -164,22 +208,28 @@ impl Task {
                 "Invalid task name or inconsistent observation settings",
             ));
         }
-        let wash = ArchiveWashConfig::parse_persisted(Some(&config.wash_config.to_string()))
+        let wash =
+            ArchiveWashConfig::parse_persisted_value(&config.wash_config).map_err(invalid)?;
+        let disposal = ArchiveDisposalConfig::parse_persisted_value(&config.disposal_config)
             .map_err(invalid)?;
-        let disposal =
-            ArchiveDisposalConfig::parse_persisted(Some(&config.disposal_config.to_string()), "")
-                .map_err(invalid)?;
         if !config.category_library_map.as_object().is_some_and(|map| {
             map.iter()
                 .all(|(category, value)| !category.trim().is_empty() && value.is_object())
         }) {
             return Err(invalid("Invalid archive category targets"));
         }
-        let targets =
-            serde_json::from_value(config.category_library_map.clone()).map_err(invalid)?;
+        let targets = <BTreeMap<String, CategoryTarget> as Deserialize>::deserialize(
+            &config.category_library_map,
+        )
+        .map_err(invalid)?;
         Ok(Self {
             id,
-            config,
+            source_path: PathBuf::from(&config.source_path),
+            default_library_id: config.default_library_id,
+            default_dest_root: config.default_dest_root.clone(),
+            naming_rule_id: config.naming_rule_id,
+            movie_profile_id: config.movie_profile_id,
+            tv_profile_id: config.tv_profile_id,
             filter,
             disposal,
             wash,
@@ -187,36 +237,16 @@ impl Task {
         })
     }
     pub fn source(&self) -> &Path {
-        Path::new(&self.config.source_path)
+        &self.source_path
     }
     pub fn default_target(&self) -> CategoryTarget {
         CategoryTarget {
-            library_id: self.config.default_library_id,
-            dest_root: self.config.default_dest_root.clone(),
+            library_id: self.default_library_id,
+            dest_root: self.default_dest_root.clone(),
         }
     }
-    pub fn bins(&self) -> Vec<(&Path, u32)> {
-        let mut dirs = vec![];
-        if let DisposalPolicy::RecycleDir {
-            path,
-            retention_days,
-        } = &self.disposal.replaced_old_disposal
-        {
-            dirs.push((Path::new(path), *retention_days))
-        }
-        for policy in [
-            &self.disposal.lower_quality_source_disposal,
-            &self.disposal.hard_reject_source_disposal,
-        ] {
-            if let SourceDisposalPolicy::RecycleDir {
-                path,
-                retention_days,
-            } = policy
-            {
-                dirs.push((Path::new(path), *retention_days))
-            }
-        }
-        dirs
+    pub fn bins(&self) -> BTreeSet<&Path> {
+        disposal_bins(&self.disposal)
     }
     pub fn relative<'a>(&self, p: &'a Path) -> AppResult<&'a str> {
         let rel = storage::text(p.strip_prefix(self.source()).map_err(invalid)?)?;
@@ -278,18 +308,18 @@ macro_rules! documents {
         pub async fn $list(&self) -> AppResult<Vec<ArchiveConfigRow>> {
             let rows = db::$list(&self.db).await?;
             for row in &rows {
-                <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)?;
+                <$config>::parse_persisted_value(&row.config).map_err(invalid)?;
             }
             Ok(rows)
         }
         pub async fn $get(&self, id: Uuid) -> AppResult<ArchiveConfigRow> {
             let row = found(db::$get(&self.db, id).await?, id)?;
-            <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)?;
+            <$config>::parse_persisted_value(&row.config).map_err(invalid)?;
             Ok(row)
         }
         pub(super) async fn $load(&self, id: Uuid) -> AppResult<$config> {
             let row = found(db::$get(&self.db, id).await?, id)?;
-            <$config>::parse_persisted(Some(&row.config.to_string())).map_err(invalid)
+            <$config>::parse_persisted_value(&row.config).map_err(invalid)
         }
         pub async fn $create(&self, name: &str, config: $config) -> AppResult<ArchiveConfigRow> {
             validate_name(name)?;
@@ -373,11 +403,12 @@ impl ArchiveService {
         self
     }
     pub(super) async fn task(&self, id: Uuid) -> AppResult<Task> {
-        Task::decode(id, found(db::get_task(&self.db, id).await?, id)?.config)
+        let row = found(db::get_task(&self.db, id).await?, id)?;
+        Task::decode(id, &row.config)
     }
     pub async fn get_task(&self, id: Uuid) -> AppResult<ArchiveTaskRow> {
         let row = found(db::get_task(&self.db, id).await?, id)?;
-        Task::decode(id, row.config.clone())?;
+        Task::decode(id, &row.config)?;
         Ok(row)
     }
     /// Provide the task lookup for offline HTTP tests. Authorization, task
@@ -401,7 +432,7 @@ impl ArchiveService {
     pub async fn list_tasks(&self) -> AppResult<Vec<ArchiveTaskRow>> {
         let rows = self.task_rows().await?;
         for row in &rows {
-            Task::decode(row.id, row.config.clone())?;
+            Task::decode(row.id, &row.config)?;
         }
         Ok(rows)
     }
@@ -449,7 +480,7 @@ impl ArchiveService {
     }
 
     async fn validate_edit(&self, id: Uuid, cfg: &ArchiveTaskConfig) -> AppResult<()> {
-        let task = Task::decode(id, cfg.clone())?;
+        let task = Task::decode(id, cfg)?;
         let rules = self.load_naming_rule_config(cfg.naming_rule_id).await?;
         for key in task.targets.keys() {
             if !rules
@@ -462,69 +493,136 @@ impl ArchiveService {
                 return Err(invalid("Unknown archive category"));
             }
         }
-        for id in [cfg.movie_profile_id, cfg.tv_profile_id]
+        for profile_id in [cfg.movie_profile_id, cfg.tv_profile_id]
             .into_iter()
             .flatten()
         {
-            let _ = self.load_quality_profile_config(id).await?;
+            let _ = self.load_quality_profile_config(profile_id).await?;
         }
         let storage = self.storage();
-        self.validate_paths(&task, &storage).await?;
-        let source = storage.locate(task.source()).await?;
-        for other in self
-            .list_tasks()
-            .await?
-            .into_iter()
-            .filter(|row| row.id != id)
-        {
-            let other = Task::decode(other.id, other.config)?;
-            let root = storage.locate(other.source()).await?;
-            if source.overlaps(&root) {
+        let (source, validated) = self.validate_task_roots(&task, &storage).await?;
+        self.validate_peer_isolation(id, &task, &source, &validated.recycle_bins, &storage)
+            .await
+    }
+
+    async fn validate_peer_isolation(
+        &self,
+        id: Uuid,
+        task: &Task,
+        source: &Location,
+        task_bins: &[(PathBuf, Location)],
+        storage: &Storage,
+    ) -> AppResult<()> {
+        let mut peer_locations: HashMap<PathBuf, Location> = HashMap::new();
+        for row in self.task_rows().await? {
+            if row.id == id {
+                continue;
+            }
+            let other_source = Path::new(&row.config.source_path);
+            if paths_lexically_overlap(task.source(), other_source) {
                 return Err(invalid("Overlapping staging directories"));
             }
-            for (bin, _) in other.bins() {
-                if source.overlaps(&storage.locate(bin).await?) {
-                    return Err(invalid("Source overlaps another recycle directory"));
-                }
+            if task_bins
+                .iter()
+                .any(|(bin, _)| paths_lexically_overlap(other_source, bin))
+            {
+                return Err(invalid("Recycle directory overlaps another source"));
             }
-            for (bin, _) in task.bins() {
-                if root.overlaps(&storage.locate(bin).await?) {
-                    return Err(invalid("Recycle directory overlaps another source"));
+            let other_disposal =
+                ArchiveDisposalConfig::parse_persisted_value(&row.config.disposal_config)
+                    .map_err(invalid)?;
+            let other_bins = disposal_bins(&other_disposal);
+            if other_bins
+                .iter()
+                .any(|bin| paths_lexically_overlap(task.source(), bin))
+            {
+                return Err(invalid("Source overlaps another recycle directory"));
+            }
+            let root = locate_peer_path(
+                storage,
+                (task.source(), source),
+                task_bins,
+                &mut peer_locations,
+                other_source,
+            )
+            .await?;
+            if source.overlaps(root) {
+                return Err(invalid("Overlapping staging directories"));
+            }
+            if task_bins.iter().any(|(_, bin)| root.overlaps(bin)) {
+                return Err(invalid("Recycle directory overlaps another source"));
+            }
+            for bin in other_bins {
+                let recycle = locate_peer_path(
+                    storage,
+                    (task.source(), source),
+                    task_bins,
+                    &mut peer_locations,
+                    bin,
+                )
+                .await?;
+                if source.overlaps(recycle) {
+                    return Err(invalid("Source overlaps another recycle directory"));
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) async fn validate_paths(
+    pub(super) async fn validate_isolated_roots<'a>(
+        &self,
+        storage: &Storage,
+        source: &Location,
+        bins: impl IntoIterator<Item = &'a Path>,
+        on_overlap: fn(&'static str) -> AppError,
+    ) -> AppResult<ValidatedRoots> {
+        let libs = libraries::get_all(&self.db).await?;
+        let mut library_roots = Vec::new();
+        for library in libs.iter().filter(|l| !l.is_virtual()) {
+            for path in physical_library_roots(&library.paths).map_err(invalid)? {
+                let location = storage.library_root(&path).await?;
+                if location.overlaps(source) {
+                    return Err(on_overlap("Staging area overlaps a library"));
+                }
+                library_roots.push((library.id, path, location));
+            }
+        }
+        let mut seen_bins = BTreeSet::new();
+        let mut recycle_bins = Vec::new();
+        for bin in bins {
+            if !seen_bins.insert(bin) {
+                continue;
+            }
+            let recycle = storage.locate(bin).await?;
+            source.same_backend(&recycle)?;
+            if recycle.overlaps(source)
+                || library_roots.iter().any(|(_, _, r)| r.overlaps(&recycle))
+            {
+                return Err(on_overlap(
+                    "Recycle directory overlaps a library or staging area",
+                ));
+            }
+            recycle_bins.push((bin.to_path_buf(), recycle));
+        }
+        Ok(ValidatedRoots {
+            libraries: libs,
+            library_roots,
+            recycle_bins,
+        })
+    }
+
+    async fn validate_task_roots(
         &self,
         task: &Task,
         storage: &Storage,
-    ) -> AppResult<Vec<LibraryRow>> {
+    ) -> AppResult<(Location, ValidatedRoots)> {
         let source = storage.locate(task.source()).await?;
         if !storage.require(task.source()).await?.dir {
             return Err(invalid("Staging root is not a directory"));
         }
-        let libs = libraries::get_all(&self.db).await?;
-        let mut roots = vec![];
-        for library in libs.iter().filter(|l| !l.is_virtual()) {
-            for path in physical_library_roots(&library.paths).map_err(invalid)? {
-                let location = storage.library_root(&path).await?;
-                if location.overlaps(&source) {
-                    return Err(invalid("Staging area overlaps a library"));
-                }
-                roots.push((library.id, path, location));
-            }
-        }
-        for (bin, _) in task.bins() {
-            let recycle = storage.locate(bin).await?;
-            source.same_backend(&recycle)?;
-            if recycle.overlaps(&source) || roots.iter().any(|(_, _, r)| r.overlaps(&recycle)) {
-                return Err(invalid(
-                    "Recycle directory overlaps a library or staging area",
-                ));
-            }
-        }
+        let validated = self
+            .validate_isolated_roots(storage, &source, task.bins(), invalid)
+            .await?;
         for target in task
             .targets
             .values()
@@ -533,13 +631,13 @@ impl ArchiveService {
             let path = Path::new(&target.dest_root);
             let dest = storage.locate(path).await?;
             source.same_backend(&dest)?;
-            let owned = roots.iter().any(|(id, root, loc)| {
+            let owned = validated.library_roots.iter().any(|(id, root, loc)| {
                 *id == target.library_id
                     && path.starts_with(root)
                     && dest.backend == loc.backend
                     && dest.path.starts_with(&loc.path)
             });
-            let compatible = libs.iter().any(|l| {
+            let compatible = validated.libraries.iter().any(|l| {
                 l.id == target.library_id
                     && matches!(
                         l.r#type.to_ascii_lowercase().as_str(),
@@ -549,7 +647,8 @@ impl ArchiveService {
             if !owned
                 || !compatible
                 || dest.overlaps(&source)
-                || roots
+                || validated
+                    .library_roots
                     .iter()
                     .any(|(id, _, r)| *id != target.library_id && r.overlaps(&dest))
             {
@@ -558,7 +657,17 @@ impl ArchiveService {
                 ));
             }
         }
-        Ok(libs)
+        Ok((source, validated))
+    }
+
+    pub(super) async fn validate_paths(
+        &self,
+        task: &Task,
+        storage: &Storage,
+    ) -> AppResult<Vec<LibraryRow>> {
+        self.validate_task_roots(task, storage)
+            .await
+            .map(|(_, validated)| validated.libraries)
     }
 
     async fn webhook_task(&self, id: Uuid) -> AppResult<Option<db::ArchiveWebhookTask>> {
@@ -586,7 +695,7 @@ impl ArchiveService {
             record.task.config.enabled,
             rel_paths,
         )?;
-        let task = Task::decode(task_id, record.task.config)?;
+        let task = Task::decode(task_id, &record.task.config)?;
         self.discover(
             &task,
             rel_paths,
@@ -702,9 +811,54 @@ impl ArchiveService {
     }
 }
 
+pub(super) struct ValidatedRoots {
+    pub libraries: Vec<LibraryRow>,
+    pub library_roots: Vec<(i64, PathBuf, Location)>,
+    pub recycle_bins: Vec<(PathBuf, Location)>,
+}
+
+async fn locate_peer_path<'a>(
+    storage: &Storage,
+    own_source: (&Path, &'a Location),
+    own_bins: &'a [(PathBuf, Location)],
+    peer_cache: &'a mut HashMap<PathBuf, Location>,
+    path: &Path,
+) -> AppResult<&'a Location> {
+    if path == own_source.0 {
+        return Ok(own_source.1);
+    }
+    if let Some((_, loc)) = own_bins.iter().find(|(p, _)| p == path) {
+        return Ok(loc);
+    }
+    if !peer_cache.contains_key(path) {
+        let loc = storage.locate(path).await?;
+        peer_cache.insert(path.to_path_buf(), loc);
+    }
+    peer_cache
+        .get(path)
+        .ok_or_else(|| internal("Missing cached archive location"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lexical_overlap_and_disposal_bin_deduplication() {
+        assert!(paths_lexically_overlap(
+            Path::new("/data/staging"),
+            Path::new("/data/staging/sub")
+        ));
+        assert!(paths_lexically_overlap(
+            Path::new("/data/staging/"),
+            Path::new("/data/staging")
+        ));
+        assert!(!paths_lexically_overlap(
+            Path::new("/data/staging"),
+            Path::new("/data/staging-2")
+        ));
+        let disposal = ArchiveDisposalConfig::recycle_dir("/data/recycle");
+        assert_eq!(disposal_bins(&disposal).len(), 1);
+    }
     #[test]
     fn archive_reference_constraints_are_conflicts() {
         for code in ["23503", "23001"] {

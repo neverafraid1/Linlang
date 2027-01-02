@@ -578,7 +578,7 @@ fn unbounded_virtual_rule_pushdown_helpers_and_placeholder_shifting() {
     };
     let (resumable_sql, _) = super::lookup::playable_scope_for_virtual_query_select(
         &rule_query,
-        Some(Uuid::nil()),
+        Uuid::nil(),
         &[10],
         crate::repo::VisibilityPolicy::default(),
     )

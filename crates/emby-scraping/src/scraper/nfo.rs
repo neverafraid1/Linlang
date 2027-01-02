@@ -83,21 +83,21 @@ pub(super) async fn save_local_nfo_data(
 pub(super) fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
     let actors: Vec<PersonInfo> = nfo
         .actors
-        .iter()
+        .into_iter()
         .map(|a| PersonInfo {
-            name: a.name.clone(),
-            role: a.role.clone(),
+            name: a.name,
+            role: a.role,
             order: a.order,
-            image_url: a.thumb.clone(),
-            provider_ids: a.provider_ids.clone(),
+            image_url: a.thumb,
+            provider_ids: a.provider_ids,
         })
         .collect();
 
     let directors: Vec<PersonInfo> = nfo
         .directors
-        .iter()
+        .into_iter()
         .map(|d| PersonInfo {
-            name: d.clone(),
+            name: d,
             role: Some("Director".into()),
             ..Default::default()
         })
@@ -105,9 +105,9 @@ pub(super) fn nfo_to_metadata_result(nfo: NfoMetadata) -> MetadataResult {
 
     let writers: Vec<PersonInfo> = nfo
         .writers
-        .iter()
+        .into_iter()
         .map(|w| PersonInfo {
-            name: w.clone(),
+            name: w,
             role: Some("Writer".into()),
             ..Default::default()
         })
@@ -248,14 +248,13 @@ fn non_empty_string(value: &str) -> Option<String> {
 fn effective_nfo_provider_ids(
     existing_row: &MediaItemRow,
     merged: &MetadataResult,
-    locked: &[String],
 ) -> (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
 ) {
-    if field_locked(locked, "ProviderIds") {
+    if json_has_locked_field(&existing_row.locked_fields, "ProviderIds") {
         let stored = provider_ids_json_to_map(&existing_row.provider_ids);
         return (
             stored.get("Tmdb").cloned(),
@@ -279,11 +278,16 @@ fn locked_runtime_minutes(run_time_ticks: Option<i64>) -> Option<i32> {
         .filter(|&minutes| minutes > 0)
 }
 
-fn choose_locked<T>(locked: &[String], field: &str, existing: T, incoming: T) -> T {
-    if field_locked(locked, field) {
-        existing
+fn choose_locked<T>(
+    locked_fields: &serde_json::Value,
+    field: &str,
+    existing: impl FnOnce() -> T,
+    incoming: impl FnOnce() -> T,
+) -> T {
+    if json_has_locked_field(locked_fields, field) {
+        existing()
     } else {
-        incoming
+        incoming()
     }
 }
 
@@ -296,86 +300,89 @@ pub(super) fn build_effective_nfo_data(
     update: &MediaItemUpdate,
     item_type: &str,
 ) -> NfoWriteData {
-    let locked: Vec<String> = existing_row
-        .locked_fields
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+    let locked = &existing_row.locked_fields;
     let (directors, writers, actors) = choose_locked(
-        &locked,
+        locked,
         "Cast",
-        nfo_people_from_row(&existing_row.people),
-        nfo_people_from_meta(merged),
+        || nfo_people_from_row(&existing_row.people),
+        || nfo_people_from_meta(merged),
     );
-    let (tmdb_id, imdb_id, tvdb_id, bangumi_id) =
-        effective_nfo_provider_ids(existing_row, merged, &locked);
+    let (tmdb_id, imdb_id, tvdb_id, bangumi_id) = effective_nfo_provider_ids(existing_row, merged);
     let (collection_name, collection_tmdb_id) = choose_locked(
-        &locked,
+        locked,
         "Collection",
-        (
-            existing_row.tmdb_collection_name.clone(),
-            existing_row.tmdb_collection_id.clone(),
-        ),
-        (
-            update
-                .tmdb_collection_name
-                .clone()
-                .or_else(|| merged.collection_name.clone()),
-            update
-                .tmdb_collection_id
-                .clone()
-                .or_else(|| merged.collection_id.clone()),
-        ),
+        || {
+            (
+                existing_row.tmdb_collection_name.clone(),
+                existing_row.tmdb_collection_id.clone(),
+            )
+        },
+        || {
+            (
+                update
+                    .tmdb_collection_name
+                    .clone()
+                    .or_else(|| merged.collection_name.clone()),
+                update
+                    .tmdb_collection_id
+                    .clone()
+                    .or_else(|| merged.collection_id.clone()),
+            )
+        },
     );
     let status = choose_locked(
-        &locked,
+        locked,
         "Status",
-        existing_row
-            .extra_data
-            .get("Status")
-            .and_then(serde_json::Value::as_str)
-            .and_then(non_empty_string),
-        update
-            .extra_data
-            .as_ref()
-            .and_then(|v| v.get("Status"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(non_empty_string)
-            .or_else(|| merged.status.clone()),
+        || {
+            existing_row
+                .extra_data
+                .get("Status")
+                .and_then(serde_json::Value::as_str)
+                .and_then(non_empty_string)
+        },
+        || {
+            update
+                .extra_data
+                .as_ref()
+                .and_then(|v| v.get("Status"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(non_empty_string)
+                .or_else(|| merged.status.clone())
+        },
     );
     let countries = choose_locked(
-        &locked,
+        locked,
         "ProductionLocations",
-        existing_row
-            .extra_data
-            .get("ProductionLocations")
-            .map(json_string_vec)
-            .unwrap_or_default(),
-        merged.production_locations.clone(),
+        || {
+            existing_row
+                .extra_data
+                .get("ProductionLocations")
+                .map(json_string_vec)
+                .unwrap_or_default()
+        },
+        || merged.production_locations.clone(),
     );
     let season = match item_type {
         "Season" => choose_locked(
-            &locked,
+            locked,
             "IndexNumber",
-            existing_row.index_number,
-            merged.season_number,
+            || existing_row.index_number,
+            || merged.season_number,
         ),
         "Episode" => choose_locked(
-            &locked,
+            locked,
             "ParentIndexNumber",
-            existing_row.parent_index_number,
-            merged.season_number,
+            || existing_row.parent_index_number,
+            || merged.season_number,
         ),
         _ => merged.season_number,
     };
     let episode = if item_type == "Episode" {
         choose_locked(
-            &locked,
+            locked,
             "IndexNumber",
-            existing_row.index_number,
-            merged.episode_number,
+            || existing_row.index_number,
+            || merged.episode_number,
         )
     } else {
         merged.episode_number
@@ -384,82 +391,86 @@ pub(super) fn build_effective_nfo_data(
     NfoWriteData {
         item_type: nfo_root_type(item_type),
         title: choose_locked(
-            &locked,
+            locked,
             "Name",
-            non_empty_string(&existing_row.name),
-            update.name.clone().or_else(|| merged.title.clone()),
+            || non_empty_string(&existing_row.name),
+            || update.name.clone().or_else(|| merged.title.clone()),
         ),
         original_title: choose_locked(
-            &locked,
+            locked,
             "OriginalTitle",
-            existing_row.original_title.clone(),
-            update
-                .original_title
-                .clone()
-                .or_else(|| merged.original_title.clone()),
+            || existing_row.original_title.clone(),
+            || {
+                update
+                    .original_title
+                    .clone()
+                    .or_else(|| merged.original_title.clone())
+            },
         ),
         sort_title: choose_locked(
-            &locked,
+            locked,
             "SortName",
-            existing_row.sort_name.clone(),
-            merged.sort_title.clone(),
+            || existing_row.sort_name.clone(),
+            || merged.sort_title.clone(),
         ),
         year: choose_locked(
-            &locked,
+            locked,
             "ProductionYear",
-            existing_row.production_year,
-            update.production_year.or(merged.year),
+            || existing_row.production_year,
+            || update.production_year.or(merged.year),
         ),
         plot: choose_locked(
-            &locked,
+            locked,
             "Overview",
-            existing_row.overview.clone(),
-            update.overview.clone().or_else(|| merged.overview.clone()),
+            || existing_row.overview.clone(),
+            || update.overview.clone().or_else(|| merged.overview.clone()),
         ),
         tagline: choose_locked(
-            &locked,
+            locked,
             "Tagline",
-            existing_row.tagline.clone(),
-            update.tagline.clone().or_else(|| merged.tagline.clone()),
+            || existing_row.tagline.clone(),
+            || update.tagline.clone().or_else(|| merged.tagline.clone()),
         ),
         rating: choose_locked(
-            &locked,
+            locked,
             "CommunityRating",
-            existing_row.community_rating,
-            update.community_rating.or(merged.community_rating),
+            || existing_row.community_rating,
+            || update.community_rating.or(merged.community_rating),
         ),
         mpaa: choose_locked(
-            &locked,
+            locked,
             "OfficialRating",
-            existing_row.official_rating.clone(),
-            update
-                .official_rating
-                .clone()
-                .or_else(|| merged.official_rating.clone()),
+            || existing_row.official_rating.clone(),
+            || {
+                update
+                    .official_rating
+                    .clone()
+                    .or_else(|| merged.official_rating.clone())
+            },
         ),
         runtime: choose_locked(
-            &locked,
+            locked,
             "Runtime",
-            locked_runtime_minutes(existing_row.run_time_ticks),
-            merged.runtime_minutes,
+            || locked_runtime_minutes(existing_row.run_time_ticks),
+            || merged.runtime_minutes,
         ),
         genres: choose_locked(
-            &locked,
+            locked,
             "Genres",
-            json_string_vec(&existing_row.genres),
-            merged.genres.clone(),
+            || json_string_vec(&existing_row.genres),
+            || merged.genres.clone(),
         ),
         tags: choose_locked(
-            &locked,
+            locked,
             "Tags",
-            json_string_vec(&existing_row.tags),
-            merged.tags.clone(),
+            || json_string_vec(&existing_row.tags),
+            || merged.tags.clone(),
         ),
         studios: choose_locked(
-            &locked,
+            locked,
             "Studios",
-            json_string_vec(&existing_row.studios),
-            merged.studios.clone(),
+            || json_string_vec(&existing_row.studios),
+            || merged.studios.clone(),
         ),
         countries,
         collection_name,
@@ -468,12 +479,14 @@ pub(super) fn build_effective_nfo_data(
         writers,
         actors,
         premiered: choose_locked(
-            &locked,
+            locked,
             "PremiereDate",
-            existing_row
-                .premiere_date
-                .map(|dt| dt.format("%Y-%m-%d").to_string()),
-            merged.premiere_date.clone(),
+            || {
+                existing_row
+                    .premiere_date
+                    .map(|dt| dt.format("%Y-%m-%d").to_string())
+            },
+            || merged.premiere_date.clone(),
         ),
         status,
         tmdb_id,
@@ -518,5 +531,49 @@ pub(super) fn build_nfo_data(meta: &MetadataResult, item_type: &str) -> NfoWrite
         bangumi_id: meta.provider_ids.get("Bangumi").cloned(),
         season: meta.season_number,
         episode: meta.episode_number,
+    }
+}
+
+#[cfg(test)]
+mod nfo_unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn choose_locked_evaluates_only_selected_branch() {
+        let existing_calls = AtomicUsize::new(0);
+        let incoming_calls = AtomicUsize::new(0);
+
+        let unlocked = choose_locked(
+            &serde_json::json!(["Overview"]),
+            "Cast",
+            || {
+                existing_calls.fetch_add(1, Ordering::Relaxed);
+                "existing"
+            },
+            || {
+                incoming_calls.fetch_add(1, Ordering::Relaxed);
+                "incoming"
+            },
+        );
+        assert_eq!(unlocked, "incoming");
+        assert_eq!(existing_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(incoming_calls.load(Ordering::Relaxed), 1);
+
+        let locked_by_alias = choose_locked(
+            &serde_json::json!(["Actor"]),
+            "Cast",
+            || {
+                existing_calls.fetch_add(1, Ordering::Relaxed);
+                "existing"
+            },
+            || {
+                incoming_calls.fetch_add(1, Ordering::Relaxed);
+                "incoming"
+            },
+        );
+        assert_eq!(locked_by_alias, "existing");
+        assert_eq!(existing_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(incoming_calls.load(Ordering::Relaxed), 1);
     }
 }

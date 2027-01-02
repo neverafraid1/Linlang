@@ -61,7 +61,7 @@ pub(super) enum SyncTrigger {
 fn hash_optional_field(hasher: &mut Sha256, label: &str, value: Option<&str>) {
     hasher.update(label.as_bytes());
     hasher.update([0]);
-    if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(v) = non_empty_trimmed(value) {
         hasher.update([1]);
         hasher.update(v.as_bytes());
     } else {
@@ -237,6 +237,14 @@ async fn match_window(
     finish_match_window(pool, list, libraries, entries, matches).await
 }
 
+struct RedactionSecrets(Vec<String>);
+
+impl RedactionSecrets {
+    fn slices(&self) -> Vec<&str> {
+        self.0.iter().map(String::as_str).collect()
+    }
+}
+
 struct RuntimeSyncSnapshot {
     tmdb_api_key: Option<String>,
     tmdb_api_base_override: Option<String>,
@@ -255,20 +263,24 @@ impl RuntimeSyncSnapshot {
             })
     }
 
-    fn collect_secrets(&self, source_url: &str) -> Vec<String> {
+    fn redaction_secrets(&self, source_url: &str) -> RedactionSecrets {
         let mut out = Vec::new();
-        if let Some(key) = self.tmdb_api_key.as_deref() {
+        if let Some(key) = non_empty_trimmed(self.tmdb_api_key.as_deref()) {
             out.push(key.to_owned());
         }
-        if let Some(trakt) = &self.trakt {
-            out.push(trakt.client_id.clone());
+        if let Some(client_id) = self
+            .trakt
+            .as_ref()
+            .and_then(|t| non_empty_trimmed(Some(&t.client_id)))
+        {
+            out.push(client_id.to_owned());
         }
-        if let Some(proxy) = self.proxy_url() {
+        if let Some(proxy) = non_empty_trimmed(self.proxy_url()) {
             out.push(proxy.to_owned());
             push_url_secrets(proxy, &mut out);
         }
         push_url_secrets(source_url, &mut out);
-        out
+        RedactionSecrets(out)
     }
 
     fn provider_cred_hash(&self, provider: &str) -> [u8; 32] {
@@ -295,11 +307,12 @@ async fn load_runtime_sync_snapshot(
     let (tmdb_api_key, tmdb_api_base_override, preferred_language, proxy) = {
         let rt = state.runtime_config.read().await;
         (
-            non_empty_config_value(rt.tmdb_api_key.clone()),
-            non_empty_config_value(rt.tmdb_api_base_override.clone()),
-            non_empty_config_value(rt.preferred_metadata_language.clone())
-                .unwrap_or_else(|| "zh-CN".to_owned()),
-            non_empty_config_value(rt.http_proxy.clone()),
+            non_empty_owned(rt.tmdb_api_key.as_deref()),
+            non_empty_owned(rt.tmdb_api_base_override.as_deref()),
+            non_empty_trimmed(rt.preferred_metadata_language.as_deref())
+                .unwrap_or("zh-CN")
+                .to_owned(),
+            non_empty_owned(rt.http_proxy.as_deref()),
         )
     };
     Ok(RuntimeSyncSnapshot {
@@ -359,8 +372,8 @@ async fn enrich_window(
         && let Some(api_key) = snap.tmdb_api_key.as_deref()
         && let Some(http) = snap.http.as_ref()
     {
-        let secret_strings = snap.collect_secrets(&list.source_url);
-        let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
+        let redaction = snap.redaction_secrets(&list.source_url);
+        let secrets = redaction.slices();
         let request = EnrichmentRequest {
             list_id: list.id,
             tmdb_api_key: api_key,
@@ -404,21 +417,17 @@ async fn prepare_external_list_sync(
         Ok(snapshot) => snapshot,
         Err(err) => {
             snap.fallback_proxy_for_redaction =
-                non_empty_config_value(state.runtime_config.read().await.http_proxy.clone());
+                non_empty_owned(state.runtime_config.read().await.http_proxy.as_deref());
             return Err(SyncStepError::Failed(SyncFailure::permanent(err)));
         }
     };
     snap.http = Some(http.clone());
 
+    let redaction = snap.redaction_secrets(&list.source_url);
+    let secrets = redaction.slices();
     let fetched = match list.provider.as_str() {
-        "mdblist" => {
-            let secret_strings = snap.collect_secrets(&list.source_url);
-            let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
-            fetch_mdblist_items(&http, list, &secrets, cancel_rx).await
-        }
+        "mdblist" => fetch_mdblist_items(&http, list, &secrets, cancel_rx).await,
         "tmdb_list" => {
-            let secret_strings = snap.collect_secrets(&list.source_url);
-            let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
             fetch_tmdb_list_items(
                 state,
                 &http,
@@ -444,8 +453,6 @@ async fn prepare_external_list_sync(
                     MISSING_TRAKT_CLIENT_ID_ERROR.into(),
                 )))
             })?;
-            let secret_strings = snap.collect_secrets(&list.source_url);
-            let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
             fetch_trakt_list_items(creds, &http, list, &secrets, cancel_rx).await
         }
         other => {
@@ -614,8 +621,8 @@ pub(super) async fn run_locked(
             .map(Some),
         Err(SyncStepError::Cancelled) => Ok(None),
         Err(SyncStepError::Failed(failure)) => {
-            let secret_strings = snap.collect_secrets(&list.source_url);
-            let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
+            let redaction = snap.redaction_secrets(&list.source_url);
+            let secrets = redaction.slices();
             let (sanitized_err, persisted_msg) =
                 sanitize_sync_error(failure.error, &secrets, failure.kind);
             let permanent_cred_hash = (failure.kind == SyncFailureKind::Permanent)

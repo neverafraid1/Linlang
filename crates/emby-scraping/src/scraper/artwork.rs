@@ -241,15 +241,71 @@ fn child_asset_coords(
     (season, episode)
 }
 
+const LOCK_FIELD_ALIASES: &[(&str, &[&str])] = &[
+    ("name", &["name", "title"]),
+    ("sortname", &["sortname", "sorttitle", "forcedsortname"]),
+    ("tagline", &["tagline", "taglines"]),
+    ("runtime", &["runtime", "runtimeticks"]),
+    ("overview", &["overview", "plot", "outline", "description"]),
+    ("productionyear", &["productionyear", "year"]),
+    (
+        "premieredate",
+        &["premieredate", "premiered", "aired", "releasedate"],
+    ),
+    ("communityrating", &["communityrating", "rating"]),
+    (
+        "officialrating",
+        &["officialrating", "mpaa", "certification", "contentrating"],
+    ),
+    ("genres", &["genres", "genre"]),
+    ("studios", &["studios", "studio"]),
+    ("tags", &["tags", "tag"]),
+    ("productionlocations", &["productionlocations", "country"]),
+    (
+        "cast",
+        &[
+            "cast", "actor", "director", "credits", "people", "actors", "writer",
+        ],
+    ),
+    ("providerids", &["providerids", "uniqueid"]),
+    ("collection", &["collection", "set"]),
+    ("indexnumber", &["indexnumber", "episode"]),
+];
+
+fn canonical_lock_key(name: &str) -> &str {
+    let trimmed = name.trim();
+    for &(canonical, aliases) in LOCK_FIELD_ALIASES {
+        if aliases
+            .iter()
+            .any(|alias| trimmed.eq_ignore_ascii_case(alias))
+        {
+            return canonical;
+        }
+    }
+    if emby_core::metadata_fields::managed_tags().any(|tag| trimmed.eq_ignore_ascii_case(tag)) {
+        return "providerids";
+    }
+    trimmed
+}
+
+/// Zero-allocation check for whether `field` (or any of its Emby/Kodi NFO aliases)
+/// is locked inside a JSON array `locked_fields` value.
+pub fn json_has_locked_field(locked_fields: &serde_json::Value, field: &str) -> bool {
+    let Some(entries) = locked_fields.as_array() else {
+        return false;
+    };
+    if entries.is_empty() {
+        return false;
+    }
+    let wanted = canonical_lock_key(field);
+    entries
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|entry| canonical_lock_key(entry).eq_ignore_ascii_case(wanted))
+}
+
 pub(super) fn row_has_locked_field(row: &MediaItemRow, field: &str) -> bool {
-    let locked: Vec<String> = row
-        .locked_fields
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-    field_locked(&locked, field)
+    json_has_locked_field(&row.locked_fields, field)
 }
 
 pub(super) fn artwork_is_locked(row: &MediaItemRow, merged: &MetadataResult) -> bool {
@@ -525,7 +581,7 @@ impl ArtworkRefresh<'_> {
         }
         let mut stored = emby_metadata::images::store_image_blob(
             session.cache_dir,
-            &bytes,
+            bytes,
             Some(content_type),
             None,
         )

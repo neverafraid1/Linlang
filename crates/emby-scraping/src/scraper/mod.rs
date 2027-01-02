@@ -69,6 +69,7 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
+pub use crate::queue::LibraryScrapePlan;
 pub use artwork::*;
 pub use collections::*;
 pub use enrichment::ActorEnrichmentRuntime;
@@ -187,6 +188,8 @@ struct ScrapeSession<'a> {
     queue_settlement: QueueSettlement,
     // Held until persistence completes, strictly after the entity lock.
     provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    // Cached library root paths shared across local sidecar hash & artwork copy steps.
+    library_roots: tokio::sync::OnceCell<std::sync::Arc<[PathBuf]>>,
 }
 
 impl ScrapeSession<'_> {
@@ -385,6 +388,7 @@ pub(crate) async fn scrape_tracked(
         preserved_field_lock: false,
         queue_settlement: admission.queue,
         provider_guard: None,
+        library_roots: tokio::sync::OnceCell::new(),
     };
     let result = if current_row.is_locked() || pending_confirmation {
         Ok(ScrapeOutcome::SkippedLocked)
@@ -563,7 +567,7 @@ async fn scrape_version(
     }
 
     // ── Step 3: 合并所有结果 ──────────────────────────────────────────
-    let mut merged = merge(&all_results);
+    let mut merged = merge(all_results);
     // A local title without an ID is not evidence for replacing a binding.
     if options.force_title_search && !identity.is_anchored() {
         return Ok(ScrapeOutcome::NoMatch);

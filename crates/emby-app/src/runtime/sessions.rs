@@ -73,13 +73,13 @@ struct WsRuntimeLimits {
 // Transfer the classifier with that exact permit. Only the API knows how to
 // interpret the original forwarding headers, while the app owns live policy.
 type NetworkClassifier =
-    Arc<dyn Fn(&ClientNetworkConfig) -> Option<std::net::IpAddr> + Send + Sync>;
+    Arc<dyn Fn(&ClientNetworkPolicy) -> Option<std::net::IpAddr> + Send + Sync>;
 tokio::task_local! {
     static WS_NETWORK: NetworkClassifier;
 }
 
 pub async fn with_ws_network<T>(
-    classify: impl Fn(&ClientNetworkConfig) -> Option<std::net::IpAddr> + Send + Sync + 'static,
+    classify: impl Fn(&ClientNetworkPolicy) -> Option<std::net::IpAddr> + Send + Sync + 'static,
     handler: impl Future<Output = T>,
 ) -> T {
     WS_NETWORK.scope(Arc::new(classify), handler).await
@@ -92,7 +92,7 @@ pub(crate) struct RegisteredUpgrade {
 }
 
 impl RegisteredUpgrade {
-    pub(crate) fn client_ip(&self, settings: &ClientNetworkConfig) -> Option<std::net::IpAddr> {
+    pub(crate) fn client_ip(&self, settings: &ClientNetworkPolicy) -> Option<std::net::IpAddr> {
         (self.classify)(settings)
     }
 
@@ -258,7 +258,7 @@ pub(super) struct TimedSession {
 pub struct SessionRegistry {
     pub(crate) streams: crate::streaming::StreamSlots,
     pub(super) sessions: Arc<DashMap<String, TimedSession>>,
-    pub(super) api_key_sessions: Arc<DashMap<(String, String), TimedSession>>,
+    pub(super) api_key_sessions: Arc<DashMap<String, HashMap<String, TimedSession>>>,
     pub(super) token_loads: Arc<SessionRuntimeCoordinator>,
 
     /// Monotonic epoch bumped at the start of any authorization or device-ban
@@ -452,18 +452,39 @@ impl SessionRegistry {
         live_session(&self.sessions, token)
     }
 
+    fn publish_api_key_session(
+        &self,
+        token: impl Into<String> + AsRef<str>,
+        device_id: impl Into<String> + AsRef<str>,
+        session: SessionCache,
+        expected_epoch: u64,
+    ) {
+        if self.auth_cache_epoch() != expected_epoch {
+            return;
+        }
+        let token_ref = token.as_ref();
+        if let Some(mut devices) = self.api_key_sessions.get_mut(token_ref) {
+            if self.auth_cache_epoch() == expected_epoch {
+                insert_timed_device_session(&mut devices, device_id.into(), session);
+            }
+            return;
+        }
+        if self.api_key_sessions.len() >= LOCAL_SESSION_CACHE_LIMIT {
+            prune_api_key_session_cache(&self.api_key_sessions);
+        }
+        let entry = self.api_key_sessions.entry(token.into());
+        if self.auth_cache_epoch() == expected_epoch {
+            insert_timed_device_session(entry.or_default().value_mut(), device_id.into(), session);
+        }
+    }
+
     pub async fn cache_api_key_session(
         &self,
         token: String,
         device_id: String,
         session: CachedSession,
     ) {
-        self.publish_session(
-            &self.api_key_sessions,
-            (token, device_id),
-            session,
-            self.auth_cache_epoch(),
-        );
+        self.publish_api_key_session(token, device_id, session, self.auth_cache_epoch());
     }
 
     pub async fn cache_api_key_session_if_current(
@@ -473,12 +494,7 @@ impl SessionRegistry {
         session: SessionCache,
         expected_epoch: u64,
     ) {
-        self.publish_session(
-            &self.api_key_sessions,
-            (token.to_owned(), device_id.to_owned()),
-            session,
-            expected_epoch,
-        );
+        self.publish_api_key_session(token, device_id, session, expected_epoch);
     }
 
     pub async fn cached_api_key_session(
@@ -486,10 +502,30 @@ impl SessionRegistry {
         token: &str,
         device_id: &str,
     ) -> Option<CachedSession> {
-        live_session(
-            &self.api_key_sessions,
-            &(token.to_owned(), device_id.to_owned()),
-        )
+        let now = Instant::now();
+        {
+            let devices = self.api_key_sessions.get(token)?;
+            let entry = devices.get(device_id)?;
+            if entry.expires_at > now {
+                return Some(entry.session.clone());
+            }
+        }
+        let should_prune_outer = if let Some(mut devices) = self.api_key_sessions.get_mut(token) {
+            if devices
+                .get(device_id)
+                .is_some_and(|current| current.expires_at <= Instant::now())
+            {
+                devices.remove(device_id);
+            }
+            devices.is_empty()
+        } else {
+            false
+        };
+        if should_prune_outer {
+            self.api_key_sessions
+                .remove_if(token, |_, devices| devices.is_empty());
+        }
+        None
     }
 
     /// The key routes messages. Revocation follows the authenticated owner,
@@ -562,6 +598,28 @@ impl SessionRegistry {
         })
     }
 
+    /// Collects all session IDs that currently have at least one active
+    /// WebSocket receiver in a single `O(M)` pass so `/Sessions` projection
+    /// avoids `O(N × M)` repeated scans.
+    pub fn live_ws_session_ids(&self) -> HashSet<String> {
+        let mut live = HashSet::new();
+        for entry in self.ws_connections.iter() {
+            if entry.tx.receiver_count() == 0 {
+                continue;
+            }
+            let key = entry.key().as_str();
+            if let Some((sid, _)) = key
+                .strip_prefix("session:")
+                .and_then(|rest| rest.rsplit_once(':'))
+            {
+                live.insert(sid.to_owned());
+            } else if !key.starts_with("log-stream:") {
+                live.insert(key.to_owned());
+            }
+        }
+        live
+    }
+
     pub fn send_session_ws_message(&self, session_id: &str, message: &str) -> usize {
         let senders: Vec<_> = self
             .ws_connections
@@ -597,15 +655,13 @@ impl SessionRegistry {
         {
             session_ids.insert(entry.session.session_id);
         }
-        self.api_key_sessions.retain(|(key, _), entry| {
-            if key == token {
+        if let Some((_, devices)) = self.api_key_sessions.remove(token) {
+            for (_, entry) in devices {
                 if !entry.session.session_id.is_empty() {
-                    session_ids.insert(entry.session.session_id.clone());
+                    session_ids.insert(entry.session.session_id);
                 }
-                return false;
             }
-            true
-        });
+        }
         let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         self.ws_connections.retain(|_, conn| {
             if conn.token_hash == token_hash {
@@ -644,14 +700,17 @@ impl SessionRegistry {
             }
             true
         });
-        self.api_key_sessions.retain(|(_, lookup_id), entry| {
-            if revoked(&entry.session, lookup_id) {
-                if !entry.session.session_id.is_empty() {
-                    evicted_ids.insert(entry.session.session_id.clone());
+        self.api_key_sessions.retain(|_, devices| {
+            devices.retain(|lookup_id, entry| {
+                if revoked(&entry.session, lookup_id) {
+                    if !entry.session.session_id.is_empty() {
+                        evicted_ids.insert(entry.session.session_id.clone());
+                    }
+                    return false;
                 }
-                return false;
-            }
-            true
+                true
+            });
+            !devices.is_empty()
         });
         self.ws_connections.retain(|_, conn| {
             if close(conn) {
@@ -697,8 +756,10 @@ impl SessionRegistry {
         for mut entry in self.sessions.iter_mut() {
             rename(entry.value_mut());
         }
-        for mut entry in self.api_key_sessions.iter_mut() {
-            rename(entry.value_mut());
+        for mut devices in self.api_key_sessions.iter_mut() {
+            for entry in devices.value_mut().values_mut() {
+                rename(entry);
+            }
         }
     }
 
@@ -790,6 +851,40 @@ pub(super) fn prune_local_session_cache<K: Eq + std::hash::Hash>(
     let now = Instant::now();
     sessions.retain(|_, entry| entry.expires_at > now);
     if sessions.len() >= LOCAL_SESSION_CACHE_LIMIT {
+        sessions.clear();
+    }
+}
+
+fn insert_timed_device_session(
+    devices: &mut HashMap<String, TimedSession>,
+    device_id: String,
+    session: SessionCache,
+) {
+    if !devices.contains_key(&device_id) && devices.len() >= LOCAL_SESSION_CACHE_LIMIT {
+        let now = Instant::now();
+        devices.retain(|_, entry| entry.expires_at > now);
+        if devices.len() >= LOCAL_SESSION_CACHE_LIMIT {
+            devices.clear();
+        }
+    }
+    devices.insert(
+        device_id,
+        TimedSession {
+            session,
+            expires_at: Instant::now() + LOCAL_SESSION_TTL,
+        },
+    );
+}
+
+fn prune_api_key_session_cache(sessions: &DashMap<String, HashMap<String, TimedSession>>) {
+    let now = Instant::now();
+    let mut total_entries = 0usize;
+    sessions.retain(|_, devices| {
+        devices.retain(|_, entry| entry.expires_at > now);
+        total_entries = total_entries.saturating_add(devices.len());
+        !devices.is_empty()
+    });
+    if sessions.len() >= LOCAL_SESSION_CACHE_LIMIT || total_entries >= LOCAL_SESSION_CACHE_LIMIT {
         sessions.clear();
     }
 }

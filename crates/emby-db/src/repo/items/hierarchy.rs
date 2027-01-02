@@ -371,70 +371,7 @@ pub async fn get_library_root_entity_counts(
 }
 
 /// Emby's Next Up feed for a single explicitly selected series: returns every
-/// regular episode after the most recently played regular episode.
-#[allow(clippy::too_many_arguments)]
-pub async fn get_next_up_for_series(
-    pool: &PgPool,
-    user_id: Uuid,
-    series_id: i64,
-    visible_library_ids: &[i64],
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    rating_limit: Option<i32>,
-    start_index: i64,
-    limit: i64,
-    include_total_count: bool,
-) -> DbResult<(Vec<MediaItemRow>, i32)> {
-    get_next_up_for_series_projected(
-        pool,
-        user_id,
-        series_id,
-        visible_library_ids,
-        policy_tags,
-        policy_inclusive,
-        rating_limit,
-        start_index,
-        limit,
-        include_total_count,
-        Default::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn get_next_up_for_series_projected(
-    pool: &PgPool,
-    user_id: Uuid,
-    series_id: i64,
-    visible_library_ids: &[i64],
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    rating_limit: Option<i32>,
-    start_index: i64,
-    limit: i64,
-    include_total_count: bool,
-    fields: crate::repo::items::MediaItemFields,
-) -> DbResult<(Vec<MediaItemRow>, i32)> {
-    get_next_up_for_series_with_policy(
-        pool,
-        user_id,
-        series_id,
-        visible_library_ids,
-        VisibilityPolicy {
-            parental_rating_limit: rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        start_index,
-        limit,
-        include_total_count,
-        fields,
-    )
-    .await
-}
-
-/// Policy-aware variant of [`get_next_up_for_series_projected`], enforcing
+/// regular episode after the most recently played regular episode, enforcing
 /// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_next_up_for_series_with_policy(
@@ -523,100 +460,9 @@ pub async fn get_next_up_for_series_with_policy(
 }
 
 /// Emby's global Next Up feed: each watched show contributes the single episode
-/// immediately following its most recently played regular episode.
-#[allow(clippy::too_many_arguments)]
-pub async fn get_next_up_global(
-    pool: &PgPool,
-    user_id: Uuid,
-    visible_library_ids: &[i64],
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    rating_limit: Option<i32>,
-    start_index: i64,
-    limit: i64,
-) -> DbResult<(Vec<MediaItemRow>, i32)> {
-    get_next_up_global_scoped(
-        pool,
-        user_id,
-        visible_library_ids,
-        None,
-        policy_tags,
-        policy_inclusive,
-        rating_limit,
-        start_index,
-        limit,
-        true,
-    )
-    .await
-}
-
-/// Global Next Up feed optionally restricted to a specific set of Series
-/// primary version IDs (used when `ParentId` points to a virtual / external-list library).
-#[allow(clippy::too_many_arguments)]
-pub async fn get_next_up_global_scoped(
-    pool: &PgPool,
-    user_id: Uuid,
-    visible_library_ids: &[i64],
-    allowed_series_ids: Option<&[i64]>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    rating_limit: Option<i32>,
-    start_index: i64,
-    limit: i64,
-    include_total_count: bool,
-) -> DbResult<(Vec<MediaItemRow>, i32)> {
-    get_next_up_global_scoped_projected(
-        pool,
-        user_id,
-        visible_library_ids,
-        allowed_series_ids,
-        policy_tags,
-        policy_inclusive,
-        rating_limit,
-        start_index,
-        limit,
-        include_total_count,
-        Default::default(),
-    )
-    .await
-}
-
-/// Projection-aware variant of [`get_next_up_global_scoped`].
-#[allow(clippy::too_many_arguments)]
-pub async fn get_next_up_global_scoped_projected(
-    pool: &PgPool,
-    user_id: Uuid,
-    visible_library_ids: &[i64],
-    allowed_series_ids: Option<&[i64]>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    rating_limit: Option<i32>,
-    start_index: i64,
-    limit: i64,
-    include_total_count: bool,
-    fields: crate::repo::items::MediaItemFields,
-) -> DbResult<(Vec<MediaItemRow>, i32)> {
-    get_next_up_global_with_policy(
-        pool,
-        user_id,
-        visible_library_ids,
-        allowed_series_ids,
-        VisibilityPolicy {
-            parental_rating_limit: rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-            block_unrated: crate::repo::BlockedUnratedItems::NONE,
-        },
-        start_index,
-        limit,
-        include_total_count,
-        fields,
-    )
-    .await
-}
-
-/// Policy-aware variant of [`get_next_up_global_scoped_projected`], enforcing
-/// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
+/// immediately following its most recently played regular episode, optionally
+/// restricted to `allowed_series_ids` and enforcing `MaxParentalRating`,
+/// `BlockedTags`, and `BlockUnratedItems`.
 #[allow(clippy::too_many_arguments)]
 pub async fn get_next_up_global_with_policy(
     pool: &PgPool,

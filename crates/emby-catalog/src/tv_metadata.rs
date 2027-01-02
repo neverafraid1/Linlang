@@ -241,6 +241,81 @@ fn missing_parent_ids(
     ids
 }
 
+struct SeriesParentRef<'a> {
+    id_str: String,
+    name: &'a str,
+    primary: Option<&'a str>,
+    logo: Option<&'a str>,
+    thumb: Option<&'a str>,
+    backdrops: &'a [Value],
+}
+
+fn borrow_series_parent_ref(row: &TvFolder) -> DbResult<SeriesParentRef<'_>> {
+    let tags_map = row.image_tags.as_object().ok_or_else(|| {
+        emby_db::DbError::InternalError("Invalid series image tags: expected JSON object".into())
+    })?;
+    if !tags_map.values().all(Value::is_string) {
+        return Err(emby_db::DbError::InternalError(
+            "Invalid series image tags: expected string tag values".into(),
+        ));
+    }
+    let backdrops = row.backdrop_image_tags.as_array().ok_or_else(|| {
+        emby_db::DbError::InternalError("Invalid series backdrops: expected JSON array".into())
+    })?;
+    if !backdrops.iter().all(Value::is_string) {
+        return Err(emby_db::DbError::InternalError(
+            "Invalid series backdrops: expected string backdrop tags".into(),
+        ));
+    }
+    Ok(SeriesParentRef {
+        id_str: row.id.to_string(),
+        name: &row.name,
+        primary: tags_map.get("Primary").and_then(Value::as_str),
+        logo: tags_map.get("Logo").and_then(Value::as_str),
+        thumb: tags_map.get("Thumb").and_then(Value::as_str),
+        backdrops,
+    })
+}
+
+fn apply_series_parent_ref(item: &mut BaseItemDto, parent: &SeriesParentRef<'_>) {
+    item.series_name = (!parent.name.is_empty()).then(|| parent.name.to_owned());
+    if item.series_primary_image_tag.is_none()
+        && let Some(primary_tag) = parent.primary
+    {
+        item.series_primary_image_tag = Some(primary_tag.to_owned());
+        if item.parent_primary_image_tag.is_none() {
+            item.parent_primary_image_item_id = Some(parent.id_str.clone());
+            item.parent_primary_image_tag = Some(primary_tag.to_owned());
+        }
+    }
+    if item.parent_logo_image_tag.is_none()
+        && let Some(logo_tag) = parent.logo
+    {
+        item.parent_logo_item_id = Some(parent.id_str.clone());
+        item.parent_logo_image_tag = Some(logo_tag.to_owned());
+    }
+    if !parent.backdrops.is_empty() {
+        if item.parent_backdrop_item_id.is_none() {
+            item.parent_backdrop_item_id = Some(parent.id_str.clone());
+        }
+        if item.parent_backdrop_image_tags.is_empty() {
+            item.parent_backdrop_image_tags = parent
+                .backdrops
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    if item.parent_thumb_image_tag.is_none()
+        && let Some(thumb_tag) = parent.thumb
+        && parent.primary != Some(thumb_tag)
+    {
+        item.parent_thumb_item_id = Some(parent.id_str.clone());
+        item.parent_thumb_image_tag = Some(thumb_tag.to_owned());
+    }
+}
+
 async fn attach_tv_parents(
     pool: &PgPool,
     cache: &crate::MediaReadCache,
@@ -260,15 +335,8 @@ async fn attach_tv_parents(
                 season_names.insert(row.id, &row.name);
             }
             "Series" => {
-                let tags: HashMap<String, String> = serde_json::from_value(row.image_tags.clone())
-                    .map_err(|err| {
-                        emby_db::DbError::InternalError(format!("Invalid series image tags: {err}"))
-                    })?;
-                let backdrops: Vec<String> =
-                    serde_json::from_value(row.backdrop_image_tags.clone()).map_err(|err| {
-                        emby_db::DbError::InternalError(format!("Invalid series backdrops: {err}"))
-                    })?;
-                series_by_id.insert(row.id, (&row.name, tags, backdrops));
+                let parsed = borrow_series_parent_ref(row)?;
+                series_by_id.insert(row.id, parsed);
             }
             _ => {}
         }
@@ -295,42 +363,10 @@ async fn attach_tv_parents(
         let Some(series_id) = item.series_id.as_deref().and_then(parse_media_id) else {
             continue;
         };
-        let Some((series_name, image_tags, backdrops)) = series_by_id.get(&series_id) else {
+        let Some(parent) = series_by_id.get(&series_id) else {
             continue;
         };
-        let series_id_str = series_id.to_string();
-
-        item.series_name = (!series_name.is_empty()).then(|| (*series_name).clone());
-        if item.series_primary_image_tag.is_none()
-            && let Some(primary_tag) = image_tags.get("Primary")
-        {
-            item.series_primary_image_tag = Some(primary_tag.clone());
-            if item.parent_primary_image_tag.is_none() {
-                item.parent_primary_image_item_id = Some(series_id_str.clone());
-                item.parent_primary_image_tag = Some(primary_tag.clone());
-            }
-        }
-        if item.parent_logo_image_tag.is_none()
-            && let Some(logo_tag) = image_tags.get("Logo")
-        {
-            item.parent_logo_item_id = Some(series_id_str.clone());
-            item.parent_logo_image_tag = Some(logo_tag.clone());
-        }
-        if !backdrops.is_empty() {
-            if item.parent_backdrop_item_id.is_none() {
-                item.parent_backdrop_item_id = Some(series_id_str.clone());
-            }
-            if item.parent_backdrop_image_tags.is_empty() {
-                item.parent_backdrop_image_tags = backdrops.clone();
-            }
-        }
-        if item.parent_thumb_image_tag.is_none()
-            && let Some(thumb_tag) = image_tags.get("Thumb")
-            && image_tags.get("Primary") != Some(thumb_tag)
-        {
-            item.parent_thumb_item_id = Some(series_id_str);
-            item.parent_thumb_image_tag = Some(thumb_tag.clone());
-        }
+        apply_series_parent_ref(item, parent);
     }
     Ok(())
 }
@@ -614,6 +650,52 @@ mod tests {
                 folder.user_data,
                 Some(json!({"IsFavorite":true, "Played":played, "UnplayedItemCount":remaining}))
             );
+        }
+    }
+
+    #[test]
+    fn borrowed_series_parent_extracts_tags_and_fails_closed_on_malformed_json() {
+        let valid = TvFolder {
+            id: 77,
+            r#type: "Series".into(),
+            library_id: 1,
+            series_id: None,
+            name: "Severance".into(),
+            image_tags: json!({"Primary": "p1", "Logo": "l1", "Thumb": "t1", "Banner": "b1"}),
+            backdrop_image_tags: json!(["bd1", "bd2"]),
+        };
+        let parent = borrow_series_parent_ref(&valid).unwrap();
+        assert_eq!(parent.id_str, "77");
+        let mut ep = BaseItemDto {
+            item_type: Some("Episode".into()),
+            series_id: Some("77".into()),
+            ..Default::default()
+        };
+        apply_series_parent_ref(&mut ep, &parent);
+        assert_eq!(ep.series_name.as_deref(), Some("Severance"));
+        assert_eq!(ep.series_primary_image_tag.as_deref(), Some("p1"));
+        assert_eq!(ep.parent_primary_image_item_id.as_deref(), Some("77"));
+        assert_eq!(ep.parent_logo_image_tag.as_deref(), Some("l1"));
+        assert_eq!(ep.parent_thumb_image_tag.as_deref(), Some("t1"));
+        assert_eq!(ep.parent_backdrop_image_tags, vec!["bd1", "bd2"]);
+
+        for bad_tags in [
+            json!(["not-object"]),
+            json!({"Primary": 123}),
+            json!({"Banner": false}),
+        ] {
+            let folder = TvFolder {
+                image_tags: bad_tags,
+                ..valid.clone()
+            };
+            assert!(borrow_series_parent_ref(&folder).is_err());
+        }
+        for bad_backdrops in [json!({"not": "array"}), json!(["ok", 42])] {
+            let folder = TvFolder {
+                backdrop_image_tags: bad_backdrops,
+                ..valid.clone()
+            };
+            assert!(borrow_series_parent_ref(&folder).is_err());
         }
     }
 }

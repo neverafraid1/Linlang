@@ -351,46 +351,18 @@ pub fn strm_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Filter resolved socket addresses for outbound server-side HTTP fetches.
-/// Fails closed with `PermissionDenied` if any resolved address targets a
-/// blocked cloud metadata IP, preserving all ordinary LAN, private, CD2, and
-/// public CDN addresses.
-pub fn filter_resolved_metadata_addrs(
-    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
-) -> std::io::Result<Vec<std::net::SocketAddr>> {
-    let mut allowed = Vec::new();
-    for addr in addrs {
-        if emby_core::outbound::is_blocked_metadata_ip(addr.ip()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "DNS resolution targeted a blocked cloud metadata IP address",
-            ));
-        }
-        allowed.push(addr);
-    }
-    if allowed.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "DNS resolution returned no addresses",
-        ));
-    }
-    Ok(allowed)
-}
-
 /// Custom `reqwest::dns::Resolve` implementation that performs standard OS DNS
-/// lookup via `tokio::net::lookup_host` and fails closed whenever a hostname
-/// resolves to a cloud metadata endpoint (defeating DNS-based SSRF in
-/// `StrmRelayHandler` and remote probe HEAD requests while keeping LAN/CD2/CDN
-/// origins intact).
+/// lookup via `emby_core::outbound::resolve_non_metadata_addrs` and fails closed
+/// whenever a hostname targets or resolves to a cloud metadata endpoint
+/// (defeating DNS-based SSRF in `StrmRelayHandler` and remote probe HEAD
+/// requests while keeping LAN/CD2/CDN origins intact).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetadataBlockingDnsResolver;
 
 impl reqwest::dns::Resolve for MetadataBlockingDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
         Box::pin(async move {
-            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let allowed = filter_resolved_metadata_addrs(resolved)?;
+            let allowed = emby_core::outbound::resolve_non_metadata_addrs(name.as_str(), 0).await?;
             let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
         })
@@ -909,7 +881,8 @@ mod tests {
             "[::ffff:169.254.169.254]:0".parse().expect("valid addr");
         let imds_v6: std::net::SocketAddr = "[fd00:ec2::254]:0".parse().expect("valid addr");
 
-        let ok = filter_resolved_metadata_addrs([lan, public]).expect("LAN/public allowed");
+        let ok = emby_core::outbound::filter_non_metadata_addrs([lan, public])
+            .expect("LAN/public allowed");
         assert_eq!(ok, vec![lan, public]);
 
         for blocked_set in [
@@ -918,12 +891,12 @@ mod tests {
             vec![imds_v6],
             vec![public, imds_v4],
         ] {
-            let err = filter_resolved_metadata_addrs(blocked_set)
+            let err = emby_core::outbound::filter_non_metadata_addrs(blocked_set)
                 .expect_err("metadata DNS resolution must fail closed");
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
 
-        let empty_err = filter_resolved_metadata_addrs(std::iter::empty())
+        let empty_err = emby_core::outbound::filter_non_metadata_addrs(std::iter::empty())
             .expect_err("empty DNS resolution must fail");
         assert_eq!(empty_err.kind(), std::io::ErrorKind::AddrNotAvailable);
     }

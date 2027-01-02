@@ -1,8 +1,9 @@
 //! Direct-link administrator configuration and resolver diagnostics.
 use crate::{
     ApiError, ApiResult,
-    access::{AdminUser, require_admin_layer},
+    access::require_admin_layer,
     delivery::{DirectLinkRequest, diagnostic_context},
+    middleware::auth::AuthenticatedUser,
 };
 use axum::{
     Json, Router,
@@ -31,17 +32,13 @@ pub fn router() -> Router<Delivery> {
         .route_layer(from_fn(require_admin_layer))
 }
 
-async fn get_config(
-    State(state): State<Delivery>,
-    _admin: AdminUser,
-) -> ApiResult<Json<DirectLinkConfigView>> {
+async fn get_config(State(state): State<Delivery>) -> ApiResult<Json<DirectLinkConfigView>> {
     state.load().await?;
     Ok(Json(state.direct_link.config_view()))
 }
 
 async fn update_config(
     State(state): State<Delivery>,
-    _admin: AdminUser,
     Json(patch): Json<UpdateDirectLinkConfigPayload>,
 ) -> ApiResult<Json<DirectLinkConfigView>> {
     Ok(Json(state.update(patch).await?))
@@ -58,7 +55,7 @@ pub(crate) fn parse_request_type(value: Option<&str>) -> ApiResult<DirectLinkReq
 
 async fn test_resolve(
     State(state): State<Delivery>,
-    AdminUser(auth): AdminUser,
+    Extension(auth): Extension<AuthenticatedUser>,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DirectLinkTestRequest>,
@@ -76,17 +73,11 @@ async fn test_resolve(
     Ok(Json(state.direct_link.test_resolve(ctx).await))
 }
 
-async fn get_logs(
-    State(state): State<Delivery>,
-    _admin: AdminUser,
-) -> ApiResult<Json<Vec<DirectLinkLogEntry>>> {
+async fn get_logs(State(state): State<Delivery>) -> ApiResult<Json<Vec<DirectLinkLogEntry>>> {
     Ok(Json(state.direct_link.logs()))
 }
 
-async fn clear_cache(
-    State(state): State<Delivery>,
-    _admin: AdminUser,
-) -> ApiResult<Json<DirectLinkCacheClearResult>> {
+async fn clear_cache(State(state): State<Delivery>) -> ApiResult<Json<DirectLinkCacheClearResult>> {
     Ok(Json(DirectLinkCacheClearResult {
         cleared_entries: state.direct_link.clear_cache(),
     }))

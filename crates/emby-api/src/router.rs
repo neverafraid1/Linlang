@@ -6,7 +6,7 @@ use axum::{
     extract::OriginalUri,
     http::{HeaderValue, Method, StatusCode, header},
     middleware,
-    response::{IntoResponse, Redirect, Response},
+    response::{Redirect, Response},
 };
 use emby_core::redaction::is_embedded_sensitive_key;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -16,38 +16,56 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 
+use std::borrow::Cow;
+
 use crate::middleware::path_normalizer::NormalizeEmbyPath;
 use crate::routes;
 use emby_app::assembly::HttpServices;
 
-fn redact_query(query: &str) -> String {
+fn redact_query_pair(pair: &str) -> Option<Cow<'_, str>> {
+    let Some((key, value)) = pair.split_once('=') else {
+        let decoded_key = urlencoding::decode(pair).unwrap_or(Cow::Borrowed(pair));
+        return is_embedded_sensitive_key(&decoded_key).then_some(Cow::Borrowed("***"));
+    };
+    let decoded_key = urlencoding::decode(key).unwrap_or(Cow::Borrowed(key));
+    if is_embedded_sensitive_key(&decoded_key) {
+        return Some(Cow::Owned(format!("{key}=***")));
+    }
+    if !value.bytes().any(|b| matches!(b, b'=' | b':' | b'%')) {
+        return None;
+    }
+    let decoded_value = urlencoding::decode(value).unwrap_or(Cow::Borrowed(value));
+    contains_sensitive_assignment(&decoded_value).then(|| Cow::Owned(format!("{key}=***")))
+}
+
+fn redact_query(query: &str) -> Cow<'_, str> {
     if query.is_empty() {
-        return String::new();
+        return Cow::Borrowed(query);
     }
 
-    query
-        .split('&')
-        .map(|pair| {
-            let Some((key, value)) = pair.split_once('=') else {
-                let decoded_key = urlencoding::decode(pair).unwrap_or_else(|_| pair.into());
-                return if is_embedded_sensitive_key(&decoded_key) {
-                    "***".to_string()
-                } else {
-                    pair.to_string()
-                };
-            };
-            let decoded_key = urlencoding::decode(key).unwrap_or_else(|_| key.into());
-            let decoded_value = urlencoding::decode(value).unwrap_or_else(|_| value.into());
-            if is_embedded_sensitive_key(&decoded_key)
-                || contains_sensitive_assignment(&decoded_value)
-            {
-                format!("{key}=***")
-            } else {
-                pair.to_string()
+    let mut offset = 0usize;
+    let mut redacted: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some(replacement) = redact_query_pair(pair) {
+            let out = redacted.get_or_insert_with(|| {
+                let mut prefix = String::with_capacity(query.len());
+                prefix.push_str(&query[..offset]);
+                prefix
+            });
+            if !out.is_empty() {
+                out.push('&');
             }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+            out.push_str(&replacement);
+        } else if let Some(out) = redacted.as_mut() {
+            out.push('&');
+            out.push_str(pair);
+        }
+        offset += pair.len() + 1;
+    }
+    match redacted {
+        Some(owned) => Cow::Owned(owned),
+        None => Cow::Borrowed(query),
+    }
 }
 
 /// Query parameters can themselves contain a copied URL or a serialized
@@ -90,7 +108,23 @@ fn is_telegram_bot_segment(segment: &str) -> bool {
     })
 }
 
-fn redact_path(path: &str) -> String {
+fn path_needs_redaction(path: &str) -> bool {
+    let mut prev_auth = false;
+    let mut prev_auth_keys = false;
+    for segment in path.split('/') {
+        if (prev_auth_keys && !segment.is_empty()) || is_telegram_bot_segment(segment) {
+            return true;
+        }
+        prev_auth_keys = prev_auth && segment.eq_ignore_ascii_case("keys");
+        prev_auth = segment.eq_ignore_ascii_case("auth");
+    }
+    false
+}
+
+fn redact_path(path: &str) -> Cow<'_, str> {
+    if !path_needs_redaction(path) {
+        return Cow::Borrowed(path);
+    }
     let mut segments: Vec<&str> = path.split('/').collect();
     for index in 0..segments.len().saturating_sub(2) {
         if segments[index].eq_ignore_ascii_case("auth")
@@ -105,7 +139,7 @@ fn redact_path(path: &str) -> String {
             *segment = "bot***";
         }
     }
-    segments.join("/")
+    Cow::Owned(segments.join("/"))
 }
 
 const MIN_GZIP_RESPONSE_BYTES: u64 = 512;
@@ -381,6 +415,44 @@ pub fn build_router(state: HttpServices) -> Router {
             crate::middleware::maintenance::admit_request,
         ))
 }
+pub(crate) fn plain_text_response(
+    status: StatusCode,
+    message: impl Into<String>,
+    include_body: bool,
+) -> Response {
+    let message = message.into();
+    let content_length = message.len();
+    let body = if include_body {
+        Body::from(message)
+    } else {
+        Body::empty()
+    };
+    build_plain_text_response(status, content_length, body)
+}
+
+pub(crate) fn plain_text_for_method(
+    status: StatusCode,
+    method: &Method,
+    message: impl Into<String>,
+) -> Response {
+    plain_text_response(status, message, *method != Method::HEAD)
+}
+
+pub(crate) fn plain_text_head_response(status: StatusCode, content_length: usize) -> Response {
+    build_plain_text_response(status, content_length, Body::empty())
+}
+
+fn build_plain_text_response(status: StatusCode, content_length: usize, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    // Emby preserves the byte length of the corresponding textual GET
+    // response while omitting the body for HEAD.
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(content_length));
+    response
+}
+
 pub(crate) fn emby_file_not_found_response(path: &str) -> Response {
     emby_file_not_found_response_for_method(path, false)
 }
@@ -390,33 +462,16 @@ pub(crate) fn emby_file_not_found_head_response(path: &str) -> Response {
 }
 
 fn emby_file_not_found_response_for_method(path: &str, is_head: bool) -> Response {
-    let path = urlencoding::decode(path).unwrap_or_else(|_| path.into());
-    let message = format!("找不到文件 “{path}” 。");
-    let content_length = axum::http::HeaderValue::from_bytes(message.len().to_string().as_bytes())
-        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("0"));
-    let response = (
+    let path = urlencoding::decode(path).unwrap_or(Cow::Borrowed(path));
+    plain_text_response(
         StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, "text/plain")],
-        message,
+        format!("找不到文件 “{path}” 。"),
+        !is_head,
     )
-        .into_response();
-    if !is_head {
-        return response;
-    }
-
-    let (mut parts, _) = response.into_parts();
-    // Emby preserves the byte length of the corresponding textual GET
-    // response while omitting the body for HEAD.
-    parts.headers.insert(header::CONTENT_LENGTH, content_length);
-    Response::from_parts(parts, Body::empty())
 }
 
 pub(crate) async fn fallback_handler(OriginalUri(uri): OriginalUri, method: Method) -> Response {
-    if method == Method::HEAD {
-        emby_file_not_found_head_response(uri.path())
-    } else {
-        emby_file_not_found_response(uri.path())
-    }
+    emby_file_not_found_response_for_method(uri.path(), method == Method::HEAD)
 }
 
 #[cfg(test)]
@@ -576,6 +631,14 @@ mod tests {
             "/emby/Auth/Keys/***"
         );
         assert_eq!(redact_path("/Items/not-secret"), "/Items/not-secret");
+        assert!(matches!(
+            redact_path("/Items/not-secret"),
+            Cow::Borrowed("/Items/not-secret")
+        ));
+        assert!(matches!(
+            redact_query("StartIndex=0&Limit=20&Fields=Overview%2CGenres"),
+            Cow::Borrowed("StartIndex=0&Limit=20&Fields=Overview%2CGenres")
+        ));
     }
 
     #[test]

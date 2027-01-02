@@ -79,9 +79,10 @@ impl SessionDetails {
 
         let device_ids: Vec<String> = rows
             .iter()
-            .map(|row| row.device_id.clone())
-            .collect::<HashSet<_>>()
+            .map(|row| row.device_id.as_str())
+            .collect::<HashSet<&str>>()
             .into_iter()
+            .map(str::to_owned)
             .collect();
         let device_internal_ids =
             emby_db::repo::devices::internal_ids_by_reported_ids(pool, &device_ids).await?;
@@ -181,18 +182,21 @@ impl SessionUpdates {
 
     // An invalidation replaces the slot. An older read can finish without
     // blocking the new generation or publishing stale rows into it.
-    pub(crate) async fn snapshot(&self, db: &PgPool) -> DbResult<Vec<emby_db::models::SessionRow>> {
+    pub(crate) async fn snapshot(
+        &self,
+        db: &PgPool,
+    ) -> DbResult<Arc<[emby_db::models::SessionRow]>> {
         let slot = self.snapshot_slot();
         let snapshot = slot
             .get_or_try_init(|| async {
                 let sessions = emby_db::repo::sessions::get_active(db).await?;
                 DbResult::Ok(SnapshotRows {
-                    sessions,
+                    sessions: Arc::from(sessions),
                     refreshed_at: Instant::now(),
                 })
             })
             .await?;
-        Ok(snapshot.sessions.clone())
+        Ok(Arc::clone(&snapshot.sessions))
     }
 
     pub fn generation(&self) -> u64 {
@@ -336,7 +340,7 @@ struct ActiveSessionSnapshot {
 }
 struct SnapshotRows {
     refreshed_at: Instant,
-    sessions: Vec<emby_db::models::SessionRow>,
+    sessions: Arc<[emby_db::models::SessionRow]>,
 }
 
 impl ActiveSessionSnapshot {
@@ -349,8 +353,8 @@ impl ActiveSessionSnapshot {
     }
 }
 
-pub fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
-    let mut player_state = json!({
+pub fn default_session_player_state() -> Value {
+    json!({
         "CanSeek": false,
         "IsPaused": false,
         "IsMuted": false,
@@ -359,7 +363,11 @@ pub fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
         "SubtitleOffset": 0,
         "Shuffle": false,
         "PlaybackRate": 1,
-    });
+    })
+}
+
+pub fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
+    let mut player_state = default_session_player_state();
     if let Some(stored) = session_state_object(&row.capabilities)
         .and_then(|state| state.get(PLAYER_STATE_KEY))
         .and_then(Value::as_object)
@@ -475,7 +483,7 @@ mod snapshot_tests {
         assert!(
             snapshot
                 .set(super::SnapshotRows {
-                    sessions: vec![],
+                    sessions: Arc::from([]),
                     refreshed_at: std::time::Instant::now()
                 })
                 .is_ok()

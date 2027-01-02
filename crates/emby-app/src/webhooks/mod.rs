@@ -18,7 +18,7 @@ pub use catalog::{
 };
 pub use channel::{EndpointTarget, NotificationEndpoint, WebhookTarget};
 pub use dispatcher::{
-    WebhookConfig, WebhookDeliveryRecord, WebhookService, WebhookTestResult, redact_webhook_url,
+    WebhookDeliveryRecord, WebhookService, WebhookTestResult, redact_webhook_url,
     validate_custom_headers, validate_webhook_url,
 };
 pub use payload::{WebhookPayload, build_sample_payload, sanitize_item_for_webhook};

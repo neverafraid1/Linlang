@@ -459,25 +459,26 @@ pub fn build_sample_payload(
     }
 }
 
-fn sanitized_media(row: &MediaItemRow, server_id: &str) -> BaseItemDto {
-    let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
-    sanitize_item_for_webhook(&mut dto, row.path.as_deref());
+fn sanitized_media(row: MediaItemRow, server_id: &str) -> BaseItemDto {
+    let mut dto = row_to_dto_with_server_id(row, Some(server_id));
+    let raw_path = dto.path.clone();
+    sanitize_item_for_webhook(&mut dto, raw_path.as_deref());
     dto
 }
 
 pub(super) fn build_group_payload(
-    row: &MediaItemRow,
+    row: MediaItemRow,
     count: usize,
     server_name: &str,
     server_id: &str,
 ) -> WebhookPayload {
-    let dto = sanitized_media(row, server_id);
     let title = format!(
         "{} added {} new episodes on {}",
         row.name, count, server_name
     );
+    let dto = sanitized_media(row, server_id);
     WebhookPayload {
-        description: row.overview.clone(),
+        description: dto.overview.clone(),
         item: Some(item_dto_to_webhook_value(&dto)),
         ..WebhookPayload::new("library.new", title, server_name, server_id)
     }
@@ -499,14 +500,14 @@ fn format_item_display_title(row: &MediaItemRow) -> String {
 }
 
 pub(super) fn build_library_new_item_payload(
-    row: &MediaItemRow,
+    row: MediaItemRow,
     server_name: &str,
     server_id: &str,
 ) -> WebhookPayload {
+    let display = format_item_display_title(&row);
     let dto = sanitized_media(row, server_id);
-    let display = format_item_display_title(row);
     WebhookPayload {
-        description: row.overview.clone(),
+        description: dto.overview.clone(),
         item: Some(item_dto_to_webhook_value(&dto)),
         ..WebhookPayload::new(
             "library.new",
@@ -623,13 +624,14 @@ pub(super) struct PlaybackDetails {
 
 pub(super) fn build_playback_payload(
     kind: PlaybackWebhookKind,
-    row: &MediaItemRow,
+    row: MediaItemRow,
     user: Option<NotificationUserDto>,
     session: Option<NotificationSessionInfo>,
     details: PlaybackDetails,
     server_name: &str,
     server_id: &str,
 ) -> WebhookPayload {
+    let item_title = format_item_display_title(&row);
     let dto = sanitized_media(row, server_id);
 
     // Both Item and PlaybackInfo use the same sanitized sources.
@@ -658,7 +660,6 @@ pub(super) fn build_playback_payload(
         .as_ref()
         .and_then(|s| s.device_name.as_deref().or(s.client.as_deref()))
         .unwrap_or("unknown device");
-    let item_title = format_item_display_title(row);
     let action = match kind {
         PlaybackWebhookKind::Start => "started playing",
         PlaybackWebhookKind::Pause => "paused",
@@ -668,7 +669,7 @@ pub(super) fn build_playback_payload(
 
     let title = format!("{user_name} {action} {item_title} on {device}");
     WebhookPayload {
-        description: row.overview.clone(),
+        description: dto.overview.clone(),
         user,
         item: Some(item_dto_to_webhook_value(&dto)),
         session,
@@ -688,18 +689,18 @@ pub(super) fn build_playback_payload(
 
 pub(super) fn build_user_data_payload(
     kind: ItemUserDataWebhookKind,
-    row: &MediaItemRow,
+    row: MediaItemRow,
     user: Option<NotificationUserDto>,
     is_favorite: Option<bool>,
     server_name: &str,
     server_id: &str,
 ) -> WebhookPayload {
+    let item_title = format_item_display_title(&row);
     let dto = sanitized_media(row, server_id);
     let user_name = user
         .as_ref()
         .map(|u| u.name.as_str())
         .unwrap_or("Unknown user");
-    let item_title = format_item_display_title(row);
     let title = match kind {
         ItemUserDataWebhookKind::MarkPlayed => {
             format!("{user_name} marked {item_title} played on {server_name}")
@@ -717,7 +718,7 @@ pub(super) fn build_user_data_payload(
     };
 
     WebhookPayload {
-        description: row.overview.clone(),
+        description: dto.overview.clone(),
         user,
         item: Some(item_dto_to_webhook_value(&dto)),
         ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
@@ -976,7 +977,7 @@ mod tests {
             intro_end_ticks: None,
             credits_start_ticks: None,
         };
-        let dto = sanitized_media(&row, "srv");
+        let dto = sanitized_media(row.clone(), "srv");
         assert!(dto.path.is_none() && dto.file_name.is_none());
         assert!(
             !item_dto_to_webhook_value(&dto)
@@ -985,7 +986,7 @@ mod tests {
         );
         row.path = Some("/movies/Demo.strm".into());
         row.strm_target = Some("https://cdn.example/movie?signature=private".into());
-        let dto = sanitized_media(&row, "srv");
+        let dto = sanitized_media(row, "srv");
         assert_eq!(dto.path.as_deref(), Some("/movies/Demo.strm"));
         assert!(
             !item_dto_to_webhook_value(&dto)

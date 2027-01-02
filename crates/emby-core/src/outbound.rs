@@ -268,6 +268,60 @@ pub fn validate_http_redirect_url(raw: &str, previous_len: usize) -> Result<(), 
     validate_http_url(raw).map(|_| ())
 }
 
+/// Filter resolved socket addresses for outbound server-side connections.
+/// Fails closed with [`std::io::ErrorKind::PermissionDenied`] if any resolved
+/// address targets a blocked cloud metadata IP, preserving ordinary LAN,
+/// private, CloudDrive2, and public CDN addresses. Returns
+/// [`std::io::ErrorKind::AddrNotAvailable`] if no addresses were resolved.
+pub fn filter_non_metadata_addrs(
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let mut allowed = Vec::new();
+    for addr in addrs {
+        if is_blocked_metadata_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS resolution targeted a blocked cloud metadata IP address",
+            ));
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Resolve `(host, port)` via OS DNS while failing closed with
+/// [`std::io::ErrorKind::PermissionDenied`] whenever `host` is a cloud metadata
+/// hostname/literal IP or any resolved address targets a cloud metadata IP.
+pub async fn resolve_non_metadata_addrs(
+    host: &str,
+    port: u16,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let bare_host = host.trim().trim_matches(['[', ']']);
+    let lower_host = bare_host.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    if is_blocked_metadata_host(&lower_host)
+        || IpAddr::from_str(&lower_host).is_ok_and(is_blocked_metadata_ip)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Cloud metadata host is not allowed",
+        ));
+    }
+    let resolved = tokio::net::lookup_host((bare_host, port)).await?;
+    filter_non_metadata_addrs(resolved)
+}
+
 /// HTTP responses for which the caller can retry an idempotent operation.
 pub fn transient_http_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
@@ -543,5 +597,73 @@ mod tests {
                 "expected AllowLoopbackForTests to still reject: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn filter_non_metadata_addrs_fails_closed_on_metadata_and_empty_sets() {
+        use std::io::ErrorKind;
+        use std::net::SocketAddr;
+
+        let empty_err = filter_non_metadata_addrs([]).expect_err("empty addr list must fail");
+        assert_eq!(empty_err.kind(), ErrorKind::AddrNotAvailable);
+
+        let lan: SocketAddr = "192.168.1.50:5244".parse().expect("valid LAN socket addr");
+        let public: SocketAddr = "1.1.1.1:443".parse().expect("valid public socket addr");
+        let imds: SocketAddr = "169.254.169.254:80"
+            .parse()
+            .expect("valid IMDS socket addr");
+        let imds_v6: SocketAddr = "[fd00:ec2::254]:80".parse().expect("valid IPv6 IMDS addr");
+
+        let allowed =
+            filter_non_metadata_addrs([lan, public]).expect("LAN and public addrs must pass");
+        assert_eq!(allowed, vec![lan, public]);
+
+        for mixed in [vec![imds], vec![lan, imds], vec![public, imds_v6]] {
+            let err =
+                filter_non_metadata_addrs(mixed).expect_err("any metadata IP must fail closed");
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_non_metadata_addrs_blocks_metadata_hosts_and_allows_non_metadata_literals() {
+        use std::io::ErrorKind;
+
+        for blocked_host in [
+            "metadata.google.internal",
+            "metadata.google.internal.",
+            "METADATA.GOOG",
+            "instance-data.ec2.internal",
+            "metadata.aliyuncs.com",
+            "169.254.169.254",
+            "100.100.100.200",
+            "[fd00:ec2::254]",
+            "[::ffff:169.254.169.254]",
+            "[64:ff9b::169.254.169.254]",
+        ] {
+            let err = resolve_non_metadata_addrs(blocked_host, 80)
+                .await
+                .expect_err("metadata host or IP must be rejected");
+            assert_eq!(
+                err.kind(),
+                ErrorKind::PermissionDenied,
+                "unexpected error kind for {blocked_host}: {err}"
+            );
+        }
+
+        let empty_err = resolve_non_metadata_addrs("   ", 80)
+            .await
+            .expect_err("empty host must fail");
+        assert_eq!(empty_err.kind(), ErrorKind::AddrNotAvailable);
+
+        let v4 = resolve_non_metadata_addrs("127.0.0.1", 8080)
+            .await
+            .expect("loopback literal must resolve");
+        assert_eq!(v4, vec!["127.0.0.1:8080".parse().expect("valid addr")]);
+
+        let v6 = resolve_non_metadata_addrs("[::1]", 8080)
+            .await
+            .expect("bracketed IPv6 literal must resolve");
+        assert_eq!(v6, vec!["[::1]:8080".parse().expect("valid addr")]);
     }
 }

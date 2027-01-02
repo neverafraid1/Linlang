@@ -280,15 +280,20 @@ fn normalize_capability_map(fields: &Map<String, Value>) -> AppResult<Map<String
 }
 
 fn enforce_client_capabilities_size(client_caps: &Map<String, Value>) -> AppResult<()> {
-    let serialized_len = serde_json::to_vec(client_caps)
-        .map_err(|err| AppError::InternalError(format!("Cannot serialize capabilities: {err}")))?
-        .len();
-    if serialized_len > MAX_CAPABILITIES_SERIALIZED_BYTES {
-        return Err(AppError::ValidationError(format!(
-            "Session capabilities exceed maximum size of {MAX_CAPABILITIES_SERIALIZED_BYTES} bytes"
-        )));
+    match crate::user_helpers::ensure_serialized_len_within(
+        client_caps,
+        MAX_CAPABILITIES_SERIALIZED_BYTES,
+    ) {
+        Ok(_) => Ok(()),
+        Err(crate::user_helpers::SerializedLenError::LimitExceeded) => {
+            Err(AppError::ValidationError(format!(
+                "Session capabilities exceed maximum size of {MAX_CAPABILITIES_SERIALIZED_BYTES} bytes"
+            )))
+        }
+        Err(crate::user_helpers::SerializedLenError::Serialize(err)) => Err(
+            AppError::InternalError(format!("Cannot serialize capabilities: {err}")),
+        ),
     }
-    Ok(())
 }
 
 fn patch_capabilities(caps: &mut Value, fields: Map<String, Value>) -> AppResult<()> {

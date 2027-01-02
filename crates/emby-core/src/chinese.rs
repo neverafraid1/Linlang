@@ -1,7 +1,7 @@
 //! Chinese text normalization, Traditional-to-Simplified conversion,
 //! polyphonic pinyin token generation, and A–Z pinyin sort keys.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
 
 use pinyin::{ToPinyin, ToPinyinMulti};
 
@@ -10,7 +10,11 @@ const MAX_POLYPHONIC_VARIANTS: usize = 8;
 /// Convert full-width ASCII characters to half-width, convert Traditional
 /// Chinese to Simplified Chinese, and fold to lowercase.
 pub fn normalize_simplified(input: &str) -> String {
-    let half_width = to_half_width_ascii(input.trim());
+    let trimmed = input.trim();
+    if trimmed.is_ascii() {
+        return trimmed.to_ascii_lowercase();
+    }
+    let half_width = to_half_width_ascii(trimmed);
     let simplified = fast2s::convert(&half_width);
     simplified.to_lowercase()
 }
@@ -47,12 +51,16 @@ pub fn contains_hanzi(input: &str) -> bool {
 ///    and initials (`lzg`) with polyphonic variants (capped at 8) for Chinese text.
 pub fn build_search_tokens(fields: &[Option<&str>]) -> String {
     let mut lines: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut push_unique = |candidate: String| {
+    let mut push_unique = |candidate: Cow<'_, str>| {
         let trimmed = candidate.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-            lines.push(trimmed.to_string());
+        if trimmed.is_empty() || lines.iter().any(|s| s == trimmed) {
+            return;
         }
+        let owned = match candidate {
+            Cow::Owned(s) if s.len() == trimmed.len() => s,
+            _ => trimmed.to_owned(),
+        };
+        lines.push(owned);
     };
 
     for field in fields.iter().flatten() {
@@ -60,28 +68,42 @@ pub fn build_search_tokens(fields: &[Option<&str>]) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.chars().any(|c| !c.is_ascii() && c.is_uppercase()) {
-            push_unique(trimmed.to_string());
+        if trimmed.is_ascii() {
+            let lower = trimmed.to_ascii_lowercase();
+            let distinct_compact = (!lower.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then(|| lower.chars().filter(char::is_ascii_alphanumeric).collect());
+            push_unique(Cow::Owned(lower));
+            if let Some(compact_text) = distinct_compact {
+                push_unique(Cow::Owned(compact_text));
+            }
+            continue;
         }
-        push_unique(trimmed.to_lowercase());
+
+        if trimmed.chars().any(|c| !c.is_ascii() && c.is_uppercase()) {
+            push_unique(Cow::Borrowed(trimmed));
+        }
+        push_unique(Cow::Owned(trimmed.to_lowercase()));
 
         let simplified = normalize_simplified(trimmed);
-        push_unique(simplified.clone());
-
         let compact_text = strip_non_alphanumeric_and_hanzi(&simplified);
-        if compact_text != simplified {
-            push_unique(compact_text);
+        let distinct_compact = (compact_text != simplified).then_some(compact_text);
+        let variants = contains_hanzi(&simplified).then(|| pinyin_variants(&simplified));
+        push_unique(Cow::Owned(simplified));
+        if let Some(compact_text) = distinct_compact {
+            push_unique(Cow::Owned(compact_text));
         }
-
-        if contains_hanzi(&simplified) {
-            for (compact, spaced, initials) in pinyin_variants(&simplified) {
-                push_unique(compact);
-                push_unique(spaced);
-                push_unique(initials);
+        if let Some(variants) = variants {
+            for (compact, spaced, initials) in variants {
+                push_unique(Cow::Owned(compact));
+                push_unique(Cow::Owned(spaced));
+                push_unique(Cow::Owned(initials));
             }
         }
     }
 
+    if lines.len() == 1 {
+        return lines.pop().unwrap_or_default();
+    }
     lines.join("\n")
 }
 
@@ -402,5 +424,16 @@ mod tests {
         let greek = build_search_tokens(&[Some("ΝΙΚΟΣ")]);
         assert!(greek.lines().any(|line| line == "ΝΙΚΟΣ"), "got: {greek}");
         assert!(greek.lines().any(|line| line == "νικος"), "got: {greek}");
+
+        // Pure ASCII fast path preserves punctuated + compact forms and skips empty tokens
+        assert_eq!(
+            normalize_simplified("  Spider-Man: 2099  "),
+            "spider-man: 2099"
+        );
+        assert_eq!(
+            build_search_tokens(&[Some("Spider-Man: 2099"), Some("   "), None]),
+            "spider-man: 2099\nspiderman2099"
+        );
+        assert_eq!(build_search_tokens(&[Some("---")]), "---");
     }
 }

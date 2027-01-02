@@ -23,9 +23,7 @@ pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGenera
     let cfg: CoverGeneratorConfig = serde_json::from_str(raw).map_err(|_| invalid())?;
     // Only API edits may normalize values. Reject a baseline if a later
     // save would discard, merge, truncate or rewrite any stored override.
-    if cfg.targets.values().any(|target| !target.valid_evidence())
-        || cfg != cfg.clone().normalized()
-    {
+    if cfg.targets.values().any(|target| !target.valid_evidence()) || !cfg.is_canonical() {
         return Err(invalid());
     }
     Ok(cfg)
@@ -158,6 +156,32 @@ pub(super) fn apply_target_config_patch(
     Ok(None)
 }
 
+fn apply_nullable_text_patch(slot: &mut Option<String>, patch: &Option<Option<String>>) {
+    if let Some(value) = patch {
+        *slot = value
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+}
+
+fn apply_nullable_validated_patch(
+    slot: &mut Option<String>,
+    patch: &Option<Option<String>>,
+    field_name: &str,
+    validate: fn(&str, &str) -> AppResult<String>,
+) -> AppResult<()> {
+    if let Some(value) = patch {
+        *slot = value
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| validate(raw, field_name))
+            .transpose()?;
+    }
+    Ok(())
+}
+
 fn apply_target_style_patch(
     entry: &mut CoverTargetConfig,
     patch: &CoverTargetConfigPatchDto,
@@ -174,45 +198,27 @@ fn apply_target_style_patch(
     if let Some(color_mode) = patch.color_mode {
         entry.color_mode = color_mode.map(color_mode_from_dto);
     }
-    if let Some(ref bg_color) = patch.bg_color {
-        entry.bg_color = match bg_color {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_hex_color(raw, "BgColor")?),
-            _ => None,
-        };
-    }
-    Ok(())
+    apply_nullable_validated_patch(
+        &mut entry.bg_color,
+        &patch.bg_color,
+        "BgColor",
+        validate_hex_color,
+    )
 }
 
 fn apply_target_typography_patch(
     entry: &mut CoverTargetConfig,
     patch: &CoverTargetConfigPatchDto,
 ) -> AppResult<()> {
-    if let Some(ref title) = patch.title {
-        entry.title = title
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-    }
-    if let Some(ref subtitle) = patch.subtitle {
-        entry.subtitle = subtitle
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-    }
-    if let Some(ref font) = patch.font {
-        entry.font = match font {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_font_id(raw, "Font")?),
-            _ => None,
-        };
-    }
-    if let Some(ref english_font) = patch.english_font {
-        entry.english_font = match english_font {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_font_id(raw, "EnglishFont")?),
-            _ => None,
-        };
-    }
+    apply_nullable_text_patch(&mut entry.title, &patch.title);
+    apply_nullable_text_patch(&mut entry.subtitle, &patch.subtitle);
+    apply_nullable_validated_patch(&mut entry.font, &patch.font, "Font", validate_font_id)?;
+    apply_nullable_validated_patch(
+        &mut entry.english_font,
+        &patch.english_font,
+        "EnglishFont",
+        validate_font_id,
+    )?;
     if let Some(font_scale) = patch.font_scale {
         entry.font_scale = font_scale.map(font_scale_from_dto);
     }

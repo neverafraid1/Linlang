@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy, Server } from 'lucide-react'
 import { copyText } from '../../clipboard'
 import { useFeedback } from '../../components/Feedback'
@@ -18,14 +18,34 @@ function InfoRow({ label, value, mono, copyable }: {
   copyable?: boolean
 }) {
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | undefined>(undefined)
+  const mountedRef = useRef(true)
   const { toast } = useFeedback()
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = undefined
+      }
+    }
+  }, [])
 
   async function handleCopy() {
     try {
       await copyText(value)
+      if (!mountedRef.current) return
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current)
+      }
       setCopied(true)
       toast.success('已复制')
-      window.setTimeout(() => setCopied(false), 1500)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = undefined
+        if (mountedRef.current) setCopied(false)
+      }, 1500)
     } catch {
       toast.error('复制失败')
     }

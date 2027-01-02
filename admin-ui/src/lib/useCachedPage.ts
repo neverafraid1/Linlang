@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { deleteCachedView, getCachedView, setCachedView } from './viewCache'
+import {
+  captureViewCacheToken,
+  deleteCachedView,
+  getCachedView,
+  setCachedViewIfCurrent,
+} from './viewCache'
 
 export const PAGE_SIZE = 50
 
@@ -30,6 +35,7 @@ export function useCachedPage<T>({
   // Only apply the latest in-flight page load. Only the first page is cached.
   const load = useCallback((nextPage = 0) => {
     const seq = ++loadSeqRef.current
+    const cacheToken = nextPage === 0 ? captureViewCacheToken(cacheKey) : null
     setLoading(true)
     setError('')
     fetchPage(nextPage * PAGE_SIZE, PAGE_SIZE)
@@ -37,8 +43,8 @@ export function useCachedPage<T>({
         if (seq !== loadSeqRef.current) return
         const next = { items: result.Items ?? [], total: result.TotalRecordCount ?? 0, page: nextPage }
         setSnapshot(next)
-        if (nextPage === 0) {
-          setCachedView(cacheKey, next)
+        if (nextPage === 0 && cacheToken) {
+          setCachedViewIfCurrent(cacheKey, next, cacheToken)
         } else {
           const cachedFirstPage = getCachedView<PageSnapshot<T>>(cacheKey)
           if (cachedFirstPage && next.total !== cachedFirstPage.total) {

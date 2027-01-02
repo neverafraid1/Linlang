@@ -50,6 +50,7 @@ function MediaBrowser() {
   }
 
   function handleRefresh() {
+    root.reload()
     results.refresh(nav.retryNavigation)
   }
 

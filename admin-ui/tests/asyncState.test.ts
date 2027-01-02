@@ -290,3 +290,33 @@ test('setPolling transitions and visibility changes during in-flight reads never
     }
   }
 })
+
+test('start(false) activates event-driven and periodic single-flight refreshes without an eager mount read', async () => {
+  const clock = pollClock()
+  let calls = 0
+  const poller = createSingleFlightPoller(async () => {
+    calls += 1
+  }, 15_000)
+
+  try {
+    poller.start(false)
+    clock.idle()
+    assert.equal(calls, 0)
+
+    // Event-driven refresh runs immediately while active.
+    poller.refresh()
+    await Promise.resolve()
+    assert.equal(calls, 1)
+    clock.idle()
+
+    // Enabling fallback polling arms a single timer without firing an eager duplicate read.
+    poller.setPolling(true)
+    assert.equal(calls, 1)
+    clock.tick()
+    await Promise.resolve()
+    assert.equal(calls, 2)
+  } finally {
+    poller.stop()
+    clock.restore()
+  }
+})

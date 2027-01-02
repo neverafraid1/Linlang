@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -9,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { Toaster, toast as sonnerToast } from 'sonner'
+import { onSessionReset } from '../api'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
 import { Field, Input } from './ui/input'
@@ -91,6 +93,21 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
     setPromptState(null)
     resolve?.(result)
   }, [])
+
+  useEffect(() => {
+    const unsubscribe = onSessionReset(() => {
+      closeConfirm(false)
+      closePrompt(null)
+      sonnerToast.dismiss()
+    })
+    return () => {
+      unsubscribe()
+      confirmResolveRef.current?.(false)
+      confirmResolveRef.current = null
+      promptResolveRef.current?.(null)
+      promptResolveRef.current = null
+    }
+  }, [closeConfirm, closePrompt])
 
   function handlePromptSubmit(event: FormEvent) {
     event.preventDefault()

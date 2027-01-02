@@ -15,11 +15,12 @@ interface MetadataBatchOptions {
   activeFilterKeyRef: RefObject<string | null>
   selectedItems: MetadataIssueItem[]
   clearSelection: () => void
-  load: () => Promise<void>
+  load: (options?: { silent?: boolean }) => Promise<void>
+  onRefreshSubmitted: () => void
 }
 
 export function useMetadataBatch({
-  libraryId, libraryName, list, filterKey, activeFilterKeyRef, selectedItems, clearSelection, load,
+  libraryId, libraryName, list, filterKey, activeFilterKeyRef, selectedItems, clearSelection, load, onRefreshSubmitted,
 }: MetadataBatchOptions) {
   const { toast, prompt, confirm } = useFeedback()
   const [busy, setBusy] = useState('')
@@ -46,7 +47,10 @@ export function useMetadataBatch({
       const result = await api.retryFailedMetadata({ LibraryId: libraryId || undefined, IssueFilter: filter })
       toast.success(`已提交 ${result.EnqueuedCount} 项重试`)
       invalidateViewCache(['page:metadata:'])
-      void latestLoad.current()
+      if (result.EnqueuedCount > 0) {
+        onRefreshSubmitted()
+        void latestLoad.current({ silent: true })
+      }
     } catch (err) {
       toast.exception(err, '提交重试失败')
     } finally {
@@ -92,7 +96,13 @@ export function useMetadataBatch({
       })
       if (count || reconcile) {
         invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
-        if (activeFilterKeyRef.current) void latestLoad.current()
+        if (kind === 'refresh') {
+          // Background refresh jobs complete asynchronously; wait for WS events or poller reconciliation
+          // instead of immediately reading and re-caching pre-scrape rows.
+          onRefreshSubmitted()
+        } else if (activeFilterKeyRef.current) {
+          void latestLoad.current()
+        }
       }
       if (!activeFilterKeyRef.current) return
       if (!previous && activeFilterKeyRef.current === filterKey) clearSelection()

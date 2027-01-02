@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { formatDateTime, itemImageUrl } from '../../lib/format'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 import { cn } from '../../lib/utils'
 import {
   saveCoverConfig,
@@ -81,6 +82,7 @@ export default function BatchCoverGeneratorModal({
   const [batchResult, setBatchResult] = useState<CoverBatchGenerateResponse | null>(null)
 
   const mountedRef = useRef(true)
+  const configSlot = useRequestSlot()
 
   useEffect(() => {
     mountedRef.current = true
@@ -88,6 +90,11 @@ export default function BatchCoverGeneratorModal({
       mountedRef.current = false
     }
   }, [])
+
+  const cancelConfigLoads = useCallback(() => {
+    configSlot.invalidate()
+    setLoading(false)
+  }, [configSlot])
 
   const applyLoadedConfig = useCallback((fresh: CoverGeneratorConfigResponse, resetSelection: boolean) => {
     setConfig(fresh)
@@ -104,22 +111,23 @@ export default function BatchCoverGeneratorModal({
 
   const loadConfig = useCallback(
     async (resetSelection: boolean) => {
+      const req = configSlot.begin()
       setLoading(true)
       setError('')
       try {
-        const fresh = await apiAdapter.getConfig()
-        if (!mountedRef.current) return
+        const fresh = await apiAdapter.getConfig(req.signal)
+        if (!mountedRef.current || !req.isCurrent()) return
         applyLoadedConfig(fresh, resetSelection)
       } catch (err) {
-        if (!mountedRef.current) return
+        if (!mountedRef.current || !req.isCurrent()) return
         setError(err instanceof Error ? err.message : '加载批量封面配置失败')
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && req.isCurrent()) {
           setLoading(false)
         }
       }
     },
-    [apiAdapter, applyLoadedConfig],
+    [apiAdapter, applyLoadedConfig, configSlot],
   )
 
   useEffect(() => {
@@ -146,7 +154,12 @@ export default function BatchCoverGeneratorModal({
   }
 
   const fontActions = useCoverFonts({
-    apiAdapter, mountedRef, setConfig, disabled: savingDefaults || runningBatch,
+    apiAdapter,
+    configSlot,
+    onBeforeMutate: cancelConfigLoads,
+    mountedRef,
+    setConfig,
+    disabled: loading || savingDefaults || runningBatch,
     onUploaded: uploaded => updateDefaults(uploaded.IsLatinOnly ? { DefaultEnglishFont: uploaded.Id } : { DefaultFont: uploaded.Id }),
     onDeleted: (id, fresh) => setDefaults(current => current && ({
       ...current,
@@ -196,6 +209,7 @@ export default function BatchCoverGeneratorModal({
 
   async function handleSaveDefaults() {
     if (busy) return
+    cancelConfigLoads()
     setSavingDefaults(true)
     setError('')
     try {
@@ -220,6 +234,7 @@ export default function BatchCoverGeneratorModal({
       setError('请至少选择一个媒体库或合集')
       return
     }
+    cancelConfigLoads()
     const batch = consumeBatchConsent(selectedKeys, forceOverwriteManual)
     setForceOverwriteManual(batch.forceOverwriteManual)
     setRunningBatch(true)
@@ -244,11 +259,14 @@ export default function BatchCoverGeneratorModal({
       }
       onCompleted?.(result)
       // Reload config so thumbnails and status pills reflect the newly generated covers.
-      const fresh = await apiAdapter.getConfig().catch(() => {
-        if (mountedRef.current) setError('批量生成已完成，配置刷新失败，请重新加载')
+      const postBatchReq = configSlot.begin()
+      const fresh = await apiAdapter.getConfig(postBatchReq.signal).catch(() => {
+        if (mountedRef.current && postBatchReq.isCurrent()) {
+          setError('批量生成已完成，配置刷新失败，请重新加载')
+        }
         return null
       })
-      if (fresh && mountedRef.current) {
+      if (fresh && mountedRef.current && postBatchReq.isCurrent()) {
         applyLoadedConfig(fresh, false)
       }
     } catch (err) {
@@ -262,7 +280,7 @@ export default function BatchCoverGeneratorModal({
     }
   }
 
-  const busy = savingDefaults || runningBatch || fontActions.uploading || fontActions.deletingFontId !== null
+  const busy = loading || savingDefaults || runningBatch || fontActions.uploading || fontActions.deletingFontId !== null
 
   const targetGroups: Array<{
     id: string

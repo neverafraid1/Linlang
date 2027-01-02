@@ -28,12 +28,14 @@ import { Field, Input, Textarea } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { itemImageUrl } from '../lib/format'
 import { PAGE_SIZE } from '../lib/useCachedPage'
+import { usePendingIds } from '../lib/usePendingIds'
 import { useSelectedItems } from '../lib/useSelectedItems'
 import {
+  captureViewCacheToken,
   getCachedView,
   invalidateCoverTargetCaches,
   invalidateViewCache,
-  setCachedView,
+  setCachedViewIfCurrent,
 } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 import {
@@ -202,10 +204,12 @@ export default function CollectionsPage() {
   const {
     items, itemTotal, itemPage, itemsLoading, loadItems, select: selectCollection, clearSelection,
   } = useSelectedItems<BaseItem>(setSelected, api.getCollectionItems, setError, '读取合集内容失败')
+  const { pendingIds: removingIds, begin: beginRemove, finish: finishRemove } = usePendingIds()
 
   const loadCollections = useCallback(async (manual = false) => {
     if (userLoading) return
     const seq = ++loadSeqRef.current
+    const cacheToken = captureViewCacheToken(COLLECTIONS_CACHE_KEY)
     if (manual) {
       setRefreshing(true)
     } else if (!isAdmin || !hasLoadedRef.current) {
@@ -264,13 +268,13 @@ export default function CollectionsPage() {
           nextAuto = classified.autoCollections
           nextUnadopted = classified.unadoptedCollections
 
-          setCachedView<CachedCollectionsSplit>(COLLECTIONS_CACHE_KEY, {
+          setCachedViewIfCurrent<CachedCollectionsSplit>(COLLECTIONS_CACHE_KEY, {
             isAdmin: true,
             autoCollections: nextAuto,
             unadoptedCollections: nextUnadopted,
             managedCollectionIds: Array.from(managedIds),
             curationLookupLoaded: true,
-          })
+          }, cacheToken)
         } else {
           // Keep any previously cached managed-ID set and do NOT classify any collection as unadopted.
           lookupLoaded = true
@@ -330,15 +334,19 @@ export default function CollectionsPage() {
   )
 
   async function remove(item: BaseItem) {
-    if (!selected || !canManageItems) return
+    if (!selected || !canManageItems || itemsLoading) return
+    if (!beginRemove(item.Id)) return
+    const targetCollectionId = selected.Id
     try {
-      await api.removeCollectionItems(selected.Id, [item.Id])
+      await api.removeCollectionItems(targetCollectionId, [item.Id])
       invalidateViewCache(['page:collections', 'page:media:'])
       const nextPage = pageAfterRemoval(itemPage, items.length)
-      loadItems(selected.Id, nextPage)
+      loadItems(targetCollectionId, nextPage)
       void loadCollections(false)
     } catch (err) {
       toast.exception(err, '移除失败')
+    } finally {
+      finishRemove(item.Id)
     }
   }
 
@@ -715,6 +723,7 @@ export default function CollectionsPage() {
                 loading={itemsLoading}
                 page={itemPage}
                 total={itemTotal}
+                removingIds={removingIds}
                 onAdd={canManageItems ? () => setShowAddItems(true) : undefined}
                 onRemove={canManageItems ? remove : undefined}
                 onChange={next => loadItems(selected.Id, next)}

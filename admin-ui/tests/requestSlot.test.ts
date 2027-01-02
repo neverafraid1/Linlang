@@ -93,3 +93,42 @@ test('webhook API methods and collectAllPages propagate AbortSignal to fetch', a
     globalThis.fetch = originalFetch
   }
 })
+
+test('coverGenerator.getConfig propagates AbortSignal and configSlot.invalidate blocks late GET overwrites', async () => {
+  const originalFetch = globalThis.fetch
+  const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const signals: Array<AbortSignal | null | undefined> = []
+  try {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    })
+    globalThis.fetch = async (_path, init) => {
+      signals.push(init?.signal)
+      return Response.json({ Fonts: [{ Id: 'old' }], Targets: [] })
+    }
+
+    const configSlot = createRequestSlot()
+    let activeFonts = ['initial']
+    const staleLoad = configSlot.begin()
+    const pendingGet = api.coverGenerator.getConfig(staleLoad.signal)
+    assert.equal(signals[0], staleLoad.signal)
+    assert.equal(staleLoad.signal.aborted, false)
+
+    // User uploads a font or saves config before the initial/refresh GET finishes.
+    configSlot.invalidate()
+    activeFonts = ['uploaded-custom-font']
+    assert.equal(staleLoad.signal.aborted, true)
+    assert.equal(staleLoad.isCurrent(), false)
+
+    const lateResult = await pendingGet
+    if (staleLoad.isCurrent()) {
+      activeFonts = lateResult.Fonts.map(f => f.Id)
+    }
+    assert.deepEqual(activeFonts, ['uploaded-custom-font'])
+  } finally {
+    globalThis.fetch = originalFetch
+    if (storage) Object.defineProperty(globalThis, 'localStorage', storage)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})

@@ -24,8 +24,11 @@ let summary: CachedUserSummary | null = null
 
 const resetListeners = new Set<() => void>()
 
-export function onSessionReset(listener: () => void) {
+export function onSessionReset(listener: () => void): () => void {
   resetListeners.add(listener)
+  return () => {
+    resetListeners.delete(listener)
+  }
 }
 
 function resetSession() {

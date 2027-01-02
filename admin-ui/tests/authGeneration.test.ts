@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readIdentity } from '../src/lib/storage.js'
 import { mapSettledWithConcurrency } from '../src/concurrency.js'
-import { api, captureSession } from '../src/api.js'
+import { api, captureSession, onSessionReset } from '../src/api.js'
 
 test('delayed 401s, profile reads and logout completion cannot overwrite a new login', async () => {
   const originalFetch = globalThis.fetch
@@ -86,7 +86,22 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
     await current
     assert.equal(readIdentity(), null)
     assert.deepEqual(redirects, ['/web/login'])
+
+    let activeResetCalls = 0
+    let unsubscribedResetCalls = 0
+    const unsubscribeActive = onSessionReset(() => { activeResetCalls += 1 })
+    const unsubscribeRemoved = onSessionReset(() => { unsubscribedResetCalls += 1 })
+    unsubscribeRemoved()
+
     await api.login('Alice', '')
+    assert.equal(activeResetCalls, 1)
+    assert.equal(unsubscribedResetCalls, 0)
+
+    unsubscribeActive()
+    await api.login('Alice', '')
+    assert.equal(activeResetCalls, 1)
+
+    const unsubscribeCrossTab = onSessionReset(() => { activeResetCalls += 1 })
 
     let finish!: (text: string) => void
     let entered!: () => void
@@ -100,6 +115,8 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
     values.set('linlang-auth', JSON.stringify(next))
     finish(JSON.stringify({ message: 'User account is disabled.' }))
     await replaced
+    assert.equal(activeResetCalls, 2)
+    unsubscribeCrossTab()
     assert.equal(readIdentity()?.userId, 'bob')
     assert.deepEqual(redirects, ['/web/login', '/web/'])
     await assert.rejects(api.deleteCollection('9'), /登录身份已变更/)

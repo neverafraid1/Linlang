@@ -9,13 +9,15 @@ import type {
   CoverPreviewRequest,
   UpdateCoverGeneratorConfigRequest,
 } from '../models/index.js'
-import { authenticatedFetch, readBody, requestVoid, noBody, postBody } from '../transport.js'
+import { authenticatedFetch, readBody, requestJson, requestVoid, postBody } from '../transport.js'
 import { encodePathSegment } from '../../lib/urls.js'
 
 export const coverGeneratorClient = {
   // 媒体库与合集封面生成器
   coverGenerator: {
-    getConfig: noBody<CoverGeneratorConfigResponse>('GET', '/Linlang/CoverGenerator/Config'),
+    async getConfig(signal?: AbortSignal): Promise<CoverGeneratorConfigResponse> {
+      return requestJson<CoverGeneratorConfigResponse>('GET', '/Linlang/CoverGenerator/Config', undefined, signal)
+    },
 
     saveConfig: postBody<UpdateCoverGeneratorConfigRequest, CoverGeneratorConfigResponse>('/Linlang/CoverGenerator/Config'),
 

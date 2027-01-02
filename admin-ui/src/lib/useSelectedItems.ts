@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import type { BaseItem } from '../api'
+import { fallbackNonEmptyPage } from './pagination'
 import { PAGE_SIZE } from './useCachedPage'
 
 export function useSelectedItems<T extends string | { Id: string }>(
@@ -23,9 +24,16 @@ export function useSelectedItems<T extends string | { Id: string }>(
     fetchItems(id, page * PAGE_SIZE, PAGE_SIZE)
       .then(result => {
         if (request !== itemRequest.current) return
-        setItems(result.Items || [])
-        setItemTotal(result.TotalRecordCount || 0)
-        setItemPage(page)
+        const nextItems = result.Items || []
+        const nextTotal = result.TotalRecordCount || 0
+        const fallbackPage = fallbackNonEmptyPage(page, nextItems.length, nextTotal, PAGE_SIZE)
+        if (fallbackPage !== null) {
+          loadItems(id, fallbackPage)
+          return
+        }
+        setItems(nextItems)
+        setItemTotal(nextTotal)
+        setItemPage(page > 0 && nextItems.length === 0 && nextTotal === 0 ? 0 : page)
       })
       .catch(err => {
         if (request === itemRequest.current) setError(err instanceof Error ? err.message : errorMessage)

@@ -27,6 +27,45 @@ export function logSelection(files: readonly { Name: string }[], day: string, pi
   return { name: active?.Name ?? files[0]?.Name ?? '', waiting }
 }
 
+export const LOG_FLUSH_WINDOW_MS = 350
+
+// Non-blocking tracing_appender writes can flush slightly after the WS broadcast.
+// Schedule at most one trailing recheck when a broadcast arrived during sync or within
+// LOG_FLUSH_WINDOW_MS before sync started, then converge to 0 timers when idle.
+export function resolveTrailingLogSyncDelay(params: {
+  pending: boolean
+  failed: boolean
+  retryWaitMs: number
+  lastBroadcastAt: number
+  syncStartedAt: number
+  recheckedBroadcastAt: number
+}): { delay: number | null; nextRecheckedBroadcastAt: number } {
+  const { pending, failed, retryWaitMs, lastBroadcastAt, syncStartedAt, recheckedBroadcastAt } = params
+  if (failed) {
+    return { delay: pending ? retryWaitMs : null, nextRecheckedBroadcastAt: recheckedBroadcastAt }
+  }
+  if (pending) {
+    return {
+      delay: lastBroadcastAt >= syncStartedAt ? LOG_FLUSH_WINDOW_MS : 0,
+      nextRecheckedBroadcastAt: recheckedBroadcastAt,
+    }
+  }
+  if (
+    lastBroadcastAt > 0 &&
+    syncStartedAt - lastBroadcastAt < LOG_FLUSH_WINDOW_MS &&
+    recheckedBroadcastAt !== lastBroadcastAt
+  ) {
+    return {
+      delay: LOG_FLUSH_WINDOW_MS,
+      nextRecheckedBroadcastAt: lastBroadcastAt,
+    }
+  }
+  return {
+    delay: null,
+    nextRecheckedBroadcastAt: lastBroadcastAt > 0 ? lastBroadcastAt : recheckedBroadcastAt,
+  }
+}
+
 // A broadcast has no offset and may precede the non-blocking file write.
 // Issue a single Tail=true&Limit=N read so the backend scans the file once
 // and returns the bounded trailing window alongside TotalRecordCount.

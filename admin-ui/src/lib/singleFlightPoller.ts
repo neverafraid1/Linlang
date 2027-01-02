@@ -98,10 +98,11 @@ export function createSingleFlightPoller(read: (surfaceError: boolean) => Promis
 
   return {
     refresh,
-    start() {
+    start(immediate = true) {
       active = true
       attachVisibilityListener()
-      refresh(true)
+      if (immediate) refresh(true)
+      else schedule()
     },
     setPolling(enabled: boolean) {
       polling = enabled

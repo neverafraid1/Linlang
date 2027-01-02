@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp } from 'lucide-react'
 import { api, type Library } from '../api'
 import { invalidateViewCache } from '../lib/viewCache'
@@ -12,10 +12,14 @@ function libraryKey(library: Library): string {
 
 export default function LibraryDisplayPreferencesEditor({
   userId,
+  disabled = false,
   onSaved,
+  onSavingChange,
 }: {
   userId: string
+  disabled?: boolean
   onSaved?: () => void
+  onSavingChange?: (saving: boolean) => void
 }) {
   const { toast } = useFeedback()
   const [libraries, setLibraries] = useState<Library[]>([])
@@ -26,6 +30,19 @@ export default function LibraryDisplayPreferencesEditor({
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const savingRef = useRef(false)
+  const onSavingChangeRef = useRef(onSavingChange)
+  onSavingChangeRef.current = onSavingChange
+  const busy = saving || disabled
+
+  useEffect(() => {
+    return () => {
+      if (savingRef.current) {
+        savingRef.current = false
+        onSavingChangeRef.current?.(false)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -60,6 +77,7 @@ export default function LibraryDisplayPreferencesEditor({
   }, [libraries, displayOrder])
 
   function toggleLibrary(id: string, enabled: boolean) {
+    if (busy) return
     if (enabled) {
       setDisplayOrder(current => (current.includes(id) ? current : [...current, id]))
     }
@@ -75,6 +93,7 @@ export default function LibraryDisplayPreferencesEditor({
   }
 
   function move(id: string, direction: -1 | 1) {
+    if (busy) return
     const index = orderedViews.indexOf(id)
     const nextIndex = index + direction
     if (index < 0 || nextIndex < 0 || nextIndex >= orderedViews.length) return
@@ -95,8 +114,10 @@ export default function LibraryDisplayPreferencesEditor({
   }
 
   async function save() {
-    if (loadedUserId !== userId || saving) return
+    if (loadedUserId !== userId || busy) return
+    savingRef.current = true
     setSaving(true)
+    onSavingChangeRef.current?.(true)
     setError('')
     try {
       await api.updateUserLibraryDisplayPreferences(userId, orderedViews, displayOrder)
@@ -106,7 +127,9 @@ export default function LibraryDisplayPreferencesEditor({
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '保存失败')
     } finally {
+      savingRef.current = false
       setSaving(false)
+      onSavingChangeRef.current?.(false)
     }
   }
 
@@ -116,7 +139,7 @@ export default function LibraryDisplayPreferencesEditor({
     <div className="space-y-4">
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
       {loadedUserId !== userId ? (
-        <Button variant="secondary" onClick={() => setRetry(current => current + 1)}>重试</Button>
+        <Button variant="secondary" disabled={busy} onClick={() => setRetry(current => current + 1)}>重试</Button>
       ) : libraries.length === 0 ? (
         <div className="py-6 text-center text-sm text-ink-muted">暂无可配置的媒体库</div>
       ) : (
@@ -130,16 +153,17 @@ export default function LibraryDisplayPreferencesEditor({
                 <input
                   type="checkbox"
                   checked={enabled}
+                  disabled={busy}
                   onChange={event => toggleLibrary(id, event.target.checked)}
                   className="h-4 w-4 accent-sky-500 cursor-pointer"
                 />
                 <span className="flex-1 text-sm font-medium text-ink truncate">{library.Name}</span>
                 <Badge>{library.CollectionType || 'mixed'}</Badge>
                 <div className="flex items-center gap-0.5">
-                  <Button variant="ghost" size="icon-sm" title="上移" disabled={!enabled || index === 0} onClick={() => move(id, -1)}>
+                  <Button variant="ghost" size="icon-sm" title="上移" disabled={busy || !enabled || index === 0} onClick={() => move(id, -1)}>
                     <ChevronUp className="h-4 w-4" />
                   </Button>
-                  <Button variant="ghost" size="icon-sm" title="下移" disabled={!enabled || index === orderedViews.length - 1} onClick={() => move(id, 1)}>
+                  <Button variant="ghost" size="icon-sm" title="下移" disabled={busy || !enabled || index === orderedViews.length - 1} onClick={() => move(id, 1)}>
                     <ChevronDown className="h-4 w-4" />
                   </Button>
                 </div>
@@ -149,7 +173,7 @@ export default function LibraryDisplayPreferencesEditor({
         </div>
       )}
       <div className="flex justify-end">
-        <Button variant="primary" disabled={saving || loadedUserId !== userId} onClick={() => void save()}>
+        <Button variant="primary" disabled={busy || loadedUserId !== userId} onClick={() => void save()}>
           {saving ? '保存中...' : '保存'}
         </Button>
       </div>

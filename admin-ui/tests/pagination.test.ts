@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { collectAllPages, pageAfterRemoval } from '../src/lib/pagination.js'
+import { collectAllPages, fallbackNonEmptyPage, pageAfterRemoval } from '../src/lib/pagination.js'
 
 test('collectAllPages advances by actual page lengths and rejects a premature empty page', async () => {
   const offsets: number[] = []
@@ -27,6 +27,16 @@ test('pageAfterRemoval goes back only when removing the final member of a later 
   assert.equal(pageAfterRemoval(0, 1), 0)
   assert.equal(pageAfterRemoval(3, 1), 2)
   assert.equal(pageAfterRemoval(3, 2), 3)
+})
+
+test('fallbackNonEmptyPage computes the last valid non-empty page when a later page becomes empty', () => {
+  assert.equal(fallbackNonEmptyPage(0, 0, 0, 50), null)
+  assert.equal(fallbackNonEmptyPage(0, 0, 10, 50), null)
+  assert.equal(fallbackNonEmptyPage(2, 1, 101, 50), null)
+  assert.equal(fallbackNonEmptyPage(2, 0, 0, 50), null)
+  assert.equal(fallbackNonEmptyPage(1, 0, 50, 50), 0)
+  assert.equal(fallbackNonEmptyPage(3, 0, 51, 50), 1)
+  assert.equal(fallbackNonEmptyPage(2, 0, 100, 50), 1)
 })
 
 test('pagination includes key 301, and rejects repeated and over-budget pages', async () => {

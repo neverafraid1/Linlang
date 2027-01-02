@@ -9,7 +9,14 @@ import { watchSocket, type SocketStatus } from '../lib/socket'
 import { retryDelay, transient } from '../lib/httpError'
 import { formatBytes } from '../lib/format'
 import { cn } from '../lib/utils'
-import { fetchLogTail, isActiveLogFile, logSelection, parseLogStreamMessage, utcDay } from './logsLogic'
+import {
+  fetchLogTail,
+  isActiveLogFile,
+  logSelection,
+  parseLogStreamMessage,
+  resolveTrailingLogSyncDelay,
+  utcDay,
+} from './logsLogic'
 
 type LogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE'
 
@@ -143,15 +150,23 @@ export default function LogsPage() {
     const { signal } = controller
     let running = false
     let pending = false
+    let missedWhileHidden = false
     let stopped = false
     let failures = 0
+    let lastBroadcastAt = 0
+    let recheckedBroadcastAt = 0
     let timer: number | undefined
-    let periodic: number | undefined
 
     // One trailing read regardless of burst size or lag notices. Never
     // concatenate broadcast text with disk lines or count notices as data.
     function schedule(delay: number) {
       if (stopped || signal.aborted) return
+      if (document.hidden) {
+        missedWhileHidden = true
+        window.clearTimeout(timer)
+        timer = undefined
+        return
+      }
       pending = true
       if (running || timer !== undefined) return
       timer = window.setTimeout(() => {
@@ -162,8 +177,15 @@ export default function LogsPage() {
 
     async function sync() {
       if (stopped || signal.aborted || running) return
+      if (document.hidden) {
+        missedWhileHidden = true
+        return
+      }
+      missedWhileHidden = false
       pending = false
       running = true
+      const syncStartedAt = Date.now()
+      let failed = false
       let wait = 1000
       try {
         const tail = await fetchLogTail(
@@ -175,19 +197,45 @@ export default function LogsPage() {
         failures = 0
       } catch (reason) {
         if (signal.aborted) return
+        failed = true
         stopped = !transient(reason) || ++failures >= 4
         pending = !stopped
         if (stopped) {
           stream?.stop()
-          window.clearInterval(periodic)
           setStreamState('paused')
         }
         wait = retryDelay(failures, reason)
         setError(`日志同步失败，内容可能有缺口：${reason instanceof Error ? reason.message : '读取失败'}${stopped ? '，请手动刷新' : ''}`)
       } finally {
         running = false
-        if (!signal.aborted) setLoading(false)
-        if (pending) schedule(wait)
+        if (!signal.aborted) {
+          setLoading(false)
+          const trailing = resolveTrailingLogSyncDelay({
+            pending,
+            failed,
+            retryWaitMs: wait,
+            lastBroadcastAt,
+            syncStartedAt,
+            recheckedBroadcastAt,
+          })
+          recheckedBroadcastAt = trailing.nextRecheckedBroadcastAt
+          if (trailing.delay !== null) {
+            schedule(trailing.delay)
+          }
+        }
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden) {
+        if (timer !== undefined || pending) {
+          missedWhileHidden = true
+        }
+        window.clearTimeout(timer)
+        timer = undefined
+      } else if (missedWhileHidden && !stopped && !signal.aborted) {
+        missedWhileHidden = false
+        schedule(0)
       }
     }
 
@@ -200,22 +248,23 @@ export default function LogsPage() {
       state: (status, reason) => {
         setStreamState(status)
         setStreamError(reason ?? '')
-        window.clearInterval(periodic)
-        // Reconcile delayed flushes and quiet truncations even without a new broadcast.
-        if (status === 'live') periodic = window.setInterval(() => schedule(0), 30_000)
       },
       opened: () => schedule(0),
       message: raw => {
         if (isActiveLogFile(selectedLog, utcDay(Date.now() + serverOffset.current))
-          && parseLogStreamMessage(raw).length) schedule(1000)
+          && parseLogStreamMessage(raw).length) {
+          lastBroadcastAt = Date.now()
+          schedule(1000)
+        }
       },
     }) : undefined
+    document.addEventListener('visibilitychange', onVisibilityChange)
     void sync()
     return () => {
       controller.abort()
       stream?.stop()
       window.clearTimeout(timer)
-      window.clearInterval(periodic)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [selectedLog, lineCount, liveStream, active, day, retry])
 

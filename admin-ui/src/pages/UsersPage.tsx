@@ -112,6 +112,8 @@ function EditUserModal({
   const [newPw, setNewPw] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
   const [clearingTracks, setClearingTracks] = useState(false)
+  const [displaySaving, setDisplaySaving] = useState(false)
+  const modalBusy = saving || clearingTracks || displaySaving
   const [advancedTracksOpen, setAdvancedTracksOpen] = useState(() => hasTrackOverrides(user.Configuration))
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
@@ -203,7 +205,7 @@ function EditUserModal({
   }
 
   async function handleClearTrackSelections() {
-    if (clearingTracks || saving) return
+    if (modalBusy) return
     setClearingTracks(true)
     setErr('')
     try {
@@ -267,7 +269,7 @@ function EditUserModal({
   }
 
   async function savePolicyOnly(successText: string) {
-    if (saving) return
+    if (modalBusy) return
     setSaving(true)
     setErr('')
     try {
@@ -283,7 +285,7 @@ function EditUserModal({
 
   async function handleSaveProfile(e: FormEvent) {
     e.preventDefault()
-    if (saving) return
+    if (modalBusy) return
     setSaving(true)
     setErr('')
     try {
@@ -314,7 +316,7 @@ function EditUserModal({
 
   async function handleSavePreferences(e: FormEvent) {
     e.preventDefault()
-    if (saving) return
+    if (modalBusy) return
     if (resumeRewind.value === null) {
       setErr(resumeRewind.error)
       return
@@ -359,7 +361,7 @@ function EditUserModal({
 
   async function handleSavePassword(e: FormEvent) {
     e.preventDefault()
-    if (saving) return
+    if (modalBusy) return
     setErr('')
     if (newPw !== confirmPw) { setErr('两次密码不一致'); return }
     if (!newPw) { setErr('密码不能为空'); return }
@@ -400,8 +402,8 @@ function EditUserModal({
     && hasSavedCustomSubtitleMode()
 
   return (
-    <Dialog open onOpenChange={open => { if (!open && !saving) onClose() }}>
-      <DialogContent className="w-[min(640px,calc(100vw-32px))] h-[min(640px,86vh)] p-0 flex flex-col overflow-hidden">
+    <Dialog open onOpenChange={open => { if (!open && !modalBusy) onClose() }}>
+      <DialogContent closeDisabled={modalBusy} className="w-[min(640px,calc(100vw-32px))] h-[min(640px,86vh)] p-0 flex flex-col overflow-hidden">
         <div className="flex items-center gap-3 px-6 pt-5 pb-4 border-b border-line shrink-0">
           <UserAvatar user={user} size={40} />
           <div className="min-w-0">
@@ -421,18 +423,18 @@ function EditUserModal({
         >
           <div className="px-6 border-b border-line shrink-0 bg-surface">
             <TabsList className="border-b-0">
-              <TabsTrigger value="access">权限</TabsTrigger>
-              <TabsTrigger value="libraries">显示顺序</TabsTrigger>
-              <TabsTrigger value="playback">播放与限制</TabsTrigger>
-              <TabsTrigger value="preferences">偏好</TabsTrigger>
-              <TabsTrigger value="password">密码</TabsTrigger>
+              <TabsTrigger value="access" disabled={modalBusy}>权限</TabsTrigger>
+              <TabsTrigger value="libraries" disabled={modalBusy}>显示顺序</TabsTrigger>
+              <TabsTrigger value="playback" disabled={modalBusy}>播放与限制</TabsTrigger>
+              <TabsTrigger value="preferences" disabled={modalBusy}>偏好</TabsTrigger>
+              <TabsTrigger value="password" disabled={modalBusy}>密码</TabsTrigger>
             </TabsList>
           </div>
 
-          <div ref={tabBodyRef} inert={saving} className="flex-1 overflow-y-auto px-6 py-5">
+          <div ref={tabBodyRef} inert={modalBusy} className="flex-1 overflow-y-auto px-6 py-5">
             {err && <AlertBanner tone="error">{err}</AlertBanner>}
             {libraryError && (
-              <AlertBanner tone="error" action={<Button type="button" size="sm" onClick={() => void reloadLibraries()}>重试</Button>}>
+              <AlertBanner tone="error" action={<Button type="button" size="sm" disabled={modalBusy} onClick={() => void reloadLibraries()}>重试</Button>}>
                 {libraryError}
               </AlertBanner>
             )}
@@ -492,8 +494,8 @@ function EditUserModal({
                 </div>
 
                 <DialogFooter>
-                  <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>取消</Button>
-                  <Button type="submit" variant="primary" disabled={saving}>
+                  <Button type="button" variant="ghost" disabled={modalBusy} onClick={onClose}>取消</Button>
+                  <Button type="submit" variant="primary" disabled={modalBusy}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
                 </DialogFooter>
@@ -501,7 +503,12 @@ function EditUserModal({
             </TabsContent>
 
             <TabsContent value="libraries">
-              <LibraryDisplayPreferencesEditor userId={user.Id} onSaved={onSaved} />
+              <LibraryDisplayPreferencesEditor
+                userId={user.Id}
+                disabled={modalBusy}
+                onSavingChange={setDisplaySaving}
+                onSaved={onSaved}
+              />
             </TabsContent>
 
             <TabsContent value="playback" className="space-y-4">
@@ -589,8 +596,8 @@ function EditUserModal({
               </div>
 
               <DialogFooter>
-                <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
-                <Button variant="primary" disabled={saving || !limitValid} onClick={() => void savePolicyOnly('限制已保存')}>
+                <Button type="button" variant="ghost" disabled={modalBusy} onClick={onClose}>关闭</Button>
+                <Button variant="primary" disabled={modalBusy || !limitValid} onClick={() => void savePolicyOnly('限制已保存')}>
                   {saving ? '保存中...' : '保存'}
                 </Button>
               </DialogFooter>
@@ -637,7 +644,7 @@ function EditUserModal({
                           variant="link"
                           size="sm"
                           className="h-auto px-1 py-0 leading-none"
-                          disabled={saving}
+                          disabled={modalBusy}
                           onClick={resetSubtitleMode}
                         >
                           重置为继承全局
@@ -698,7 +705,7 @@ function EditUserModal({
                       type="button"
                       variant="secondary"
                       size="sm"
-                      disabled={saving || clearingTracks}
+                      disabled={modalBusy}
                       onClick={() => void handleClearTrackSelections()}
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
@@ -747,7 +754,7 @@ function EditUserModal({
                             <div className="flex items-center justify-between gap-2">
                               <label className="text-[13px] font-medium text-ink">{label}语言优先级</label>
                               {value.length > 0 && (
-                                <Button type="button" variant="link" size="sm" disabled={saving}
+                                <Button type="button" variant="link" size="sm" disabled={modalBusy}
                                   onClick={() => setTrackOrderOverride(key, null)}
                                 >
                                   重置为继承全局
@@ -760,7 +767,7 @@ function EditUserModal({
                               options={options}
                               emptyHint="未自定义，继承全局默认"
                               addPlaceholder={`添加${label}语言...`}
-                              disabled={saving}
+                              disabled={modalBusy}
                             />
                           </div>
                         )
@@ -770,8 +777,8 @@ function EditUserModal({
                 </div>
 
                 <DialogFooter>
-                  <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
-                  <Button type="submit" variant="primary" disabled={saving || hasInvalidPreferences}>
+                  <Button type="button" variant="ghost" disabled={modalBusy} onClick={onClose}>关闭</Button>
+                  <Button type="submit" variant="primary" disabled={modalBusy || hasInvalidPreferences}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
                 </DialogFooter>
@@ -799,8 +806,8 @@ function EditUserModal({
                   />
                 </Field>
                 <DialogFooter>
-                  <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>取消</Button>
-                  <Button type="submit" variant="primary" disabled={saving}>
+                  <Button type="button" variant="ghost" disabled={modalBusy} onClick={onClose}>取消</Button>
+                  <Button type="submit" variant="primary" disabled={modalBusy}>
                     {saving ? '保存中...' : '修改密码'}
                   </Button>
                 </DialogFooter>

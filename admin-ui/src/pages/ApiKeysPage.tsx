@@ -18,9 +18,18 @@ export default function ApiKeysPage() {
   const mounted = useRef(false)
   const [showCreate, setShowCreate] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const copyTimerRef = useRef<number | undefined>(undefined)
+
+  function clearCopyTimer() {
+    if (copyTimerRef.current !== undefined) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = undefined
+    }
+  }
 
   function clearKeys() {
     sequence.current++
+    clearCopyTimer()
     setKeys([])
     setCopiedKey(null)
     setShowCreate(false)
@@ -61,6 +70,7 @@ export default function ApiKeysPage() {
     return () => {
       mounted.current = false
       sequence.current++
+      clearCopyTimer()
       window.removeEventListener('linlang:forbidden', forbidden)
       document.removeEventListener('visibilitychange', visibility)
     }
@@ -82,6 +92,7 @@ export default function ApiKeysPage() {
       if (!mounted.current || !sameSession()) return
       // A visibility refresh may have read the key before DELETE committed.
       sequence.current++
+      clearCopyTimer()
       setCopiedKey(null)
       setKeys(current => current.filter(item => item.Id !== key.Id))
       if (!document.hidden) void load()
@@ -96,10 +107,14 @@ export default function ApiKeysPage() {
       const seq = sequence.current
       if (!api.isLoggedIn()) return
       await copyText(token)
-      if (sequence.current !== seq) return
+      if (!mounted.current || sequence.current !== seq) return
+      clearCopyTimer()
       setCopiedKey(token)
       toast.success('已复制密钥')
-      window.setTimeout(() => setCopiedKey(null), 1600)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = undefined
+        if (mounted.current) setCopiedKey(null)
+      }, 1600)
     } catch {
       toast.error('复制失败')
     }

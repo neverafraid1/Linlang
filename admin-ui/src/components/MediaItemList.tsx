@@ -13,13 +13,14 @@ interface MediaItemListProps {
   page: number
   total: number
   playlist?: boolean
+  removingIds?: ReadonlySet<string>
   onAdd?: () => void
-  onRemove?: (item: BaseItem) => void
+  onRemove?: (item: BaseItem) => void | Promise<void>
   onChange: (page: number) => void
 }
 
 export default function MediaItemList({
-  items, loading, page, total, playlist, onAdd, onRemove, onChange,
+  items, loading, page, total, playlist, removingIds, onAdd, onRemove, onChange,
 }: MediaItemListProps) {
   return (
     <>
@@ -38,31 +39,42 @@ export default function MediaItemList({
               </Button>
             )}
           />
-        ) : items.map((item, index) => (
-          <div key={playlist ? item.PlaylistItemId || item.Id : item.Id} className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle/60">
-            {playlist && (
-              <span className="w-6 text-right text-xs text-ink-faint tabular-nums shrink-0">
-                {page * PAGE_SIZE + index + 1}
-              </span>
-            )}
-            <ItemThumbnail item={item} compact={playlist} quality={playlist ? 80 : undefined} alt={playlist ? item.Name : undefined} />
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-medium text-ink">
-                {playlist && item.SeriesName ? `${item.SeriesName} · ` : ''}
-                {item.Name}
+        ) : items.map((item, index) => {
+          const rowKey = playlist ? item.PlaylistItemId || item.Id : item.Id
+          const isRemoving = removingIds?.has(rowKey) ?? false
+          return (
+            <div key={rowKey} className="flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-subtle/60">
+              {playlist && (
+                <span className="w-6 text-right text-xs text-ink-faint tabular-nums shrink-0">
+                  {page * PAGE_SIZE + index + 1}
+                </span>
+              )}
+              <ItemThumbnail item={item} compact={playlist} quality={playlist ? 80 : undefined} alt={playlist ? item.Name : undefined} />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-medium text-ink">
+                  {playlist && item.SeriesName ? `${item.SeriesName} · ` : ''}
+                  {item.Name}
+                </div>
+                <div className="text-xs text-ink-faint">
+                  {item.Type}
+                  {playlist && item.RunTimeTicks ? ` · ${formatRuntime(item.RunTimeTicks)}` : ''}
+                </div>
               </div>
-              <div className="text-xs text-ink-faint">
-                {item.Type}
-                {playlist && item.RunTimeTicks ? ` · ${formatRuntime(item.RunTimeTicks)}` : ''}
-              </div>
+              {onRemove && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="hover:text-danger hover:bg-danger-soft"
+                  title="移除"
+                  disabled={loading || isRemoving}
+                  onClick={() => void onRemove(item)}
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              )}
             </div>
-            {onRemove && (
-              <Button variant="ghost" size="icon-sm" className="hover:text-danger hover:bg-danger-soft" title="移除" onClick={() => onRemove(item)}>
-                <X className="h-4 w-4" />
-              </Button>
-            )}
-          </div>
-        ))}
+          )
+        })}
       </Card>
       <Pagination page={page} totalPages={Math.ceil(total / PAGE_SIZE)} total={total} disabled={loading} onChange={onChange} />
     </>

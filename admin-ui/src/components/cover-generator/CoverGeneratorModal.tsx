@@ -13,6 +13,7 @@ import {
   WandSparkles,
 } from 'lucide-react'
 import { formatDateTime } from '../../lib/format'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 import { cn } from '../../lib/utils'
 import {
   buildPreviewPayload,
@@ -85,11 +86,17 @@ export default function CoverGeneratorModal({
   const [actionError, setActionError] = useState('')
 
   const mountedRef = useRef(true)
+  const configSlot = useRequestSlot()
 
   useEffect(() => {
     mountedRef.current = true
     return () => { mountedRef.current = false }
   }, [])
+
+  const cancelConfigLoads = useCallback(() => {
+    configSlot.invalidate()
+    setLoadingConfig(false)
+  }, [configSlot])
 
   const target = useMemo(
     () => config?.Targets.find(item => item.TargetKey === targetKey) ?? null,
@@ -97,11 +104,12 @@ export default function CoverGeneratorModal({
   )
 
   const loadConfig = useCallback(async () => {
+    const req = configSlot.begin()
     setLoadingConfig(true)
     setLoadError('')
     try {
-      const fresh = await apiAdapter.getConfig()
-      if (!mountedRef.current) return
+      const fresh = await apiAdapter.getConfig(req.signal)
+      if (!mountedRef.current || !req.isCurrent()) return
       setConfig(fresh)
       const matched = fresh.Targets.find(item => item.TargetKey === targetKey)
       if (matched) {
@@ -111,14 +119,14 @@ export default function CoverGeneratorModal({
         setLoadError('未在封面配置中找到目标媒体库或合集')
       }
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || !req.isCurrent()) return
       setLoadError(err instanceof Error ? err.message : '加载封面生成器配置失败')
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && req.isCurrent()) {
         setLoadingConfig(false)
       }
     }
-  }, [apiAdapter, targetKey])
+  }, [apiAdapter, configSlot, targetKey])
 
   useEffect(() => {
     void loadConfig()
@@ -137,7 +145,12 @@ export default function CoverGeneratorModal({
   }
 
   const fontActions = useCoverFonts({
-    apiAdapter, mountedRef, setConfig, disabled: saving || generating,
+    apiAdapter,
+    configSlot,
+    onBeforeMutate: cancelConfigLoads,
+    mountedRef,
+    setConfig,
+    disabled: loadingConfig || saving || generating,
     onUploaded: uploaded => updateDraft(uploaded.IsLatinOnly ? { englishFont: uploaded.Id } : { font: uploaded.Id }),
     onDeleted: (id, fresh) => setDraft(current => current && ({
       ...current,
@@ -169,7 +182,8 @@ export default function CoverGeneratorModal({
   }
 
   async function handleSaveOnly() {
-    if (!draft || !config || busy) return
+    if (!draft || !config || loadingConfig || busy) return
+    cancelConfigLoads()
     setSaving(true)
     setActionError('')
     try {
@@ -188,7 +202,8 @@ export default function CoverGeneratorModal({
   }
 
   async function handleGenerateAndApply() {
-    if (!draft || !config || busy) return
+    if (!draft || !config || loadingConfig || busy) return
+    cancelConfigLoads()
     let saved = false
     setGenerating(true)
     setActionError('')

@@ -1,8 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  captureViewCacheToken,
   clearViewCache,
   LIBRARIES_CACHE_KEY,
+  isViewCacheTokenCurrent,
   readView,
   deleteCachedView,
   getCachedView,
@@ -14,7 +16,9 @@ import {
   invalidateUserMediaStateCaches,
   invalidateViewCache,
   setCachedView,
+  setCachedViewIfCurrent,
 } from '../src/lib/viewCache.js'
+import { applyAdminEventCacheInvalidation } from '../src/api/adminEvents.js'
 
 test('viewCache stores, invalidates by prefix, deletes, and clears entries', () => {
   clearViewCache()
@@ -171,4 +175,70 @@ test('in-session invalidation marks snapshot stale while preserving sameSession 
   assert.equal(secondSnap.current(), true)
   assert.equal(secondSnap.sameSession(), true)
   assert.deepEqual(getCachedView(key), ['fresh-libs'])
+})
+
+test('slow reads capture viewCache tokens and reject stale write-backs after prefix invalidation, delete, clear, or newer writes', () => {
+  clearViewCache()
+
+  // 1. Cold-cache slow read (key not in store yet when invalidateViewCache runs).
+  const coldCollectionToken = captureViewCacheToken('page:collections:split')
+  const unrelatedUsersToken = captureViewCacheToken('page:users')
+  invalidateViewCache(['page:collections'])
+  assert.equal(isViewCacheTokenCurrent(coldCollectionToken), false)
+  assert.equal(setCachedViewIfCurrent('page:collections:split', { stale: true }, coldCollectionToken), false)
+  assert.equal(getCachedView('page:collections:split'), undefined)
+
+  // Unrelated prefix invalidation does not block unrelated slow reads.
+  assert.equal(isViewCacheTokenCurrent(unrelatedUsersToken), true)
+  assert.equal(setCachedViewIfCurrent('page:users', { page: 0, items: ['u1'], total: 1 }, unrelatedUsersToken), true)
+  assert.deepEqual(getCachedView('page:users'), { page: 0, items: ['u1'], total: 1 })
+
+  // 2. Warm-cache slow read invalidated by prefix mid-flight.
+  setCachedView('page:media:root', { libraries: ['old'] })
+  const warmMediaToken = captureViewCacheToken('page:media:root')
+  invalidateViewCache(['page:media:'])
+  assert.equal(setCachedViewIfCurrent('page:media:root', { libraries: ['stale-in-flight'] }, warmMediaToken), false)
+  assert.equal(getCachedView('page:media:root'), undefined)
+
+  // 3. Direct deleteCachedView (e.g. invalidateDashboardCache) rejects in-flight dashboard write-back.
+  setCachedView('page:dashboard', { counts: { MovieCount: 1 } })
+  const dashboardToken = captureViewCacheToken('page:dashboard')
+  invalidateDashboardCache()
+  assert.equal(setCachedViewIfCurrent('page:dashboard', { counts: { MovieCount: 1 } }, dashboardToken), false)
+  assert.equal(getCachedView('page:dashboard'), undefined)
+
+  // 4. Overlapping reads: faster newer write supersedes older slow read token.
+  const slowToken = captureViewCacheToken('page:dashboard')
+  const fastToken = captureViewCacheToken('page:dashboard')
+  assert.equal(setCachedViewIfCurrent('page:dashboard', { counts: { MovieCount: 10 } }, fastToken), true)
+  assert.equal(setCachedViewIfCurrent('page:dashboard', { counts: { MovieCount: 2 } }, slowToken), false)
+  assert.deepEqual(getCachedView('page:dashboard'), { counts: { MovieCount: 10 } })
+
+  // 5. Session clear rejects all tokens from the previous epoch.
+  const preLogoutToken = captureViewCacheToken('page:metadata:default')
+  clearViewCache()
+  assert.equal(setCachedViewIfCurrent('page:metadata:default', { Items: ['private'] }, preLogoutToken), false)
+  assert.equal(getCachedView('page:metadata:default'), undefined)
+})
+
+test('global admin event dispatch invalidates media, home, collections, and metadata caches even when pages are unmounted', () => {
+  for (const eventType of ['MetadataRefreshCompleted', 'LibraryChanged', 'AdminEventsReconnected']) {
+    clearViewCache()
+    setCachedView('page:media:root', { libraries: ['m'] })
+    setCachedView('page:home', { resume: ['h'] })
+    setCachedView('page:collections:split', { autoCollections: ['c'] })
+    setCachedView('page:metadata:default', { Items: ['i'] })
+    setCachedView('page:users', { items: ['u'] })
+
+    applyAdminEventCacheInvalidation({ MessageType: 'KeepAlive' })
+    assert.deepEqual(getCachedView('page:media:root'), { libraries: ['m'] })
+
+    applyAdminEventCacheInvalidation({ MessageType: eventType })
+    assert.equal(getCachedView('page:media:root'), undefined)
+    assert.equal(getCachedView('page:home'), undefined)
+    assert.equal(getCachedView('page:collections:split'), undefined)
+    assert.equal(getCachedView('page:metadata:default'), undefined)
+    assert.deepEqual(getCachedView('page:users'), { items: ['u'] })
+  }
+  clearViewCache()
 })

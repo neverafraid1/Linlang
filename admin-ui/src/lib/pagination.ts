@@ -26,3 +26,14 @@ export async function collectAllPages<T>(
 export function pageAfterRemoval(page: number, currentLength: number) {
   return currentLength === 1 && page > 0 ? page - 1 : page
 }
+
+export function fallbackNonEmptyPage(
+  page: number,
+  itemCount: number,
+  totalCount: number,
+  pageSize: number,
+): number | null {
+  if (page <= 0 || itemCount > 0 || totalCount <= 0 || pageSize <= 0) return null
+  const lastValidPage = Math.max(0, Math.ceil(totalCount / pageSize) - 1)
+  return lastValidPage !== page ? lastValidPage : null
+}

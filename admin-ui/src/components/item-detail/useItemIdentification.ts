@@ -42,10 +42,27 @@ export function useItemIdentification({
   const [manualIds, setManualIds] = useState<Record<string, string>>({})
   const [recursiveRefresh, setRecursiveRefresh] = useState(false)
   const mounted = useRef(true)
-  const finishRefresh = useRef<((result: ReturnType<typeof metadataRefreshResult>) => void) | null>(null)
+  const notifyRefreshRef = useRef(notifyRefresh)
+  const pendingRefreshRef = useRef<{
+    submittedLabel: string
+    settledByWs: boolean
+    releaseWait?: () => void
+    timer?: number
+  } | null>(null)
   const canProbeMedia = isAdmin && !!item && (item.Type === 'Movie' || item.Type === 'Episode') && Boolean(item.Path)
   const canRefreshChildren = !!item && (item.Type === 'Series' || item.Type === 'Season')
   const canIdentify = !!item && ['Movie', 'Series', 'Season', 'Episode'].includes(item.Type)
+
+  useLayoutEffect(() => {
+    notifyRefreshRef.current = notifyRefresh
+  }, [notifyRefresh])
+
+  const clearPendingTimer = useCallback(() => {
+    if (pendingRefreshRef.current?.timer !== undefined) {
+      window.clearTimeout(pendingRefreshRef.current.timer)
+      pendingRefreshRef.current.timer = undefined
+    }
+  }, [])
 
   useLayoutEffect(() => {
     mounted.current = true
@@ -53,9 +70,43 @@ export function useItemIdentification({
       mounted.current = false
       searchSeqRef.current++
       searchRead.current?.abort()
-      finishRefresh.current?.(null)
+      clearPendingTimer()
+      const pending = pendingRefreshRef.current
+      pendingRefreshRef.current = null
+      pending?.releaseWait?.()
     }
-  }, [itemId])
+  }, [clearPendingTimer, itemId])
+
+  useEffect(() => {
+    if (!isAdmin || !itemId) return
+    return subscribeAdminEvents(event => {
+      if (!mounted.current) return
+      if (event.MessageType === 'AdminEventsReconnected') {
+        if (pendingRefreshRef.current) {
+          notifyRefreshRef.current()
+        }
+        return
+      }
+      const result = metadataRefreshResult(event)
+      if (!result || result.id !== itemId) return
+      const pending = pendingRefreshRef.current
+      clearPendingTimer()
+      if (pending) {
+        pending.settledByWs = true
+      }
+      pendingRefreshRef.current = null
+      const submitted = pending?.submittedLabel ?? '刷新请求已提交'
+      if (result.status === 'Failed') {
+        setScrapeMsg('')
+        setScrapeError(`${submitted}，后台刮削失败。${result.error || '请检查服务器日志。'}`)
+      } else {
+        setScrapeError('')
+        setScrapeMsg('后台刮削完成')
+      }
+      pending?.releaseWait?.()
+      notifyRefreshRef.current()
+    })
+  }, [clearPendingTimer, isAdmin, itemId])
 
   const resetSearch = useCallback(() => {
     searchSeqRef.current++
@@ -102,38 +153,48 @@ export function useItemIdentification({
 
   async function runAndWaitForRefresh(trigger: () => Promise<void>, mode: 'identify' | 'refresh') {
     if (!item) return
-    // Subscribe first so a fast completion can arrive before the HTTP response.
-    // Applying IDs changes the item before scraping starts, so a changed row
-    // cannot establish the outcome of the background job.
-    const completion = new Promise<ReturnType<typeof metadataRefreshResult>>(resolve => {
-      finishRefresh.current = resolve
+    clearPendingTimer()
+    pendingRefreshRef.current?.releaseWait?.()
+    const submitted = mode === 'identify' ? '识别请求已提交' : '刷新请求已提交'
+    let releaseWait!: () => void
+    const waitPromise = new Promise<void>(resolve => {
+      releaseWait = resolve
     })
-    const unsubscribe = subscribeAdminEvents(event => {
-      const result = metadataRefreshResult(event)
-      if (result?.id === item.Id) finishRefresh.current?.(result)
-    })
-    let timer: number | undefined
+    const job = {
+      submittedLabel: submitted,
+      settledByWs: false,
+      releaseWait: releaseWait as (() => void) | undefined,
+      timer: undefined as number | undefined,
+    }
+    pendingRefreshRef.current = job
     try {
       await trigger()
-      if (!mounted.current) return onRefresh?.()
-      if (mode === 'identify') setManualIds({})
-      const submitted = mode === 'identify' ? '识别请求已提交' : '刷新请求已提交'
-      setScrapeMsg(`${submitted}，正在等待后台刮削结果。`)
-      timer = window.setTimeout(() => finishRefresh.current?.(null), 20_000)
-      const result = await completion
-      if (!mounted.current) return onRefresh?.()
-      if (result?.status === 'Failed') {
-        setScrapeMsg('')
-        setScrapeError(`${submitted}，后台刮削失败。${result.error || '请检查服务器日志。'}`)
-      } else {
-        setScrapeMsg(result ? '后台刮削完成' : `${submitted}，尚未收到后台刮削结果，请稍后查看。`)
+    } catch (error) {
+      if (pendingRefreshRef.current === job) {
+        clearPendingTimer()
+        pendingRefreshRef.current = null
       }
-      notifyRefresh()
-    } finally {
-      window.clearTimeout(timer)
-      finishRefresh.current = null
-      unsubscribe()
+      throw error
     }
+    if (!mounted.current) {
+      onRefresh?.()
+      return
+    }
+    if (mode === 'identify') setManualIds({})
+    if (job.settledByWs || pendingRefreshRef.current !== job) {
+      return
+    }
+    setScrapeMsg(`${submitted}，正在等待后台刮削结果。`)
+    // Release the button spinner after 20s (e.g. locked/virtual-library no-op 204),
+    // without unsubscribing adminEvents or blind-fetching stale data into viewCache.
+    job.timer = window.setTimeout(() => {
+      if (!mounted.current || pendingRefreshRef.current !== job || job.settledByWs) return
+      job.timer = undefined
+      job.releaseWait = undefined
+      setScrapeMsg(`${submitted}，尚未收到后台刮削结果，请稍后查看。`)
+      releaseWait()
+    }, 20_000)
+    await waitPromise
   }
 
   async function runScrape(trigger: () => Promise<void>, mode: 'refresh' | 'probe' | 'identify' = 'refresh') {

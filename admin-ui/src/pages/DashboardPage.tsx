@@ -7,7 +7,12 @@ import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard, StatCard } from '../components/ui/primitives'
 import { formatDuration, formatRelativeTime } from '../lib/format'
-import { getCachedView, setCachedView } from '../lib/viewCache'
+import {
+  captureViewCacheToken,
+  getCachedView,
+  isViewCacheTokenCurrent,
+  setCachedViewIfCurrent,
+} from '../lib/viewCache'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import { cn } from '../lib/utils'
 import SystemHealthDialog from './SystemHealthDialog'
@@ -28,6 +33,8 @@ export default function DashboardPage() {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot>(() => cached ?? {
     info: null, counts: {}, sessions: [], tasks: [], activity: [],
   })
+  const snapshotRef = useRef(snapshot)
+  snapshotRef.current = snapshot
   const { info, counts, sessions, tasks, activity } = snapshot
   const [refreshing, setRefreshing] = useState(!cached)
   const [scanning, setScanning] = useState(false)
@@ -35,18 +42,19 @@ export default function DashboardPage() {
   const [error, setLoadError] = useState('')
 
   useEffect(() => {
-    if (snapshot.info) setCachedView(DASHBOARD_CACHE_KEY, snapshot)
-  }, [snapshot])
-
-  useEffect(() => {
     let disposed = false
     const errors = new Map<string, { failures: number; next: number }>()
     const loaded = new Set<string>()
+    let lastCacheToken = captureViewCacheToken(DASHBOARD_CACHE_KEY)
     const poller = createSingleFlightPoller(async manual => {
-      if (manual) {
-        errors.clear()
+      const cacheInvalidated =
+        getCachedView<DashboardSnapshot>(DASHBOARD_CACHE_KEY) === undefined ||
+        !isViewCacheTokenCurrent(lastCacheToken)
+      if (manual || cacheInvalidated) {
+        if (manual) errors.clear()
         loaded.clear()
       }
+      const cacheToken = captureViewCacheToken(DASHBOARD_CACHE_KEY)
       const patch: Partial<DashboardSnapshot> = {}
       async function read<T>(name: string, fetchResource: () => Promise<T>, apply: (value: T) => void, live = false) {
         const failure = errors.get(name)
@@ -73,7 +81,14 @@ export default function DashboardPage() {
       const failed = [...errors].map(([name, failure]) => failure.next === Infinity ? `${name}（已暂停）` : name)
       setLoadError(failed.length ? `${failed.join('、')}加载失败，数据可能已过期` : '')
       setRefreshing(false)
-      setSnapshot(current => ({ ...current, ...patch }))
+      const nextSnapshot = { ...snapshotRef.current, ...patch }
+      snapshotRef.current = nextSnapshot
+      setSnapshot(nextSnapshot)
+      if (nextSnapshot.info && setCachedViewIfCurrent(DASHBOARD_CACHE_KEY, nextSnapshot, cacheToken)) {
+        lastCacheToken = captureViewCacheToken(DASHBOARD_CACHE_KEY)
+      } else {
+        lastCacheToken = cacheToken
+      }
     }, 30_000)
     pollerRef.current = poller
     setRefreshing(true)

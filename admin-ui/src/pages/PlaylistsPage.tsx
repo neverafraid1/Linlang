@@ -10,6 +10,7 @@ import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { PAGE_SIZE, useCachedPage } from '../lib/useCachedPage'
+import { usePendingIds } from '../lib/usePendingIds'
 import { useSelectedItems } from '../lib/useSelectedItems'
 import { cn } from '../lib/utils'
 
@@ -30,6 +31,7 @@ export default function PlaylistsPage() {
   const {
     items, itemTotal, itemPage, itemsLoading, loadItems, select: selectPlaylist, clearSelection,
   } = useSelectedItems<string>(setSelectedId, api.getPlaylistItems, setError, '读取内容失败')
+  const { pendingIds: removingIds, begin: beginRemove, finish: finishRemove } = usePendingIds()
 
   const selected = selectedOnPage(playlists, selectedId)
 
@@ -61,14 +63,19 @@ export default function PlaylistsPage() {
   }
 
   async function handleRemoveItem(item: BaseItem) {
-    if (!selected || loading) return
+    if (!selected || loading || itemsLoading) return
+    const removeKey = item.PlaylistItemId || item.Id
+    if (!beginRemove(removeKey)) return
+    const targetPlaylistId = selected.Id
     try {
       if (!item.PlaylistItemId) throw new Error('缺少条目 ID')
-      await api.removePlaylistItems(selected.Id, [item.PlaylistItemId])
+      await api.removePlaylistItems(targetPlaylistId, [item.PlaylistItemId])
       const nextPage = pageAfterRemoval(itemPage, items.length)
-      loadItems(selected.Id, nextPage)
+      loadItems(targetPlaylistId, nextPage)
     } catch (err) {
       toast.exception(err, '移除失败')
+    } finally {
+      finishRemove(removeKey)
     }
   }
 
@@ -165,8 +172,9 @@ export default function PlaylistsPage() {
                 page={itemPage}
                 total={itemTotal}
                 playlist
+                removingIds={removingIds}
                 onAdd={loading ? undefined : () => setAddingToId(selected.Id)}
-                onRemove={loading || itemsLoading ? undefined : handleRemoveItem}
+                onRemove={loading ? undefined : handleRemoveItem}
                 onChange={next => loadItems(selected.Id, next)}
               />
             </div>

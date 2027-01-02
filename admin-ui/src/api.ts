@@ -12,7 +12,7 @@ import { archiveClient } from './api/index.js'
 
 export { ApiError } from './lib/httpError.js'
 export * from './api/models/index.js'
-export { captureSession, imageUrl, logSocketUrl, remoteImageUrl, watchIdentity } from './api/session.js'
+export { captureSession, imageUrl, logSocketUrl, onSessionReset, remoteImageUrl, watchIdentity } from './api/session.js'
 export { retryAdminEvents, subscribeAdminEvents, type AdminWsEvent } from './api/adminEvents.js'
 
 export const api = {

@@ -7,11 +7,38 @@ import { invalidateUserMediaStateCaches } from '../../lib/viewCache'
 import type { Library } from './mediaViews'
 import type { MediaBrowseResults } from './useMediaBrowseResults'
 
+const MAX_TRACKED_CONTEXT_REFRESHES = 128
+
+interface PendingContextRefresh {
+  timer: number | undefined
+  timedOut: boolean
+  settledByWs: boolean
+}
+
+function evictOldestPendingIfNeeded(pending: Map<string, PendingContextRefresh>) {
+  if (pending.size < MAX_TRACKED_CONTEXT_REFRESHES) return
+  let victimKey: string | undefined
+  for (const [id, entry] of pending) {
+    if (entry.timedOut) {
+      victimKey = id
+      break
+    }
+  }
+  if (victimKey === undefined) {
+    victimKey = pending.keys().next().value
+  }
+  if (victimKey !== undefined) {
+    const victim = pending.get(victimKey)
+    if (victim?.timer !== undefined) window.clearTimeout(victim.timer)
+    pending.delete(victimKey)
+  }
+}
+
 export function useMediaContextMenu(browseViewKey: string, results: MediaBrowseResults) {
   const { toast } = useFeedback()
   const { isAdmin } = useCurrentUser()
   const [contextMenu, setContextMenu] = useState<{ item: BaseItem; library?: Library; x: number; y: number } | null>(null)
-  const pendingContextRefreshes = useRef(new Map<string, number>())
+  const pendingContextRefreshes = useRef(new Map<string, PendingContextRefresh>())
   const { items, librarySections, canAct, stillActionable, reloadIfActive } = results
 
   useEffect(() => {
@@ -63,13 +90,16 @@ export function useMediaContextMenu(browseViewKey: string, results: MediaBrowseR
     const pending = pendingContextRefreshes.current
     const unsubscribe = subscribeAdminEvents(event => {
       if (event.MessageType === 'AdminEventsReconnected' && pending.size) {
-        // A read on reconnect can precede completion. Keep listening until the event or expiry.
+        // A read on reconnect can precede completion. Keep listening until the event arrives.
         refreshView.current()
         return
       }
       const result = metadataRefreshResult(event)
-      if (!result || !pending.has(result.id)) return
-      window.clearTimeout(pending.get(result.id))
+      if (!result) return
+      const entry = pending.get(result.id)
+      if (!entry) return
+      entry.settledByWs = true
+      if (entry.timer !== undefined) window.clearTimeout(entry.timer)
       pending.delete(result.id)
       if (result.status === 'Failed') toast.error(result.error || '元数据刷新失败')
       else toast.success('元数据刷新完成')
@@ -77,7 +107,9 @@ export function useMediaContextMenu(browseViewKey: string, results: MediaBrowseR
     })
     return () => {
       unsubscribe()
-      pending.forEach(timer => window.clearTimeout(timer))
+      pending.forEach(entry => {
+        if (entry.timer !== undefined) window.clearTimeout(entry.timer)
+      })
       pending.clear()
     }
   }, [isAdmin, toast])
@@ -85,19 +117,39 @@ export function useMediaContextMenu(browseViewKey: string, results: MediaBrowseR
   async function handleContextRefresh(item: BaseItem, replaceAll = false) {
     setContextMenu(null)
     const pending = pendingContextRefreshes.current
-    if (!isAdmin || !stillActionable() || pending.has(item.Id)) return
-    // A no-op refresh may not broadcast completion. Reconcile the view at expiry.
-    pending.set(item.Id, window.setTimeout(() => {
-      if (pending.delete(item.Id)) refreshView.current()
-    }, 90_000))
+    const existing = pending.get(item.Id)
+    if (!isAdmin || !stillActionable() || (existing && !existing.timedOut)) return
+    if (existing?.timer !== undefined) window.clearTimeout(existing.timer)
+    pending.delete(item.Id)
+    evictOldestPendingIfNeeded(pending)
+
+    const entry: PendingContextRefresh = {
+      timer: undefined,
+      timedOut: false,
+      settledByWs: false,
+    }
+    // A no-op refresh may not broadcast completion. Reconcile the view at expiry,
+    // while keeping the bounded entry so >90s recursive scrapes still notify on arrival.
+    entry.timer = window.setTimeout(() => {
+      const current = pending.get(item.Id)
+      if (current !== entry) return
+      current.timer = undefined
+      current.timedOut = true
+      refreshView.current()
+    }, 90_000)
+    pending.set(item.Id, entry)
+
     try {
       const recursive = item.Type === 'Series' || item.Type === 'Season'
       await api.refreshItemMetadata(item.Id, replaceAll, recursive)
-      invalidateUserMediaStateCaches()
-      toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
+      if (!entry.settledByWs) {
+        toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
+      }
     } catch (e) {
-      window.clearTimeout(pending.get(item.Id))
-      pending.delete(item.Id)
+      if (pending.get(item.Id) === entry) {
+        if (entry.timer !== undefined) window.clearTimeout(entry.timer)
+        pending.delete(item.Id)
+      }
       toast.exception(e, '刷新失败')
     }
   }

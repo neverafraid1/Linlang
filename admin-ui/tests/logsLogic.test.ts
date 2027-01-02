@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import {
   fetchLogTail,
   isActiveLogFile,
+  LOG_FLUSH_WINDOW_MS,
   logSelection,
-  utcDay,
   parseLogStreamMessage,
+  resolveTrailingLogSyncDelay,
+  utcDay,
 } from '../src/pages/logsLogic.js'
 
 test('parseLogStreamMessage extracts LogLines payloads and ignores malformed or unrelated messages', () => {
@@ -51,4 +53,74 @@ test('UTC followers wait for the new file while deliberate historical selections
   assert.deepEqual(logSelection([previous], day, null), { name: previous.Name, waiting: true })
   assert.deepEqual(logSelection([previous, latest], day, null), { name: latest.Name, waiting: false })
   assert.deepEqual(logSelection([previous, latest], day, previous.Name), { name: previous.Name, waiting: false })
+})
+
+test('resolveTrailingLogSyncDelay schedules at most one 350ms flush recheck and converges to zero timers when idle', () => {
+  // 1. Initial load or manual refresh without WS broadcasts -> 0 timers.
+  assert.deepEqual(
+    resolveTrailingLogSyncDelay({
+      pending: false,
+      failed: false,
+      retryWaitMs: 1000,
+      lastBroadcastAt: 0,
+      syncStartedAt: 1000,
+      recheckedBroadcastAt: 0,
+    }),
+    { delay: null, nextRecheckedBroadcastAt: 0 },
+  )
+
+  // 2. Sync started >= 350ms after broadcast -> already outside flush lag window, 0 timers.
+  assert.deepEqual(
+    resolveTrailingLogSyncDelay({
+      pending: false,
+      failed: false,
+      retryWaitMs: 1000,
+      lastBroadcastAt: 1000,
+      syncStartedAt: 1000 + LOG_FLUSH_WINDOW_MS,
+      recheckedBroadcastAt: 0,
+    }),
+    { delay: null, nextRecheckedBroadcastAt: 1000 },
+  )
+
+  // 3. Sync started < 350ms after broadcast -> single one-shot 350ms recheck, then 0 timers.
+  const firstPass = resolveTrailingLogSyncDelay({
+    pending: false,
+    failed: false,
+    retryWaitMs: 1000,
+    lastBroadcastAt: 1850,
+    syncStartedAt: 2000,
+    recheckedBroadcastAt: 1000,
+  })
+  assert.deepEqual(firstPass, { delay: LOG_FLUSH_WINDOW_MS, nextRecheckedBroadcastAt: 1850 })
+
+  const secondPass = resolveTrailingLogSyncDelay({
+    pending: false,
+    failed: false,
+    retryWaitMs: 1000,
+    lastBroadcastAt: 1850,
+    syncStartedAt: 2350,
+    recheckedBroadcastAt: firstPass.nextRecheckedBroadcastAt,
+  })
+  assert.deepEqual(secondPass, { delay: null, nextRecheckedBroadcastAt: 1850 })
+
+  // 4. Broadcast arrived during in-flight sync (pending=true, lastBroadcastAt >= syncStartedAt) -> one 350ms recheck.
+  const duringSync = resolveTrailingLogSyncDelay({
+    pending: true,
+    failed: false,
+    retryWaitMs: 1000,
+    lastBroadcastAt: 3020,
+    syncStartedAt: 3000,
+    recheckedBroadcastAt: 1850,
+  })
+  assert.deepEqual(duringSync, { delay: LOG_FLUSH_WINDOW_MS, nextRecheckedBroadcastAt: 1850 })
+
+  const afterInFlight = resolveTrailingLogSyncDelay({
+    pending: false,
+    failed: false,
+    retryWaitMs: 1000,
+    lastBroadcastAt: 3020,
+    syncStartedAt: 3400,
+    recheckedBroadcastAt: duringSync.nextRecheckedBroadcastAt,
+  })
+  assert.deepEqual(afterInFlight, { delay: null, nextRecheckedBroadcastAt: 3020 })
 })

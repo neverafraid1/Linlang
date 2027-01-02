@@ -3,7 +3,11 @@ import { api } from '../../api'
 import { useFeedback } from '../../components/Feedback'
 import { mapSettledWithConcurrency } from '../../concurrency'
 import { usePaginatedQuery } from '../../lib/usePaginatedQuery'
-import { getCachedView, setCachedView } from '../../lib/viewCache'
+import {
+  captureViewCacheToken,
+  getCachedView,
+  setCachedViewIfCurrent,
+} from '../../lib/viewCache'
 import { BROWSE_FIELDS, browseParams, includeTypesForLibrary } from './browseParams'
 import {
   getSharedSnapshots, mediaScrollContainer, MEDIA_ROOT_CACHE_KEY, PAGE_SIZE,
@@ -95,6 +99,7 @@ export function useMediaBrowseResults(view: MediaNavigation['view'], root: Retur
 
   const loadLibrarySections = useCallback(() => {
     const request = beginBrowse()
+    const cacheToken = captureViewCacheToken(MEDIA_ROOT_CACHE_KEY)
     cancelReads()
     const controller = new AbortController()
     listController.current = controller
@@ -122,11 +127,11 @@ export function useMediaBrowseResults(view: MediaNavigation['view'], root: Retur
         })
         if (sortBy === 'SortName' && sortOrder === 'Ascending') {
           const prev = getCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY)
-          setCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY, {
+          setCachedViewIfCurrent<MediaRootCache>(MEDIA_ROOT_CACHE_KEY, {
             libraries: prev?.libraries || libraries,
             counts: prev?.counts || counts,
             librarySections: sections,
-          })
+          }, cacheToken)
         }
         const failure = results.find(result => result.status === 'rejected')
         setErrorMsg(failure ? '部分媒体库加载失败，请刷新重试' : '')

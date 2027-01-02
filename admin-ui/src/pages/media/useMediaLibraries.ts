@@ -1,6 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type ItemCounts } from '../../api'
-import { getCachedView, setCachedView } from '../../lib/viewCache'
+import {
+  captureViewCacheToken,
+  getCachedView,
+  setCachedViewIfCurrent,
+} from '../../lib/viewCache'
 import { libraryKey, MEDIA_ROOT_CACHE_KEY, type Library, type MediaRootCache } from './mediaViews'
 
 export function useMediaLibraries() {
@@ -8,14 +12,17 @@ export function useMediaLibraries() {
   const [libraries, setLibraries] = useState<Library[]>(() => rootCache?.libraries || [])
   const [counts, setCounts] = useState<ItemCounts | null>(() => rootCache?.counts || null)
   const [errorMsg, setErrorMsg] = useState('')
+  const mountedRef = useRef(true)
+  const seqRef = useRef(0)
 
-  useEffect(() => {
-    let active = true
+  const reload = useCallback(() => {
+    const seq = ++seqRef.current
+    const cacheToken = captureViewCacheToken(MEDIA_ROOT_CACHE_KEY)
     Promise.all([
       api.getUserViews(api.getCurrentUserId()),
       api.getItemCounts(),
     ]).then(([viewsResult, c]) => {
-      if (!active) return
+      if (!mountedRef.current || seq !== seqRef.current) return
       const libs: Library[] = (viewsResult.Items || []).map(view => ({
         Id: view.Id,
         Name: view.Name,
@@ -25,16 +32,26 @@ export function useMediaLibraries() {
       setLibraries(prev => libraryKey(prev) === nextKey ? prev : libs)
       setCounts(c)
       const prev = getCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY)
-      setCachedView<MediaRootCache>(MEDIA_ROOT_CACHE_KEY, {
+      setCachedViewIfCurrent<MediaRootCache>(MEDIA_ROOT_CACHE_KEY, {
         libraries: libs,
         counts: c,
         librarySections: prev?.librarySections.filter(section => libs.some(lib => lib.Id === section.library.Id)) ?? [],
-      })
+      }, cacheToken)
     }).catch(error => {
-      if (active) setErrorMsg(error instanceof Error ? error.message : '媒体页面初始化失败')
+      if (mountedRef.current && seq === seqRef.current) {
+        setErrorMsg(error instanceof Error ? error.message : '媒体页面初始化失败')
+      }
     })
-    return () => { active = false }
   }, [])
 
-  return { rootCache, libraries, counts, errorMsg, setErrorMsg }
+  useEffect(() => {
+    mountedRef.current = true
+    reload()
+    return () => {
+      mountedRef.current = false
+      seqRef.current += 1
+    }
+  }, [reload])
+
+  return { rootCache, libraries, counts, errorMsg, setErrorMsg, reload }
 }

@@ -35,7 +35,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { api, formatVersionBadge, retryAdminEvents, userSummary } from '../api'
+import { api, formatVersionBadge, retryAdminEvents, subscribeAdminEvents, userSummary } from '../api'
 import linlangMark from '../assets/linlang-mark.svg'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -160,6 +160,9 @@ export default function Layout() {
   const [navVisited, setNavVisited] = useState(false)
   const eagerCount = location.pathname === '/dashboard' || location.pathname === '/archive'
   const reviews = useReviewCount(isAdmin && (eagerCount || mobileOpen || navVisited))
+  const [mediaViewsVisited, setMediaViewsVisited] = useState(
+    () => ['/home', '/media', '/collections', '/metadata'].includes(location.pathname),
+  )
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -227,8 +230,16 @@ export default function Layout() {
 
   useEffect(() => {
     setMobileOpen(false)
+    if (['/home', '/media', '/collections', '/metadata'].includes(location.pathname)) {
+      setMediaViewsVisited(true)
+    }
     mainRef.current?.scrollTo({ top: 0 })
   }, [location.pathname])
+
+  useEffect(() => {
+    if (!currentUser || !mediaViewsVisited) return
+    return subscribeAdminEvents(() => {})
+  }, [currentUser, mediaViewsVisited])
 
   useEffect(() => {
     if (location.pathname === '/search') {

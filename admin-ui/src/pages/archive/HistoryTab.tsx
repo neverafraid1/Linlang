@@ -38,7 +38,7 @@ function HistoryEntry({ job, reload }: { job: ArchiveJob; reload: () => void }) 
       <details className="space-y-3">
         <summary className="cursor-pointer text-xs font-medium text-accent">评分与操作明细{reviewable && ' · 人工复核'}</summary>
         <PathLine label="作业 ID" path={job.Id} />
-        {reviewable ? <ReviewActions job={job} reload={reload} /> : <ScoreDiff decision={job.ScoreReport} target={job.TargetVersionId} />}
+        {reviewable ? <ReviewActions key={`${job.Id}:${job.UpdatedAt}`} job={job} reload={reload} /> : <ScoreDiff decision={job.ScoreReport} target={job.TargetVersionId} />}
         {job.Operations.map((op, i) => (
           <div key={i} className="space-y-1 rounded-lg bg-subtle p-3">
             <Badge tone={op.done ? 'success' : 'warning'}>{roles[op.role]} · {op.done ? '已完成' : '未完成'} · {formatBytes(op.expected_size)}</Badge>

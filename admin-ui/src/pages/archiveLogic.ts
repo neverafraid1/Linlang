@@ -76,7 +76,7 @@ const decisions: Record<string, string> = {
   hard_reject: '硬拒收', new_arrival: '新入库', keep_multi_version: '保留多版本',
   needs_confirmation: '待确认', skip_existing: '已存在', wash_upgrade: '洗版升级',
   skip_below_margin: '未达升级门槛', reject_lower_quality: '质量偏低', discard_source: '丢弃新文件',
-  deferred_in_use: '等待播放结束', ignored: '已忽略',
+  deferred_in_use: '等待播放结束', ignored: '已忽略', abandon: '忽略放弃',
 }
 
 export function decisionLabel(decision: string | null, score?: ArchiveDecision | null) {
@@ -149,6 +149,31 @@ export interface IdentityDraft {
   season: string
   start: string
   end: string
+}
+
+export function initialReviewTarget(
+  targetVersionId: number | null | undefined,
+  incumbents: ReadonlyArray<{ version_id: number }>,
+): number | undefined {
+  const validTarget = typeof targetVersionId === 'number' && Number.isSafeInteger(targetVersionId) && targetVersionId > 0
+    ? targetVersionId
+    : undefined
+  if (validTarget !== undefined && (incumbents.length === 0 || incumbents.some(v => v.version_id === validTarget))) {
+    return validTarget
+  }
+  return incumbents.length === 1 ? incumbents[0].version_id : undefined
+}
+
+export function resolveSelectedReviewTarget(
+  incumbents: ReadonlyArray<{ version_id: number }>,
+  target: number | undefined,
+  manualId: string,
+): number | undefined {
+  if (incumbents.length > 0) {
+    return target !== undefined && incumbents.some(v => v.version_id === target) ? target : undefined
+  }
+  const trimmed = manualId.trim()
+  return /^[1-9]\d*$/.test(trimmed) ? Number(trimmed) : undefined
 }
 
 export function buildResolution(action: ArchiveResolveAction, draft: IdentityDraft, target?: number) {

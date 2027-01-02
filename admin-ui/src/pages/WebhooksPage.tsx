@@ -3,11 +3,12 @@ import { StringListInput } from '../components/StringListInput'
 import { TelegramEditorFields } from './TelegramEditorFields'
 import {
   ARCHIVE_EVENTS, buildNotificationPayload, compactUserId, DEFAULT_TELEGRAM_API_BASE_URL, emptyEditor, emptyTelegramEditor,
-  fromNotificationInfo, isTelegramNotifier, normalizeTelegramApiBaseUrl, normalizeTelegramImageMode,
-  switchEditorChannel, TELEGRAM_IMAGE_MODE_LABELS, TELEGRAM_RECOMMENDED_EVENTS, toggleWebhookUser,
-  webhookScope, type EditorFormState, type NotificationChannel,
+  fromNotificationInfo, isTelegramNotifier, isWebhookUrlChangedWithHeaders, normalizeTelegramApiBaseUrl,
+  normalizeTelegramImageMode, switchEditorChannel, TELEGRAM_IMAGE_MODE_LABELS, TELEGRAM_RECOMMENDED_EVENTS,
+  toggleWebhookUser, webhookScope, type EditorFormState, type NotificationChannel,
 } from './webhookLogic'
 import { usePendingIds } from '../lib/usePendingIds'
+import { useRequestSlot } from '../lib/useRequestSlot'
 import {
   CheckCircle2,
   Code2,
@@ -180,57 +181,90 @@ export default function WebhooksPage() {
   const [formError, setFormError] = useState('')
   const [saving, setSaving] = useState(false)
   const { pendingIds, begin, finish } = usePendingIds()
-  const listRequest = useRef<Promise<unknown> | null>(null)
-  const openedForm = useRef<EditorFormState | null>(null)
+  const metadataSlot = useRequestSlot()
+  const entriesSlot = useRequestSlot()
+  const deliverySlot = useRequestSlot()
+  const sampleSlot = useRequestSlot()
+  const editorSlot = useRequestSlot()
+  const mountedRef = useRef(true)
   const [testingDraft, setTestingDraft] = useState(false)
+  const [deliveriesLoading, setDeliveriesLoading] = useState(false)
+  const [clearingDeliveries, setClearingDeliveries] = useState(false)
 
   const [sampleOpen, setSampleOpen] = useState(false)
   const [sampleMultipart, setSampleMultipart] = useState(true)
   const [sampleData, setSampleData] = useState<NotificationSampleInfo | null>(null)
   const [sampleLoading, setSampleLoading] = useState(false)
 
-  const metadataRequest = useRef<Promise<unknown> | null>(null)
   const [metaError, setMetaError] = useState('')
   const [metaReady, setMetaReady] = useState(false)
   const loadMetadata = useCallback(async () => {
-    const request = Promise.all([api.getNotificationTypes(), collectAllPages(api.getUsers, 200)])
-    metadataRequest.current = request
+    const req = metadataSlot.begin()
     setMetaError('')
     setMetaReady(false)
     try {
-      const [types, userList] = await request
-      if (request !== metadataRequest.current) return
+      const [types, userList] = await Promise.all([
+        api.getNotificationTypes(req.signal),
+        collectAllPages(api.getUsers, 200, 500, req.signal),
+      ])
+      if (!req.isCurrent()) return
       setCategories(types)
       setUsers(userList)
       setMetaReady(true)
     } catch (err) {
-      if (request === metadataRequest.current) setMetaError(err instanceof Error ? err.message : '无法加载通知类型和用户')
+      if (req.isCurrent()) setMetaError(err instanceof Error ? err.message : '无法加载通知类型和用户')
     }
-  }, [])
+  }, [metadataSlot])
+
+  const loadDeliveries = useCallback(async ({ surfaceError = false }: { surfaceError?: boolean } = {}) => {
+    const req = deliverySlot.begin()
+    setDeliveriesLoading(true)
+    try {
+      const list = await api.getWebhookDeliveries(req.signal)
+      if (!req.isCurrent()) return
+      setDeliveries(list)
+    } catch (err) {
+      if (req.isCurrent() && surfaceError) {
+        toast.exception(err, '刷新投递记录失败')
+      }
+    } finally {
+      if (req.isCurrent()) setDeliveriesLoading(false)
+    }
+  }, [deliverySlot, toast])
 
   const loadList = useCallback(async () => {
-    const request = Promise.all([api.getConfiguredNotifications(), api.getWebhookDeliveries()])
-    listRequest.current = request
+    const entriesReq = entriesSlot.begin()
+    const deliveryReq = deliverySlot.begin()
     setError('')
-    try {
-      const [configured, deliveryList] = await request
-      if (request !== listRequest.current) return
-      setEntries(configured)
-      setDeliveries(deliveryList)
-    } catch (err) {
-      if (request === listRequest.current) setError(err instanceof Error ? err.message : '无法加载通知配置')
-    } finally {
-      if (request === listRequest.current) setLoading(false)
+    setDeliveriesLoading(true)
+    const [configuredResult, deliveriesResult] = await Promise.allSettled([
+      api.getConfiguredNotifications(entriesReq.signal),
+      api.getWebhookDeliveries(deliveryReq.signal),
+    ])
+    if (entriesReq.isCurrent()) {
+      if (configuredResult.status === 'fulfilled') {
+        setEntries(configuredResult.value)
+      } else {
+        setError(configuredResult.reason instanceof Error ? configuredResult.reason.message : '无法加载通知配置')
+      }
+      setLoading(false)
     }
-  }, [])
+    if (deliveryReq.isCurrent()) {
+      if (deliveriesResult.status === 'fulfilled') {
+        setDeliveries(deliveriesResult.value)
+      } else if (configuredResult.status === 'fulfilled' && entriesReq.isCurrent()) {
+        setError(deliveriesResult.reason instanceof Error ? deliveriesResult.reason.message : '无法加载投递记录')
+      }
+      setDeliveriesLoading(false)
+    }
+  }, [deliverySlot, entriesSlot])
 
   useEffect(() => {
+    mountedRef.current = true
     void loadMetadata()
     void loadList()
     return () => {
-      listRequest.current = null
-      metadataRequest.current = null
-      openedForm.current = null
+      mountedRef.current = false
     }
   }, [loadList, loadMetadata])
 
@@ -258,17 +292,21 @@ export default function WebhooksPage() {
   const scope = webhookScope(form, userNameMap)
   const missingLibraryIds = form.libraryIds.filter(id => !libraryNameMap.has(id))
   const isTelegram = isTelegramNotifier(form.notifierKey)
+  const urlChangedWithHeaders = !isTelegram && isWebhookUrlChangedWithHeaders(form)
+  const webhookHeadersRequireAction = urlChangedWithHeaders
+    && !form.clearCustomHeaders
+    && !form.headersText.trim()
   const editorBusy = saving || testingDraft
 
   function openEditor(initialForm: EditorFormState = emptyEditor()) {
-    openedForm.current = initialForm
+    editorSlot.begin()
     setForm(initialForm)
     setFormError('')
     setEditorOpen(true)
   }
 
   function closeEditor() {
-    openedForm.current = null
+    editorSlot.invalidate()
     setSaving(false)
     setTestingDraft(false)
     setEditorOpen(false)
@@ -303,7 +341,7 @@ export default function WebhooksPage() {
   async function handleSave(event: FormEvent) {
     event.preventDefault()
     if (saving || testingDraft || missingLibraryIds.length) return
-    const editor = openedForm.current
+    const editorRev = editorSlot.current()
     setFormError('')
     const built = buildNotificationPayload(form)
     if (built.error || !built.payload) {
@@ -314,14 +352,14 @@ export default function WebhooksPage() {
     setSaving(true)
     try {
       await api.saveConfiguredNotification(built.payload)
-      if (editor === openedForm.current) closeEditor()
+      if (editorSlot.isCurrent(editorRev)) closeEditor()
       toast.success(`${channelName(form.notifierKey)} ${form.id ? '已更新' : '已添加'}`)
       await loadList()
     } catch (err) {
-      if (editor === openedForm.current) setFormError(err instanceof Error ? err.message : `保存 ${channelName(form.notifierKey)} 失败`)
+      if (editorSlot.isCurrent(editorRev)) setFormError(err instanceof Error ? err.message : `保存 ${channelName(form.notifierKey)} 失败`)
     } finally {
       if (form.id) finish(form.id)
-      if (editor === openedForm.current) setSaving(false)
+      if (editorSlot.isCurrent(editorRev)) setSaving(false)
     }
   }
 
@@ -374,8 +412,7 @@ export default function WebhooksPage() {
       } else {
         toast.error(`测试发送失败：${res.Error || `HTTP ${res.StatusCode ?? '-'}`}`)
       }
-      const deliveryList = await api.getWebhookDeliveries()
-      setDeliveries(deliveryList)
+      await loadDeliveries()
     } catch (err) {
       toast.exception(err, '测试发送失败')
     } finally {
@@ -390,55 +427,67 @@ export default function WebhooksPage() {
       setFormError(built.error || '配置无效')
       return
     }
-    const editor = openedForm.current
+    const editorRev = editorSlot.current()
     setTestingDraft(true)
     try {
       const res = await api.testWebhook(built.payload)
-      if (editor !== openedForm.current) return
+      if (!editorSlot.isCurrent(editorRev)) return
       if (res.Ok) {
         toast.success(`测试发送成功（HTTP ${res.StatusCode ?? 200}，${res.LatencyMs}ms）`)
       } else {
         setFormError(`测试发送失败：${res.Error || `HTTP ${res.StatusCode ?? '-'}`}`)
       }
-      const deliveryList = await api.getWebhookDeliveries()
-      setDeliveries(deliveryList)
+      await loadDeliveries()
     } catch (err) {
-      if (editor === openedForm.current) setFormError(err instanceof Error ? err.message : '测试发送失败')
+      if (editorSlot.isCurrent(editorRev)) setFormError(err instanceof Error ? err.message : '测试发送失败')
     } finally {
-      if (editor === openedForm.current) setTestingDraft(false)
+      if (editorSlot.isCurrent(editorRev)) setTestingDraft(false)
     }
   }
 
   async function openSamplePreview(multipart: boolean) {
+    const req = sampleSlot.begin()
     setSampleMultipart(multipart)
     setSampleOpen(true)
+    setSampleData(null)
     setSampleLoading(true)
     try {
-      const data = await api.getWebhookSample(multipart)
+      const data = await api.getWebhookSample(multipart, req.signal)
+      if (!req.isCurrent()) return
       setSampleData(data)
     } catch (err) {
-      toast.exception(err, '获取示例 Payload 失败')
+      if (req.isCurrent()) toast.exception(err, '获取示例 Payload 失败')
     } finally {
-      setSampleLoading(false)
+      if (req.isCurrent()) setSampleLoading(false)
     }
+  }
+
+  function closeSamplePreview() {
+    sampleSlot.invalidate()
+    setSampleOpen(false)
+    setSampleLoading(false)
+    setSampleData(null)
   }
 
   async function refreshDeliveries() {
-    try {
-      const list = await api.getWebhookDeliveries()
-      setDeliveries(list)
-    } catch (err) {
-      toast.exception(err, '刷新投递记录失败')
-    }
+    await loadDeliveries({ surfaceError: true })
   }
 
   async function handleClearDeliveries() {
+    if (clearingDeliveries) return
+    deliverySlot.invalidate()
+    setDeliveriesLoading(false)
+    setClearingDeliveries(true)
     try {
       await api.clearWebhookDeliveries()
+      if (!mountedRef.current) return
+      deliverySlot.invalidate()
       setDeliveries([])
       toast.success('已清空投递记录')
     } catch (err) {
-      toast.exception(err, '清空记录失败')
+      if (mountedRef.current) toast.exception(err, '清空记录失败')
+    } finally {
+      if (mountedRef.current) setClearingDeliveries(false)
     }
   }
 
@@ -589,10 +638,14 @@ export default function WebhooksPage() {
         icon={<History className="h-4 w-4" />}
         action={
           <div className="flex items-center gap-2">
-            <RefreshButton onClick={() => void refreshDeliveries()} />
+            <RefreshButton
+              onClick={() => void refreshDeliveries()}
+              spinning={deliveriesLoading}
+              disabled={clearingDeliveries}
+            />
             {deliveries.length > 0 && (
-              <Button variant="ghost" size="sm" onClick={() => void handleClearDeliveries()}>
-                清空
+              <Button variant="ghost" size="sm" disabled={clearingDeliveries} onClick={() => void handleClearDeliveries()}>
+                {clearingDeliveries ? '清空中...' : '清空'}
               </Button>
             )}
           </div>
@@ -739,7 +792,10 @@ export default function WebhooksPage() {
                   aria-label="目标 URL"
                   disabled={editorBusy}
                   value={form.url}
-                  onChange={e => setForm(prev => ({ ...prev, url: e.target.value }))}
+                  onChange={e => {
+                    setForm(prev => ({ ...prev, url: e.target.value }))
+                    setFormError('')
+                  }}
                   placeholder="http://192.168.1.10:3000/api/v1/webhook/?token=...&source=Linlang"
                   required
                 />
@@ -979,25 +1035,42 @@ export default function WebhooksPage() {
               <Field
                 label="自定义 HTTP 请求头（可选，写只读）"
                 hint={
-                  form.existingHeaderNames.length > 0
-                    ? `已配置头：${form.existingHeaderNames.join('、')}。留空保存将保留现有请求头；输入新内容将整体覆盖。`
-                    : '每行一条，格式为 Header-Name: value（例如 Authorization: Bearer xxx），不会在读取接口中回显密钥。'
+                  webhookHeadersRequireAction
+                    ? undefined
+                    : form.existingHeaderNames.length > 0
+                      ? urlChangedWithHeaders
+                        ? form.clearCustomHeaders
+                          ? `已配置头：${form.existingHeaderNames.join('、')}。已勾选保存时清空全部自定义请求头。`
+                          : `已配置头：${form.existingHeaderNames.join('、')}。将使用下方新填写的请求头整体覆盖。`
+                        : `已配置头：${form.existingHeaderNames.join('、')}。留空保存将保留现有请求头；输入新内容将整体覆盖。`
+                      : '每行一条，格式为 Header-Name: value（例如 Authorization: Bearer xxx），不会在读取接口中回显密钥。'
                 }
               >
                 <Textarea
                   value={form.headersText}
                   disabled={editorBusy || form.clearCustomHeaders}
-                  onChange={e => setForm(prev => ({ ...prev, headersText: e.target.value }))}
+                  onChange={e => {
+                    setForm(prev => ({ ...prev, headersText: e.target.value }))
+                    setFormError('')
+                  }}
                   placeholder={'Authorization: Bearer your-secret-token\nX-Webhook-Secret: optional'}
                   className="font-mono text-xs min-h-[68px]"
                 />
+                {webhookHeadersRequireAction && (
+                  <p role="alert" className="text-xs font-medium text-danger">
+                    目标 URL 已修改，不能继续沿用已配置的请求头（{form.existingHeaderNames.join('、')}）。请重新填写请求头，或勾选下方清空选项。
+                  </p>
+                )}
                 {form.existingHeaderNames.length > 0 && (
                   <label className="mt-1.5 flex items-center gap-2 text-xs text-ink-muted">
                     <input
                       type="checkbox"
                       disabled={editorBusy}
                       checked={form.clearCustomHeaders}
-                      onChange={e => setForm(prev => ({ ...prev, clearCustomHeaders: e.target.checked }))}
+                      onChange={e => {
+                        setForm(prev => ({ ...prev, clearCustomHeaders: e.target.checked }))
+                        setFormError('')
+                      }}
                       className="h-3.5 w-3.5 accent-accent"
                     />
                     <span>保存时清空全部已配置的自定义请求头</span>
@@ -1048,7 +1121,7 @@ export default function WebhooksPage() {
       </Dialog>
 
       {/* Sample Payload Preview Dialog */}
-      <Dialog open={sampleOpen} onOpenChange={setSampleOpen}>
+      <Dialog open={sampleOpen} onOpenChange={open => { if (!open) closeSamplePreview() }}>
         <DialogContent className="w-[min(640px,calc(100vw-32px))]">
           <DialogHeader>
             <DialogTitle>Emby Webhook 示例 Payload</DialogTitle>

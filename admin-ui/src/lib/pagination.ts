@@ -1,12 +1,15 @@
 export async function collectAllPages<T>(
-  fetchPage: (offset: number, limit: number) => Promise<{ Items: T[]; TotalRecordCount: number }>,
+  fetchPage: (offset: number, limit: number, signal?: AbortSignal) => Promise<{ Items: T[]; TotalRecordCount: number }>,
   pageSize: number,
   maxPages = 500,
+  signal?: AbortSignal,
 ): Promise<T[]> {
   const items: T[] = []
   const seen = new Set<string>()
   for (let page = 0; page < maxPages; page++) {
-    const result = await fetchPage(items.length, pageSize)
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    const result = await fetchPage(items.length, pageSize, signal)
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
     if (!Number.isSafeInteger(result.TotalRecordCount) || result.TotalRecordCount < 0
       || !Array.isArray(result.Items) || result.Items.length > pageSize) throw new Error('分页响应无效')
     const signature = JSON.stringify(result.Items.map(item =>

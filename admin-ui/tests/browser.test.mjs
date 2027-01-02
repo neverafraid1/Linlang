@@ -426,7 +426,7 @@ test('sparse enhancement save excludes all untouched global fields', async t => 
     if (key === 'POST /Linlang/Enhancements') writes.push(req.postDataJSON())
     if (url.pathname === '/Linlang/Enhancements') return { json: { Global: global, Libraries: [] } }
   })
-  await page.getByRole('spinbutton').first().fill('4')
+  await page.getByLabel('媒体探测并发数').fill('4')
   await page.getByRole('button', { name: '保存更改' }).click()
   await page.getByText('媒体增强配置已保存').waitFor()
   assert.deepEqual(writes, [{ Global: { MediaInfoConcurrency: 4 } }])

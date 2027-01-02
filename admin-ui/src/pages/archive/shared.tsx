@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, FileSliders, Inbox, Pencil, Plus, Trash2 } from 'lucide-react'
 import { api, type ArchiveJob, type ArchiveJobStatus, type ArchiveSymediaImportReport } from '../../api'
 import { useFeedback } from '../../components/Feedback'
@@ -8,6 +8,7 @@ import { Field, Input } from '../../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, Pagination } from '../../components/ui/primitives'
 import { Select } from '../../components/ui/select'
 import { formatDateTime } from '../../lib/format'
+import { invalidFormMessage, revealInvalidFormControl, type InvalidFormControlElement } from './formValidation'
 
 export function useQuery<T>(read: (signal: AbortSignal) => Promise<T>, revision: number) {
   const [attempt, setAttempt] = useState(0)
@@ -41,30 +42,59 @@ export function Editor({ title, children, close, save, submit = '保存', disabl
 }) {
   const { toast } = useFeedback()
   const [busy, setBusy] = useState(false)
+  const [validationError, setValidationError] = useState('')
+  const invalidBatchRef = useRef<{ control: InvalidFormControlElement; opened: boolean; label: string } | null>(null)
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
       <DialogContent closeDisabled={busy} className={compact ? '' : 'w-[min(960px,calc(100vw-24px))] p-4 sm:p-6'}>
         <DialogHeader><DialogTitle>{title}</DialogTitle></DialogHeader>
-        <form onSubmit={async event => {
-          event.preventDefault()
-          if (busy || disabled) return
-          setBusy(true)
-          try {
-            await save()
-            close()
-          } catch (error) {
-            toast.exception(error, '操作失败')
-          } finally {
-            setBusy(false)
-          }
-        }}>
+        <form
+          onInputCapture={() => { if (validationError) setValidationError('') }}
+          onChangeCapture={() => { if (validationError) setValidationError('') }}
+          onInvalidCapture={event => {
+            const info = revealInvalidFormControl(event.target, event.currentTarget)
+            if (!info.control) return
+            if (!invalidBatchRef.current) {
+              const first = { control: info.control, opened: info.openedDetails > 0, label: info.label }
+              invalidBatchRef.current = first
+              setValidationError(invalidFormMessage(first.label, info.openedDetails))
+              queueMicrotask(() => {
+                const pending = invalidBatchRef.current
+                invalidBatchRef.current = null
+                if (!pending) return
+                pending.control.focus?.()
+                pending.control.scrollIntoView?.({ block: 'nearest' })
+              })
+            } else if (info.openedDetails > 0 && !invalidBatchRef.current.opened) {
+              invalidBatchRef.current.opened = true
+              setValidationError(invalidFormMessage(invalidBatchRef.current.label, info.openedDetails))
+            }
+          }}
+          onSubmit={async event => {
+            event.preventDefault()
+            setValidationError('')
+            if (busy || disabled) return
+            setBusy(true)
+            try {
+              await save()
+              close()
+            } catch (error) {
+              toast.exception(error, '操作失败')
+            } finally {
+              setBusy(false)
+            }
+          }}
+        >
           <fieldset disabled={busy} className="min-w-0 space-y-4">{children}</fieldset>
-          <DialogFooter className="sticky -bottom-4 z-10 border-t border-line bg-surface py-4 sm:-bottom-6">
-            <Button onClick={close} disabled={busy}>取消</Button>
-            <Button variant={danger ? 'danger' : 'primary'} type="submit" disabled={busy || disabled}>
-              {busy ? '提交中…' : submit}
-            </Button>
-          </DialogFooter>
+          <div className="sticky -bottom-4 z-10 mt-6 space-y-3 border-t border-line bg-surface py-4 sm:-bottom-6">
+            {validationError && <AlertBanner tone="error" className="mb-0">{validationError}</AlertBanner>}
+            <DialogFooter className="mt-0">
+              <Button onClick={close} disabled={busy}>取消</Button>
+              <Button variant={danger ? 'danger' : 'primary'} type="submit" disabled={busy || disabled}>
+                {busy ? '提交中…' : submit}
+              </Button>
+            </DialogFooter>
+          </div>
         </form>
       </DialogContent>
     </Dialog>

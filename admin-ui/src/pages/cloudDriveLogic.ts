@@ -1,12 +1,19 @@
 import type { CloudDriveConfigView, UpdateCloudDriveConfigPayload } from '../api'
 import { ApiError } from '../lib/httpError.js'
+import { validateNumericDraft } from '../lib/numericInput.js'
+import { parseOutboundOrigin } from '../lib/outbound.js'
 
-type Draft = Omit<UpdateCloudDriveConfigPayload, 'ExpectedOrigin'>
+export const CLOUD_DRIVE_PREFETCH_MIN_MB = 1
+export const CLOUD_DRIVE_PREFETCH_MAX_MB = 256
+
+export type CloudDriveDraft = Omit<UpdateCloudDriveConfigPayload, 'ExpectedOrigin' | 'PrefetchHeadMegabytes'> & {
+  PrefetchHeadMegabytes?: string
+}
 
 export interface CloudDriveForm {
   saved: CloudDriveConfigView
   baseCloudDriveUrl: string
-  draft: Draft
+  draft: CloudDriveDraft
   credentialOrigin?: string
   conflict?: 'refresh' | 'sync'
 }
@@ -17,23 +24,22 @@ export function createCloudDriveForm(saved: CloudDriveConfigView): CloudDriveFor
 
 // Empty is an explicit unconfigured baseline. Invalid input has no usable origin.
 export function cloudDriveOrigin(raw: string): string | null {
-  const url = raw.trim()
-  if (!url) return ''
-  if (!/^https?:\/\/[^/]+/i.test(url) || /[\\?#\u0000-\u001f\u007f]/.test(url)) return null
-  try {
-    const parsed = new URL(url)
-    return parsed.username || parsed.password ? null : parsed.origin
-  } catch {
-    return null
-  }
+  return parseOutboundOrigin(raw)
 }
 
-export function withTokenDraft(current: Draft, token: string): Draft {
+export function validateCloudDrivePrefetch(raw: string) {
+  const result = validateNumericDraft(raw, CLOUD_DRIVE_PREFETCH_MIN_MB, CLOUD_DRIVE_PREFETCH_MAX_MB)
+  return result.value === null
+    ? { value: null, error: `起播预热大小（MB）：${result.error}` }
+    : { value: result.value, error: null }
+}
+
+export function withTokenDraft(current: CloudDriveDraft, token: string): CloudDriveDraft {
   const { ApiToken, ClearApiToken, ...rest } = current
   return token.trim() === '' ? rest : { ...rest, ApiToken: token }
 }
 
-function withoutCredentials({ ApiToken, Password, ClearApiToken, ClearPassword, ...rest }: Draft): Draft {
+function withoutCredentials({ ApiToken, Password, ClearApiToken, ClearPassword, ...rest }: CloudDriveDraft): CloudDriveDraft {
   return rest
 }
 
@@ -41,7 +47,10 @@ export function cloudDriveNeedsSync(form: CloudDriveForm) {
   return !!form.conflict || cloudDriveOrigin(form.baseCloudDriveUrl) !== cloudDriveOrigin(form.saved.CloudDriveUrl)
 }
 
-export function editCloudDriveForm(form: CloudDriveForm, update: (draft: Draft) => Draft): CloudDriveForm {
+export function editCloudDriveForm(
+  form: CloudDriveForm,
+  update: (draft: CloudDriveDraft) => CloudDriveDraft,
+): CloudDriveForm {
   if (cloudDriveNeedsSync(form)) return form
   const draft = update(form.draft)
   const origin = cloudDriveOrigin(draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
@@ -78,5 +87,12 @@ export function buildCloudDriveUpdate(form: CloudDriveForm): UpdateCloudDriveCon
   if ((form.draft.ApiToken || form.draft.Password) && (!target || target !== form.credentialOrigin)) {
     throw new Error('服务地址已变更，请重新填写凭据')
   }
-  return { ...form.draft, ExpectedOrigin: expected }
+  const { PrefetchHeadMegabytes, ...rest } = form.draft
+  const payload: UpdateCloudDriveConfigPayload = { ...rest, ExpectedOrigin: expected }
+  if (PrefetchHeadMegabytes !== undefined) {
+    const parsed = validateCloudDrivePrefetch(PrefetchHeadMegabytes)
+    if (parsed.value === null) throw new Error(parsed.error)
+    payload.PrefetchHeadMegabytes = parsed.value
+  }
+  return payload
 }

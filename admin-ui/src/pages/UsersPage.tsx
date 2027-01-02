@@ -2,7 +2,10 @@ import { encodePathSegment } from '../lib/urls'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ChevronDown, ChevronRight, Download, Pencil, Plus, RotateCcw, UserRound } from 'lucide-react'
-import { changedFields, enabledLibraryIds, maxStreamLimit, policyChanges, userPermissionPreview, validStreamLimit } from './usersLogic'
+import {
+  changedFields, enabledLibraryIds, maxStreamLimit, policyChanges, RESUME_REWIND_MAX_SECONDS,
+  RESUME_REWIND_MIN_SECONDS, userPermissionPreview, validateResumeRewindDraft, validStreamLimit,
+} from './usersLogic'
 import {
   api,
   type Device,
@@ -94,8 +97,14 @@ function EditUserModal({
   const streamLimit = policy.SimultaneousStreamLimit
   const limitValid = validStreamLimit(streamLimit)
   const [configuration, setConfiguration] = useState<Partial<UserConfiguration>>(user.Configuration || {})
+  const [resumeRewindDraft, setResumeRewindDraft] = useState(() => String(user.Configuration?.ResumeRewindSeconds ?? 0))
   const savedPolicy = useRef(policy)
   const savedConfiguration = useRef(configuration)
+  const resumeRewind = validateResumeRewindDraft(resumeRewindDraft)
+  const hasInvalidPreferences = resumeRewind.value === null
+  const effectiveConfiguration: Partial<UserConfiguration> = resumeRewind.value === null
+    ? configuration
+    : { ...configuration, ResumeRewindSeconds: resumeRewind.value }
   const { items: libraries, error: libraryError, load: reloadLibraries, refreshed: librariesReady } = useLibraries()
   const [devices, setDevices] = useState<Device[]>([])
   const [parentalRatings, setParentalRatings] = useState<ParentalRatingOption[]>([])
@@ -291,7 +300,8 @@ function EditUserModal({
       }
       toast.success('用户已更新')
       onSaved()
-      const otherDrafts = Object.keys(changedFields(savedConfiguration.current, configuration)).length > 0
+      const otherDrafts = hasInvalidPreferences
+        || Object.keys(changedFields(savedConfiguration.current, effectiveConfiguration)).length > 0
         || Object.keys(policyChanges('playback', savedPolicy.current, policy)).length > 0
         || newPw || confirmPw
       if (!otherDrafts) onClose()
@@ -305,10 +315,18 @@ function EditUserModal({
   async function handleSavePreferences(e: FormEvent) {
     e.preventDefault()
     if (saving) return
+    if (resumeRewind.value === null) {
+      setErr(resumeRewind.error)
+      return
+    }
     setSaving(true)
     setErr('')
     try {
-      const patch = changedFields(savedConfiguration.current, configuration)
+      const nextConfiguration: Partial<UserConfiguration> = {
+        ...configuration,
+        ResumeRewindSeconds: resumeRewind.value,
+      }
+      const patch = changedFields(savedConfiguration.current, nextConfiguration)
       if (Object.keys(patch).length) {
         await api.updateUserConfiguration(user.Id, patch)
         if (patch.LinlangCustomSubtitleMode === false || patch.LinlangCustomSubtitleMode === null) {
@@ -316,14 +334,18 @@ function EditUserModal({
           if (refreshed?.Configuration) {
             savedConfiguration.current = refreshed.Configuration
             setConfiguration(refreshed.Configuration)
+            setResumeRewindDraft(String(refreshed.Configuration.ResumeRewindSeconds ?? 0))
           } else {
-            const nextSaved = { ...configuration }
+            const nextSaved = { ...nextConfiguration }
             delete nextSaved.LinlangCustomSubtitleMode
             savedConfiguration.current = nextSaved
             setConfiguration(nextSaved)
+            setResumeRewindDraft(String(nextSaved.ResumeRewindSeconds ?? 0))
           }
         } else {
-          savedConfiguration.current = configuration
+          savedConfiguration.current = nextConfiguration
+          setConfiguration(nextConfiguration)
+          setResumeRewindDraft(String(nextConfiguration.ResumeRewindSeconds ?? 0))
         }
       }
       toast.success('播放偏好已保存')
@@ -640,14 +662,11 @@ function EditUserModal({
                   </div>
                   <Field label="恢复播放回退（秒）">
                     <NumericInput
-                      fallback={0}
-                      min={0}
-                      max={300}
-                      onKeyDown={event => {
-                        if (event.key === 'Enter') event.currentTarget.blur()
-                      }}
-                      value={configuration.ResumeRewindSeconds ?? 0}
-                      onValueChange={value => updateConfiguration('ResumeRewindSeconds', value)}
+                      aria-label="恢复播放回退（秒）"
+                      min={RESUME_REWIND_MIN_SECONDS}
+                      max={RESUME_REWIND_MAX_SECONDS}
+                      value={resumeRewindDraft}
+                      onDraftChange={setResumeRewindDraft}
                     />
                   </Field>
                 </div>
@@ -752,7 +771,7 @@ function EditUserModal({
 
                 <DialogFooter>
                   <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
-                  <Button type="submit" variant="primary" disabled={saving}>
+                  <Button type="submit" variant="primary" disabled={saving || hasInvalidPreferences}>
                     {saving ? '保存中...' : '保存'}
                   </Button>
                 </DialogFooter>

@@ -5,9 +5,10 @@ import { api, type ArchiveQualityProfileConfig } from '../api.js'
 import { ARCHIVE_EVENTS, buildNotificationPayload, emptyEditor, emptyTelegramEditor } from './webhookLogic.js'
 import {
   allowedResolveActions, archiveRoute, buildResolution, canReviewJob, decisionLabel, diffEvidence, dimensionLabels, evidenceText,
-  formatDiagnostic, importAllowed, jobStatuses, newTask, profilePreset, scoreDelta, singleBucket, taskRequest,
-  validateTaskLimits,
+  formatDiagnostic, importAllowed, initialReviewTarget, jobStatuses, newTask, profilePreset, resolveSelectedReviewTarget,
+  scoreDelta, singleBucket, taskRequest, validateTaskLimits,
 } from './archiveLogic.js'
+import { invalidFormMessage, revealInvalidFormControl, type DetailsLikeElement, type InvalidFormControlElement } from './archive/formValidation.js'
 import { filenamePreview } from './archive/previewLogic.js'
 
 test('task score thresholds include equal endpoints and exclude non-finite values', () => {
@@ -93,7 +94,56 @@ test('status catalog covers all job states and raw reasons stay visible', () => 
   assert.equal(decisionLabel('unidentified'), '低置信度')
   assert.equal(decisionLabel('missing_video'), '缺失视频信息')
   assert.equal(decisionLabel('disc_package'), '原盘')
+  assert.equal(decisionLabel('abandon'), '忽略放弃')
   assert.equal(decisionLabel('future'), 'future')
+})
+
+test('review target initialization and selection guard against stale or missing incumbents', () => {
+  const two = [{ version_id: 10 }, { version_id: 20 }]
+  const one = [{ version_id: 10 }]
+
+  // Empty incumbents preserve a valid saved TargetVersionId and allow manual entry.
+  assert.equal(initialReviewTarget(71, []), 71)
+  assert.equal(initialReviewTarget(null, []), undefined)
+  assert.equal(initialReviewTarget(0, []), undefined)
+  assert.equal(resolveSelectedReviewTarget([], undefined, '71'), 71)
+  assert.equal(resolveSelectedReviewTarget([], undefined, ' 42 '), 42)
+  assert.equal(resolveSelectedReviewTarget([], undefined, '0'), undefined)
+  assert.equal(resolveSelectedReviewTarget([], undefined, 'abc'), undefined)
+
+  // Non-empty incumbents only accept TargetVersionId when present; otherwise default to sole incumbent.
+  assert.equal(initialReviewTarget(20, two), 20)
+  assert.equal(initialReviewTarget(99, two), undefined)
+  assert.equal(initialReviewTarget(null, two), undefined)
+  assert.equal(initialReviewTarget(99, one), 10)
+  assert.equal(initialReviewTarget(null, one), 10)
+
+  // Selection with non-empty incumbents rejects stale target IDs.
+  assert.equal(resolveSelectedReviewTarget(two, 20, '99'), 20)
+  assert.equal(resolveSelectedReviewTarget(two, 99, '20'), undefined)
+  assert.equal(resolveSelectedReviewTarget(two, undefined, '20'), undefined)
+})
+
+test('revealing an invalid control inside nested closed details opens all ancestor details', () => {
+  const form: DetailsLikeElement = { tagName: 'FORM', parentElement: null }
+  const outer: DetailsLikeElement = { tagName: 'DETAILS', open: false, parentElement: form }
+  const wrapper: DetailsLikeElement = { tagName: 'DIV', parentElement: outer }
+  const inner: DetailsLikeElement = { tagName: 'DETAILS', open: false, parentElement: wrapper }
+  const input: InvalidFormControlElement = {
+    tagName: 'INPUT',
+    parentElement: inner,
+    getAttribute: name => (name === 'aria-label' ? '档位正则' : null),
+  }
+
+  const result = revealInvalidFormControl(input as unknown as EventTarget, form)
+  assert.equal(result.control, input)
+  assert.equal(result.openedDetails, 2)
+  assert.equal(result.label, '档位正则')
+  assert.equal(outer.open, true)
+  assert.equal(inner.open, true)
+  assert.ok(invalidFormMessage(result.label, result.openedDetails).includes('已自动展开折叠项'))
+  assert.ok(invalidFormMessage(result.label, result.openedDetails).includes('档位正则'))
+  assert.ok(invalidFormMessage('', 0).includes('标红或必填字段'))
 })
 
 for (const status of ['needs_confirmation', 'failed_needs_review'] as const) {

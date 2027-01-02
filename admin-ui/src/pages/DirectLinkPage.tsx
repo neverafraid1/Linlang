@@ -15,6 +15,8 @@ import {
   buildDirectLinkTest,
   buildDirectLinkUpdate,
   createDirectLinkForm,
+  DIRECT_LINK_CACHE_TTL_MAX_SECONDS,
+  DIRECT_LINK_CACHE_TTL_MIN_SECONDS,
   DIRECT_LINK_TIMEOUT_MAX_MS,
   DIRECT_LINK_TIMEOUT_MIN_MS,
   directLinkLibraries,
@@ -24,6 +26,7 @@ import {
   resolverNeedsSync,
   resolverOriginChanged,
   syncDirectLinkResolver,
+  validateDirectLinkNumbers,
   type DirectLinkDraft,
   type DirectLinkForm,
   type DirectLinkTestRun,
@@ -165,23 +168,29 @@ function ConfigFields({ config, draft, edit }: {
         <div className="grid gap-3 sm:grid-cols-3">
           <Field label="超时（ms）">
             <NumericInput
-              aria-label="超时（ms）" min={DIRECT_LINK_TIMEOUT_MIN_MS} max={DIRECT_LINK_TIMEOUT_MAX_MS}
-              value={draft.TimeoutMs ?? config.TimeoutMs}
-              onValueChange={value => edit({ TimeoutMs: value })}
+              aria-label="超时（ms）"
+              min={DIRECT_LINK_TIMEOUT_MIN_MS}
+              max={DIRECT_LINK_TIMEOUT_MAX_MS}
+              value={draft.TimeoutMs ?? String(config.TimeoutMs)}
+              onDraftChange={TimeoutMs => edit({ TimeoutMs })}
             />
           </Field>
           <Field label="默认缓存 TTL（秒）">
             <NumericInput
-              aria-label="默认缓存 TTL（秒）" min={0} max={86400}
-              value={draft.DefaultCacheTtlSeconds ?? config.DefaultCacheTtlSeconds}
-              onValueChange={value => edit({ DefaultCacheTtlSeconds: value })}
+              aria-label="默认缓存 TTL（秒）"
+              min={DIRECT_LINK_CACHE_TTL_MIN_SECONDS}
+              max={DIRECT_LINK_CACHE_TTL_MAX_SECONDS}
+              value={draft.DefaultCacheTtlSeconds ?? String(config.DefaultCacheTtlSeconds)}
+              onDraftChange={DefaultCacheTtlSeconds => edit({ DefaultCacheTtlSeconds })}
             />
           </Field>
           <Field label="最大缓存 TTL（秒）" hint="设为 0 关闭缓存。">
             <NumericInput
-              aria-label="最大缓存 TTL（秒）" min={0} max={86400}
-              value={draft.MaxCacheTtlSeconds ?? config.MaxCacheTtlSeconds}
-              onValueChange={value => edit({ MaxCacheTtlSeconds: value })}
+              aria-label="最大缓存 TTL（秒）"
+              min={DIRECT_LINK_CACHE_TTL_MIN_SECONDS}
+              max={DIRECT_LINK_CACHE_TTL_MAX_SECONDS}
+              value={draft.MaxCacheTtlSeconds ?? String(config.MaxCacheTtlSeconds)}
+              onDraftChange={MaxCacheTtlSeconds => edit({ MaxCacheTtlSeconds })}
             />
           </Field>
         </div>
@@ -399,6 +408,8 @@ function DirectLinkSettings() {
   const { saved: config, draft, baseResolverUrl } = form
   const dirty = Object.keys(draft).length > 0
   const needsSync = resolverNeedsSync(config, draft, baseResolverUrl)
+  const numberValidation = validateDirectLinkNumbers(config, draft)
+  const hasNumericErrors = numberValidation.errors.length > 0
 
   function updateForm(update: (current: DirectLinkForm) => DirectLinkForm) {
     setForm(current => current && update(current))
@@ -443,7 +454,7 @@ function DirectLinkSettings() {
 
   async function save(event: FormEvent) {
     event.preventDefault()
-    if (!dirty || needsSync || busy) return
+    if (!dirty || needsSync || busy || hasNumericErrors) return
     try {
       const payload = buildDirectLinkUpdate(config, draft, baseResolverUrl)
       if (Object.keys(payload).some(key => key !== 'ExpectedResolverOrigin')) {
@@ -527,6 +538,9 @@ function DirectLinkSettings() {
                 </span>
               </AlertBanner>
             )}
+            {hasNumericErrors && (
+              <AlertBanner tone="error">{numberValidation.errors.join('；')}</AlertBanner>
+            )}
             <ConfigFields
               config={config}
               draft={needsSync ? { ...draft, ResolverUrl: baseResolverUrl } : draft}
@@ -534,7 +548,7 @@ function DirectLinkSettings() {
             />
             <div className="mt-5 flex items-center justify-end gap-3 border-t border-line pt-4">
               {dirty && <Button variant="ghost" onClick={discardDraft}>放弃更改</Button>}
-              <Button type="submit" variant="primary" disabled={!dirty || needsSync || busy}>
+              <Button type="submit" variant="primary" disabled={!dirty || needsSync || busy || hasNumericErrors}>
                 {saving ? '保存中…' : '保存更改'}
               </Button>
             </div>

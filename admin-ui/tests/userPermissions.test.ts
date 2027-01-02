@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { api, type UserPolicy } from '../src/api.js'
-import { enabledLibraryIds, policyChanges, userPermissionPreview, validStreamLimit } from '../src/pages/usersLogic.js'
+import {
+  enabledLibraryIds, policyChanges, RESUME_REWIND_MAX_SECONDS, RESUME_REWIND_MIN_SECONDS,
+  userPermissionPreview, validateResumeRewindDraft, validStreamLimit,
+} from '../src/pages/usersLogic.js'
 
 test('ordinary user grants are previewed by group without including account or device data', () => {
   const policy = {
@@ -71,4 +74,15 @@ test('stream limits accept only nonnegative signed 32-bit integers and save thro
   assert.deepEqual(policyChanges('access', old, draft), { IsDisabled: true })
   assert.deepEqual(policyChanges('playback', old, draft), { SimultaneousStreamLimit: 0 })
   assert.deepEqual(policyChanges('playback', old, old), {})
+})
+
+test('resume rewind string draft accepts 0 to 300 seconds and fails closed on invalid input', () => {
+  for (const raw of [String(RESUME_REWIND_MIN_SECONDS), '15', String(RESUME_REWIND_MAX_SECONDS)]) {
+    assert.deepEqual(validateResumeRewindDraft(raw), { value: Number(raw), error: null })
+  }
+  for (const raw of ['', ' ', '-1', '301', '1.5', 'abc', '1e2']) {
+    const result = validateResumeRewindDraft(raw)
+    assert.equal(result.value, null)
+    assert.ok(result.error?.includes('恢复播放回退'))
+  }
 })

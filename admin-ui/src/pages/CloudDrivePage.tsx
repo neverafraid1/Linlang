@@ -11,8 +11,9 @@ import {
   Zap,
 } from 'lucide-react'
 import {
-  buildCloudDriveUpdate, cloudDriveConflict, cloudDriveNeedsSync, cloudDriveOrigin, createCloudDriveForm,
-  editCloudDriveForm, refreshCloudDriveForm, syncCloudDriveForm, withTokenDraft, type CloudDriveForm,
+  buildCloudDriveUpdate, CLOUD_DRIVE_PREFETCH_MAX_MB, CLOUD_DRIVE_PREFETCH_MIN_MB, cloudDriveConflict,
+  cloudDriveNeedsSync, cloudDriveOrigin, createCloudDriveForm, editCloudDriveForm, refreshCloudDriveForm,
+  syncCloudDriveForm, validateCloudDrivePrefetch, withTokenDraft, type CloudDriveDraft, type CloudDriveForm,
 } from './cloudDriveLogic'
 import {
   api,
@@ -22,7 +23,6 @@ import {
   type CloudDrivePathMappings,
   type CloudDrivePrefetchStatus,
   type CloudDriveTestResult,
-  type UpdateCloudDriveConfigPayload,
 } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
@@ -198,14 +198,14 @@ export default function CloudDrivePage() {
     }
   }, [section, loadLiveStatus])
 
-  function editDraft(update: (current: UpdateCloudDriveConfigPayload) => UpdateCloudDriveConfigPayload) {
+  function editDraft(update: (current: CloudDriveDraft) => CloudDriveDraft) {
     invalidateTest()
     setForm(current => current && editCloudDriveForm(current, update))
   }
 
-  function patchDraft<K extends keyof UpdateCloudDriveConfigPayload>(
+  function patchDraft<K extends keyof CloudDriveDraft>(
     key: K,
-    value: UpdateCloudDriveConfigPayload[K],
+    value: CloudDriveDraft[K],
   ) {
     editDraft(current => ({ ...current, [key]: value }))
   }
@@ -239,6 +239,15 @@ export default function CloudDrivePage() {
   async function handleSave(event: FormEvent) {
     event.preventDefault()
     if (!form || !isDirty || saving || loading || needsSync) return
+    const prefetchCheck = draft.PrefetchHeadMegabytes !== undefined
+      ? validateCloudDrivePrefetch(draft.PrefetchHeadMegabytes)
+      : (draft.EnablePlaybackPrefetch ?? form.saved.EnablePlaybackPrefetch)
+        ? validateCloudDrivePrefetch(String(form.saved.PrefetchHeadMegabytes))
+        : { value: form.saved.PrefetchHeadMegabytes, error: null }
+    if (prefetchCheck.error) {
+      toast.error(prefetchCheck.error)
+      return
+    }
     const seq = ++saveSeqRef.current
     loadSeqRef.current++
     setLoading(false)
@@ -262,6 +271,13 @@ export default function CloudDrivePage() {
 
   async function handleTest() {
     if (!form || needsSync || loading || testing || saving) return
+    const prefetchCheck = draft.PrefetchHeadMegabytes !== undefined
+      ? validateCloudDrivePrefetch(draft.PrefetchHeadMegabytes)
+      : { value: form.saved.PrefetchHeadMegabytes, error: null }
+    if (prefetchCheck.error) {
+      toast.error(prefetchCheck.error)
+      return
+    }
     const seq = ++testSeqRef.current
     setTesting(true)
     setTestResult(null)
@@ -287,7 +303,13 @@ export default function CloudDrivePage() {
   const effectiveUsername = draft.Username ?? config.Username
   const effectiveRefresh = draft.EnableLibraryRefresh ?? config.EnableLibraryRefresh
   const effectivePrefetch = draft.EnablePlaybackPrefetch ?? config.EnablePlaybackPrefetch
-  const effectiveHeadMb = draft.PrefetchHeadMegabytes ?? config.PrefetchHeadMegabytes
+  const effectiveHeadMbDraft = draft.PrefetchHeadMegabytes ?? String(config.PrefetchHeadMegabytes)
+  const prefetchValidation = draft.PrefetchHeadMegabytes !== undefined
+    ? validateCloudDrivePrefetch(draft.PrefetchHeadMegabytes)
+    : effectivePrefetch
+      ? validateCloudDrivePrefetch(effectiveHeadMbDraft)
+      : { value: config.PrefetchHeadMegabytes, error: null }
+  const hasInvalidDraft = Boolean(prefetchValidation.error)
   const effectiveOverrides = draft.PathPrefixOverrides ?? config.PathPrefixOverrides
   const tokenCleared = draft.ClearApiToken === true
   const passwordCleared = draft.ClearPassword === true
@@ -336,6 +358,9 @@ export default function CloudDrivePage() {
                 )}
               </AlertBanner>
             )}
+            {prefetchValidation.error && (
+              <AlertBanner tone="error">{prefetchValidation.error}</AlertBanner>
+            )}
             <fieldset disabled={saving || loading || needsSync} className="space-y-4 min-w-0">
               <SectionCard
                 title="连接配置"
@@ -346,7 +371,7 @@ export default function CloudDrivePage() {
                     variant="secondary"
                     size="sm"
                     onClick={() => void handleTest()}
-                    disabled={testing || !effectiveUrl.trim()}
+                    disabled={testing || !effectiveUrl.trim() || hasInvalidDraft}
                   >
                     <Cloud className={cn('h-3.5 w-3.5', testing && 'animate-pulse')} />
                     {testing ? '测试中...' : '测试连接'}
@@ -497,18 +522,18 @@ export default function CloudDrivePage() {
                       onCheckedChange={value => patchDraft('EnablePlaybackPrefetch', value)}
                     />
                   </div>
-                  {effectivePrefetch && (
+                  {(effectivePrefetch || Boolean(prefetchValidation.error)) && (
                     <Field
                       label="起播预热大小（MB）"
                       hint="范围 1–256 MB，默认 32 MB"
                       className="max-w-xs"
                     >
                       <NumericInput
-                        min={1}
-                        max={256}
-                        fallback={32}
-                        value={effectiveHeadMb}
-                        onValueChange={value => patchDraft('PrefetchHeadMegabytes', value)}
+                        aria-label="起播预热大小（MB）"
+                        min={CLOUD_DRIVE_PREFETCH_MIN_MB}
+                        max={CLOUD_DRIVE_PREFETCH_MAX_MB}
+                        value={effectiveHeadMbDraft}
+                        onDraftChange={value => patchDraft('PrefetchHeadMegabytes', value)}
                       />
                     </Field>
                   )}
@@ -522,7 +547,7 @@ export default function CloudDrivePage() {
                   放弃更改
                 </Button>
               )}
-              <Button type="submit" variant="primary" disabled={saving || loading || needsSync || !isDirty}>
+              <Button type="submit" variant="primary" disabled={saving || loading || needsSync || !isDirty || hasInvalidDraft}>
                 {saving ? '保存中...' : '保存更改'}
               </Button>
             </div>

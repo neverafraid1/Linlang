@@ -81,8 +81,8 @@ export const integrationsClient = {
 
   testWebhook: postBody<UserNotificationInfo, WebhookTestResult>('/Linlang/Webhooks/Test'),
 
-  async getWebhookSample(enableMultipart: boolean): Promise<NotificationSampleInfo> {
-    return requestJson('GET', `/Webhooks/Sample${queryString({ EnableMultipartFormData: enableMultipart })}`)
+  async getWebhookSample(enableMultipart: boolean, signal?: AbortSignal): Promise<NotificationSampleInfo> {
+    return requestJson('GET', `/Webhooks/Sample${queryString({ EnableMultipartFormData: enableMultipart })}`, undefined, signal)
   },
 
   getWebhookDeliveries: noBody<WebhookDeliveryRecord[]>('GET', '/Linlang/Webhooks/Deliveries'),

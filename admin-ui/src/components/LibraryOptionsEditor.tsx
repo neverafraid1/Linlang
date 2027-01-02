@@ -1,4 +1,18 @@
-import { validateLibraryOptions } from '../lib/libraryOptions'
+import {
+  applyLibraryNumericDrafts,
+  imageOptionDraftKey,
+  LIBRARY_IMAGE_LIMIT_MAX,
+  LIBRARY_IMAGE_LIMIT_MIN,
+  LIBRARY_IMAGE_MIN_WIDTH_MAX,
+  LIBRARY_IMAGE_MIN_WIDTH_MIN,
+  LIBRARY_MIN_COLLECTION_ITEMS_MAX,
+  LIBRARY_MIN_COLLECTION_ITEMS_MIN,
+  LIBRARY_SAMPLE_IGNORE_MAX_MB,
+  LIBRARY_SAMPLE_IGNORE_MIN_MB,
+  validateLibraryOptions,
+  type LibraryImageOptionDraft,
+  type LibraryNumericDraft,
+} from '../lib/libraryOptions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { GripVertical } from 'lucide-react'
 import { api, type LocalizationCountry, type LocalizationOption } from '../api'
@@ -16,10 +30,12 @@ import {
   type TypeOption,
 } from '../types/library'
 import { resolveEnabledProviders } from '../lib/libraryProviders'
+import { validateNumericDraft } from '../lib/numericInput'
 import { cn } from '../lib/utils'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
 import { Field, Input, NumericInput } from './ui/input'
+import { AlertBanner } from './ui/primitives'
 import { Select } from './ui/select'
 import { SwitchRow } from './ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
@@ -137,20 +153,17 @@ function resolvedImageOptions(type: string, configured?: ImageOption[]): ImageOp
 function ImageOptionsTable({
   type,
   imageOptions,
-  onChange,
+  drafts,
+  onDraftChange,
+  onToggleRow,
 }: {
   type: string
   imageOptions: ImageOption[]
-  onChange: (next: ImageOption[]) => void
+  drafts: Record<string, LibraryImageOptionDraft>
+  onDraftChange: (imageType: string, field: 'Limit' | 'MinWidth', raw: string) => void
+  onToggleRow: (row: ImageOption, enabled: boolean) => void
 }) {
   const rows = resolvedImageOptions(type, imageOptions)
-
-  function updateRow(row: ImageOption, patch: Partial<Pick<ImageOption, 'Limit' | 'MinWidth'>>) {
-    const index = imageOptions.findIndex(image => image.Type.toLowerCase() === row.Type.toLowerCase())
-    onChange(index < 0
-      ? [...imageOptions, { ...row, ...patch }]
-      : imageOptions.map((image, i) => i === index ? { ...image, ...patch } : image))
-  }
 
   return (
     <div className="rounded-lg border border-line bg-surface overflow-hidden">
@@ -161,40 +174,45 @@ function ImageOptionsTable({
       </div>
       <div className="divide-y divide-line">
         {rows.map(row => {
-          const enabled = row.Limit > 0
+          const rowDraft = drafts[imageOptionDraftKey(type, row.Type)]
+          const enabled = row.Limit > 0 || rowDraft?.Limit !== undefined || rowDraft?.MinWidth !== undefined
+          const imageLabel = IMAGE_TYPE_LABELS[row.Type] || row.Type
           return (
-            <div key={row.Type} className="grid grid-cols-[minmax(0,1fr)_84px_96px] items-center gap-2 px-3 py-2">
-              <label className="flex items-center gap-2 text-[13px] text-ink cursor-pointer select-none">
+            <div key={row.Type} className="grid grid-cols-[minmax(0,1fr)_84px_96px] items-start gap-2 px-3 py-2">
+              <label className="flex min-h-8 items-center gap-2 text-[13px] text-ink cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={enabled}
-                  onChange={e => updateRow(row, { Limit: e.target.checked ? Math.max(1, row.Limit || 1) : 0 })}
+                  onChange={e => onToggleRow(row, e.target.checked)}
                   className="h-4 w-4 accent-sky-500 cursor-pointer"
                 />
                 <span className={cn(!enabled && 'text-ink-faint')}>
-                  {IMAGE_TYPE_LABELS[row.Type] || row.Type}
+                  {imageLabel}
                 </span>
               </label>
-              <NumericInput
-                min={0}
-                max={10}
-                fallback={0}
-                disabled={!enabled}
-                value={row.Limit}
-                onValueChange={value => updateRow(row, { Limit: value })}
-                className="h-8 px-2 text-xs tabular-nums"
-              />
-              <NumericInput
-                min={0}
-                max={7680}
-                step={160}
-                fallback={0}
-                disabled={!enabled}
-                value={row.MinWidth}
-                onValueChange={value => updateRow(row, { MinWidth: value })}
-                placeholder="0"
-                className="h-8 px-2 text-xs tabular-nums"
-              />
+              <div className="min-w-0">
+                <NumericInput
+                  aria-label={`${imageLabel} 数量上限`}
+                  min={LIBRARY_IMAGE_LIMIT_MIN}
+                  max={LIBRARY_IMAGE_LIMIT_MAX}
+                  disabled={!enabled}
+                  value={rowDraft?.Limit ?? String(row.Limit)}
+                  onDraftChange={raw => onDraftChange(row.Type, 'Limit', raw)}
+                  className="h-8 px-2 text-xs tabular-nums"
+                />
+              </div>
+              <div className="min-w-0">
+                <NumericInput
+                  aria-label={`${imageLabel} 最小宽度`}
+                  min={LIBRARY_IMAGE_MIN_WIDTH_MIN}
+                  max={LIBRARY_IMAGE_MIN_WIDTH_MAX}
+                  disabled={!enabled}
+                  value={rowDraft?.MinWidth ?? String(row.MinWidth)}
+                  onDraftChange={raw => onDraftChange(row.Type, 'MinWidth', raw)}
+                  placeholder="0"
+                  className="h-8 px-2 text-xs tabular-nums"
+                />
+              </div>
             </div>
           )
         })}
@@ -226,6 +244,7 @@ export default function LibraryOptionsEditor({
   const [ignoredExtensionsText, setIgnoredExtensionsText] = useState(() =>
     (options.IgnoreFileExtensions || []).join(', '),
   )
+  const [numericDraft, setNumericDraft] = useState<LibraryNumericDraft>({})
   const [metadataLanguages, setMetadataLanguages] = useState<LocalizationOption[]>(() =>
     METADATA_LANGUAGES.map(language => ({ Name: language.label, Value: language.value })),
   )
@@ -322,6 +341,45 @@ export default function LibraryOptionsEditor({
     : LOCAL_METADATA_READERS
   ).filter(reader => !disabledLocalReaders.has(reader.toLowerCase()))
   const sampleIgnoreMb = Math.round((options.SampleIgnoreSize ?? 0) / (1024 * 1024))
+  const sampleIgnoreDraft = numericDraft.sampleIgnoreMb ?? String(sampleIgnoreMb)
+  const minCollectionItemsDraft = numericDraft.minCollectionItems ?? String(options.MinCollectionItems ?? 2)
+  const numericValidation = applyLibraryNumericDrafts(options, collectionType, numericDraft, providers)
+  const hasNumericErrors = numericValidation.errors.length > 0
+  const minCollectionItemsError = collectionType === 'movies' && numericDraft.minCollectionItems !== undefined
+    ? validateNumericDraft(
+        numericDraft.minCollectionItems,
+        LIBRARY_MIN_COLLECTION_ITEMS_MIN,
+        LIBRARY_MIN_COLLECTION_ITEMS_MAX,
+      ).error
+    : null
+  const showMinCollectionItems = Boolean(options.ImportCollections) || Boolean(minCollectionItemsError)
+
+  function updateImageOptionDraft(mediaType: string, imageType: string, field: 'Limit' | 'MinWidth', raw: string) {
+    const key = imageOptionDraftKey(mediaType, imageType)
+    setNumericDraft(current => ({
+      ...current,
+      imageOptions: {
+        ...current.imageOptions,
+        [key]: { ...current.imageOptions?.[key], [field]: raw },
+      },
+    }))
+  }
+
+  function toggleImageOptionRow(mediaType: string, currentImages: ImageOption[], row: ImageOption, enabled: boolean) {
+    const nextLimit = enabled ? Math.max(1, row.Limit || 1) : 0
+    const index = currentImages.findIndex(image => image.Type.toLowerCase() === row.Type.toLowerCase())
+    const nextImages = index < 0
+      ? [...currentImages, { ...row, Limit: nextLimit }]
+      : currentImages.map((image, i) => (i === index ? { ...image, Limit: nextLimit } : image))
+    setTypeOption(mediaType, { ImageOptions: nextImages })
+    const key = imageOptionDraftKey(mediaType, row.Type)
+    setNumericDraft(current => {
+      if (!current.imageOptions?.[key]) return current
+      const nextImageDrafts = { ...current.imageOptions }
+      delete nextImageDrafts[key]
+      return { ...current, imageOptions: nextImageDrafts }
+    })
+  }
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !saving) onClose() }}>
@@ -370,11 +428,11 @@ export default function LibraryOptionsEditor({
                 </Field>
                 <Field label="忽略样片阈值（MB）" hint="含 sample 且小于此体积的文件将被跳过，0 为关闭">
                   <NumericInput
-                    min={0}
-                    max={4096}
-                    fallback={0}
-                    value={sampleIgnoreMb}
-                    onValueChange={mb => set('SampleIgnoreSize', mb * 1024 * 1024)}
+                    aria-label="忽略样片阈值（MB）"
+                    min={LIBRARY_SAMPLE_IGNORE_MIN_MB}
+                    max={LIBRARY_SAMPLE_IGNORE_MAX_MB}
+                    value={sampleIgnoreDraft}
+                    onDraftChange={sampleIgnoreMb => setNumericDraft(current => ({ ...current, sampleIgnoreMb }))}
                   />
                 </Field>
               </div>
@@ -450,14 +508,14 @@ export default function LibraryOptionsEditor({
                     checked={!!options.ImportCollections}
                     onCheckedChange={value => set('ImportCollections', value)}
                   />
-                  {options.ImportCollections && (
+                  {showMinCollectionItems && (
                     <Field label="合集最少电影数" className="max-w-[180px]">
                       <NumericInput
-                        min={1}
-                        max={20}
-                        fallback={2}
-                        value={options.MinCollectionItems ?? 2}
-                        onValueChange={value => set('MinCollectionItems', value)}
+                        aria-label="合集最少电影数"
+                        min={LIBRARY_MIN_COLLECTION_ITEMS_MIN}
+                        max={LIBRARY_MIN_COLLECTION_ITEMS_MAX}
+                        value={minCollectionItemsDraft}
+                        onDraftChange={minCollectionItems => setNumericDraft(current => ({ ...current, minCollectionItems }))}
                       />
                     </Field>
                   )}
@@ -528,7 +586,9 @@ export default function LibraryOptionsEditor({
                       <ImageOptionsTable
                         type={type}
                         imageOptions={option.ImageOptions || []}
-                        onChange={imageOptions => setTypeOption(type, { ImageOptions: imageOptions })}
+                        drafts={numericDraft.imageOptions ?? {}}
+                        onDraftChange={(imageType, field, raw) => updateImageOptionDraft(type, imageType, field, raw)}
+                        onToggleRow={(row, enabled) => toggleImageOptionRow(type, option.ImageOptions || [], row, enabled)}
                       />
                     </div>
                   </div>
@@ -539,17 +599,28 @@ export default function LibraryOptionsEditor({
         </Tabs>
 
         {onSave && (
-          <div className="flex items-center justify-end gap-2 border-t border-line bg-surface px-6 py-3.5 shrink-0">
-            <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
-            <Button
-              variant="primary"
-              onClick={() => onSave(ignoredExtensionsText === (options.IgnoreFileExtensions || []).join(', ')
-                ? options
-                : { ...options, IgnoreFileExtensions: parseIgnoredExtensions(ignoredExtensionsText) })}
-              disabled={saving}
-            >
-              {saving ? '保存中...' : '保存'}
-            </Button>
+          <div className="border-t border-line bg-surface px-6 py-3.5 shrink-0 space-y-3">
+            {hasNumericErrors && (
+              <AlertBanner tone="error" className="mb-0">{numericValidation.errors.join('；')}</AlertBanner>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  const resolved = applyLibraryNumericDrafts(options, collectionType, numericDraft, providers)
+                  if (!resolved.options) return
+                  onSave(
+                    ignoredExtensionsText === (resolved.options.IgnoreFileExtensions || []).join(', ')
+                      ? resolved.options
+                      : { ...resolved.options, IgnoreFileExtensions: parseIgnoredExtensions(ignoredExtensionsText) },
+                  )
+                }}
+                disabled={saving || hasNumericErrors}
+              >
+                {saving ? '保存中...' : '保存'}
+              </Button>
+            </div>
           </div>
         )}
       </DialogContent>

@@ -1,4 +1,15 @@
 import type { Library, ParentalRatingOption, UserCopyOption, UserPolicy } from '../api'
+import { validateNumericDraft } from '../lib/numericInput.js'
+
+export const RESUME_REWIND_MIN_SECONDS = 0
+export const RESUME_REWIND_MAX_SECONDS = 300
+
+export function validateResumeRewindDraft(raw: string) {
+  const result = validateNumericDraft(raw, RESUME_REWIND_MIN_SECONDS, RESUME_REWIND_MAX_SECONDS)
+  return result.value === null
+    ? { value: null, error: `恢复播放回退（秒）：${result.error}` }
+    : { value: result.value, error: null }
+}
 
 const policyFields = {
   access: ['IsAdministrator', 'IsDisabled', 'IsHidden', 'EnableAllFolders', 'EnabledFolders'],

@@ -6,7 +6,10 @@ import { Field, Input } from '../../components/ui/input'
 import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { useFeedback } from '../../components/Feedback'
 import { formatBytes, formatDateTime } from '../../lib/format'
-import { allowedResolveActions, buildResolution, decisionLabel, type IdentityDraft } from '../archiveLogic'
+import {
+  allowedResolveActions, buildResolution, decisionLabel, initialReviewTarget, resolveSelectedReviewTarget,
+  type IdentityDraft,
+} from '../archiveLogic'
 import { Choice, JobList, PathLine } from './shared'
 import { ScoreDiff, scoreReport } from './ScoreDiff'
 import { ReviewCount } from './ReviewCount'
@@ -109,9 +112,10 @@ export function ReviewActions({ job, reload }: { job: ArchiveJob; reload: () => 
     season: String(job.SeasonNumber ?? ''), start: String(job.EpisodeStart ?? ''), end: String(job.EpisodeEnd ?? ''),
   })
   const incumbents = scoreReport(job.ScoreReport)?.incumbents ?? []
-  const [target, setTarget] = useState<number | undefined>(incumbents.length === 1 ? incumbents[0].version_id : undefined)
-  const [manualId, setManualId] = useState('')
-  const selected = incumbents.length ? target : /^[1-9]\d*$/.test(manualId) ? Number(manualId) : undefined
+  const initialTarget = initialReviewTarget(job.TargetVersionId, incumbents)
+  const [target, setTarget] = useState<number | undefined>(initialTarget)
+  const [manualId, setManualId] = useState(() => (incumbents.length === 0 && initialTarget !== undefined ? String(initialTarget) : ''))
+  const selected = resolveSelectedReviewTarget(incumbents, target, manualId)
   const allowed = allowedResolveActions(job)
   const abandonOnly = allowed.length === 1 && allowed[0] === 'abandon'
 
@@ -148,7 +152,7 @@ export function ReviewActions({ job, reload }: { job: ArchiveJob; reload: () => 
           <Input aria-label="替换目标版本 ID" inputMode="numeric" className="max-w-xs" value={manualId} onChange={e => setManualId(e.target.value)} />
         </Field>}
         <IdentityEditor job={job} draft={draft} update={patch => setDraft({ ...draft, ...patch })} />
-        {incumbents.length > 1 && !target && <p className="text-xs text-warning">当前旧版仅供比较。洗版前请先选择一个替换目标。</p>}
+        {incumbents.length > 1 && !selected && <p className="text-xs text-warning">当前旧版仅供比较。洗版前请先选择一个替换目标。</p>}
       </>}
       <div className="flex flex-wrap gap-2">
         {(Object.keys(actions) as ArchiveResolveAction[]).map(action => (
@@ -175,7 +179,7 @@ export function ReviewQueueTab({ revision }: { revision: number }) {
         <PathLine label="源文件" path={job.SourcePath} />
         {job.TargetPath && <PathLine label="目标" path={job.TargetPath} />}
         {job.ErrorMessage && <AlertBanner>{job.ErrorMessage}</AlertBanner>}
-        <ReviewActions job={job} reload={reload} />
+        <ReviewActions key={`${job.Id}:${job.UpdatedAt}`} job={job} reload={reload} />
       </>}
     </JobList>
   )

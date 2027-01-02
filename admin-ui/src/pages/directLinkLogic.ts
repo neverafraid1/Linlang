@@ -5,27 +5,68 @@ import type {
   Library,
   UpdateDirectLinkConfigPayload,
 } from '../api'
+import { validateNumericDraft } from '../lib/numericInput.js'
+import { parseCustomHeadersText, parseOutboundOrigin } from '../lib/outbound.js'
 
 export const DIRECT_LINK_TIMEOUT_MIN_MS = 500
 export const DIRECT_LINK_TIMEOUT_MAX_MS = 15000
+export const DIRECT_LINK_CACHE_TTL_MIN_SECONDS = 0
+export const DIRECT_LINK_CACHE_TTL_MAX_SECONDS = 86400
 
 export type DirectLinkDraft = Partial<Pick<DirectLinkConfigView,
-  | 'Enabled' | 'ResolverUrl' | 'TimeoutMs' | 'DefaultCacheTtlSeconds' | 'MaxCacheTtlSeconds'
+  | 'Enabled' | 'ResolverUrl'
   | 'NetworkPolicy' | 'EnableForDownload' | 'AllowFallback' | 'LibraryIds'
 >> & {
+  TimeoutMs?: string
+  DefaultCacheTtlSeconds?: string
+  MaxCacheTtlSeconds?: string
   PathPrefixes?: string
   // Only an explicit clear sets null. Blank inputs keep the stored secrets.
   AuthToken?: string | null
   CustomHeaders?: string | null
 }
 
+const directLinkNumericFields = {
+  TimeoutMs: { label: '超时（ms）', min: DIRECT_LINK_TIMEOUT_MIN_MS, max: DIRECT_LINK_TIMEOUT_MAX_MS },
+  DefaultCacheTtlSeconds: {
+    label: '默认缓存 TTL（秒）',
+    min: DIRECT_LINK_CACHE_TTL_MIN_SECONDS,
+    max: DIRECT_LINK_CACHE_TTL_MAX_SECONDS,
+  },
+  MaxCacheTtlSeconds: {
+    label: '最大缓存 TTL（秒）',
+    min: DIRECT_LINK_CACHE_TTL_MIN_SECONDS,
+    max: DIRECT_LINK_CACHE_TTL_MAX_SECONDS,
+  },
+} as const
+
+export type DirectLinkNumericKey = keyof typeof directLinkNumericFields
+
+export function validateDirectLinkNumbers(saved: DirectLinkConfigView, draft: DirectLinkDraft) {
+  const values = {} as Record<DirectLinkNumericKey, string>
+  const patch: Partial<Record<DirectLinkNumericKey, number>> = {}
+  const errors: string[] = []
+  for (const key of Object.keys(directLinkNumericFields) as DirectLinkNumericKey[]) {
+    const { label, min, max } = directLinkNumericFields[key]
+    const raw = draft[key]
+    values[key] = raw ?? String(saved[key])
+    if (raw === undefined) continue
+    const { value, error } = validateNumericDraft(raw, min, max)
+    if (value === null) {
+      errors.push(`${label}：${error}`)
+    } else {
+      patch[key] = value
+    }
+  }
+  return { values, errors, patch: errors.length ? null : patch }
+}
+
 export function resolverOriginChanged(savedUrl: string, draftUrl?: string): boolean {
   if (draftUrl === undefined || draftUrl.trim() === savedUrl) return false
-  try {
-    return new URL(savedUrl).origin !== new URL(draftUrl).origin
-  } catch {
-    return true
-  }
+  const savedOrigin = parseOutboundOrigin(savedUrl, { allowQuery: true })
+  const draftOrigin = parseOutboundOrigin(draftUrl, { allowQuery: true })
+  if (savedOrigin === null || draftOrigin === null) return true
+  return savedOrigin !== draftOrigin
 }
 
 export type DirectLinkTestRun = {
@@ -74,26 +115,6 @@ export function syncDirectLinkResolver(form: DirectLinkForm): DirectLinkForm {
   return { ...form, baseResolverUrl: form.saved.ResolverUrl, draft }
 }
 
-function parseHeaders(text: string): Record<string, string> {
-  const entries: [string, string][] = []
-  const names = new Set<string>()
-  for (const [index, line] of text.split(/\r?\n/).entries()) {
-    if (!line.trim()) continue
-    const colon = line.indexOf(':')
-    const name = line.slice(0, colon).trim()
-    const value = line.slice(colon + 1).trim()
-    if (colon < 1 || !/^[!#$%&'*+.^_`|~\w-]+$/.test(name) || !value || /[\r\n]/.test(value)) {
-      throw new Error(`第 ${index + 1} 行请求头格式有误，请按 Header-Name: value 填写`)
-    }
-    if (names.has(name.toLowerCase())) {
-      throw new Error(`第 ${index + 1} 行请求头名称重复`)
-    }
-    names.add(name.toLowerCase())
-    entries.push([name, value])
-  }
-  return Object.fromEntries(entries)
-}
-
 export function buildDirectLinkUpdate(
   saved: DirectLinkConfigView,
   draft: DirectLinkDraft,
@@ -102,24 +123,42 @@ export function buildDirectLinkUpdate(
   if (resolverNeedsSync(saved, draft, baseResolverUrl)) {
     throw new Error('服务器的解析地址已变更，请先同步最新地址或指定新的解析地址')
   }
-  const timeout = draft.TimeoutMs
-  if (timeout !== undefined && (!Number.isInteger(timeout)
-    || timeout < DIRECT_LINK_TIMEOUT_MIN_MS || timeout > DIRECT_LINK_TIMEOUT_MAX_MS)) {
-    throw new Error(`超时须为 ${DIRECT_LINK_TIMEOUT_MIN_MS} 至 ${DIRECT_LINK_TIMEOUT_MAX_MS} 毫秒的整数`)
+  const numbers = validateDirectLinkNumbers(saved, draft)
+  if (!numbers.patch) {
+    throw new Error(numbers.errors[0])
   }
-  const { ResolverUrl, AuthToken, CustomHeaders, PathPrefixes, ...settings } = draft
+  const expectedOrigin = parseOutboundOrigin(saved.ResolverUrl, { allowQuery: true })
+  if (expectedOrigin === null) {
+    throw new Error('已保存的解析地址无效，请刷新页面后重试')
+  }
+  const {
+    ResolverUrl, AuthToken, CustomHeaders, PathPrefixes,
+    TimeoutMs: _timeoutDraft,
+    DefaultCacheTtlSeconds: _defaultTtlDraft,
+    MaxCacheTtlSeconds: _maxTtlDraft,
+    ...settings
+  } = draft
   const payload: UpdateDirectLinkConfigPayload = {
     ...settings,
-    ExpectedResolverOrigin: saved.ResolverUrl ? new URL(saved.ResolverUrl).origin : '',
+    ...numbers.patch,
+    ExpectedResolverOrigin: expectedOrigin,
   }
   // GET hides query parameters. Sending its URL back would discard them.
   if (ResolverUrl !== undefined && ResolverUrl.trim() !== saved.ResolverUrl) {
-    payload.ResolverUrl = ResolverUrl.trim()
+    const trimmed = ResolverUrl.trim()
+    if (trimmed && parseOutboundOrigin(trimmed, { allowQuery: true }) === null) {
+      throw new Error('请输入有效的 HTTP 或 HTTPS 解析地址')
+    }
+    payload.ResolverUrl = trimmed
   }
   if (AuthToken === null) payload.ClearAuthToken = true
   else if (AuthToken?.trim()) payload.AuthToken = AuthToken.trim()
   if (CustomHeaders === null) payload.ClearCustomHeaders = true
-  else if (CustomHeaders?.trim()) payload.CustomHeaders = parseHeaders(CustomHeaders)
+  else if (CustomHeaders?.trim()) {
+    const parsed = parseCustomHeadersText(CustomHeaders)
+    if (parsed.error) throw new Error(parsed.error)
+    payload.CustomHeaders = parsed.headers
+  }
   if (PathPrefixes !== undefined) {
     payload.PathPrefixes = PathPrefixes.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
   }

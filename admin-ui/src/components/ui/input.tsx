@@ -1,5 +1,5 @@
-import { useId, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
-import { commitNumericDraft, validateNumericDraft } from '../../lib/numericInput'
+import { useId, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
+import { validateNumericDraft } from '../../lib/numericInput'
 import { cn } from '../../lib/utils'
 
 const baseControl =
@@ -14,41 +14,28 @@ export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElem
 type NumericInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange' | 'min' | 'max'> & {
   min: number
   max: number
-  fallback?: number
-} & (
-  | { value: string; onDraftChange: (raw: string) => void; onValueChange?: never }
-  | { value: number; onValueChange: (value: number) => void; onDraftChange?: never }
-)
+  value: string
+  onDraftChange: (raw: string) => void
+}
 
 export function NumericInput({
-  value, min, max, fallback: _legacyFallback, onValueChange, onDraftChange, ...props
+  value, min, max, onDraftChange, ...props
 }: NumericInputProps) {
   const errorId = useId()
-  const [local, setLocal] = useState<{ raw: string; value: number } | null>(null)
-  const raw = typeof value === 'string' ? value : local?.value === value ? local.raw : String(value)
-  const { error } = validateNumericDraft(raw, min, max)
+  const { error } = validateNumericDraft(value, min, max)
 
   return (
     <>
       <Input
         {...props}
-        type={onDraftChange ? 'text' : 'number'}
+        type="text"
         inputMode="numeric"
         min={min}
         max={max}
-        value={raw}
+        value={value}
         aria-invalid={!!error}
         aria-describedby={error ? errorId : props['aria-describedby']}
-        onChange={event => {
-          const next = event.target.value
-          if (onDraftChange) {
-            onDraftChange(next)
-            return
-          }
-          const parsed = commitNumericDraft(next, min, max)
-          setLocal({ raw: next, value: parsed ?? value })
-          if (parsed !== null) onValueChange(parsed)
-        }}
+        onChange={event => onDraftChange(event.target.value)}
       />
       {error && <p role="alert" id={errorId} className="mt-1 text-xs text-danger">{error}</p>}
     </>

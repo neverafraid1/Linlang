@@ -6,6 +6,8 @@ import {
   buildDirectLinkTest,
   buildDirectLinkUpdate,
   createDirectLinkForm,
+  DIRECT_LINK_CACHE_TTL_MAX_SECONDS,
+  DIRECT_LINK_CACHE_TTL_MIN_SECONDS,
   DIRECT_LINK_TIMEOUT_MAX_MS,
   DIRECT_LINK_TIMEOUT_MIN_MS,
   directLinkLibraries,
@@ -15,6 +17,7 @@ import {
   resolverNeedsSync,
   resolverOriginChanged,
   syncDirectLinkResolver,
+  validateDirectLinkNumbers,
 } from '../src/pages/directLinkLogic.js'
 
 const saved: DirectLinkConfigView = {
@@ -35,18 +38,31 @@ const saved: DirectLinkConfigView = {
 }
 const expected = { ExpectedResolverOrigin: 'https://resolver.example' }
 
-test('direct-link timeouts accept 500 and 15000 ms and reject 15001 ms', () => {
+test('direct-link numeric string drafts validate timeout and cache TTLs fail-closed', () => {
   const min = DIRECT_LINK_TIMEOUT_MIN_MS
   const max = DIRECT_LINK_TIMEOUT_MAX_MS
-  for (const value of [500, 15000]) {
+  for (const value of [min, max]) {
     assert.equal(parseLiveIntegerDraft(String(value), min, max), value)
     assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), value)
-    assert.equal(buildDirectLinkUpdate(saved, { TimeoutMs: value }).TimeoutMs, value)
+    assert.equal(buildDirectLinkUpdate(saved, { TimeoutMs: String(value) }).TimeoutMs, value)
   }
-  for (const value of [499, 15001]) {
-    assert.equal(parseLiveIntegerDraft(String(value), min, max), null)
-    assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), null)
-    assert.throws(() => buildDirectLinkUpdate(saved, { TimeoutMs: value }), /超时/)
+  for (const raw of ['', ' ', 'abc', '1.5', '499', '15001']) {
+    assert.equal(parseLiveIntegerDraft(raw, min, max), null)
+    assert.equal(commitNumericDraft(raw, min, max, saved.TimeoutMs), null)
+    assert.throws(() => buildDirectLinkUpdate(saved, { TimeoutMs: raw }), /超时/)
+  }
+  for (const value of [DIRECT_LINK_CACHE_TTL_MIN_SECONDS, DIRECT_LINK_CACHE_TTL_MAX_SECONDS]) {
+    const payload = buildDirectLinkUpdate(saved, {
+      DefaultCacheTtlSeconds: String(value),
+      MaxCacheTtlSeconds: String(value),
+    })
+    assert.equal(payload.DefaultCacheTtlSeconds, value)
+    assert.equal(payload.MaxCacheTtlSeconds, value)
+  }
+  for (const raw of ['', '-1', '86401', '3.14', 'bad']) {
+    assert.equal(validateDirectLinkNumbers(saved, { DefaultCacheTtlSeconds: raw }).patch, null)
+    assert.throws(() => buildDirectLinkUpdate(saved, { DefaultCacheTtlSeconds: raw }), /默认缓存 TTL/)
+    assert.throws(() => buildDirectLinkUpdate(saved, { MaxCacheTtlSeconds: raw }), /最大缓存 TTL/)
   }
 })
 
@@ -58,7 +74,7 @@ test('direct-link updates omit untouched secrets, view fields and the redacted r
     AuthToken: '  ',
     CustomHeaders: '\r\n\t',
     EnableForDownload: false,
-    MaxCacheTtlSeconds: 0,
+    MaxCacheTtlSeconds: '0',
   }), { ...expected, EnableForDownload: false, MaxCacheTtlSeconds: 0 })
 })
 

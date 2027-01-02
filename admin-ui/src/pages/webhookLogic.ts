@@ -1,4 +1,5 @@
 import type { UserNotificationInfo } from '../api'
+import { parseCustomHeadersText, parseOutboundOrigin, parseOutboundUrl } from '../lib/outbound.js'
 
 export type NotificationChannel = 'webhooks' | 'telegram'
 export type TelegramImageMode = 'backdrop_first' | 'poster_first' | 'text_only'
@@ -26,6 +27,7 @@ export interface EditorFormState {
   notifierKey: NotificationChannel
   friendlyName: string
   url: string
+  originalUrl: string
   enabled: boolean
   enableMultipart: boolean
   groupItems: boolean
@@ -81,11 +83,18 @@ export function isTelegramApiBaseUrlChanged(
     && normalizeTelegramApiBaseUrl(form.apiBaseUrl) !== normalizeTelegramApiBaseUrl(form.originalApiBaseUrl)
 }
 
+export function isWebhookUrlChangedWithHeaders(
+  form: Pick<EditorFormState, 'url' | 'originalUrl' | 'existingHeaderNames'>,
+): boolean {
+  return form.existingHeaderNames.length > 0 && form.url.trim() !== form.originalUrl
+}
+
 export function emptyEditor(): EditorFormState {
   return {
     notifierKey: WEBHOOK_NOTIFIER_KEY,
     friendlyName: '',
     url: '',
+    originalUrl: '',
     enabled: true,
     enableMultipart: true,
     groupItems: true,
@@ -158,9 +167,11 @@ export function fromNotificationInfo(entry: UserNotificationInfo): EditorFormSta
   }
   const options = entry.Options
   if (!telegram) {
+    const url = options?.Url || ''
     return {
       ...form,
-      url: options?.Url || '',
+      url,
+      originalUrl: url.trim(),
       enableMultipart: (options?.EnableMultipartFormData ?? 'true').toLowerCase() !== 'false',
       existingHeaderNames: [...(entry.CustomHeaderNames || [])],
     }
@@ -182,28 +193,6 @@ export function fromNotificationInfo(entry: UserNotificationInfo): EditorFormSta
   }
 }
 
-function parseHeadersText(text: string): { headers?: Record<string, string>; error?: string } {
-  const lines = text
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line.length > 0)
-  if (lines.length === 0) return {}
-  const headers: Record<string, string> = {}
-  for (const line of lines) {
-    const idx = line.indexOf(':')
-    if (idx <= 0) {
-      return { error: `请求头格式错误（应为 Header-Name: value）：${line}` }
-    }
-    const key = line.slice(0, idx).trim()
-    const val = line.slice(idx + 1).trim()
-    if (!key) {
-      return { error: `请求头名称不能为空：${line}` }
-    }
-    headers[key] = val
-  }
-  return { headers }
-}
-
 function sharedNotificationFields(form: EditorFormState) {
   return {
     Id: form.id,
@@ -221,14 +210,8 @@ function sharedNotificationFields(form: EditorFormState) {
 function validatedTelegramApiBaseUrl(raw: string): string | undefined {
   const value = raw.trim()
   if (!value) return DEFAULT_TELEGRAM_API_BASE_URL
-  // URL parsing discards empty userinfo and resolves parent segments, so check the raw input first.
-  if (/[\p{Cc}\\?#]/u.test(value)) return undefined
-  const authority = /^https:\/\/([^/]+)/i.exec(value)?.[1]
-  if (!authority || authority.includes('@')) return undefined
-  if (/\/(?:\.|%2e){2}(?:\/|$)/i.test(value)) return undefined
-  const parsed = parseApiBaseUrl(value)
-  if (!parsed || parsed.protocol !== 'https:' || !parsed.hostname || parsed.search || parsed.hash) return undefined
-  return parsed.href.replace(/\/+$/, '')
+  const parsed = parseOutboundUrl(value, { protocols: ['https:'], rejectDotDot: true })
+  return parsed ? parsed.href.replace(/\/+$/, '') : undefined
 }
 
 function telegramId(value: string, kind: 'chat' | 'topic'): string | undefined {
@@ -307,15 +290,21 @@ function buildTelegramPayload(form: EditorFormState): PayloadResult {
 export function buildNotificationPayload(form: EditorFormState): PayloadResult {
   const telegram = form.notifierKey === TELEGRAM_NOTIFIER_KEY
   const url = form.url.trim()
-  if (!telegram && !url) return { error: '请填写目标 URL' }
-  if (!telegram && !/^https?:\/\//i.test(url)) {
-    return { error: '目标 URL 必须以 http:// 或 https:// 开头' }
+  if (!telegram) {
+    if (!url) return { error: '请填写目标 URL' }
+    if (parseOutboundOrigin(url, { allowEmpty: false, allowQuery: true }) === null) {
+      return { error: '目标 URL 必须为有效的 http:// 或 https:// 地址，不能包含用户信息、片段或控制字符' }
+    }
   }
   if (form.deviceIds.some(id => !id.trim())) return { error: '设备 ID 不能为空，请填写或明确移除该限制' }
   if (telegram) return buildTelegramPayload(form)
 
-  const parsedHeaders = form.clearCustomHeaders ? {} : parseHeadersText(form.headersText)
+  const parsedHeaders = form.clearCustomHeaders ? { headers: {} } : parseCustomHeadersText(form.headersText)
   if (parsedHeaders.error) return { error: parsedHeaders.error }
+  const hasReplacementHeaders = Object.keys(parsedHeaders.headers).length > 0
+  if (isWebhookUrlChangedWithHeaders(form) && !form.clearCustomHeaders && !hasReplacementHeaders) {
+    return { error: '修改目标 URL 后不能沿用已配置的自定义请求头，请重新填写请求头或勾选清空选项' }
+  }
 
   const payload: UserNotificationInfo = {
     NotifierKey: WEBHOOK_NOTIFIER_KEY,
@@ -328,7 +317,7 @@ export function buildNotificationPayload(form: EditorFormState): PayloadResult {
   }
   if (form.clearCustomHeaders) {
     payload.ClearCustomHeaders = true
-  } else if (parsedHeaders.headers && Object.keys(parsedHeaders.headers).length > 0) {
+  } else if (hasReplacementHeaders) {
     payload.CustomHeaders = parsedHeaders.headers
   }
   return { payload }

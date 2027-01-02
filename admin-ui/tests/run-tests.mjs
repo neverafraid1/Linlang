@@ -7,6 +7,20 @@ import { fileURLToPath } from 'node:url'
 const adminUiDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'linlang-admin-tests-'))
 
+function collectTestFiles(dir) {
+  if (!fs.existsSync(dir)) return []
+  const found = []
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      found.push(...collectTestFiles(fullPath))
+    } else if (entry.isFile() && entry.name.endsWith('.test.js')) {
+      found.push(fullPath)
+    }
+  }
+  return found
+}
+
 function runTests() {
   // Emit compiled ES modules into an isolated temp directory while running full strict type checks.
   const tscBin = path.join(adminUiDir, 'node_modules', '.bin', 'tsc')
@@ -19,12 +33,10 @@ function runTests() {
   }
 
   fs.writeFileSync(path.join(outDir, 'package.json'), JSON.stringify({ type: 'module' }))
-  const compiledTestsDir = path.join(outDir, 'tests')
-  const testFiles = fs
-    .readdirSync(compiledTestsDir)
-    .filter(name => name.endsWith('.test.js'))
-    .sort()
-    .map(name => path.join(compiledTestsDir, name))
+  const testFiles = [
+    ...collectTestFiles(path.join(outDir, 'tests')),
+    ...collectTestFiles(path.join(outDir, 'src')),
+  ].sort()
 
   if (testFiles.length === 0) {
     console.error('No compiled test files found')

@@ -26,6 +26,12 @@ import { Select } from '../components/ui/select'
 import { Switch, SwitchRow } from '../components/ui/switch'
 import { getCachedView, invalidateViewCache, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
+import {
+  enhancementNumericFields,
+  validateEnhancementNumbers,
+  type EnhancementNumericDraft,
+  type EnhancementNumericKey,
+} from './enhancementsLogic'
 
 type SectionId = 'concurrency' | 'mediainfo' | 'search' | 'metadata' | 'markers' | 'thumbnails'
 
@@ -102,13 +108,12 @@ export default function EnhancementsPage() {
   const { toast } = useFeedback()
   const cached = getCachedView<EnhancementsPayload>(ENHANCEMENTS_CACHE_KEY)
   const [section, setSection] = useState<SectionId>('concurrency')
-  const [globalCfg, setGlobalCfg] = useState<EnhancementGlobalConfig | null>(() => cached?.Global || null)
+  const [savedGlobal, setSavedGlobal] = useState<EnhancementGlobalConfig | null>(() => cached?.Global || null)
   const [libraries, setLibraries] = useState<LibraryEnhancementEntry[]>(() => cached?.Libraries || [])
   const [loading, setLoading] = useState(!cached)
   const [saving, setSaving] = useState(false)
-  const savedGlobal = useRef(globalCfg)
   const [globalPatch, setGlobalPatch] = useState<Partial<EnhancementGlobalConfig>>({})
-  const dirtyGlobal = Object.keys(globalPatch).length > 0
+  const [rawNumbers, setRawNumbers] = useState<EnhancementNumericDraft>({})
   const [dirtyLibraryPatches, setDirtyLibraryPatches] = useState<
     Record<string, Partial<LibraryEnhancementEntry>>
   >({})
@@ -119,8 +124,18 @@ export default function EnhancementsPage() {
   const saveSeqRef = useRef(0)
   const editVersionRef = useRef(0)
   const isDirtyRef = useRef(false)
-  const isDirty = dirtyGlobal || Object.keys(dirtyLibraryPatches).length > 0
-  isDirtyRef.current = isDirty
+  const numbers = savedGlobal ? validateEnhancementNumbers(savedGlobal, rawNumbers) : null
+  const globalCfg = savedGlobal && numbers
+    ? { ...savedGlobal, ...globalPatch, ...(numbers.patch ?? {}) }
+    : savedGlobal
+  const validationErrors = numbers?.errors ?? []
+  const dirtyGlobal = Object.keys(globalPatch).length > 0 || Object.keys(numbers?.patch ?? {}).length > 0
+  const hasDraftEdits = Object.keys(globalPatch).length > 0
+    || Object.keys(rawNumbers).length > 0
+    || Object.keys(dirtyLibraryPatches).length > 0
+  const isDirty = dirtyGlobal || Object.keys(dirtyLibraryPatches).length > 0 || validationErrors.length > 0
+  const canSave = (dirtyGlobal || Object.keys(dirtyLibraryPatches).length > 0) && !saving && validationErrors.length === 0
+  isDirtyRef.current = hasDraftEdits
 
   const load = useCallback(async (force = false) => {
     const seq = ++loadSeqRef.current
@@ -134,10 +149,10 @@ export default function EnhancementsPage() {
       if (seq !== loadSeqRef.current) return
       if (editVersionRef.current !== editVersionAtStart) return
       if (!force && isDirtyRef.current) return
-      savedGlobal.current = payload.Global
-      setGlobalCfg(payload.Global)
+      setSavedGlobal(payload.Global)
       setLibraries(payload.Libraries)
       setGlobalPatch({})
+      setRawNumbers({})
       setDirtyLibraryPatches({})
       setCachedView(ENHANCEMENTS_CACHE_KEY, payload)
     } catch (reason) {
@@ -161,13 +176,17 @@ export default function EnhancementsPage() {
 
   function updateGlobal<K extends keyof EnhancementGlobalConfig>(key: K, value: EnhancementGlobalConfig[K]) {
     editVersionRef.current += 1
-    const reverted = savedGlobal.current?.[key] === value
+    const reverted = savedGlobal?.[key] === value
     setGlobalPatch(current => {
       const next = { ...current, [key]: value }
       if (reverted) delete next[key]
       return next
     })
-    setGlobalCfg(current => (current ? { ...current, [key]: value } : current))
+  }
+
+  function updateNumeric(key: EnhancementNumericKey, raw: string) {
+    editVersionRef.current += 1
+    setRawNumbers(current => ({ ...current, [key]: raw }))
   }
 
   function updateLibrary(id: string, patch: Partial<LibraryEnhancementEntry>) {
@@ -193,17 +212,23 @@ export default function EnhancementsPage() {
 
   async function handleSave(event: FormEvent) {
     event.preventDefault()
-    if (!globalCfg || !isDirty || saving) return
+    if (!savedGlobal || !numbers || saving) return
+    if (numbers.errors.length > 0 || !numbers.patch) {
+      toast.error(numbers.errors.join('；'))
+      return
+    }
+    const mergedGlobalPatch = { ...globalPatch, ...numbers.patch }
+    const patchEntries = Object.entries(dirtyLibraryPatches)
+    if (Object.keys(mergedGlobalPatch).length === 0 && patchEntries.length === 0) return
     setSaving(true)
     setError('')
     const saveSeq = ++saveSeqRef.current
     const editVersionAtSave = ++editVersionRef.current
     try {
       const payload: EnhancementsPatch = {}
-      if (dirtyGlobal) {
-        payload.Global = globalPatch
+      if (Object.keys(mergedGlobalPatch).length > 0) {
+        payload.Global = mergedGlobalPatch
       }
-      const patchEntries = Object.entries(dirtyLibraryPatches)
       if (patchEntries.length > 0) {
         payload.Libraries = patchEntries.map(([Id, patch]) => ({ Id, ...patch }))
       }
@@ -211,10 +236,10 @@ export default function EnhancementsPage() {
       invalidateViewCache([ENHANCEMENTS_CACHE_KEY, 'page:libraries', 'page:media:', 'page:home'])
       if (saveSeq !== saveSeqRef.current) return
       if (editVersionRef.current === editVersionAtSave) {
-        savedGlobal.current = saved.Global
-        setGlobalCfg(saved.Global)
+        setSavedGlobal(saved.Global)
         setLibraries(saved.Libraries)
         setGlobalPatch({})
+        setRawNumbers({})
         setDirtyLibraryPatches({})
         setCachedView(ENHANCEMENTS_CACHE_KEY, saved)
       }
@@ -259,7 +284,7 @@ export default function EnhancementsPage() {
   }
 
   if (loading && !globalCfg) return <LoadingState />
-  if (!globalCfg) return <AlertBanner tone="error">{error || '媒体增强不可用'}</AlertBanner>
+  if (!globalCfg || !numbers) return <AlertBanner tone="error">{error || '媒体增强不可用'}</AlertBanner>
 
   const tvLibraries = libraries.filter(lib => lib.CollectionType === 'tvshows')
 
@@ -273,6 +298,7 @@ export default function EnhancementsPage() {
       />
 
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
+      {validationErrors.length > 0 && <AlertBanner tone="error">{validationErrors.join('；')}</AlertBanner>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,780px)] gap-6 items-start">
         <SectionNav items={SECTIONS} value={section} onChange={setSection} />
@@ -284,29 +310,29 @@ export default function EnhancementsPage() {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <Field label="媒体探测并发数" hint="全局共享，范围 1–16">
                   <NumericInput
-                    min={1}
-                    max={16}
-                    fallback={1}
-                    value={globalCfg.MediaInfoConcurrency}
-                    onValueChange={value => updateGlobal('MediaInfoConcurrency', value)}
+                    aria-label={enhancementNumericFields.MediaInfoConcurrency.label}
+                    min={enhancementNumericFields.MediaInfoConcurrency.min}
+                    max={enhancementNumericFields.MediaInfoConcurrency.max}
+                    value={numbers.values.MediaInfoConcurrency}
+                    onDraftChange={raw => updateNumeric('MediaInfoConcurrency', raw)}
                   />
                 </Field>
                 <Field label="元数据刮削并发数" hint="全局共享，范围 1–16">
                   <NumericInput
-                    min={1}
-                    max={16}
-                    fallback={1}
-                    value={globalCfg.MetadataScrapeConcurrency}
-                    onValueChange={value => updateGlobal('MetadataScrapeConcurrency', value)}
+                    aria-label={enhancementNumericFields.MetadataScrapeConcurrency.label}
+                    min={enhancementNumericFields.MetadataScrapeConcurrency.min}
+                    max={enhancementNumericFields.MetadataScrapeConcurrency.max}
+                    value={numbers.values.MetadataScrapeConcurrency}
+                    onDraftChange={raw => updateNumeric('MetadataScrapeConcurrency', raw)}
                   />
                 </Field>
                 <Field label="片头 / 缩略图并发数" hint="FFmpeg 后台分析，范围 1–4">
                   <NumericInput
-                    min={1}
-                    max={4}
-                    fallback={1}
-                    value={globalCfg.MarkerDetectionConcurrency}
-                    onValueChange={value => updateGlobal('MarkerDetectionConcurrency', value)}
+                    aria-label={enhancementNumericFields.MarkerDetectionConcurrency.label}
+                    min={enhancementNumericFields.MarkerDetectionConcurrency.min}
+                    max={enhancementNumericFields.MarkerDetectionConcurrency.max}
+                    value={numbers.values.MarkerDetectionConcurrency}
+                    onDraftChange={raw => updateNumeric('MarkerDetectionConcurrency', raw)}
                   />
                 </Field>
               </div>
@@ -348,15 +374,14 @@ export default function EnhancementsPage() {
                         ]}
                       />
                     </Field>
-                    {globalCfg.ExtractRemoteStrmMediaInfo && (
+                    {(globalCfg.ExtractRemoteStrmMediaInfo || Boolean(numbers.fieldErrors.RemoteStrmProbeIntervalMs)) && (
                       <Field label="远程 STRM 探测间隔（毫秒）" hint="两次远端请求之间的最小间隔，防止网盘触发风控">
                         <NumericInput
-                          min={0}
-                          max={60000}
-                          step={100}
-                          fallback={0}
-                          value={globalCfg.RemoteStrmProbeIntervalMs}
-                          onValueChange={value => updateGlobal('RemoteStrmProbeIntervalMs', value)}
+                          aria-label={enhancementNumericFields.RemoteStrmProbeIntervalMs.label}
+                          min={enhancementNumericFields.RemoteStrmProbeIntervalMs.min}
+                          max={enhancementNumericFields.RemoteStrmProbeIntervalMs.max}
+                          value={numbers.values.RemoteStrmProbeIntervalMs}
+                          onDraftChange={raw => updateNumeric('RemoteStrmProbeIntervalMs', raw)}
                         />
                       </Field>
                     )}
@@ -450,11 +475,11 @@ export default function EnhancementsPage() {
                     className="max-w-xs"
                   >
                     <NumericInput
-                      min={1}
-                      max={90}
-                      fallback={14}
-                      value={globalCfg.EpisodeCatchUpLookbackDays ?? 14}
-                      onValueChange={value => updateGlobal('EpisodeCatchUpLookbackDays', value)}
+                      aria-label={enhancementNumericFields.EpisodeCatchUpLookbackDays.label}
+                      min={enhancementNumericFields.EpisodeCatchUpLookbackDays.min}
+                      max={enhancementNumericFields.EpisodeCatchUpLookbackDays.max}
+                      value={numbers.values.EpisodeCatchUpLookbackDays}
+                      onDraftChange={raw => updateNumeric('EpisodeCatchUpLookbackDays', raw)}
                     />
                   </Field>
                 </div>
@@ -579,7 +604,7 @@ export default function EnhancementsPage() {
 
           <div className="sticky bottom-0 -mb-6 flex items-center justify-end gap-3 border-t border-line bg-canvas/95 pt-3 pb-6 backdrop-blur-sm">
             {isDirty && <span className="text-xs text-ink-muted">有未保存的更改</span>}
-            <Button type="submit" variant="primary" disabled={saving || !isDirty}>
+            <Button type="submit" variant="primary" disabled={!canSave}>
               {saving ? '保存中...' : '保存更改'}
             </Button>
           </div>

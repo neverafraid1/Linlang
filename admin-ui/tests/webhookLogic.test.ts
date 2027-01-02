@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildNotificationPayload, compactUserId, emptyEditor, fromNotificationInfo, toggleWebhookUser, webhookScope,
-  emptyTelegramEditor, isTelegramApiBaseUrlChanged, isTelegramNotifier, normalizeTelegramApiBaseUrl,
-  normalizeTelegramImageMode, switchEditorChannel, TELEGRAM_RECOMMENDED_EVENTS, WEBHOOK_DEFAULT_EVENTS,
-  type EditorFormState,
+  buildNotificationPayload, compactUserId, emptyEditor, fromNotificationInfo, isWebhookUrlChangedWithHeaders,
+  toggleWebhookUser, webhookScope, emptyTelegramEditor, isTelegramApiBaseUrlChanged, isTelegramNotifier,
+  normalizeTelegramApiBaseUrl, normalizeTelegramImageMode, switchEditorChannel, TELEGRAM_RECOMMENDED_EVENTS,
+  WEBHOOK_DEFAULT_EVENTS, type EditorFormState,
 } from '../src/pages/webhookLogic.js'
 
 const known = 'ABCDEF00-0000-0000-0000-000000000001'
@@ -106,6 +106,56 @@ test('Webhook payloads retain format and write-only header behavior without Tele
   const cleared = validPayload({ ...form, headersText: 'broken', clearCustomHeaders: true })
   assert.equal(cleared.ClearCustomHeaders, true)
   assert.equal('CustomHeaders' in cleared, false)
+})
+
+test('Webhook custom headers reject invalid names, empty values, exact and case-insensitive duplicates', () => {
+  const form = { ...emptyEditor(), url: 'https://example.org/hook?token=ok' }
+  expectError({ ...form, headersText: 'Invalid Name: secret' }, '第 1 行请求头格式错误')
+  expectError({ ...form, headersText: 'X-Empty:   ' }, '第 1 行请求头格式错误')
+  expectError({ ...form, headersText: 'X-Token: first\nX-Token: second' }, '第 2 行请求头名称重复')
+  expectError({ ...form, headersText: 'Authorization: Bearer a\nx-custom: 1\nauthorization: Bearer b' }, '第 3 行请求头名称重复')
+  const { error } = buildNotificationPayload({ ...form, headersText: 'X-Secret: top-secret-val\nx-secret: leak-check' })
+  assert.ok(error && !error.includes('top-secret-val') && !error.includes('leak-check'))
+  for (const badUrl of [
+    'https://user:pass@example.org/hook',
+    'https://@example.org/hook',
+    'https://example.org/hook#frag',
+    'https://example.org/a\\b',
+    'https://example.org/a\nb',
+  ]) {
+    expectError({ ...form, url: badUrl }, '目标 URL 必须')
+  }
+})
+
+test('Webhook URL changes with existing headers require explicit clear or replacement headers', () => {
+  const form = fromNotificationInfo({
+    ...entry,
+    Id: 'hook-2',
+    CustomHeaderNames: ['Authorization', 'X-Webhook-Secret'],
+    Options: { Url: 'https://example.org/hook', EnableMultipartFormData: 'true' },
+  })
+  assert.equal(form.originalUrl, 'https://example.org/hook')
+  assert.equal(isWebhookUrlChangedWithHeaders(form), false)
+  assert.equal(isWebhookUrlChangedWithHeaders({ ...form, url: '  https://example.org/hook  ' }), false)
+  assert.ok(validPayload({ ...form, url: '  https://example.org/hook  ' }))
+
+  const changed = { ...form, url: 'https://other.example.org/hook' }
+  assert.equal(isWebhookUrlChangedWithHeaders(changed), true)
+  expectError(changed, '修改目标 URL 后不能沿用')
+  expectError({ ...changed, headersText: '  \n\t  ' }, '修改目标 URL 后不能沿用')
+
+  const replaced = validPayload({ ...changed, headersText: 'Authorization: Bearer new-token' })
+  assert.deepEqual(replaced.CustomHeaders, { Authorization: 'Bearer new-token' })
+  assert.equal('ClearCustomHeaders' in replaced, false)
+
+  const cleared = validPayload({ ...changed, clearCustomHeaders: true })
+  assert.equal(cleared.ClearCustomHeaders, true)
+  assert.equal('CustomHeaders' in cleared, false)
+
+  // Endpoints without existing headers can change URL freely without supplying headers.
+  const noHeaders = fromNotificationInfo({ ...entry, Id: 'hook-3', CustomHeaderNames: [] })
+  assert.equal(isWebhookUrlChangedWithHeaders({ ...noHeaders, url: 'https://other.example.org/hook' }), false)
+  assert.equal(validPayload({ ...noHeaders, url: 'https://other.example.org/hook' }).Options.Url, 'https://other.example.org/hook')
 })
 
 test('Telegram defaults match the notification catalog and use fresh event lists', () => {

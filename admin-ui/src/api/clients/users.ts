@@ -62,8 +62,12 @@ export const usersClient = {
   },
 
   // 用户
-  async getUsers(startIndex = 0, limit = 50): Promise<{ Items: User[]; TotalRecordCount: number }> {
-    return requestJson('GET', `/Users/Query${queryString({ StartIndex: startIndex, Limit: limit })}`)
+  async getUsers(
+    startIndex = 0,
+    limit = 50,
+    signal?: AbortSignal,
+  ): Promise<{ Items: User[]; TotalRecordCount: number }> {
+    return requestJson('GET', `/Users/Query${queryString({ StartIndex: startIndex, Limit: limit })}`, undefined, signal)
   },
 
   async getUser(id: string): Promise<User> {

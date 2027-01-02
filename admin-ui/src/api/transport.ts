@@ -89,7 +89,7 @@ export async function requestJson<T>(
 }
 
 export function noBody<T>(method: 'GET' | 'POST' | 'DELETE', path: string) {
-  return async () => requestJson<T>(method, path)
+  return async (signal?: AbortSignal) => requestJson<T>(method, path, undefined, signal)
 }
 
 export function postBody<B, T>(path: string) {

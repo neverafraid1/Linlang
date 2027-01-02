@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { draftOf, editDraft, isConfigStale, originOf, testPayload, updatePayload } from '../src/pages/posterizarrLogic.js'
+import {
+  draftOf, editDraft, isConfigStale, originOf, POSTERIZARR_TIMEOUT_MAX_MS, POSTERIZARR_TIMEOUT_MIN_MS,
+  testPayload, updatePayload, validatePosterizarrTimeout,
+} from '../src/pages/posterizarrLogic.js'
 import { AVAILABLE_IMAGE_FETCHERS, DEFAULT_IMAGE_FETCHERS } from '../src/types/library.js'
 
 const base = {
@@ -57,4 +60,21 @@ test('isConfigStale detects concurrent changes across all persisted config field
   assert.equal(isConfigStale(base, { ...base, EnableWsSync: true }), true)
   assert.equal(isConfigStale(base, { ...base, Enabled: false }), true)
   assert.equal(isConfigStale(base, { ...base, HasApiKey: false }), true)
+})
+
+test('Posterizarr timeout uses string drafts and fails closed on invalid or out-of-range values', () => {
+  const draft = draftOf(base)
+  assert.equal(draft.TimeoutMs, '5000')
+  for (const raw of [String(POSTERIZARR_TIMEOUT_MIN_MS), '5000', String(POSTERIZARR_TIMEOUT_MAX_MS)]) {
+    assert.equal(validatePosterizarrTimeout(raw).error, null)
+    const edited = editDraft(draft, { TimeoutMs: raw })
+    assert.equal(testPayload(base, edited).TimeoutMs, Number(raw))
+    assert.equal(updatePayload(base, edited).TimeoutMs, Number(raw))
+  }
+  for (const raw of ['', ' ', '999', '30001', '-1000', '1500.5', 'abc', '1e4']) {
+    assert.ok(validatePosterizarrTimeout(raw).error?.includes('超时'))
+    const edited = editDraft(draft, { TimeoutMs: raw })
+    assert.throws(() => testPayload(base, edited), /超时/)
+    assert.throws(() => updatePayload(base, edited), /超时/)
+  }
 })

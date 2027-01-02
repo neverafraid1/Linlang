@@ -27,7 +27,8 @@ export function Select({
   className?: string
   'aria-label'?: string
 }) {
-  const internalValue = value === '' ? EMPTY_SENTINEL : value
+  const hasEmptyOption = options.some(option => option.value === '')
+  const internalValue = value === '' && hasEmptyOption ? EMPTY_SENTINEL : value
   const normalizedOptions = value !== '' && !options.some(option => option.value === value)
     ? [{ value, label: value }, ...options]
     : options
@@ -35,7 +36,7 @@ export function Select({
   return (
     <SelectPrimitive.Root
       value={internalValue}
-      onValueChange={next => onValueChange(next === EMPTY_SENTINEL ? '' : next)}
+      onValueChange={next => onValueChange(hasEmptyOption && next === EMPTY_SENTINEL ? '' : next)}
       disabled={disabled}
     >
       <SelectPrimitive.Trigger
@@ -65,7 +66,7 @@ export function Select({
         >
           <SelectPrimitive.Viewport className="max-h-64 overflow-y-auto">
             {normalizedOptions.map(option => {
-              const itemVal = option.value === '' ? EMPTY_SENTINEL : option.value
+              const itemVal = hasEmptyOption && option.value === '' ? EMPTY_SENTINEL : option.value
               return (
                 <SelectPrimitive.Item
                   key={itemVal}

@@ -8,7 +8,10 @@ import { AlertBanner, Badge, LoadingState, PageHeader, SectionCard } from '../co
 import { Switch, SwitchRow } from '../components/ui/switch'
 import { formatDateTime } from '../lib/format'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
-import { draftOf, editDraft, isConfigStale, originOf, testPayload, updatePayload, type Draft } from './posterizarrLogic'
+import {
+  draftOf, editDraft, isConfigStale, originOf, POSTERIZARR_TIMEOUT_MAX_MS, POSTERIZARR_TIMEOUT_MIN_MS,
+  testPayload, updatePayload, validatePosterizarrTimeout, type Draft,
+} from './posterizarrLogic'
 
 const statusText = { disabled: '已停用', disconnected: '连接断开', connecting: '正在连接', connected: '已连接' }
 const client = api.posterizarr
@@ -100,7 +103,9 @@ export default function PosterizarrPage() {
   const draft = form?.draft ?? draftOf(live)
   const changed = originOf(draft.ServerUrl) !== originOf(base.ServerUrl)
   const stale = isConfigStale(base, live)
-  const invalid = originOf(draft.ServerUrl) === null || (draft.Enabled && !draft.ServerUrl.trim())
+  const urlInvalid = originOf(draft.ServerUrl) === null || (draft.Enabled && !draft.ServerUrl.trim())
+  const timeoutValidation = validatePosterizarrTimeout(draft.TimeoutMs)
+  const invalid = urlInvalid || timeoutValidation.value === null
   const clearing = base.HasApiKey && !draft.ApiKey.trim() && (draft.ClearApiKey || changed)
 
   function edit(fields: Partial<Draft>) {
@@ -171,7 +176,7 @@ export default function PosterizarrPage() {
               <p className="text-sm text-ink-muted">在「媒体库 → 图片 → 图像获取器」中勾选 Posterizarr，拖动调整获取顺序。每种媒体类型需单独启用。</p>
               <div className="grid items-start gap-5 md:grid-cols-2">
                 <div className="space-y-4">
-                  <Field label="服务器地址" hint={invalid ? '请输入有效的 HTTP 或 HTTPS 地址，地址中不能含密钥或查询参数。' : undefined}>
+                  <Field label="服务器地址" hint={urlInvalid ? '请输入有效的 HTTP 或 HTTPS 地址，地址中不能含密钥或查询参数。' : undefined}>
                     <Input type="url" aria-label="服务器地址" autoComplete="off" placeholder="https://poster.example"
                       required={draft.Enabled} value={draft.ServerUrl} onChange={e => edit({ ServerUrl: e.target.value })} />
                   </Field>
@@ -185,7 +190,13 @@ export default function PosterizarrPage() {
                     </div>
                   </Field>
                   <Field label="超时（毫秒）">
-                    <NumericInput aria-label="超时" min={1000} max={30000} value={draft.TimeoutMs} onValueChange={TimeoutMs => edit({ TimeoutMs })} />
+                    <NumericInput
+                      aria-label="超时"
+                      min={POSTERIZARR_TIMEOUT_MIN_MS}
+                      max={POSTERIZARR_TIMEOUT_MAX_MS}
+                      value={draft.TimeoutMs}
+                      onDraftChange={TimeoutMs => edit({ TimeoutMs })}
+                    />
                   </Field>
                 </div>
                 <div className="space-y-4">

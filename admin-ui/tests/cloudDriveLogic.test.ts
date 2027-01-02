@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildCloudDriveUpdate, cloudDriveConflict, cloudDriveNeedsSync, createCloudDriveForm,
-  editCloudDriveForm, refreshCloudDriveForm, syncCloudDriveForm,
+  buildCloudDriveUpdate, CLOUD_DRIVE_PREFETCH_MAX_MB, CLOUD_DRIVE_PREFETCH_MIN_MB, cloudDriveConflict,
+  cloudDriveNeedsSync, createCloudDriveForm, editCloudDriveForm, refreshCloudDriveForm, syncCloudDriveForm,
+  validateCloudDrivePrefetch,
 } from '../src/pages/cloudDriveLogic.js'
 import { api, ApiError } from '../src/api.js'
 
@@ -85,5 +86,18 @@ test('both HTTP operations send the saved origin and preserve a server conflict 
     assert.deepEqual(paths, ['/Linlang/CloudDrive/Config', '/Linlang/CloudDrive/Test'])
   } finally {
     globalThis.fetch = fetchBefore
+  }
+})
+
+test('CloudDrive prefetch head size validates string drafts fail-closed and parses valid integers', () => {
+  for (const raw of [String(CLOUD_DRIVE_PREFETCH_MIN_MB), '32', String(CLOUD_DRIVE_PREFETCH_MAX_MB)]) {
+    assert.equal(validateCloudDrivePrefetch(raw).error, null)
+    const edited = editCloudDriveForm(createCloudDriveForm(saved), draft => ({ ...draft, PrefetchHeadMegabytes: raw }))
+    assert.equal(buildCloudDriveUpdate(edited).PrefetchHeadMegabytes, Number(raw))
+  }
+  for (const raw of ['', '   ', '0', '257', '-1', '12.5', 'abc', '1e2']) {
+    assert.ok(validateCloudDrivePrefetch(raw).error?.includes('起播预热大小'))
+    const edited = editCloudDriveForm(createCloudDriveForm(saved), draft => ({ ...draft, PrefetchHeadMegabytes: raw }))
+    assert.throws(() => buildCloudDriveUpdate(edited), /起播预热大小/)
   }
 })

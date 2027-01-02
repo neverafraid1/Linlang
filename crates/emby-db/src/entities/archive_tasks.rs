@@ -94,7 +94,7 @@ pub enum Relation {
         on_update = "NoAction",
         on_delete = "Restrict"
     )]
-    ArchiveQualityProfiles1,
+    ArchiveQualityProfiles2,
     #[sea_orm(
         belongs_to = "super::archive_quality_profiles::Entity",
         from = "Column::TvProfileId",
@@ -102,7 +102,7 @@ pub enum Relation {
         on_update = "NoAction",
         on_delete = "Restrict"
     )]
-    ArchiveQualityProfiles2,
+    ArchiveQualityProfiles1,
     #[sea_orm(
         belongs_to = "super::libraries::Entity",
         from = "Column::DefaultLibraryId",

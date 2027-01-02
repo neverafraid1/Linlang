@@ -11,13 +11,6 @@ export function parseLiveIntegerDraft(raw: string, min: number, max: number): nu
   return parsed
 }
 
-/** Blur uses exactly the same rules as editing. A missing value is never a policy choice. */
-export function commitNumericDraft(
-  raw: string, min: number, max: number, _legacyFallback?: number,
-): number | null {
-  return parseLiveIntegerDraft(raw, min, max)
-}
-
 export type NumericValidationResult =
   | { value: number; error: null }
   | { value: null; error: string }
@@ -28,7 +21,7 @@ export function validateNumericDraft(
   max: number,
   label?: string,
 ): NumericValidationResult {
-  const value = commitNumericDraft(raw, min, max)
+  const value = parseLiveIntegerDraft(raw, min, max)
   if (value !== null) return { value, error: null }
   const reason = `请输入 ${min} 到 ${max} 之间的整数`
   return { value: null, error: label ? `${label}：${reason}` : reason }

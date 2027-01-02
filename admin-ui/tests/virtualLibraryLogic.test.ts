@@ -8,30 +8,13 @@ import {
   formatVirtualLibrarySummary,
   normalizeExternalIdToken,
   normalizeVirtualOutputMode,
-  parseCsvTokens,
   parseExternalIdTokens,
-  parseIdTokens, parseIdTokensStrict, STRING_FILTERS, type StringFilter,
+  parseIdTokensStrict, STRING_FILTERS, type StringFilter,
   parseOptionalFloat,
   parseOptionalInt,
   virtualCollectionTypeLabel,
   virtualOutputModeLabel,
 } from '../src/pages/virtualLibraryLogic.js'
-
-test('parseCsvTokens splits ASCII and Chinese delimiters, trims, and deduplicates case-insensitively', () => {
-  assert.deepEqual(
-    parseCsvTokens(' 科幻, 悬疑，Sci-Fi、sci-fi ,  , 动画，悬疑 '),
-    ['科幻', '悬疑', 'Sci-Fi', '动画'],
-  )
-  assert.deepEqual(parseCsvTokens('   ,,, ，、 '), [])
-})
-
-test('parseIdTokens keeps only positive numeric IDs and deduplicates in order', () => {
-  assert.deepEqual(
-    parseIdTokens('1024, 2048，1024  0 -5 3.14 abc 007 4096\n2048'),
-    ['1024', '2048', '4096'],
-  )
-  assert.deepEqual(parseIdTokens('0, -1, foo'), [])
-})
 
 test('parseOptionalInt and parseOptionalFloat handle blanks, valid numbers, and malformed input', () => {
   assert.equal(parseOptionalInt(''), null)

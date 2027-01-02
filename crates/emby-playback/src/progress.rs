@@ -5,7 +5,7 @@ use std::{
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -15,7 +15,7 @@ use emby_db::{
     DbError, PgPool,
     repo::{playstate, sessions},
 };
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -84,7 +84,6 @@ struct Pending {
 #[derive(Default)]
 struct Buffer {
     entries: HashMap<String, Pending>,
-    closed: bool,
 }
 
 #[derive(Default)]
@@ -128,18 +127,14 @@ impl Buffer {
         self.entries.values().map(|entry| entry.due_at).min()
     }
 
-    fn push_at(
-        &mut self,
-        update: PlaybackProgressUpdate,
-        now: tokio::time::Instant,
-    ) -> Option<tokio::time::Instant> {
+    fn push_at(&mut self, update: PlaybackProgressUpdate, now: tokio::time::Instant) -> bool {
         if let Some(existing) = self.entries.get(&update.session_id)
             && existing.update.item_id == update.item_id
             && existing.update.version_id == update.version_id
             && Arc::ptr_eq(&existing.update.write.revoked, &update.write.revoked)
             && update.reported_at < existing.update.reported_at
         {
-            return None;
+            return false;
         }
         let due_at = self
             .entries
@@ -154,13 +149,10 @@ impl Buffer {
                 update,
             },
         );
-        Some(due_at)
+        true
     }
 
     fn accept_at(&mut self, update: PlaybackProgressUpdate, now: tokio::time::Instant) -> bool {
-        if self.closed {
-            return false;
-        }
         if self.entries.len() >= CAPACITY && !self.entries.contains_key(&update.session_id) {
             debug!(
                 session_id = %update.session_id,
@@ -168,11 +160,7 @@ impl Buffer {
             );
             return false;
         }
-        let prev_earliest = self.earliest_due();
-        let Some(due_at) = self.push_at(update, now) else {
-            return false;
-        };
-        prev_earliest.is_none_or(|earliest| due_at < earliest)
+        self.push_at(update, now)
     }
 
     fn take_due(&mut self, now: tokio::time::Instant) -> (Vec<Pending>, Vec<OwnedMutexGuard<()>>) {
@@ -263,227 +251,128 @@ async fn lock_all_for_shutdown(
     (taken, guards)
 }
 
-/// Event-driven coalescing progress buffer using exact per-session `due_at`
-/// deadlines (`sleep_until(earliest_due)`) with zero idle timer polling.
-#[derive(Default)]
-pub struct ProgressBuffer {
-    inner: StdMutex<Buffer>,
-    wake: Notify,
-    #[cfg(test)]
-    timer_wakeups: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    notify_wakeups: std::sync::atomic::AtomicUsize,
+async fn flush_taken<W, WFut, I, IFut>(
+    pending: &mut Buffer,
+    taken: Vec<Pending>,
+    guards: Vec<OwnedMutexGuard<()>>,
+    allow_retry: bool,
+    write_batch: &mut W,
+    invalidate: &I,
+) where
+    W: FnMut(Batch) -> WFut,
+    WFut: Future<Output = (Result<(), DbError>, Result<Vec<Uuid>, DbError>)>,
+    I: Fn(Vec<Uuid>) -> IFut,
+    IFut: Future<Output = ()>,
+{
+    let batch = Batch::from_entries(&taken);
+    if batch.is_empty() {
+        return;
+    }
+    let (sessions_res, resumes_res) = write_batch(batch).await;
+    if sessions_res.is_err() || resumes_res.is_err() {
+        let retry_at = tokio::time::Instant::now() + RETRY_DEFER_DURATION;
+        pending.settle_taken(
+            taken,
+            allow_retry,
+            retry_at,
+            sessions_res.as_ref().err(),
+            resumes_res.as_ref().err(),
+        );
+    }
+    drop(guards);
+    if let Ok(users) = resumes_res
+        && !users.is_empty()
+    {
+        invalidate(users).await;
+    }
 }
 
-impl ProgressBuffer {
-    pub fn new() -> Self {
-        Self::default()
+async fn drain_channel(pending: &mut Buffer, rx: &mut mpsc::Receiver<PlaybackProgressUpdate>) {
+    // After close, the remaining work is bounded by the channel capacity,
+    // including outstanding permits. Do not drop already accepted sessions.
+    rx.close();
+    while let Some(update) = rx.recv().await {
+        let _ = pending.push_at(update, tokio::time::Instant::now());
     }
+}
 
-    pub fn accept(&self, update: impl Into<PlaybackProgressUpdate>) {
-        let update = update.into();
-        let should_wake = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.accept_at(update, tokio::time::Instant::now())
-        };
-        if should_wake {
-            self.wake.notify_one();
-        }
-    }
-
-    pub fn close(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .is_empty()
-    }
-
-    pub fn earliest_due(&self) -> Option<tokio::time::Instant> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .earliest_due()
-    }
-
-    fn consume_stored_wake(&self) {
-        let notified = self.wake.notified();
-        tokio::pin!(notified);
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let _ = Future::poll(notified, &mut cx);
-    }
-
-    async fn flush_due_with<W, WFut, I, IFut>(
-        &self,
-        now: tokio::time::Instant,
-        write_batch: &mut W,
-        invalidate: &I,
-    ) where
-        W: FnMut(Batch) -> WFut,
-        WFut: Future<Output = (Result<(), DbError>, Result<Vec<Uuid>, DbError>)>,
-        I: Fn(Vec<Uuid>) -> IFut,
-        IFut: Future<Output = ()>,
-    {
-        let (taken, guards) = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take_due(now)
-        };
-        let batch = Batch::from_entries(&taken);
-        if batch.is_empty() {
-            return;
-        }
-        let (sessions_res, resumes_res) = write_batch(batch).await;
-        if sessions_res.is_err() || resumes_res.is_err() {
-            let retry_at = tokio::time::Instant::now() + RETRY_DEFER_DURATION;
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.settle_taken(
-                taken,
-                true,
-                retry_at,
-                sessions_res.as_ref().err(),
-                resumes_res.as_ref().err(),
-            );
-        }
-        drop(guards);
-        if let Ok(users) = resumes_res
-            && !users.is_empty()
-        {
-            invalidate(users).await;
-        }
-    }
-
-    async fn flush_all_with<W, WFut, I, IFut>(&self, write_batch: &mut W, invalidate: &I)
-    where
-        W: FnMut(Batch) -> WFut,
-        WFut: Future<Output = (Result<(), DbError>, Result<Vec<Uuid>, DbError>)>,
-        I: Fn(Vec<Uuid>) -> IFut,
-        IFut: Future<Output = ()>,
-    {
-        let drained: Vec<(String, Pending)> = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.closed = true;
-            guard.entries.drain().collect()
-        };
-        let (taken, guards) = lock_all_for_shutdown(drained).await;
-        let batch = Batch::from_entries(&taken);
-        if batch.is_empty() {
-            return;
-        }
-        let (sessions_res, resumes_res) = write_batch(batch).await;
-        if sessions_res.is_err() || resumes_res.is_err() {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.settle_taken(
-                taken,
-                false,
-                tokio::time::Instant::now(),
-                sessions_res.as_ref().err(),
-                resumes_res.as_ref().err(),
-            );
-        }
-        drop(guards);
-        if let Ok(users) = resumes_res
-            && !users.is_empty()
-        {
-            invalidate(users).await;
-        }
-    }
-
-    async fn run_loop_with<W, WFut, I, IFut>(
-        &self,
-        shutdown: impl Future<Output = ()>,
-        write_batch: &mut W,
-        invalidate: &I,
-    ) where
-        W: FnMut(Batch) -> WFut,
-        WFut: Future<Output = (Result<(), DbError>, Result<Vec<Uuid>, DbError>)>,
-        I: Fn(Vec<Uuid>) -> IFut,
-        IFut: Future<Output = ()>,
-    {
-        tokio::pin!(shutdown);
-        loop {
-            self.consume_stored_wake();
-            let notified = self.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let Some(earliest_due) = self.earliest_due() else {
-                tokio::select! {
-                    biased;
-                    _ = &mut shutdown => break,
-                    _ = &mut notified => {
-                        #[cfg(test)]
-                        self.notify_wakeups.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                }
-            };
-
+async fn run_with<W, WFut, I, IFut>(
+    mut rx: mpsc::Receiver<PlaybackProgressUpdate>,
+    shutdown: impl Future<Output = ()>,
+    mut write_batch: W,
+    invalidate: I,
+    #[cfg(test)] timer_wakeups: Option<&std::sync::atomic::AtomicUsize>,
+) where
+    W: FnMut(Batch) -> WFut,
+    WFut: Future<Output = (Result<(), DbError>, Result<Vec<Uuid>, DbError>)>,
+    I: Fn(Vec<Uuid>) -> IFut,
+    IFut: Future<Output = ()>,
+{
+    let mut pending = Buffer::default();
+    tokio::pin!(shutdown);
+    loop {
+        let earliest_due = pending.earliest_due();
+        if let Some(due) = earliest_due {
             let now = tokio::time::Instant::now();
-            if earliest_due <= now {
-                self.flush_due_with(now, write_batch, invalidate).await;
+            if due <= now {
+                let (taken, guards) = pending.take_due(now);
+                flush_taken(
+                    &mut pending,
+                    taken,
+                    guards,
+                    true,
+                    &mut write_batch,
+                    &invalidate,
+                )
+                .await;
                 continue;
             }
+        }
 
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => break,
-                _ = tokio::time::sleep_until(earliest_due) => {
-                    #[cfg(test)]
-                    self.timer_wakeups.fetch_add(1, Ordering::Relaxed);
-                    self.flush_due_with(tokio::time::Instant::now(), write_batch, invalidate)
-                        .await;
+        let wait_until_due = async {
+            match earliest_due {
+                Some(due) => tokio::time::sleep_until(due).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            maybe_update = rx.recv() => {
+                let Some(update) = maybe_update else { break };
+                let _ = pending.accept_at(update, tokio::time::Instant::now());
+            }
+            () = wait_until_due => {
+                #[cfg(test)]
+                if let Some(counter) = timer_wakeups {
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
-                _ = &mut notified => {
-                    #[cfg(test)]
-                    self.notify_wakeups.fetch_add(1, Ordering::Relaxed);
-                }
+                let (taken, guards) = pending.take_due(tokio::time::Instant::now());
+                flush_taken(
+                    &mut pending,
+                    taken,
+                    guards,
+                    true,
+                    &mut write_batch,
+                    &invalidate,
+                )
+                .await;
             }
         }
     }
-
-    async fn drain_channel(&self, rx: &mut mpsc::Receiver<PlaybackProgressUpdate>) {
-        // After close, the remaining work is bounded by the channel capacity,
-        // including outstanding permits. Do not drop already accepted sessions.
-        rx.close();
-        while let Some(update) = rx.recv().await {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.push_at(update, tokio::time::Instant::now());
-        }
-    }
-
-    /// Run the exact-deadline flush loop until `shutdown` resolves, then close
-    /// intake and perform one final flush without rescheduling.
-    pub async fn run<F: Future<Output = ()> + Send>(
-        &self,
-        pool: &PgPool,
-        shutdown: impl Future<Output = ()>,
-        invalidate: impl Fn(Vec<Uuid>) -> F,
-    ) {
-        let mut writer = |batch: Batch| async move {
-            // Both repository functions short-circuit empty input without querying.
-            let sessions_res = sessions::update_now_playing_positions_batch(pool, &batch.sessions)
-                .await
-                .map(|_| ());
-            let resumes_res = playstate::record_playback_progress_batch(pool, &batch.resumes).await;
-            (sessions_res, resumes_res)
-        };
-        self.run_loop_with(shutdown, &mut writer, &invalidate).await;
-        self.flush_all_with(&mut writer, &invalidate).await;
-    }
+    drain_channel(&mut pending, &mut rx).await;
+    let drained: Vec<(String, Pending)> = pending.entries.drain().collect();
+    let (taken, guards) = lock_all_for_shutdown(drained).await;
+    flush_taken(
+        &mut pending,
+        taken,
+        guards,
+        false,
+        &mut write_batch,
+        &invalidate,
+    )
+    .await;
 }
 
 /// Stagger writes across `1..=FLUSH_INTERVAL_SECS` exact `due_at` deadlines
@@ -491,36 +380,27 @@ impl ProgressBuffer {
 /// sends, and performs one final flush without rescheduling.
 pub async fn run<F: Future<Output = ()> + Send>(
     pool: &PgPool,
-    mut rx: mpsc::Receiver<PlaybackProgressUpdate>,
+    rx: mpsc::Receiver<PlaybackProgressUpdate>,
     shutdown: impl Future<Output = ()>,
     invalidate: impl Fn(Vec<Uuid>) -> F,
 ) {
-    let buffer = ProgressBuffer::new();
-    let mut writer = |batch: Batch| async move {
+    let writer = |batch: Batch| async move {
+        // Both repository functions short-circuit empty input without querying.
         let sessions_res = sessions::update_now_playing_positions_batch(pool, &batch.sessions)
             .await
             .map(|_| ());
         let resumes_res = playstate::record_playback_progress_batch(pool, &batch.resumes).await;
         (sessions_res, resumes_res)
     };
-    tokio::pin!(shutdown);
-    let stop_loop = async {
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => break,
-                maybe_update = rx.recv() => {
-                    let Some(update) = maybe_update else { break };
-                    buffer.accept(update);
-                }
-            }
-        }
-    };
-    buffer
-        .run_loop_with(stop_loop, &mut writer, &invalidate)
-        .await;
-    buffer.drain_channel(&mut rx).await;
-    buffer.flush_all_with(&mut writer, &invalidate).await;
+    run_with(
+        rx,
+        shutdown,
+        writer,
+        invalidate,
+        #[cfg(test)]
+        None,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -733,15 +613,14 @@ mod tests {
         let (tx, mut rx) = channel();
         tx.send(update("a", 1).into()).await.unwrap();
         let permit = tx.reserve().await.unwrap();
-        let buffer = ProgressBuffer::new();
-        let mut drain = Box::pin(buffer.drain_channel(&mut rx));
+        let mut pending = Buffer::default();
+        let mut drain = Box::pin(drain_channel(&mut pending, &mut rx));
         assert!(futures_util::poll!(&mut drain).is_pending());
         assert!(tx.is_closed());
         permit.send(update("a", 2).into());
         drain.await;
-        let guard = buffer.inner.lock().unwrap();
         assert_eq!(
-            Batch::from_entries(guard.entries.values()).sessions,
+            Batch::from_entries(pending.entries.values()).sessions,
             [("a".to_string(), 10, 2)]
         );
     }
@@ -756,14 +635,16 @@ mod tests {
         let t3 = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(30);
         let mut pending = Buffer::default();
 
-        pending.accept_at(
-            PlaybackProgress {
-                write: write.clone(),
-                reported_at: t2,
-                ..update("s", 500)
-            }
-            .into(),
-            now,
+        assert!(
+            pending.accept_at(
+                PlaybackProgress {
+                    write: write.clone(),
+                    reported_at: t2,
+                    ..update("s", 500)
+                }
+                .into(),
+                now,
+            )
         );
         let initial_due = pending.entries["s"].due_at;
         // Out-of-order older heartbeat (t1 < t2) is ignored.
@@ -784,9 +665,9 @@ mod tests {
         );
 
         // Seeking backward (500 -> 100) with newer timestamp t3 is accepted
-        // without resetting `due_at` or requesting an extra wakeup.
+        // without resetting `due_at`.
         assert!(
-            !pending.accept_at(
+            pending.accept_at(
                 PlaybackProgress {
                     write,
                     reported_at: t3,
@@ -805,18 +686,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn progress_buffer_eliminates_1s_idle_ticks_and_coalesces_30s_window_in_single_wakeup() {
+        use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
+        use tokio::sync::Notify;
+
         type FlushedSessionBatches = Vec<Vec<(String, i64, i64)>>;
-        let buffer = Arc::new(ProgressBuffer::new());
+        let (tx, rx) = channel();
+        let timer_wakeups = Arc::new(AtomicUsize::new(0));
         let flushed: Arc<StdMutex<FlushedSessionBatches>> = Arc::default();
         let flushed_notify = Arc::new(Notify::new());
         let (shut_tx, mut shut_rx) = tokio::sync::watch::channel(false);
 
         let worker = tokio::spawn({
-            let buffer = Arc::clone(&buffer);
+            let timer_wakeups = Arc::clone(&timer_wakeups);
             let flushed = Arc::clone(&flushed);
             let flushed_notify = Arc::clone(&flushed_notify);
             async move {
-                let mut writer = |batch: Batch| {
+                let writer = |batch: Batch| {
                     flushed.lock().unwrap().push(batch.sessions);
                     flushed_notify.notify_waiters();
                     async { (Ok(()), Ok(Vec::new())) }
@@ -829,21 +714,16 @@ mod tests {
                     }
                 };
                 let invalidate = |_users: Vec<Uuid>| async {};
-                buffer
-                    .run_loop_with(shutdown, &mut writer, &invalidate)
-                    .await;
-                buffer.flush_all_with(&mut writer, &invalidate).await;
+                run_with(rx, shutdown, writer, invalidate, Some(&timer_wakeups)).await;
             }
         });
 
-        // 1. Completely idle buffer: 0 timer wakeups and 0 notify wakeups across 1 hour.
+        // 1. Completely idle writer: 0 timer wakeups across 1 hour.
         tokio::time::advance(Duration::from_secs(3600)).await;
-        assert_eq!(buffer.timer_wakeups.load(Ordering::Relaxed), 0);
-        assert_eq!(buffer.notify_wakeups.load(Ordering::Relaxed), 0);
+        assert_eq!(timer_wakeups.load(Ordering::Relaxed), 0);
         assert!(flushed.lock().unwrap().is_empty());
 
         // 2. Single active session sending heartbeats before its staggered `due_at`:
-        //    only the initial empty -> non-empty insert notifies once; subsequent
         //    heartbeats coalesce silently and flush in 1 single timer wakeup!
         let offset = initial_offset_secs("single-session");
         let base_ts = chrono::DateTime::UNIX_EPOCH;
@@ -851,52 +731,70 @@ mod tests {
         tokio::pin!(done);
         done.as_mut().enable();
 
-        buffer.accept(PlaybackProgress {
-            reported_at: base_ts + chrono::Duration::seconds(1),
-            ..update("single-session", 100)
-        });
+        tx.send(
+            PlaybackProgress {
+                reported_at: base_ts + chrono::Duration::seconds(1),
+                ..update("single-session", 100)
+            }
+            .into(),
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
         if offset > 1 {
             tokio::time::advance(Duration::from_secs(offset - 1)).await;
-            buffer.accept(PlaybackProgress {
-                reported_at: base_ts + chrono::Duration::seconds(2),
-                ..update("single-session", 950)
-            });
+            tx.send(
+                PlaybackProgress {
+                    reported_at: base_ts + chrono::Duration::seconds(2),
+                    ..update("single-session", 950)
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
             assert_eq!(
-                buffer.timer_wakeups.load(Ordering::Relaxed),
+                timer_wakeups.load(Ordering::Relaxed),
                 0,
                 "must not wake up before exact due_at"
             );
             assert!(flushed.lock().unwrap().is_empty());
             tokio::time::advance(Duration::from_secs(1)).await;
         } else {
-            buffer.accept(PlaybackProgress {
-                reported_at: base_ts + chrono::Duration::seconds(2),
-                ..update("single-session", 950)
-            });
+            tx.send(
+                PlaybackProgress {
+                    reported_at: base_ts + chrono::Duration::seconds(2),
+                    ..update("single-session", 950)
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
             tokio::time::advance(Duration::from_secs(1)).await;
         }
         done.await;
 
         assert_eq!(
-            buffer.timer_wakeups.load(Ordering::Relaxed),
+            timer_wakeups.load(Ordering::Relaxed),
             1,
             "single session over 30s window must wake timer exactly once (not 30 times)"
-        );
-        assert_eq!(
-            buffer.notify_wakeups.load(Ordering::Relaxed),
-            1,
-            "coalesced same-session heartbeats must not re-notify the writer"
         );
         assert_eq!(
             flushed.lock().unwrap().as_slice(),
             &[vec![("single-session".to_string(), 10, 950)]]
         );
 
-        // 3. Shutdown drains any newly accepted entry immediately without waiting 30s.
-        buffer.accept(PlaybackProgress {
-            reported_at: base_ts + chrono::Duration::seconds(3),
-            ..update("single-session", 1_500)
-        });
+        // 3. Shutdown closes intake, drains queued channel messages, and flushes immediately.
+        tx.send(
+            PlaybackProgress {
+                reported_at: base_ts + chrono::Duration::seconds(3),
+                ..update("single-session", 1_500)
+            }
+            .into(),
+        )
+        .await
+        .unwrap();
         shut_tx.send(true).unwrap();
         worker.await.unwrap();
         assert_eq!(flushed.lock().unwrap().len(), 2);

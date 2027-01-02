@@ -22,11 +22,6 @@ export function createCloudDriveForm(saved: CloudDriveConfigView): CloudDriveFor
   return { saved, baseCloudDriveUrl: saved.CloudDriveUrl, draft: {} }
 }
 
-// Empty is an explicit unconfigured baseline. Invalid input has no usable origin.
-export function cloudDriveOrigin(raw: string): string | null {
-  return parseOutboundOrigin(raw)
-}
-
 export function validateCloudDrivePrefetch(raw: string) {
   return validateNumericDraft(raw, CLOUD_DRIVE_PREFETCH_MIN_MB, CLOUD_DRIVE_PREFETCH_MAX_MB, '起播预热大小（MB）')
 }
@@ -41,7 +36,7 @@ function withoutCredentials({ ApiToken, Password, ClearApiToken, ClearPassword, 
 }
 
 export function cloudDriveNeedsSync(form: CloudDriveForm) {
-  return !!form.conflict || cloudDriveOrigin(form.baseCloudDriveUrl) !== cloudDriveOrigin(form.saved.CloudDriveUrl)
+  return !!form.conflict || parseOutboundOrigin(form.baseCloudDriveUrl) !== parseOutboundOrigin(form.saved.CloudDriveUrl)
 }
 
 export function editCloudDriveForm(
@@ -50,8 +45,8 @@ export function editCloudDriveForm(
 ): CloudDriveForm {
   if (cloudDriveNeedsSync(form)) return form
   const draft = update(form.draft)
-  const origin = cloudDriveOrigin(draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
-  const previous = cloudDriveOrigin(form.draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
+  const origin = parseOutboundOrigin(draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
+  const previous = parseOutboundOrigin(form.draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
   if (origin !== previous || !origin) {
     return { ...form, draft: withoutCredentials(draft), credentialOrigin: undefined }
   }
@@ -78,8 +73,8 @@ export function syncCloudDriveForm(form: CloudDriveForm): CloudDriveForm {
 
 export function buildCloudDriveUpdate(form: CloudDriveForm): UpdateCloudDriveConfigPayload {
   if (cloudDriveNeedsSync(form)) throw new Error('服务器的 CloudDrive2 地址已变更，请先同步最新地址')
-  const expected = cloudDriveOrigin(form.saved.CloudDriveUrl)
-  const target = cloudDriveOrigin(form.draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
+  const expected = parseOutboundOrigin(form.saved.CloudDriveUrl)
+  const target = parseOutboundOrigin(form.draft.CloudDriveUrl ?? form.saved.CloudDriveUrl)
   if (expected === null || target === null) throw new Error('请输入有效的 CloudDrive2 HTTP 或 HTTPS 服务地址')
   if ((form.draft.ApiToken || form.draft.Password) && (!target || target !== form.credentialOrigin)) {
     throw new Error('服务地址已变更，请重新填写凭据')

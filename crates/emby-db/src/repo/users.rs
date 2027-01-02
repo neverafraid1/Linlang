@@ -414,29 +414,7 @@ fn user_write_error(error: sea_orm::DbErr, name: Option<&str>) -> crate::DbError
 }
 
 /// Atomically create a user and optionally copy `user_item_data` playstate
-/// from another user in a single transaction.
-pub async fn create_with_optional_playstate_copy(
-    pool: &PgPool,
-    name: &str,
-    password_hash: &str,
-    policy: &JsonValue,
-    configuration: &JsonValue,
-    copy_playstate_from: Option<Uuid>,
-) -> DbResult<UserRow> {
-    let tx = crate::begin_tx(pool).await?;
-    let row = create_tx(
-        &tx,
-        name,
-        password_hash,
-        policy,
-        configuration,
-        copy_playstate_from,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(row)
-}
-
+/// from another user inside the caller's transaction.
 pub async fn create_tx(
     tx: &crate::DbTransaction,
     name: &str,
@@ -458,12 +436,6 @@ pub async fn create_tx(
 pub struct PasswordChange {
     pub revoked: Vec<(String, Option<String>)>,
     pub reset_removed: bool,
-}
-
-pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> DbResult<()> {
-    let tx = crate::begin_tx(pool).await?;
-    change_password_tx(&tx, id, None, password_hash, None).await?;
-    tx.commit().await
 }
 
 /// Verify the password snapshot in the write itself, then revoke every
@@ -984,19 +956,11 @@ pub async fn cover_policies_tx(
 }
 
 pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> {
-    get_policy_on(&orm_db(pool), id).await
-}
-
-pub async fn get_policy_tx(tx: &crate::DbTransaction, id: Uuid) -> DbResult<Option<JsonValue>> {
-    get_policy_on(tx.conn(), id).await
-}
-
-async fn get_policy_on(db: &impl ConnectionTrait, id: Uuid) -> DbResult<Option<JsonValue>> {
     Users::find_by_id(id)
         .select_only()
         .column(Column::Policy)
         .into_tuple::<JsonValue>()
-        .one(db)
+        .one(&orm_db(pool))
         .await
         .map_err(orm_err)
 }
@@ -1063,17 +1027,6 @@ pub async fn list_active_non_admin_cover_policies_tx(
         .into_iter()
         .map(|(user_id, policy)| CoverUserPolicy { user_id, policy })
         .collect())
-}
-
-pub async fn list_active_policies(pool: &PgPool) -> DbResult<Vec<JsonValue>> {
-    Users::find()
-        .select_only()
-        .column(Column::Policy)
-        .filter(active_user())
-        .into_tuple::<JsonValue>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)
 }
 
 pub async fn exists(pool: &PgPool, id: Uuid) -> DbResult<bool> {

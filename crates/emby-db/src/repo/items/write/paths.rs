@@ -124,52 +124,17 @@ pub(crate) fn rewrite_directory_child_path(
     }
 }
 
-#[derive(Clone, Copy)]
-enum RootAuthorization {
-    EnforceConfiguredRoots,
-    Unchecked,
-}
-
-impl RootAuthorization {
-    // Low-level catalog moves can refer to paths outside the current mounts.
-    // Both modes use the same persisted grouping policy and transaction locks.
-    fn policy(
-        self,
-        library: &Library,
-        old: &str,
-        new: &str,
-    ) -> DbResult<Option<(Vec<PathBuf>, bool)>> {
-        let roots = match self {
-            Self::EnforceConfiguredRoots => {
-                let Some(roots) = authorized_roots(library, old, new)? else {
-                    return Ok(None);
-                };
-                roots
-            }
-            Self::Unchecked => {
-                physical_library_roots(&library.paths).map_err(DbError::ValidationError)?
-            }
-        };
-        let enabled =
-            enable_multi_version_by_files(&library.options).map_err(DbError::ValidationError)?;
-        Ok(Some((roots, enabled)))
-    }
-}
-
-/// Move a catalog file without authorizing filesystem event endpoints.
-pub async fn migrate_renamed_file_path(
-    pool: &PgPool,
-    library_id: i64,
+fn authorized_rename_policy(
+    library: &Library,
     old: &str,
     new: &str,
-) -> DbResult<RenamedPathOutcome> {
-    run_rename(
-        &orm_db(pool),
-        library_id,
-        Rename::File { old, new },
-        RootAuthorization::Unchecked,
-    )
-    .await
+) -> DbResult<Option<(Vec<PathBuf>, bool)>> {
+    let Some(roots) = authorized_roots(library, old, new)? else {
+        return Ok(None);
+    };
+    let enabled =
+        enable_multi_version_by_files(&library.options).map_err(DbError::ValidationError)?;
+    Ok(Some((roots, enabled)))
 }
 
 /// Authorize both endpoints against the locked library for realtime migration.
@@ -179,29 +144,7 @@ pub async fn migrate_renamed_file_path_in_roots(
     old: &str,
     new: &str,
 ) -> DbResult<RenamedPathOutcome> {
-    run_rename(
-        &orm_db(pool),
-        library_id,
-        Rename::File { old, new },
-        RootAuthorization::EnforceConfiguredRoots,
-    )
-    .await
-}
-
-/// Move a catalog subtree without authorizing filesystem event endpoints.
-pub async fn migrate_renamed_directory_paths(
-    pool: &PgPool,
-    library_id: i64,
-    old: &str,
-    new: &str,
-) -> DbResult<RenamedPathOutcome> {
-    run_rename(
-        &orm_db(pool),
-        library_id,
-        Rename::Directory { old, new },
-        RootAuthorization::Unchecked,
-    )
-    .await
+    run_rename(&orm_db(pool), library_id, Rename::File { old, new }).await
 }
 
 /// Authorize both endpoints before changing any directory assets or versions.
@@ -211,20 +154,13 @@ pub async fn migrate_renamed_directory_paths_in_roots(
     old: &str,
     new: &str,
 ) -> DbResult<RenamedPathOutcome> {
-    run_rename(
-        &orm_db(pool),
-        library_id,
-        Rename::Directory { old, new },
-        RootAuthorization::EnforceConfiguredRoots,
-    )
-    .await
+    run_rename(&orm_db(pool), library_id, Rename::Directory { old, new }).await
 }
 
 async fn run_rename(
     db: &DatabaseConnection,
     library_id: i64,
     rename: Rename<'_>,
-    authorization: RootAuthorization,
 ) -> DbResult<RenamedPathOutcome> {
     let rename = match rename {
         Rename::File { old, new } if old == new => return Ok(RenamedPathOutcome::default()),
@@ -239,7 +175,7 @@ async fn run_rename(
         file => file,
     };
     let tx = db.begin().await.map_err(orm_err)?;
-    let outcome = apply_rename(&tx, library_id, rename, authorization).await?;
+    let outcome = apply_rename(&tx, library_id, rename).await?;
     if outcome.conflicted {
         tx.rollback().await.map_err(orm_err)?;
     } else {
@@ -441,7 +377,6 @@ async fn prepare_file_move(
     library_id: i64,
     old: &str,
     new: &str,
-    authorization: RootAuthorization,
 ) -> DbResult<Option<Vec<VersionPathQueryRow>>> {
     let Some(observed) = Libraries::find_by_id(library_id)
         .one(tx)
@@ -450,16 +385,14 @@ async fn prepare_file_move(
     else {
         return Ok(None);
     };
-    let Some((roots, enabled)) = authorization.policy(&observed, old, new)? else {
+    let Some((roots, enabled)) = authorized_rename_policy(&observed, old, new)? else {
         return Ok(None);
     };
     let Some(owner) = file_owner(tx, library_id, old).await? else {
         let Some(current) = locked_library(tx, library_id).await? else {
             return Ok(None);
         };
-        return Ok(authorization
-            .policy(&current, old, new)?
-            .map(|_| Vec::new()));
+        return Ok(authorized_rename_policy(&current, old, new)?.map(|_| Vec::new()));
     };
     let destination = owner.destination_group(&roots, Path::new(new), enabled);
     owner
@@ -470,7 +403,7 @@ async fn prepare_file_move(
     };
     // The first read determines the group locks. Authorize the move again
     // under FOR SHARE before using those locks to change membership.
-    if authorization.policy(&current, old, new)? != Some((roots, enabled))
+    if authorized_rename_policy(&current, old, new)? != Some((roots, enabled))
         || current.kind != observed.kind
         || current.r#type != observed.r#type
         || !owner.lock_membership(tx).await?
@@ -489,12 +422,10 @@ async fn apply_rename(
     tx: &DatabaseTransaction,
     library_id: i64,
     rename: Rename<'_>,
-    authorization: RootAuthorization,
 ) -> DbResult<RenamedPathOutcome> {
     let versions = match rename {
         Rename::File { old, new } => {
-            let Some(versions) = prepare_file_move(tx, library_id, old, new, authorization).await?
-            else {
+            let Some(versions) = prepare_file_move(tx, library_id, old, new).await? else {
                 return Ok(RenamedPathOutcome::conflict());
             };
             versions
@@ -503,7 +434,7 @@ async fn apply_rename(
             let Some(library) = locked_library(tx, library_id).await? else {
                 return Ok(RenamedPathOutcome::conflict());
             };
-            if authorization.policy(&library, old, new)?.is_none() {
+            if authorized_rename_policy(&library, old, new)?.is_none() {
                 return Ok(RenamedPathOutcome::conflict());
             }
             rename_directory_images(tx, library_id, old, new).await?;
@@ -1048,24 +979,6 @@ pub(super) async fn detach_directory_links(
     .await
 }
 
-/// Update the stored path on a version row (e.g. binding a synthetic Series or
-/// Season container to its canonical library folder path).
-pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> DbResult<()> {
-    MediaVersions::update_many()
-        .col_expr(VerCol::Path, Expr::val(path))
-        .col_expr(VerCol::DateModified, Expr::current_timestamp())
-        .filter(VerCol::Id.eq(id))
-        .filter(
-            Condition::any()
-                .add(VerCol::Path.is_null())
-                .add(VerCol::Path.ne(path)),
-        )
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,22 +1004,9 @@ mod tests {
         assert!(authorized_roots(&library, new, old)?.is_none());
         assert!(authorized_roots(&library, old, "/media/A/../B")?.is_none());
         assert!(authorized_roots(&library, old, "/media/AB")?.is_none());
-        assert!(
-            RootAuthorization::Unchecked
-                .policy(&library, "/before", "/after")?
-                .is_some()
-        );
-        assert!(
-            RootAuthorization::EnforceConfiguredRoots
-                .policy(&library, "/before", "/after")?
-                .is_none()
-        );
+        assert!(authorized_rename_policy(&library, "/before", "/after")?.is_none());
         library.options = json!({"EnableMultiVersionByFiles": "bad"});
-        assert!(
-            RootAuthorization::EnforceConfiguredRoots
-                .policy(&library, old, old)
-                .is_err()
-        );
+        assert!(authorized_rename_policy(&library, old, old).is_err());
         library.paths = json!(["/media/A", null]);
         assert!(authorized_roots(&library, old, old).is_err());
         Ok(())

@@ -305,7 +305,6 @@ fn remote_subtitle_ids_must_use_numeric_provider_file_ids() {
     for subtitle_id in [
         "123",
         "opensubtitles:456",
-        "opensubtitles-xmlrpc:789",
         "opensubtitles-xmlrpc:srt:101",
         "opensubtitles-xmlrpc:ass:102",
         "opensubtitles-xmlrpc:vtt:103",
@@ -318,6 +317,7 @@ fn remote_subtitle_ids_must_use_numeric_provider_file_ids() {
         "",
         "not-valid",
         "opensubtitles:abc",
+        "opensubtitles-xmlrpc:789",
         "opensubtitles-xmlrpc:abc",
         "opensubtitles-xmlrpc:exe:101",
         "opensubtitles-xmlrpc:ass:abc",

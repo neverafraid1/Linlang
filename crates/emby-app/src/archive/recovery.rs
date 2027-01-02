@@ -150,7 +150,7 @@ fn owner(job: &ArchiveJobRow) -> AppResult<Uuid> {
     job.execution_id
         .ok_or_else(|| conflict("Missing execution ID"))
 }
-fn from_job(job: &ArchiveJobRow) -> AppResult<Plan> {
+pub(super) fn from_job(job: &ArchiveJobRow) -> AppResult<Plan> {
     let raw = job
         .operation_plan
         .as_ref()
@@ -194,6 +194,29 @@ fn via(backend: &Backend, src: &Path, dst: Option<&Path>) -> Option<PathBuf> {
     }
 }
 impl Plan {
+    pub(super) fn verify_committed_checkpoint(&self, job: &ArchiveJobRow) -> AppResult<i64> {
+        let revision = job
+            .committed_content_revision
+            .ok_or_else(|| conflict("No committed revision"))?;
+        if job.status != "disposing_old" {
+            return Err(conflict("Invalid publication state"));
+        }
+        if let Some(version_id) = self.version_id {
+            if self.summary.is_none()
+                || Some(version_id) != job.target_version_id
+                || self
+                    .expected_content_revision
+                    .and_then(|v| v.checked_add(1))
+                    != Some(revision)
+            {
+                return Err(conflict("Catalog no longer matches committed wash"));
+            }
+        } else if self.summary.is_some() || self.expected_content_revision.is_some() {
+            return Err(conflict("Catalog no longer matches committed arrival"));
+        }
+        Ok(revision)
+    }
+
     fn lock_paths(&self) -> Vec<PathBuf> {
         let mut paths = self.paths();
         paths.extend(self.winner.iter().map(|winner| winner.path.clone()));
@@ -418,7 +441,7 @@ enum DisposalClassification {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PhysicalReplayOutcome {
+pub(super) enum PhysicalReplayOutcome {
     Restored,
     Disposed,
     ReturnedToConfirmation,
@@ -679,7 +702,7 @@ impl ArchiveService {
                     self.transition(&job, "queued", JobPatch::default()).await?;
                 }
                 _ => {
-                    self.recover_operation_with_guard(&job, None, Some(startup_guard))
+                    self.recover_operation(&job, None, Some(startup_guard))
                         .await?;
                 }
             }
@@ -694,14 +717,6 @@ impl ArchiveService {
     }
 
     pub(super) async fn recover_operation(
-        &self,
-        job: &ArchiveJobRow,
-        active: Option<&Lease>,
-    ) -> AppResult<()> {
-        self.recover_operation_with_guard(job, active, None).await
-    }
-
-    async fn recover_operation_with_guard(
         &self,
         job: &ArchiveJobRow,
         active: Option<&Lease>,
@@ -720,18 +735,29 @@ impl ArchiveService {
         // post-commit metadata scrape or notification publication.
         drop(lease);
         drop(startup_guard);
+        self.settle_post_disposal(job, &mut plan, physical).await
+    }
 
-        match (recovery_step(&job.status), physical) {
+    pub(super) async fn settle_post_disposal(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &mut Plan,
+        outcome: AppResult<PhysicalReplayOutcome>,
+    ) -> AppResult<()> {
+        match (recovery_step(&job.status), outcome) {
             (Step::DisposeOld, Ok(PhysicalReplayOutcome::Disposed)) => {
-                self.index.media_cache.invalidate_media_read_cache().await;
-                if let Err(error) = self.publish_committed(job, &mut plan, true).await {
+                if let Err(error) = self.publish_committed(job, plan, true).await {
                     return self.quarantine(job, error).await;
                 }
                 Ok(())
             }
             (Step::DisposeOld, Err(disposal_err)) => {
-                if let Err(pub_err) = self.publish_committed(job, &mut plan, false).await {
-                    warn!(error = %pub_err, id = %job.id, "Cannot publish committed archive item before quarantine");
+                if let Err(pub_err) = self.publish_committed(job, plan, false).await {
+                    warn!(
+                        error = %pub_err,
+                        id = %job.id,
+                        "Cannot publish committed archive item before quarantine"
+                    );
                 }
                 self.quarantine(job, disposal_err).await
             }
@@ -741,7 +767,7 @@ impl ArchiveService {
                         job,
                         "completed",
                         JobPatch {
-                            operation_plan: Some(json(&plan)?),
+                            operation_plan: Some(json(&*plan)?),
                             ..Default::default()
                         },
                     )
@@ -913,36 +939,15 @@ impl ArchiveService {
             current.target_version_id = Some(target_version_id);
             current.committed_content_revision = Some(committed_content_revision);
             current.status = "disposing_old".into();
-            self.index.media_cache.invalidate_media_read_cache().await;
-
-            let disposal = self
-                .dispose_physical(&current, &mut plan, store, lease)
-                .await;
-            // Physical file disposal and empty staging cleanup are finished;
-            // release `PathProtection` and `deletion_locks` before scraping!
-            *active = None;
-            disposal?;
-            return self.publish_committed(&current, &mut plan, true).await;
         }
-        let outcome = self
+        let disposal = self
             .dispose_physical(&current, &mut plan, store, lease)
             .await;
+        // Physical file disposal and empty staging cleanup are finished;
+        // release `PathProtection` and `deletion_locks` before scraping!
         *active = None;
-        match outcome? {
-            PhysicalReplayOutcome::ReturnedToConfirmation => Ok(()),
-            PhysicalReplayOutcome::Disposed => {
-                self.transition(
-                    &current,
-                    "completed",
-                    JobPatch {
-                        operation_plan: Some(json(&plan)?),
-                        ..Default::default()
-                    },
-                )
-                .await
-            }
-            PhysicalReplayOutcome::Restored => Err(conflict("Unexpected restore in rejection")),
-        }
+        self.settle_post_disposal(&current, &mut plan, disposal)
+            .await
     }
 
     async fn build_plan(
@@ -1142,31 +1147,14 @@ impl ArchiveService {
         .await
     }
 
-    pub(super) async fn reconcile_publication(&self, job: &ArchiveJobRow) -> AppResult<()> {
-        let mut plan = from_job(job)?;
-        self.publish_committed(job, &mut plan, false).await
-    }
-
     async fn verify_commit(
         &self,
         job: &ArchiveJobRow,
         plan: &Plan,
         store: &Storage,
     ) -> AppResult<()> {
-        let row = self.verified_committed_item(job).await?;
-        if let Some(id) = plan.version_id {
-            if job.target_version_id != Some(id)
-                || plan.summary.is_none()
-                || plan
-                    .expected_content_revision
-                    .and_then(|r| r.checked_add(1))
-                    != Some(row.content_revision)
-            {
-                return Err(conflict("Catalog no longer matches committed wash"));
-            }
-        } else if plan.summary.is_some() || plan.expected_content_revision.is_some() {
-            return Err(conflict("Catalog no longer matches committed arrival"));
-        }
+        plan.verify_committed_checkpoint(job)?;
+        self.verified_committed_item(job).await?;
         for f in plan.files.iter().filter(|f| !f.role.old()) {
             let dst = f
                 .dst_path

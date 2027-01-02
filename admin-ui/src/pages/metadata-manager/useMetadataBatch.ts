@@ -3,7 +3,7 @@ import { api, captureSession, type MetadataIssueItem, type MetadataIssuePage } f
 import { useFeedback } from '../../components/Feedback'
 import { mapSettledWithConcurrency } from '../../concurrency'
 import { ApiError, transient } from '../../lib/httpError'
-import { invalidateViewCache } from '../../lib/viewCache'
+import { invalidateMediaMutationCaches, invalidateViewCache } from '../../lib/viewCache'
 
 type BatchFailure = { row: MetadataIssueItem; outcome: 'permanent' | 'retryable' | 'unknown' }
 
@@ -95,7 +95,7 @@ export function useMetadataBatch({
         }
       })
       if (count || reconcile) {
-        invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
+        invalidateMediaMutationCaches()
         if (kind === 'refresh') {
           // Background refresh jobs complete asynchronously; wait for WS events or poller reconciliation
           // instead of immediately reading and re-caching pre-scrape rows.
@@ -158,10 +158,13 @@ export function useMetadataBatch({
   }
 
   return {
-    busy, bulkResult, retryIssues,
-    bar: {
-      busy, selectedCount: selectedItems.length, skipped, canRefresh: refreshable.length > 0,
-      bulkRefresh, bulkLock, makeCollection, clearSelection,
-    },
+    busy,
+    bulkResult,
+    skipped,
+    canRefresh: refreshable.length > 0,
+    retryIssues,
+    bulkRefresh,
+    bulkLock,
+    makeCollection,
   }
 }

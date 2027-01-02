@@ -166,27 +166,6 @@ export function parseTimezoneOffsetInput(raw: string): number | null {
   return parseLiveIntegerDraft(raw, -720, 840)
 }
 
-/**
- * Returns `true` when an unmapped selected source user collides by display name
- * with an existing local user AND will NOT auto-resume a previously migrated
- * account from the same source server (even if that account was later renamed).
- */
-export function hasUnmappedSameNameWarning(
-  preview: Pick<EmbyMigrationPreview, 'ServerId' | 'ExistingUsers'>,
-  sourceUser: { Id: string; Name: string },
-  checked: boolean,
-  mappedTargetId: string,
-): boolean {
-  if (!checked || mappedTargetId.trim().length > 0) return false
-  const autoResumed = preview.ExistingUsers.some(
-    ex => ex.SourceServerId === preview.ServerId && ex.SourceUserId === sourceUser.Id,
-  )
-  if (autoResumed) return false
-  return preview.ExistingUsers.some(
-    ex => ex.Name.toLowerCase() === sourceUser.Name.toLowerCase(),
-  )
-}
-
 export function validateUserMappingsForSubmit(
   preview: Pick<EmbyMigrationPreview, 'ServerId' | 'ExistingUsers'>,
   selectedUserIds: string[],

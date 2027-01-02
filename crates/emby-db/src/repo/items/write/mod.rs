@@ -33,9 +33,7 @@ use sea_orm::{
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
-use super::version_locks::{
-    lock_catalog, lock_item_for_edit, lock_item_rows, pin_version_libraries,
-};
+use super::version_locks::{lock_catalog, lock_item_for_edit, pin_version_libraries};
 use crate::{
     PgPool,
     entities::{
@@ -184,30 +182,6 @@ pub struct SeasonNumber {
     pub series_id: i64,
     pub season_id: i64,
     pub number: i32,
-}
-
-impl super::lookup::MigrationSeasonTarget {
-    pub async fn supply_number(self, pool: &PgPool, series_id: i64, number: i32) -> DbResult<Self> {
-        let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-        let request = SeasonNumber {
-            series_id,
-            season_id: self.id,
-            number,
-        };
-        let plan = request.plan(&tx).await?;
-        if let Some(ids) = &plan.providers {
-            lock_udk_scopes_advisory_orm(
-                &tx,
-                &user_data_key::cross_library_scopes_for_provider_ids("Series", ids),
-            )
-            .await?;
-        }
-        pin_version_libraries(&tx, &plan.ids, None).await?;
-        lock_item_rows(&tx, &plan.ids, &[], &[], LockType::NoKeyUpdate).await?;
-        let (result, _) = request.apply(&tx, &plan, None).await?;
-        tx.commit().await.map_err(orm_err)?;
-        Ok(result)
-    }
 }
 
 #[derive(Default)]

@@ -964,11 +964,10 @@ async fn test_rendered_image_cache_respects_source_mime_and_head_prunes_missing_
 #[tokio::test]
 #[ignore = "requires PostgreSQL (run with --include-ignored)"]
 async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_provider_ids() {
+    let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let temp = tempfile::tempdir().unwrap();
-    let cache_dir = temp.path().join("cache");
-    tokio::fs::create_dir_all(&cache_dir).await.unwrap();
 
     // 1. Season scrape via local season.nfo must set index_number = 2 and keep
     //    parent_index_number = NULL (never corrupt parent_index_number).
@@ -1061,26 +1060,26 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
         save_local_metadata: false,
         ..Default::default()
     };
-    emby_scraping::scraper::scrape_item_full(
-        &pool,
-        &cache_dir,
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: season_id,
-            name: "Season 2",
-            year: None,
-            item_type: "Season",
-            sources: &[],
-            media_path: Some(&season_dir),
-            nfo_path: Some(&season_nfo),
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    app.state
+        .scraping()
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: season_id,
+                name: "Season 2",
+                year: None,
+                item_type: "Season",
+                sources: &[],
+                media_path: Some(&season_dir),
+                nfo_path: Some(&season_nfo),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let scraped_season = emby_db::repo::items::get_by_id(&pool, season_id)
         .await
         .unwrap()
@@ -1155,26 +1154,26 @@ async fn test_season_scrape_sets_index_number_and_conflicting_nfo_drops_stale_pr
     .await
     .unwrap();
 
-    emby_scraping::scraper::scrape_item_full(
-        &pool,
-        &cache_dir,
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: movie_id,
-            name: "Wrong Movie A",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &[],
-            media_path: Some(&movie_path),
-            nfo_path: Some(&movie_nfo),
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &opts,
-        },
-    )
-    .await
-    .unwrap();
+    app.state
+        .scraping()
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: movie_id,
+                name: "Wrong Movie A",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &[],
+                media_path: Some(&movie_path),
+                nfo_path: Some(&movie_nfo),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let rescrape = emby_db::repo::items::get_by_id(&pool, movie_id)
         .await
         .unwrap()

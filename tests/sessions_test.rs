@@ -816,9 +816,23 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
     // Simulate a session whose playing item became invisible after admission.
     let sid = login_a["SessionInfo"]["Id"].as_str().unwrap();
     for (item, visible) in [(movie_secret_b, false), (movie_a, true)] {
-        emby_db::repo::sessions::update_now_playing(&pool, sid, Some(item), Some(876))
-            .await
-            .unwrap();
+        emby_db::repo::playstate::commit_report(
+            &pool,
+            emby_db::repo::playstate::ReportWrite {
+                session_id: sid,
+                item_id: item,
+                now_playing: emby_db::repo::playstate::NowPlaying::Start {
+                    position: Some(876),
+                    capabilities: None,
+                },
+                previous: None,
+                history: None,
+                activity: None,
+                tracks: None,
+            },
+        )
+        .await
+        .unwrap();
         let sessions: Value = app
             .get_auth(&format!("/Sessions?Id={sid}"), &token_a)
             .send()
@@ -835,9 +849,20 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
             visible
         );
     }
-    emby_db::repo::sessions::update_now_playing(&pool, sid, None, None)
-        .await
-        .unwrap();
+    emby_db::repo::playstate::commit_report(
+        &pool,
+        emby_db::repo::playstate::ReportWrite {
+            session_id: sid,
+            item_id: movie_a,
+            now_playing: emby_db::repo::playstate::NowPlaying::Stop { capabilities: None },
+            previous: None,
+            history: None,
+            activity: None,
+            tracks: None,
+        },
+    )
+    .await
+    .unwrap();
 
     // 1. Start movie_a with ItemId, then Stop WITHOUT ItemId at 40% -> resume position MUST persist!
     assert_eq!(
@@ -1689,15 +1714,18 @@ async fn delegated_playback_keeps_its_user_on_omitted_progress_and_stop() {
     let manager = &f.app.transcode_manager;
     let play_session = "delegated-stream";
     let mut handle = manager
-        .start_hls(
+        .start_hls_for(
             emby_media::command::TranscodeParams {
                 input: "/dev/null".into(),
                 ..Default::default()
             },
-            play_session.into(),
-            device.clone(),
-            f.a.to_string(),
-            user.to_string(),
+            emby_media::transcode::HlsStartTarget {
+                session_id: play_session.into(),
+                auth_session_id: String::new(),
+                device_id: device.clone(),
+                item_id: f.a.to_string(),
+                user_id: user.to_string(),
+            },
             emby_media::transcode::HlsRequestMetadata::default(),
         )
         .await

@@ -603,9 +603,10 @@ async fn check_archive_job_library_set_null(
         .bind(job.id)
         .execute(pool)
         .await?;
-    let claimed = claim_next_queued_job(pool)
-        .await?
-        .ok_or("missing claimed guard job")?;
+    let ClaimArchiveJobOutcome::Claimed(claimed) = claim_next_queued_job(pool).await? else {
+        return Err("missing claimed guard job".into());
+    };
+    let claimed = *claimed;
     let owner = claimed.execution_id.ok_or("missing guard execution ID")?;
     let assigned = JobPatch {
         target_library_id: Some(library_id),
@@ -691,12 +692,16 @@ async fn check_archive_claim(pool: &PgPool, task_id: Uuid) -> TestResult {
         .bind(job.id)
         .fetch_one(&mut *gate)
         .await?;
-    assert!(claim_next_queued_job(pool).await?.is_none());
+    assert!(matches!(
+        claim_next_queued_job(pool).await?,
+        ClaimArchiveJobOutcome::Contended
+    ));
     gate.rollback().await?;
 
-    let claimed = claim_next_queued_job(pool)
-        .await?
-        .ok_or("missing queued job")?;
+    let ClaimArchiveJobOutcome::Claimed(claimed) = claim_next_queued_job(pool).await? else {
+        return Err("missing queued job".into());
+    };
+    let claimed = *claimed;
     assert_eq!(claimed.status, "evaluating");
     let owner = claimed.execution_id.ok_or("missing execution ID")?;
     let skip = |owner, expected| {
@@ -768,7 +773,10 @@ async fn check_archive_failure(
         .bind(id)
         .execute(pool)
         .await?;
-    let claimed = claim_next_queued_job(pool).await?.ok_or("missing claim")?;
+    let ClaimArchiveJobOutcome::Claimed(claimed) = claim_next_queued_job(pool).await? else {
+        return Err("missing claim".into());
+    };
+    let claimed = *claimed;
     assert_eq!(claimed.id, id);
     assert!(
         upsert_observed_job(pool, task_id, source.clone())

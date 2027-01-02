@@ -22,6 +22,31 @@ fn test_task(session_id: &str) -> TranscodeTaskInfo {
     }
 }
 
+fn stream_target(
+    session_id: &str,
+    device_id: &str,
+    item_id: &str,
+    user_id: Option<Uuid>,
+) -> StreamStartTarget {
+    StreamStartTarget {
+        session_id: session_id.to_string(),
+        auth_session_id: String::new(),
+        device_id: device_id.to_string(),
+        item_id: item_id.to_string(),
+        user_id,
+    }
+}
+
+fn hls_target(session_id: &str, device_id: &str, item_id: &str, user_id: &str) -> HlsStartTarget {
+    HlsStartTarget {
+        session_id: session_id.to_string(),
+        auth_session_id: String::new(),
+        device_id: device_id.to_string(),
+        item_id: item_id.to_string(),
+        user_id: user_id.to_string(),
+    }
+}
+
 #[test]
 fn active_play_method_prefers_tasks_and_respects_explicit_sessions() {
     let manager = TranscodeManager::new("/unused/ffmpeg", PathBuf::new());
@@ -67,12 +92,10 @@ async fn direct_stream_start_waits_for_the_same_session_lock_as_hls() {
     let manager = TranscodeManager::new("/unused/ffmpeg", std::env::temp_dir());
     let lock = manager.session_locks.lock_for("shared".into());
     let guard = lock.lock().await;
-    let start = manager.start_stream(
+    let start = manager.start_progressive_for(
         TranscodeParams::default(),
-        "shared".into(),
-        "device".into(),
-        "item".into(),
-        None,
+        stream_target("shared", "device", "item", None),
+        false,
     );
     tokio::pin!(start);
     tokio::select! {
@@ -452,12 +475,9 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
 
     assert_eq!(
         manager
-            .start_hls(
+            .start_hls_for(
                 params,
-                "session-a".into(),
-                "device-a".into(),
-                "item-a".into(),
-                "user-a".into(),
+                hls_target("session-a", "device-a", "item-a", "user-a"),
                 stale_meta,
             )
             .await
@@ -611,12 +631,9 @@ async fn completed_hls_output(
     // A successful short-lived child leaves the VOD registration available
     // for reuse. The manager creates the output directory itself.
     let mut hls = manager
-        .start_hls(
+        .start_hls_for(
             TranscodeParams::default(),
-            session.into(),
-            device.into(),
-            "item".into(),
-            "user".into(),
+            hls_target(session, device, "item", "user"),
             HlsRequestMetadata::default(),
         )
         .await
@@ -746,18 +763,15 @@ async fn hls_reaper_sleeps_until_exact_deadline_with_single_wakeup_for_idle_vod(
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn hls_reaper_shortens_deadline_to_60s_when_active_ffmpeg_exits_with_failure() {
     let dir = tempfile::tempdir().unwrap();
     let manager = TranscodeManager::new("/bin/false", dir.path());
 
     let mut handle = manager
-        .start_hls(
+        .start_hls_for(
             TranscodeParams::default(),
-            "failed-hls".into(),
-            "device-a".into(),
-            "202".into(),
-            "user-a".into(),
+            hls_target("failed-hls", "device-a", "202", "user-a"),
             HlsRequestMetadata::default(),
         )
         .await
@@ -773,14 +787,19 @@ async fn hls_reaper_shortens_deadline_to_60s_when_active_ffmpeg_exits_with_failu
     );
     assert!(!manager.is_version_transcoding(202));
 
-    // Still retained at 59s, then reaped promptly at 60s (not delayed until 120s).
-    tokio::time::advance(Duration::from_secs(59)).await;
+    // Pause virtual time only AFTER the real OS child exit has been observed,
+    // so Tokio does not auto-advance past the initial 120s timer while waiting
+    // on kernel SIGCHLD delivery under heavy test concurrency.
+    tokio::time::pause();
+
+    // Still retained at 58s, then reaped promptly around 60s (well before 120s).
+    tokio::time::advance(Duration::from_secs(58)).await;
     assert_eq!(manager.hls_outputs.len(), 1);
 
     let reaped = ended.notified();
     tokio::pin!(reaped);
     reaped.as_mut().enable();
-    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(3)).await;
     reaped.await;
     assert!(manager.hls_outputs.is_empty());
     assert!(!tokio::fs::try_exists(&output_dir).await.unwrap());

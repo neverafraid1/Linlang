@@ -1,6 +1,6 @@
 import { type ReactNode } from 'react'
 import { Check, Film, Globe, Layers, Sparkles, Tv, type LucideIcon } from 'lucide-react'
-import { type ExternalListOutputMode, type Library, type VirtualOutputMode } from '../../api'
+import { type ExternalListOutputModeDto, type Library, type VirtualOutputModeDto } from '../../api'
 import { Field, Input, Textarea } from '../../components/ui/input'
 import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { cn } from '../../lib/utils'
@@ -65,7 +65,7 @@ export function IconChoiceCards<V extends string>({
   )
 }
 
-const SMART_RULE_OUTPUT_MODE_OPTIONS: ReadonlyArray<IconChoiceOption<VirtualOutputMode>> = [
+const SMART_RULE_OUTPUT_MODE_OPTIONS: ReadonlyArray<IconChoiceOption<VirtualOutputModeDto>> = [
   {
     value: 'virtual_library',
     title: '虚拟媒体库',
@@ -80,7 +80,7 @@ const SMART_RULE_OUTPUT_MODE_OPTIONS: ReadonlyArray<IconChoiceOption<VirtualOutp
   },
 ]
 
-const EXTERNAL_LIST_OUTPUT_MODE_OPTIONS: ReadonlyArray<IconChoiceOption<ExternalListOutputMode>> = [
+const EXTERNAL_LIST_OUTPUT_MODE_OPTIONS: ReadonlyArray<IconChoiceOption<ExternalListOutputModeDto>> = [
   { value: 'virtual_library', title: '虚拟媒体库', description: '在客户端首页作为独立媒体库展示', icon: Globe },
   { value: 'collection', title: '智能合集 (BoxSet)', description: '在 Emby 合集里自动维护排序与成员', icon: Layers },
 ]
@@ -180,12 +180,12 @@ export function OutputModeChoice({
   kind, value, disabled, locked, isAdopting, lockedBadgeLabel, onChange,
 }: {
   kind: 'smart_rule' | 'external_list'
-  value: VirtualOutputMode & ExternalListOutputMode
+  value: VirtualOutputModeDto & ExternalListOutputModeDto
   disabled: boolean
   locked: boolean
   isAdopting: boolean
   lockedBadgeLabel?: string
-  onChange: (value: VirtualOutputMode & ExternalListOutputMode) => void
+  onChange: (value: VirtualOutputModeDto & ExternalListOutputModeDto) => void
 }) {
   const lockHint = isAdopting
     ? '原地接管已有合集时固定为智能合集（BoxSet）'

@@ -15,12 +15,10 @@ async fn direct_stream_retires_completed_hls_before_device_stop() {
     let (storage_id, completed) = completed_hls_output(&manager, session, device).await;
     manager.ffmpeg_path = blocking_ffmpeg();
     let _body = manager
-        .start_stream(
+        .start_progressive_for(
             TranscodeParams::default(),
-            session.into(),
-            device.into(),
-            "item".into(),
-            Some(Uuid::nil()),
+            stream_target(session, device, "item", Some(Uuid::nil())),
+            false,
         )
         .await
         .unwrap();
@@ -441,14 +439,22 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
         hw_accel: Some(crate::hardware::HardwareAcceleration::Vaapi),
         ..Default::default()
     };
+    let target = hls_target("ps-fb", "dev-1", "10", "user-1");
+    let mut initial = manager
+        .start_hls_for(hw_params.clone(), target.clone(), request_meta.clone())
+        .await
+        .unwrap();
+    let expected = initial.fallback_target();
+    let _ = initial
+        .outcome_rx
+        .wait_for(ProcessOutcome::is_finished)
+        .await;
     let mut handle = manager
-        .start_hls_software_fallback(
+        .start_hls_software_fallback_target(
             hw_params.clone(),
-            "ps-fb".into(),
-            "dev-1".into(),
-            "10".into(),
-            "user-1".into(),
+            target,
             request_meta.clone(),
+            expected,
         )
         .await
         .unwrap();
@@ -486,12 +492,10 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
     // A cancelled child must NOT set `exit_failed` (only unexpected non-zero exits do).
     let cancel_manager = TranscodeManager::new(blocking_ffmpeg(), &root);
     let mut stream = cancel_manager
-        .start_stream(
+        .start_progressive_for(
             TranscodeParams::default(),
-            "ps-cancel".into(),
-            "dev-1".into(),
-            "10".into(),
-            None,
+            stream_target("ps-cancel", "dev-1", "10", None),
+            false,
         )
         .await
         .unwrap();
@@ -516,12 +520,10 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
 
     // 1. User A starts a direct stream on `shared-device` with `ps-direct`.
     let _stream_a = manager
-        .start_stream(
+        .start_progressive_for(
             TranscodeParams::default(),
-            "ps-direct".into(),
-            "shared-device".into(),
-            "100".into(),
-            Some(user_a),
+            stream_target("ps-direct", "shared-device", "100", Some(user_a)),
+            false,
         )
         .await
         .unwrap();
@@ -530,24 +532,19 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
     // User B sharing the exact same `DeviceId` cannot hijack `ps-direct` via direct stream or HLS.
     assert!(matches!(
         manager
-            .start_stream(
+            .start_progressive_for(
                 TranscodeParams::default(),
-                "ps-direct".into(),
-                "shared-device".into(),
-                "100".into(),
-                Some(user_b),
+                stream_target("ps-direct", "shared-device", "100", Some(user_b)),
+                false,
             )
             .await,
         Err(MediaError::Forbidden(_))
     ));
     assert!(matches!(
         manager
-            .start_hls(
+            .start_hls_for(
                 TranscodeParams::default(),
-                "ps-direct".into(),
-                "shared-device".into(),
-                "100".into(),
-                user_b.to_string(),
+                hls_target("ps-direct", "shared-device", "100", &user_b.to_string()),
                 HlsRequestMetadata::default(),
             )
             .await,
@@ -556,12 +553,10 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
     // User A from a DIFFERENT device also cannot hijack `ps-direct`.
     assert!(matches!(
         manager
-            .start_stream(
+            .start_progressive_for(
                 TranscodeParams::default(),
-                "ps-direct".into(),
-                "other-device".into(),
-                "100".into(),
-                Some(user_a),
+                stream_target("ps-direct", "other-device", "100", Some(user_a)),
+                false,
             )
             .await,
         Err(MediaError::Forbidden(_))
@@ -592,24 +587,18 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
 
     // 3. HLS session ownership is likewise protected against cross-user/cross-device hijack.
     let _hls_a = manager
-        .start_hls(
+        .start_hls_for(
             TranscodeParams::default(),
-            "ps-hls".into(),
-            "shared-device".into(),
-            "101".into(),
-            user_a.to_string(),
+            hls_target("ps-hls", "shared-device", "101", &user_a.to_string()),
             HlsRequestMetadata::default(),
         )
         .await
         .unwrap();
     assert!(matches!(
         manager
-            .start_hls(
+            .start_hls_for(
                 TranscodeParams::default(),
-                "ps-hls".into(),
-                "shared-device".into(),
-                "101".into(),
-                user_b.to_string(),
+                hls_target("ps-hls", "shared-device", "101", &user_b.to_string()),
                 HlsRequestMetadata::default(),
             )
             .await,
@@ -656,12 +645,9 @@ async fn progressive_fails_before_headers_on_zero_bytes_and_aborts_stream_on_mid
     .await;
     let manager = TranscodeManager::new(&fail_empty, dir.path());
     let err = manager
-        .start_progressive(
+        .start_progressive_for(
             TranscodeParams::default(),
-            "ps-fail".into(),
-            "dev".into(),
-            "1".into(),
-            None,
+            stream_target("ps-fail", "dev", "1", None),
             false,
         )
         .await;
@@ -671,12 +657,9 @@ async fn progressive_fails_before_headers_on_zero_bytes_and_aborts_stream_on_mid
     let ok_empty = make_script(dir.path(), "ok-empty.sh", "#!/bin/sh\nexit 0\n").await;
     let manager = TranscodeManager::new(&ok_empty, dir.path());
     let err = manager
-        .start_progressive(
+        .start_progressive_for(
             TranscodeParams::default(),
-            "ps-empty".into(),
-            "dev".into(),
-            "1".into(),
-            None,
+            stream_target("ps-empty", "dev", "1", None),
             false,
         )
         .await;
@@ -692,12 +675,9 @@ async fn progressive_fails_before_headers_on_zero_bytes_and_aborts_stream_on_mid
     .await;
     let manager = TranscodeManager::new(&mid_crash, dir.path());
     let mut stream = manager
-        .start_progressive(
+        .start_progressive_for(
             TranscodeParams::default(),
-            "ps-mid".into(),
-            "dev".into(),
-            "1".into(),
-            None,
+            stream_target("ps-mid", "dev", "1", None),
             false,
         )
         .await
@@ -737,24 +717,19 @@ async fn shutdown_admission_gate_rejects_new_starts_and_drains_in_flight_launche
     // Admission is already closed: new stream & HLS starts reject immediately with 503.
     assert!(matches!(
         manager
-            .start_stream(
+            .start_progressive_for(
                 TranscodeParams::default(),
-                "ps-new".into(),
-                "dev".into(),
-                "1".into(),
-                None,
+                stream_target("ps-new", "dev", "1", None),
+                false,
             )
             .await,
         Err(MediaError::ServiceUnavailable(_))
     ));
     assert!(matches!(
         manager
-            .start_hls(
+            .start_hls_for(
                 TranscodeParams::default(),
-                "ps-hls-new".into(),
-                "dev".into(),
-                "1".into(),
-                "user".into(),
+                hls_target("ps-hls-new", "dev", "1", "user"),
                 HlsRequestMetadata::default(),
             )
             .await,
@@ -776,18 +751,16 @@ async fn superseded_hw_fallback_does_not_overwrite_newer_hls_session() {
         ..Default::default()
     };
 
+    let target = hls_target("ps-race", "dev", "10", "user");
     // Start generation 1 (representing a failing HW session) and capture its fallback target.
     let mut first = manager
-        .start_hls(
+        .start_hls_for(
             TranscodeParams {
                 video_codec: Some("h264".into()),
                 container: "hls".into(),
                 ..Default::default()
             },
-            "ps-race".into(),
-            "dev".into(),
-            "10".into(),
-            "user".into(),
+            target.clone(),
             meta.clone(),
         )
         .await
@@ -797,17 +770,14 @@ async fn superseded_hw_fallback_does_not_overwrite_newer_hls_session() {
 
     // A newer request/seek for the same session supersedes generation 1.
     let second = manager
-        .start_hls(
+        .start_hls_for(
             TranscodeParams {
                 video_codec: Some("h264".into()),
                 start_time_secs: Some(60.0),
                 container: "hls".into(),
                 ..Default::default()
             },
-            "ps-race".into(),
-            "dev".into(),
-            "10".into(),
-            "user".into(),
+            target.clone(),
             meta.clone(),
         )
         .await
@@ -816,16 +786,13 @@ async fn superseded_hw_fallback_does_not_overwrite_newer_hls_session() {
 
     // Delayed software fallback for generation 1 MUST be rejected and MUST NOT clobber generation 2.
     let fallback = manager
-        .start_hls_software_fallback_for(
+        .start_hls_software_fallback_target(
             TranscodeParams {
                 video_codec: Some("h264".into()),
                 container: "hls".into(),
                 ..Default::default()
             },
-            "ps-race".into(),
-            "dev".into(),
-            "10".into(),
-            "user".into(),
+            target,
             meta,
             stale_target,
         )
@@ -894,7 +861,7 @@ async fn stop_between_progressive_hw_exit_and_sw_fallback_prevents_sw_spawn() {
             .await
     });
 
-    // Wait until the HW process has exited and start_progressive is about to fall back to SW.
+    // Wait until the HW process has exited and start_progressive_for is about to fall back to SW.
     tokio::time::timeout(Duration::from_secs(5), entered)
         .await
         .expect("HW process should exit and enter fallback handoff");
@@ -1075,7 +1042,7 @@ async fn permanent_input_error_does_not_trigger_hw_fallback_while_hw_init_error_
 
     let manager = TranscodeManager::new(&script_path, dir.path());
     let result = manager
-        .start_progressive(
+        .start_progressive_for(
             TranscodeParams {
                 input: "/media/corrupt.mkv".into(),
                 video_codec: Some("h264".into()),
@@ -1084,10 +1051,7 @@ async fn permanent_input_error_does_not_trigger_hw_fallback_while_hw_init_error_
                 hw_accel: Some(crate::hardware::HardwareAcceleration::Vaapi),
                 ..Default::default()
             },
-            "ps-corrupt".into(),
-            "dev-1".into(),
-            "1".into(),
-            None,
+            stream_target("ps-corrupt", "dev-1", "1", None),
             true,
         )
         .await;
@@ -1174,7 +1138,7 @@ async fn hls_epoch_refresh_matches_logical_input_separately_from_canonical_execu
         catalog_epoch: 1,
     };
     let mut handle = manager
-        .start_hls(
+        .start_hls_for(
             TranscodeParams {
                 input: "/mnt/storage/real/movie.mkv".into(),
                 logical_input: "/media/library/symlink.mkv".into(),
@@ -1184,10 +1148,7 @@ async fn hls_epoch_refresh_matches_logical_input_separately_from_canonical_execu
                 container: "hls".into(),
                 ..Default::default()
             },
-            "ps-symlink".into(),
-            "dev-1".into(),
-            "10".into(),
-            "user-1".into(),
+            hls_target("ps-symlink", "dev-1", "10", "user-1"),
             meta,
         )
         .await
@@ -1235,7 +1196,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
 
     // Two distinct auth sessions of user_a on the SAME device + one session of user_b.
     let mut s_a1 = manager
-        .start_stream_for(
+        .start_progressive_for(
             TranscodeParams::default(),
             StreamStartTarget {
                 session_id: "ps-a1".into(),
@@ -1244,11 +1205,12 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
                 item_id: "10".into(),
                 user_id: Some(user_a),
             },
+            false,
         )
         .await
         .unwrap();
     let mut s_a2 = manager
-        .start_stream_for(
+        .start_progressive_for(
             TranscodeParams::default(),
             StreamStartTarget {
                 session_id: "ps-a2".into(),
@@ -1257,6 +1219,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
                 item_id: "11".into(),
                 user_id: Some(user_a),
             },
+            false,
         )
         .await
         .unwrap();
@@ -1275,7 +1238,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
         .await
         .unwrap();
     let mut s_b1 = manager
-        .start_stream_for(
+        .start_progressive_for(
             TranscodeParams::default(),
             StreamStartTarget {
                 session_id: "ps-b1".into(),
@@ -1284,6 +1247,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
                 item_id: "13".into(),
                 user_id: Some(user_b),
             },
+            false,
         )
         .await
         .unwrap();
@@ -1324,7 +1288,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
 
     // Start a third auth session for user_a, then cancel all user_a sessions EXCEPT auth-a2.
     let mut s_a3 = manager
-        .start_stream_for(
+        .start_progressive_for(
             TranscodeParams::default(),
             StreamStartTarget {
                 session_id: "ps-a3".into(),
@@ -1333,6 +1297,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
                 item_id: "14".into(),
                 user_id: Some(user_a),
             },
+            false,
         )
         .await
         .unwrap();

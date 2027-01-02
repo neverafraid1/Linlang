@@ -361,7 +361,7 @@ impl Selection {
 
 #[derive(Default)]
 struct CandidateIndex<'a> {
-    markers: items::EmbyImportMarkers,
+    markers: HashMap<String, Vec<MigrationMediaCandidate>>,
     paths: HashMap<String, Vec<MigrationMediaCandidate>>,
     providers: HashMap<DirectKey, Vec<MigrationMediaCandidate>>,
     children: HashMap<TvChildKey, Vec<&'a TvChildMigrationCandidate>>,
@@ -383,7 +383,7 @@ impl CandidateIndex<'_> {
                 &self.preferred,
             )
         };
-        let physical = self.markers.physical.get(&d.source_item_id);
+        let physical = self.markers.get(&d.source_item_id);
         if let Some(candidates) = physical
             && candidates.len() == 1
             && let Some((id, key)) = pick(candidates)
@@ -400,13 +400,6 @@ impl CandidateIndex<'_> {
         // not turn an ambiguous or conflicting marker into a primary version.
         if physical.is_some() {
             return Selection::Rejected;
-        }
-        if let Some(candidates) = self.markers.legacy.get(&d.source_item_id) {
-            if candidates.len() != 1 {
-                return Selection::Rejected;
-            }
-            return pick(candidates)
-                .map_or(Selection::Rejected, |(id, key)| Selection::Matched(id, key));
         }
 
         let (direct, children) = d.provider_queries(cache);
@@ -561,7 +554,7 @@ async fn resolve_media_batch<T: AsRef<SourceMediaDescriptor>>(
     tv_series_provider_queries.dedup();
 
     let (marker_map, path_map, provider_map, tv_children) = join_lookups(
-        items::emby_import_markers(&state.db, source_server_id, &marker_ids),
+        items::version_candidates_by_emby_import(&state.db, source_server_id, &marker_ids),
         items::version_candidates_by_paths(&state.db, &remapped_paths),
         items::entity_candidates_by_providers(&state.db, &direct_provider_queries),
         items::tv_child_candidates_by_series_providers(&state.db, &tv_series_provider_queries),
@@ -844,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_markers_isolate_siblings_and_paths_outrank_legacy_markers()
+    fn physical_markers_isolate_siblings_and_reject_ambiguous_provider_fallback()
     -> Result<(), Box<dyn std::error::Error>> {
         let candidate = |version_id| MigrationMediaCandidate {
             version_id,
@@ -866,34 +859,23 @@ mod tests {
         index
             .paths
             .insert("/new/file.mkv".into(), vec![candidate(2)]);
+        index.markers.insert("hd".into(), vec![candidate(1)]);
+        index.markers.insert("uhd".into(), vec![candidate(2)]);
         index
             .markers
-            .physical
-            .insert("hd".into(), vec![candidate(1)]);
-        index
-            .markers
-            .physical
-            .insert("uhd".into(), vec![candidate(2)]);
-        index
-            .markers
-            .legacy
-            .insert("legacy".into(), vec![candidate(1), candidate(2)]);
-        index
-            .markers
-            .legacy
-            .insert("single".into(), vec![candidate(1)]);
+            .insert("ambiguous".into(), vec![candidate(1), candidate(2)]);
         index.providers.insert(
             ("Movie".into(), "tmdb".into(), "77".into()),
             vec![candidate(1)],
         );
         let select = |d: &SourceMediaDescriptor| index.select(d, &mappings, &HashMap::new());
-        for (source, expected) in [("hd", 1), ("uhd", 2), ("legacy", 2), ("single", 2)] {
+        for (source, expected) in [("hd", 1), ("uhd", 2), ("ambiguous", 2), ("unmarked", 2)] {
             descriptor.source_item_id = source.into();
             assert_eq!(select(&descriptor).version_id(), Some(expected));
         }
         descriptor.path = None;
         assert_eq!(select(&descriptor).version_id(), Some(1));
-        descriptor.source_item_id = "legacy".into();
+        descriptor.source_item_id = "ambiguous".into();
         assert!(matches!(select(&descriptor), Selection::Rejected));
         Ok(())
     }

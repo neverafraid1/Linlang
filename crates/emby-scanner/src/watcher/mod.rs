@@ -21,7 +21,7 @@ pub use backend::{
     FailedWatchRoot, FsWatcherManager, RootWatchOutcome, WatchFailureKind, WatchRegistrationReport,
     WatchedRootHandle, classify_io_watch_error, classify_notify_error,
 };
-pub use driver::{run_debounce_loop, run_debounce_loop_until, run_debounce_loop_with_protection};
+pub use driver::{run_debounce_loop_until, run_debounce_loop_with_protection};
 
 use emby_core::state::{FsEvent, FsEventKind, PathProtectionHandle};
 use std::path::{Path, PathBuf};

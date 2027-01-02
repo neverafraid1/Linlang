@@ -6,65 +6,11 @@ pub struct BatchGenerateParams {
     pub force: bool,
 }
 
-#[derive(Clone, Copy)]
-enum BatchProgressScope<'a> {
-    None,
-    Key(&'a str),
-    Run(&'a emby_db::repo::tasks::ClaimedTaskRun),
-}
-
-impl BatchProgressScope<'_> {
-    fn is_tracked(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    async fn set_progress(self, db: &emby_db::PgPool, pct: f32) -> AppResult<()> {
-        match self {
-            Self::None => Ok(()),
-            Self::Key(key) => {
-                emby_db::repo::tasks::set_progress_by_key(db, key, pct).await?;
-                Ok(())
-            }
-            Self::Run(run) => {
-                emby_db::repo::tasks::set_progress_for_run(db, run, pct).await?;
-                Ok(())
-            }
-        }
-    }
-}
-
 pub async fn generate_batch_covers(
-    state: &ImageStore,
-    target_keys: Option<Vec<String>>,
-    force: bool,
-    cancel_rx: Option<watch::Receiver<bool>>,
-    task_key: Option<&str>,
-) -> AppResult<BatchGenerateOutcome> {
-    let scope = task_key.map_or(BatchProgressScope::None, BatchProgressScope::Key);
-    generate_batch_covers_scoped(
-        state,
-        BatchGenerateParams { target_keys, force },
-        scope,
-        cancel_rx,
-    )
-    .await
-}
-
-pub async fn generate_batch_covers_for_run(
     state: &ImageStore,
     params: BatchGenerateParams,
     task_run: Option<&emby_db::repo::tasks::ClaimedTaskRun>,
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
-) -> AppResult<BatchGenerateOutcome> {
-    let scope = task_run.map_or(BatchProgressScope::None, BatchProgressScope::Run);
-    generate_batch_covers_scoped(state, params, scope, cancel_rx).await
-}
-
-async fn generate_batch_covers_scoped(
-    state: &ImageStore,
-    params: BatchGenerateParams,
-    task_scope: BatchProgressScope<'_>,
-    cancel_rx: Option<watch::Receiver<bool>>,
 ) -> AppResult<BatchGenerateOutcome> {
     let BatchGenerateParams { target_keys, force } = params;
     let requested = target_keys
@@ -125,16 +71,19 @@ async fn generate_batch_covers_scoped(
             image_tag,
             error,
         });
-        if task_scope.is_tracked() {
+        if let Some(run) = task_run {
             let pct = ((idx + 1) as f32 / total as f32) * 100.0;
             if progress.should_report(pct, idx + 1 == total) {
-                task_scope.set_progress(&state.db, pct).await?;
+                emby_db::repo::tasks::set_progress_for_run(&state.db, run, pct).await?;
             }
         }
     }
 
-    if total == 0 && task_scope.is_tracked() && !is_cancelled(cancel_rx.as_ref()) {
-        task_scope.set_progress(&state.db, 100.0).await?;
+    if total == 0
+        && let Some(run) = task_run
+        && !is_cancelled(cancel_rx.as_ref())
+    {
+        emby_db::repo::tasks::set_progress_for_run(&state.db, run, 100.0).await?;
     }
 
     Ok(outcome)

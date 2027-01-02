@@ -744,9 +744,6 @@ impl LibraryScan {
         }
         if !skip_enrichment_new_ids.is_empty() && !state.indexing.is_library_import_active(lib.id) {
             state
-                .indexing
-                .mark_new_entities_claimed(&changes.new_entity_ids);
-            state
                 .events
                 .emit_scrobble_library_items(lib.id, skip_enrichment_new_ids.clone());
             state

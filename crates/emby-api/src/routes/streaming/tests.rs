@@ -1048,12 +1048,15 @@ async fn deviceless_api_key_transcode_start_stop_and_non_admin_cancel_share_owne
     assert_eq!(owner_device, "api-key-owner-1");
 
     let mut handle = tm
-        .start_hls(
+        .start_hls_for(
             emby_app::streaming::TranscodeParams::default(),
-            "ps-key-1".into(),
-            owner_device.clone(),
-            "42".into(),
-            user_id.to_string(),
+            emby_app::streaming::HlsStartTarget {
+                session_id: "ps-key-1".into(),
+                auth_session_id: key_auth.session_id.clone(),
+                device_id: owner_device.clone(),
+                item_id: "42".into(),
+                user_id: user_id.to_string(),
+            },
             emby_core::hls::HlsRequestMetadata::default(),
         )
         .await

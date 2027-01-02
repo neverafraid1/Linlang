@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::{Analysis, AnalysisTaskScope};
+use super::Analysis;
 use anyhow::{Result, anyhow, bail};
 use emby_core::concurrency::lock_unpoisoned;
 use emby_db::{
@@ -93,75 +93,17 @@ impl ChapterFlushAccumulator {
 }
 
 /// Run the built-in `RefreshChapterImages` task for libraries that explicitly
-/// opt into video preview extraction. This mirrors the native library-options
-/// editor: ten-second previews produce BIF files; chapter-marker previews are
-/// stored as individual chapter images.
-pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &str) -> Result<()> {
-    extract_video_preview_thumbnails_with_scope(analysis, AnalysisTaskScope::Key(task_key), None)
-        .await
-}
-
-/// Run `RefreshChapterImages` scoped to a specific [`tasks::ClaimedTaskRun`] so
-/// progress updates and cancellation checks enforce `(key, started_at)` run identity.
+/// opt into video preview extraction, scoped to a specific [`tasks::ClaimedTaskRun`]
+/// so progress updates and cancellation checks enforce `(key, started_at)` run identity.
+/// Ten-second previews produce BIF files; chapter-marker previews are stored as
+/// individual chapter images.
 pub async fn extract_video_preview_thumbnails_for_run(
     analysis: &Analysis,
     task_run: &tasks::ClaimedTaskRun,
 ) -> Result<()> {
-    extract_video_preview_thumbnails_with_scope(analysis, AnalysisTaskScope::Run(task_run), None)
-        .await
-}
-
-/// Variant of [`extract_video_preview_thumbnails_for_run`] accepting an optional
-/// pre-registered run-scoped cancellation receiver.
-pub async fn extract_video_preview_thumbnails_with_cancel_for_run(
-    analysis: &Analysis,
-    task_run: &tasks::ClaimedTaskRun,
-    external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
-) -> Result<()> {
-    extract_video_preview_thumbnails_with_scope(
-        analysis,
-        AnalysisTaskScope::Run(task_run),
-        external_cancel_rx,
-    )
-    .await
-}
-
-async fn count_video_preview_items(
-    db: &emby_db::PgPool,
-    libraries: &[(i64, PreviewMode)],
-) -> Result<i64> {
-    let mut total = 0i64;
-    for &(library_id, _) in libraries {
-        let count = items::query_items(
-            db,
-            &items::ItemQuery {
-                library_id: Some(library_id),
-                item_types: Some(VIDEO_ITEM_TYPES.into_iter().map(str::to_owned).collect()),
-                is_folder: Some(false),
-                limit: Some(0),
-                ..Default::default()
-            },
-        )
-        .await?
-        .total_count;
-        total = total.saturating_add(count);
-    }
-    Ok(total)
-}
-
-async fn extract_video_preview_thumbnails_with_scope(
-    analysis: &Analysis,
-    task_scope: AnalysisTaskScope<'_>,
-    external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
-) -> Result<()> {
-    let (cancel_rx, _cancel_guard) = match external_cancel_rx {
-        Some(rx) => (rx, None),
-        None => {
-            let (rx, guard) = analysis.jobs.register_task_cancellation(task_scope.key());
-            (rx, Some(guard))
-        }
-    };
-    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
+    let (cancel_rx, _cancel_guard) = analysis.jobs.register_task_cancellation(&task_run.key);
+    if *cancel_rx.borrow() || tasks::is_run_cancelling_or_superseded(&analysis.db, task_run).await?
+    {
         return Ok(());
     }
     let Some(run_permit) = emby_core::concurrency::until_cancelled(
@@ -173,7 +115,8 @@ async fn extract_video_preview_thumbnails_with_scope(
         return Ok(());
     };
     let _run_permit = run_permit.map_err(|_| anyhow!("video preview worker is unavailable"))?;
-    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
+    if *cancel_rx.borrow() || tasks::is_run_cancelling_or_superseded(&analysis.db, task_run).await?
+    {
         return Ok(());
     }
 
@@ -184,18 +127,21 @@ async fn extract_video_preview_thumbnails_with_scope(
         .filter_map(|library| preview_mode(&library.options).map(|mode| (library.id, mode)))
         .collect::<Vec<_>>();
     if libraries.is_empty() {
-        task_scope.set_progress(&analysis.db, 100.0).await?;
+        tasks::set_progress_for_run(&analysis.db, task_run, 100.0).await?;
         return Ok(());
     }
 
     let total = count_video_preview_items(&analysis.db, &libraries).await?;
     if total == 0 {
-        if !*cancel_rx.borrow() && !task_scope.is_cancelling(&analysis.db).await? {
-            task_scope.set_progress(&analysis.db, 100.0).await?;
+        if !*cancel_rx.borrow()
+            && !tasks::is_run_cancelling_or_superseded(&analysis.db, task_run).await?
+        {
+            tasks::set_progress_for_run(&analysis.db, task_run, 100.0).await?;
         }
         return Ok(());
     }
-    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
+    if *cancel_rx.borrow() || tasks::is_run_cancelling_or_superseded(&analysis.db, task_run).await?
+    {
         return Ok(());
     }
 
@@ -269,7 +215,8 @@ async fn extract_video_preview_thumbnails_with_scope(
                                     && let Some(due_ids) =
                                         chapter_flush_ref.record_and_take_if_due(row.id)
                                 {
-                                    analysis.publish_chapter_changes(&due_ids, &[library_id.to_string()])
+                                    analysis
+                                        .publish_chapter_changes(&due_ids, &[library_id.to_string()])
                                         .await;
                                 }
                             }
@@ -284,7 +231,7 @@ async fn extract_video_preview_thumbnails_with_scope(
                         if done < total {
                             super::report_progress(
                                 &analysis.db,
-                                task_scope,
+                                task_run,
                                 done,
                                 total,
                                 progress_throttle,
@@ -306,7 +253,8 @@ async fn extract_video_preview_thumbnails_with_scope(
             break;
         }
     }
-    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
+    if *cancel_rx.borrow() || tasks::is_run_cancelling_or_superseded(&analysis.db, task_run).await?
+    {
         return Ok(());
     }
     let failed_count = failed.load(Ordering::Relaxed);
@@ -314,8 +262,31 @@ async fn extract_video_preview_thumbnails_with_scope(
     if failed_count > 0 && succeeded_count == 0 {
         bail!("Video preview extraction failed for all {failed_count} attempted items");
     }
-    task_scope.set_progress(&analysis.db, 100.0).await?;
+    tasks::set_progress_for_run(&analysis.db, task_run, 100.0).await?;
     Ok(())
+}
+
+async fn count_video_preview_items(
+    db: &emby_db::PgPool,
+    libraries: &[(i64, PreviewMode)],
+) -> Result<i64> {
+    let mut total = 0i64;
+    for &(library_id, _) in libraries {
+        let count = items::query_items(
+            db,
+            &items::ItemQuery {
+                library_id: Some(library_id),
+                item_types: Some(VIDEO_ITEM_TYPES.into_iter().map(str::to_owned).collect()),
+                is_folder: Some(false),
+                limit: Some(0),
+                ..Default::default()
+            },
+        )
+        .await?
+        .total_count;
+        total = total.saturating_add(count);
+    }
+    Ok(total)
 }
 
 /// Generate previews for just-discovered items when a library uses Emby's

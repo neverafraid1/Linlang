@@ -427,23 +427,6 @@ pub async fn resolve_collection_child_scope(
     Ok(CollectionChildScope::Standard)
 }
 
-pub async fn visible_chart_for_collection(
-    pool: &PgPool,
-    collection: &emby_db::models::CollectionRow,
-    access: &UserAccessContext,
-    viewer_user_id: Uuid,
-    is_admin: bool,
-) -> DbResult<Option<(emby_db::models::ExternalListRow, Vec<i64>)>> {
-    match resolve_collection_child_scope(pool, collection, access, viewer_user_id, is_admin).await?
-    {
-        CollectionChildScope::ExternalChart {
-            list,
-            visible_library_ids,
-        } => Ok(Some((*list, visible_library_ids))),
-        CollectionChildScope::Standard | CollectionChildScope::ExternalScoped(_) => Ok(None),
-    }
-}
-
 #[cfg(test)]
 mod boxset_projection_tests {
     use super::*;

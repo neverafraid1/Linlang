@@ -1180,9 +1180,10 @@ async fn p1_multi_episode_single_file_grouping_missing_nextup_and_keys() {
             .await
             .unwrap();
         }
-        let missing = episode_catalog::virtual_episode_page(
+        let missing = episode_catalog::virtual_episode_page_scoped(
             &pool,
             &[tv_lib],
+            None,
             Default::default(),
             episode_catalog::VirtualEpisodeQuery {
                 series_id: Some(series_id),

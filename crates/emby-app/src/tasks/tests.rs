@@ -73,15 +73,24 @@ async fn failed_cancellation_check_never_starts_library_scan() -> anyhow::Result
     }
 
     impl BackgroundTaskHooks for UnexpectedWorker {
-        fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
+        fn detect_markers<'a>(
+            &'a self,
+            _: &'a ClaimedTaskRun,
+        ) -> BoxFuture<'a, Result<(), String>> {
             panic!("unexpected marker detection")
         }
 
-        fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>> {
+        fn refresh_chapter_images<'a>(
+            &'a self,
+            _: &'a ClaimedTaskRun,
+        ) -> BoxFuture<'a, Result<(), String>> {
             panic!("unexpected chapter refresh")
         }
 
-        fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
+        fn refresh_recent_episodes<'a>(
+            &'a self,
+            _: &'a ClaimedTaskRun,
+        ) -> BoxFuture<'a, Result<(), String>> {
             panic!("unexpected episode refresh")
         }
     }

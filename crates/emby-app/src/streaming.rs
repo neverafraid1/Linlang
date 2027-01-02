@@ -8,8 +8,7 @@ use crate::runtime::RuntimeConfigStore;
 use emby_media::{
     MediaError, MediaResult,
     transcode::{
-        HlsRequestMetadata, HlsSessionHandle, HlsStartTarget, PlaylistOutcome, StreamStartTarget,
-        TranscodeManager,
+        HlsRequestMetadata, HlsSessionHandle, PlaylistOutcome, StreamStartTarget, TranscodeManager,
     },
 };
 pub use emby_media::{
@@ -18,7 +17,7 @@ pub use emby_media::{
         BitrateBudget, BitrateBudgetError, Output as PlaybackOutput, PlaybackPlan,
         SourceBitrateFacts, TrackInventory,
     },
-    transcode::HlsFallbackTarget,
+    transcode::{HlsFallbackTarget, HlsStartTarget},
 };
 pub use params::{
     ReusableHlsSession, ReusedPlaylist, StreamQuery, StreamState, StreamTiming,
@@ -26,7 +25,7 @@ pub use params::{
     resolve_allowed_audio_codec, resolve_allowed_progressive_container,
     resolve_allowed_video_codec, source_bitrate_bps, source_bitrate_facts,
     validate_and_normalize_stream_query, validate_explicit_stream_indices,
-    validate_source_stream_indices, validate_transcode_source_path,
+    validate_source_stream_indices, validate_transcode_source_path, write_capped_query_bitrates,
 };
 pub use segments::{HlsSegments, SegmentLookup};
 use std::sync::Arc;

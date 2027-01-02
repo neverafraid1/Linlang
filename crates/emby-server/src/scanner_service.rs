@@ -218,7 +218,13 @@ mod tests {
         )
         .await?;
         for path in paths.iter().chain([&new]) {
-            let row = items::get_by_path_in_library(&state.db, id, &path.to_string_lossy()).await?;
+            let row = items::get_by_path_projected(
+                &state.db,
+                Some(id),
+                &path.to_string_lossy(),
+                Default::default(),
+            )
+            .await?;
             assert_eq!(row.is_some(), path != &paths[0], "{}", path.display());
         }
         assert_eq!(stamp().await?, full_scan_stamp);

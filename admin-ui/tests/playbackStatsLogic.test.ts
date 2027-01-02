@@ -101,9 +101,10 @@ test('playback queries keep zero values, omit empty filters and use generated fi
   const originalFetch = globalThis.fetch
   const urls: string[] = []
   try {
+    const auth = JSON.stringify({ token: 'test', userId: 'admin', serverId: 'server', epoch: '1' })
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
-      value: { getItem: () => 'test' },
+      value: { getItem: (key: string) => (key === 'linlang-auth' ? auth : null) },
     })
     globalThis.fetch = async url => {
       urls.push(String(url))

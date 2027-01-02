@@ -1,11 +1,11 @@
 import { Check, Palette, Sparkles } from 'lucide-react'
+import type { CoverColorModeDto } from '../../api'
 import { cn } from '../../lib/utils'
 import {
   COVER_COLOR_PRESETS,
   DEFAULT_COVER_BG_COLOR,
   normalizeHexColor,
   validateHexColor,
-  type CoverColorMode,
 } from '../../pages/coverGeneratorLogic'
 import { Input } from '../ui/input'
 
@@ -16,9 +16,9 @@ export default function ColorControls({
   onBgColorChange,
   disabled,
 }: {
-  colorMode: CoverColorMode
+  colorMode: CoverColorModeDto
   bgColor: string
-  onColorModeChange: (next: CoverColorMode) => void
+  onColorModeChange: (next: CoverColorModeDto) => void
   onBgColorChange: (next: string) => void
   disabled?: boolean
 }) {

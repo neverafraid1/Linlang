@@ -7,8 +7,8 @@ use crate::projections::media_item::Catalog;
 use chrono::Utc;
 use sea_orm::{
     ColumnTrait, Condition, DbBackend, EntityTrait, ExprTrait, FromQueryResult, JoinType,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Statement,
-    sea_query::{Alias, Expr, Func, Order, Query, SelectStatement, extension::postgres::PgFunc},
+    PaginatorTrait, QueryFilter, QuerySelect, QueryTrait, Select, Statement,
+    sea_query::{Expr, Func, Query, SelectStatement, extension::postgres::PgFunc},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ use crate::{
         user_item_data::{self, Column, Entity as UserItemData},
     },
     models::{MediaItemRow, UserItemDataRow},
-    orm::{col_eq_any, col_in_scope, fetch_values, orm_db, orm_err},
+    orm::{col_eq_any, col_in_scope, orm_db, orm_err},
     projections::media_item::{fetch_media_items_from_statement, media_item_select_list_sql},
     repo::{
         pagination::saturating_count,
@@ -93,64 +93,6 @@ fn visible_candidates(
         .and_where(col_in_scope(EntCol::LibraryId, library_ids.iter().copied()))
         .cond_where(seaorm_visibility_condition("media_entities", policy))
         .to_owned()
-}
-
-fn join_first_visible(select: &mut Select<UserItemData>, mut candidates: SelectStatement) {
-    candidates
-        .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
-        .order_by((MediaEntities, EntCol::Id), Order::Asc)
-        .limit(1);
-    QueryTrait::query(select).join_lateral(
-        JoinType::InnerJoin,
-        candidates,
-        Alias::new("resolved"),
-        Expr::cust("TRUE"),
-    );
-}
-
-/// Returns the most recently played visible primary media version IDs for
-/// recommendation-style views.
-///
-/// Pushes library, parental-rating, and tag visibility predicates inside the
-/// `LATERAL` candidate selector so a user with access only to Library B is
-/// never shadowed by an earlier-created copy in Library A.
-/// A virtual library narrows eligible copies before the history limit too.
-pub async fn get_recently_played_item_ids_for_user(
-    pool: &PgPool,
-    user_id: Uuid,
-    item_type: Option<&str>,
-    visible_library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    allowed_versions: Option<&[i64]>,
-    limit: i64,
-) -> DbResult<Vec<i64>> {
-    if visible_library_ids.is_empty() || limit <= 0 {
-        return Ok(Vec::new());
-    }
-    let mut candidates = visible_candidates(visible_library_ids, policy, false);
-    if let Some(ids) = allowed_versions {
-        candidates.and_where(col_in_scope(EntCol::PrimaryVersionId, ids.iter().copied()));
-    }
-    if let Some(item_type) = item_type {
-        // Generic plans can only match the catalog partial indexes for literal types.
-        candidates.and_where(match item_type {
-            "Movie" | "Series" | "Episode" => EntCol::Type
-                .into_expr()
-                .eq(Expr::Constant(item_type.into())),
-            _ => EntCol::Type.eq(item_type),
-        });
-    }
-    let primary = Expr::col((Alias::new("resolved"), EntCol::PrimaryVersionId));
-    let mut select = UserItemData::find()
-        .select_only()
-        .expr(primary.clone())
-        .filter(Column::UserId.eq(user_id))
-        .filter(Column::LastPlayedDate.is_not_null())
-        .order_by_desc(Column::LastPlayedDate)
-        .order_by_asc(primary)
-        .limit(limit as u64);
-    join_first_visible(&mut select, candidates);
-    fetch_values(&orm_db(pool), select.as_query()).await
 }
 
 /// Loads playback state for a page of media version IDs in one query.

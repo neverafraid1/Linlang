@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { ExternalList } from '../src/api.js'
+import type { ExternalListDto } from '../src/api.js'
 import {
   applyExternalListPreset,
   applyExternalListSourceInput,
@@ -11,18 +11,16 @@ import {
   externalListProviderLabel,
   externalListStatusBadge,
   extractTmdbListId,
-  FALLBACK_EXTERNAL_LIST_PRESETS,
   formatAutoRefreshLabel,
   formatExternalListProgress,
   formatExternalListSource,
   inferTraktChartCollectionType,
   normalizeMdbListSourceUrl,
-  normalizeTraktListSourceUrl,
   parseTraktListSource,
   validateExternalListDraft,
 } from '../src/pages/externalListLogic.js'
 
-function makeList(overrides: Partial<ExternalList> = {}): ExternalList {
+function makeList(overrides: Partial<ExternalListDto> = {}): ExternalListDto {
   return {
     Id: 'list-1',
     Name: 'IMDb Top 250',
@@ -49,24 +47,6 @@ function makeList(overrides: Partial<ExternalList> = {}): ExternalList {
     ...overrides,
   }
 }
-
-test('fallback presets cover IMDb Top 250, MCU, and DC and validate cleanly', () => {
-  assert.equal(FALLBACK_EXTERNAL_LIST_PRESETS.length, 3)
-  assert.ok(FALLBACK_EXTERNAL_LIST_PRESETS.some(item => item.Name.includes('IMDb Top 250')))
-  assert.ok(FALLBACK_EXTERNAL_LIST_PRESETS.some(item => item.Name.includes('MCU')))
-  assert.ok(FALLBACK_EXTERNAL_LIST_PRESETS.some(item => item.Name.includes('DC')))
-
-  for (const preset of FALLBACK_EXTERNAL_LIST_PRESETS) {
-    const draft = applyExternalListPreset(createExternalListDraft(), preset)
-    const validated = validateExternalListDraft(draft)
-    assert.equal(validated.ok, true)
-    if (validated.ok) {
-      assert.equal(validated.payload.Name, preset.Name)
-      assert.equal(validated.payload.Provider, preset.Provider)
-      assert.equal(validated.payload.ShowMissingItems, preset.ShowMissingItems)
-    }
-  }
-})
 
 test('provider, output mode, and auto refresh labels format accurately', () => {
   assert.equal(externalListProviderLabel('mdblist'), 'MDBList')
@@ -271,22 +251,22 @@ test('trakt_list URL normalization, auto-detection, overview, and adoptCollectio
     },
   )
   assert.equal(
-    normalizeTraktListSourceUrl('trakt.tv/movies/trending/'),
+    parseTraktListSource('trakt.tv/movies/trending/')?.sourceUrl,
     'https://trakt.tv/movies/trending',
   )
   assert.equal(
-    normalizeTraktListSourceUrl('shows/anticipated'),
+    parseTraktListSource('shows/anticipated')?.sourceUrl,
     'https://trakt.tv/shows/anticipated',
   )
   assert.equal(
-    normalizeTraktListSourceUrl('https://trakt.tv/lists/98765'),
+    parseTraktListSource('https://trakt.tv/lists/98765')?.sourceUrl,
     'https://trakt.tv/lists/98765',
   )
-  assert.equal(normalizeTraktListSourceUrl('98765'), 'https://trakt.tv/lists/98765')
-  assert.equal(normalizeTraktListSourceUrl('https://trakt.tv/movies/unknown-chart'), null)
-  assert.equal(normalizeTraktListSourceUrl('https://trakt.tv/users/../lists/foo'), null)
-  assert.equal(normalizeTraktListSourceUrl('https://example.com/movies/trending'), null)
-  assert.equal(normalizeTraktListSourceUrl('javascript:alert(1)'), null)
+  assert.equal(parseTraktListSource('98765')?.sourceUrl, 'https://trakt.tv/lists/98765')
+  assert.equal(parseTraktListSource('https://trakt.tv/movies/unknown-chart'), null)
+  assert.equal(parseTraktListSource('https://trakt.tv/users/../lists/foo'), null)
+  assert.equal(parseTraktListSource('https://example.com/movies/trending'), null)
+  assert.equal(parseTraktListSource('javascript:alert(1)'), null)
 
   // Provider URL auto-detection switches provider and updates the matching field
   assert.equal(detectExternalListProvider('https://trakt.tv/movies/trending'), 'trakt_list')

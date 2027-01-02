@@ -319,15 +319,12 @@ fn hard_link_unsupported(error: &std::io::Error) -> bool {
     ) {
         return true;
     }
-    #[cfg(unix)]
-    if let Some(code) = error.raw_os_error()
-        && (code == libc::EOPNOTSUPP
-            || code == libc::ENOTSUP
-            || code == libc::EXDEV
-            || code == libc::EPERM
-            || code == libc::EACCES
-            || code == libc::ENOSYS)
-    {
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(1 | 13 | 18 | 38 | 95)) {
+        return true;
+    }
+    #[cfg(target_vendor = "apple")]
+    if matches!(error.raw_os_error(), Some(1 | 13 | 18 | 45 | 78 | 102)) {
         return true;
     }
     false
@@ -344,141 +341,27 @@ fn publish_server_id(
     temporary.sync_all()?;
     drop(temporary);
     match std::fs::hard_link(temporary_path, path) {
-        Ok(()) => Ok(server_id),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => published_id(path),
+        Ok(()) => {
+            remove_temp_if_exists(temporary_path)?;
+            sync_parent_dir(path)?;
+            Ok(server_id)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = remove_temp_if_exists(temporary_path);
+            published_id(path)
+        }
         Err(error) if hard_link_unsupported(&error) => {
-            // FUSE/CIFS/SMB mounts can forbid hard links. Publish the already
-            // synced 32-byte temporary file atomically without ever exposing a
-            // 0-byte window via File::create_new(path).
-            publish_server_id_without_hard_link(temporary_path, path, server_id)
+            // FUSE/CIFS/SMB mounts can forbid hard links. Serialize via stdlib
+            // File::lock() on `.server-id.lock` and rename the already-synced
+            // temporary file without ever exposing a 0-byte window.
+            publish_server_id_with_file_lock(temporary_path, path, server_id)
         }
         Err(error) => Err(error),
     }
 }
 
-fn publish_server_id_without_hard_link(
-    temporary_path: &Path,
-    path: &Path,
-    server_id: String,
-) -> std::io::Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        publish_server_id_rename_noreplace(temporary_path, path, server_id)
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        publish_server_id_with_flock(temporary_path, path, server_id)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (temporary_path, path, server_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Atomic server-id fallback is only supported on Unix",
-        ))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt as _;
-    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Path contains interior NUL byte",
-        )
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn rename_noreplace_unsupported(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::Unsupported {
-        return true;
-    }
-    if let Some(code) = error.raw_os_error() {
-        return code == libc::EINVAL
-            || code == libc::ENOSYS
-            || code == libc::EOPNOTSUPP
-            || code == libc::ENOTSUP;
-    }
-    false
-}
-
-#[cfg(target_os = "linux")]
 // runtime-guard: allow-blocking(boot-server-id)
-fn publish_server_id_rename_noreplace(
-    temporary_path: &Path,
-    path: &Path,
-    server_id: String,
-) -> std::io::Result<String> {
-    let tmp_cstr = path_to_cstring(temporary_path)?;
-    let dst_cstr = path_to_cstring(path)?;
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            tmp_cstr.as_ptr(),
-            libc::AT_FDCWD,
-            dst_cstr.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if rc == 0 {
-        sync_parent_dir(path)?;
-        return Ok(server_id);
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() == std::io::ErrorKind::AlreadyExists
-        || matches!(
-            error.raw_os_error(),
-            Some(libc::EEXIST) | Some(libc::ENOTEMPTY)
-        )
-    {
-        remove_temp_if_exists(temporary_path)?;
-        return published_id(path);
-    }
-    if rename_noreplace_unsupported(&error) {
-        return publish_server_id_with_flock(temporary_path, path, server_id);
-    }
-    Err(error)
-}
-
-#[cfg(unix)]
-struct FlockGuard(std::os::fd::OwnedFd);
-
-#[cfg(unix)]
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd as _;
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-#[cfg(unix)]
-// runtime-guard: allow-blocking(boot-server-id)
-fn acquire_exclusive_flock(lock_path: &Path) -> std::io::Result<FlockGuard> {
-    use std::os::fd::AsRawFd as _;
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)?;
-    let lock_fd = std::os::fd::OwnedFd::from(lock_file);
-    loop {
-        let rc = unsafe { libc::flock(lock_fd.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 {
-            return Ok(FlockGuard(lock_fd));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-#[cfg(unix)]
-// runtime-guard: allow-blocking(boot-server-id)
-fn publish_server_id_with_flock(
+fn publish_server_id_with_file_lock(
     temporary_path: &Path,
     path: &Path,
     server_id: String,
@@ -490,14 +373,28 @@ fn publish_server_id_with_flock(
         )
     })?;
     let lock_path = parent.join(".server-id.lock");
-    let _guard = acquire_exclusive_flock(&lock_path)?;
-    if let Some(existing) = read_server_id(path)? {
-        remove_temp_if_exists(temporary_path)?;
-        return Ok(existing);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let _ = remove_temp_if_exists(temporary_path);
+            published_id(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(temporary_path, path)?;
+            sync_parent_dir(path)?;
+            Ok(server_id)
+        }
+        Err(error) => {
+            let _ = remove_temp_if_exists(temporary_path);
+            Err(error)
+        }
     }
-    std::fs::rename(temporary_path, path)?;
-    sync_parent_dir(path)?;
-    Ok(server_id)
 }
 
 fn published_id(path: &Path) -> std::io::Result<String> {
@@ -735,15 +632,14 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn rename_noreplace_fallback_publishes_atomically_and_preserves_winner() -> std::io::Result<()>
-    {
-        use super::{publish_server_id_rename_noreplace, read_server_id};
+    fn file_lock_fallback_publishes_atomically_preserves_winner_and_rejects_corruption()
+    -> std::io::Result<()> {
+        use super::{publish_server_id_with_file_lock, read_server_id};
         use std::io::Write as _;
 
         let dir = std::env::temp_dir().join(format!(
-            "linlang-server-id-noreplace-{}",
+            "linlang-server-id-lock-seq-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir)?;
@@ -756,7 +652,7 @@ mod tests {
             f.write_all(first_id.as_bytes())?;
             f.sync_all()?;
         }
-        let published = publish_server_id_rename_noreplace(&first_tmp, &path, first_id.clone())?;
+        let published = publish_server_id_with_file_lock(&first_tmp, &path, first_id.clone())?;
         assert_eq!(published, first_id);
         assert!(!first_tmp.exists());
         assert_eq!(read_server_id(&path)?, Some(first_id.clone()));
@@ -768,23 +664,14 @@ mod tests {
             f.write_all(second_id.as_bytes())?;
             f.sync_all()?;
         }
-        let winner = publish_server_id_rename_noreplace(&second_tmp, &path, second_id)?;
+        let winner = publish_server_id_with_file_lock(&second_tmp, &path, second_id)?;
         assert_eq!(winner, first_id);
         assert!(!second_tmp.exists());
         assert_eq!(read_server_id(&path)?, Some(first_id));
-
-        std::fs::remove_dir_all(dir)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn flock_rename_fallback_serializes_concurrent_publications_without_zero_byte_window()
-    -> std::io::Result<()> {
-        use super::{publish_server_id_with_flock, read_server_id};
-        use std::io::Write as _;
+        std::fs::remove_dir_all(dir)?;
 
         let directory = std::env::temp_dir().join(format!(
-            "linlang-server-id-flock-{}",
+            "linlang-server-id-lock-par-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&directory)?;
@@ -801,7 +688,8 @@ mod tests {
                     f.sync_all().unwrap();
                     drop(f);
                     barrier.wait();
-                    publish_server_id_with_flock(&tmp, &directory.join("server-id"), id).unwrap()
+                    publish_server_id_with_file_lock(&tmp, &directory.join("server-id"), id)
+                        .unwrap()
                 })
             })
             .collect::<Vec<_>>();
@@ -815,13 +703,16 @@ mod tests {
             Some(ids[0].clone())
         );
 
-        // Verify corrupt existing server-id is never overwritten by flock fallback.
+        // Verify corrupt existing server-id is never overwritten by file-lock fallback.
         let corrupt_path = directory.join("server-id");
         std::fs::write(&corrupt_path, b"corrupt")?;
         let candidate_id = uuid::Uuid::new_v4().simple().to_string();
         let candidate_tmp = directory.join(format!(".server-id-{candidate_id}.tmp"));
         std::fs::write(&candidate_tmp, candidate_id.as_bytes())?;
-        assert!(publish_server_id_with_flock(&candidate_tmp, &corrupt_path, candidate_id).is_err());
+        assert!(
+            publish_server_id_with_file_lock(&candidate_tmp, &corrupt_path, candidate_id).is_err()
+        );
+        assert!(!candidate_tmp.exists());
         assert_eq!(std::fs::read(&corrupt_path)?, b"corrupt");
 
         std::fs::remove_dir_all(directory)

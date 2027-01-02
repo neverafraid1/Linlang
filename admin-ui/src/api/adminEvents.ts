@@ -1,5 +1,5 @@
 import { watchSocket } from '../lib/socket.js'
-import { invalidateViewCache } from '../lib/viewCache.js'
+import { invalidateMediaMutationCaches } from '../lib/viewCache.js'
 import { currentUserId, getOrCreateDeviceId, isAuthenticated, onSessionReset, socketUrl } from './session.js'
 import { usersClient } from './clients/users.js'
 
@@ -11,8 +11,6 @@ export interface AdminWsEvent {
 
 type AdminEventListener = (event: AdminWsEvent) => void
 
-export const ADMIN_MEDIA_CACHE_PREFIXES = ['page:media:', 'page:home', 'page:collections', 'page:metadata:']
-
 const adminEventListeners = new Set<AdminEventListener>()
 let adminWs: ReturnType<typeof watchSocket> | undefined
 let adminWsIdleCloseTimer: number | undefined
@@ -23,7 +21,7 @@ export function applyAdminEventCacheInvalidation(event: AdminWsEvent): void {
     event.MessageType === 'LibraryChanged' ||
     event.MessageType === 'AdminEventsReconnected'
   ) {
-    invalidateViewCache(ADMIN_MEDIA_CACHE_PREFIXES)
+    invalidateMediaMutationCaches()
   }
 }
 

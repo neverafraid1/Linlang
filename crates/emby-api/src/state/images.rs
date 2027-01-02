@@ -17,6 +17,7 @@ pub(crate) struct ImageState {
 }
 impl ImageState {
     pub fn new(remote: emby_app::artwork::remote::RemoteImages) -> Self {
+        let rendered_image_disk_cache_budget = Arc::clone(remote.rendered_disk_budget());
         Self {
             remote,
             rendered_image_memory_cache: Arc::new(RenderedImageMemoryCache::new(
@@ -48,9 +49,7 @@ impl ImageState {
             rendered_image_disk_write_queue_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT,
             )),
-            rendered_image_disk_cache_budget: Arc::new(
-                emby_app::workers::RenderedDiskCacheBudget::from_env(),
-            ),
+            rendered_image_disk_cache_budget,
         }
     }
 }
@@ -902,6 +901,7 @@ impl ArtworkRoutes {
     pub(crate) async fn read_image_dimensions(
         &self,
         path: std::path::PathBuf,
+        roots: Vec<std::path::PathBuf>,
     ) -> Result<(u32, u32), image::ImageError> {
         let permit = self
             .images
@@ -915,7 +915,7 @@ impl ArtworkRoutes {
                     "Image header probe limiter closed",
                 )
             })?;
-        emby_app::artwork::assets::read_dimensions(path, permit).await
+        emby_app::artwork::assets::read_dimensions(path, roots, permit).await
     }
 
     #[cfg(test)]

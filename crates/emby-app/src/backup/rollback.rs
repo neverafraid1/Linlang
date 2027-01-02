@@ -37,13 +37,16 @@ pub(super) struct RestoreWindow {
 impl RestoreWindow {
     pub(super) async fn finish(self, point: &RestorePoint) -> AppResult<()> {
         point.durability.check()?;
-        self.finish_with(sync_parent).await
-    }
-
-    pub(super) async fn finish_with(self, sync: fn(&Path) -> std::io::Result<()>) -> AppResult<()> {
+        #[cfg(test)]
+        let before_sync = point.durability.before_sync();
         tokio::task::spawn_blocking(move || {
             let _window = self._active;
-            retire_marker(&self.marker, &self.recovery_root, sync)
+            retire_marker(
+                &self.marker,
+                &self.recovery_root,
+                #[cfg(test)]
+                before_sync.as_deref(),
+            )
         })
         .await
         .map_err(|e| AppError::InternalError(format!("Restore marker removal failed: {e}")))??;
@@ -51,17 +54,27 @@ impl RestoreWindow {
     }
 }
 
+#[cfg(test)]
+type BeforeSyncHook<'a> = &'a (dyn Fn(&Path) -> std::io::Result<()> + Send + Sync);
+
 // Keep the original inode in the retained recovery point. If either parent
 // sync fails, republish it without allocating a new file on a failing volume.
 // runtime-guard: allow-blocking(spawn_blocking-restore-durability)
 fn retire_marker(
     marker: &Path,
     root: &Path,
-    sync: fn(&Path) -> std::io::Result<()>,
+    #[cfg(test)] before_sync: Option<BeforeSyncHook<'_>>,
 ) -> std::io::Result<()> {
     let retired = root.join(".restore-marker");
     std::fs::rename(marker, &retired)?;
-    if let Err(error) = sync_directory(root).and_then(|()| sync(marker)) {
+    let sync_result = sync_directory(root).and_then(|()| {
+        #[cfg(test)]
+        if let Some(check) = before_sync {
+            check(marker)?;
+        }
+        sync_parent(marker)
+    });
+    if let Err(error) = sync_result {
         std::fs::rename(&retired, marker)
             .and_then(|()| sync_parent(marker))
             .map_err(|recovery| {
@@ -76,14 +89,6 @@ fn retire_marker(
 
 impl RestorePoint {
     pub(super) async fn begin_restore(&self, state: &BackupContext) -> AppResult<RestoreWindow> {
-        self.begin_with(state, sync_parent).await
-    }
-
-    pub(super) async fn begin_with(
-        &self,
-        state: &BackupContext,
-        sync: fn(&Path) -> std::io::Result<()>,
-    ) -> AppResult<RestoreWindow> {
         // Register first so shutdown either sees our receiver or wins the
         // final check before any mutation of the live database.
         let active = state.jobs.backup_owners.restore.subscribe();
@@ -92,6 +97,8 @@ impl RestorePoint {
         // Publish only a complete recovery path. An interrupted write (e.g.
         // ENOSPC after the rollback dump) must leave startup unblocked.
         let root = self.root.clone();
+        #[cfg(test)]
+        let before_sync = self.durability.before_sync();
         tokio::task::spawn_blocking(move || -> AppResult<RestoreWindow> {
             sync_directory(&root)?;
             sync_parent(&root)?;
@@ -100,7 +107,11 @@ impl RestorePoint {
             file.as_file().sync_all()?;
             file.persist_noclobber(&marker)
                 .map_err(|error| error.error)?;
-            sync(&marker)?;
+            #[cfg(test)]
+            if let Some(check) = &before_sync {
+                check(&marker)?;
+            }
+            sync_parent(&marker)?;
             Ok(RestoreWindow {
                 _active: active,
                 marker,
@@ -163,13 +174,7 @@ impl RestorePoint {
     ) -> AppResult<()> {
         for spec in &BACKUP_DIRECTORIES {
             let restored = restored_data.join(spec.name);
-            // Legacy v1 omitted absent trees. Materialize an empty snapshot in
-            // staging so clearing stale live files uses the usual rollback path.
-            let present = directory_exists(&restored).await?;
-            if !present && spec.preserve_if_missing {
-                continue;
-            }
-            if !present {
+            if !directory_exists(&restored).await? {
                 tokio::fs::create_dir_all(&restored).await?;
             }
             let live = (spec.live_path)(config);

@@ -82,7 +82,8 @@ async fn person_credits_preserve_roles_and_reject_invalid_replacements_atomicall
     assert_ne!(after.2[1], before.2[1]);
     assert_eq!(after.2[0], before.2[0]);
     assert_eq!(after.2[2..], before.2[2..]);
-    let observed = items::get_by_id(&pool, version).await?.unwrap();
+    let observed_row = items::get_by_id(&pool, version).await?.unwrap();
+    let observed = emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&observed_row)?;
     patch.provider_ids = Some(json!({"Tmdb":crate::common::unique_tmdb_id().to_string()}));
     items::update_metadata(&pool, version, &patch).await?;
     let delayed = items::MediaItemUpdate {
@@ -91,9 +92,9 @@ async fn person_credits_preserve_roles_and_reject_invalid_replacements_atomicall
     };
     assert!(
         delayed
-            .apply_scraped(&pool, &observed)
+            .apply_scraped_if_unchanged(&pool, &observed)
             .await?
-            .preserved_locked_target
+            .is_none()
     );
     assert_eq!(
         items::get_by_id(&pool, version).await?.unwrap().name,
@@ -975,18 +976,25 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     assert_eq!(detail["Etag"], item["Etag"]);
 
     // Changing only the biography revises the profile, not its credits or identity.
-    people::complete_metadata_refresh(
+    let claimed_series = people::claim_metadata_refreshes(&pool, std::slice::from_ref(&series_key))
+        .await
+        .unwrap()
+        .pop()
+        .expect("fresh series person stub must be claimable");
+    people::complete_claimed_metadata_refresh(
         &pool,
-        &series_key,
-        "Alice",
-        Some("Updated profile"),
-        &json!({}),
-        &json!([]),
-        None,
-        &json!([]),
-        None,
-        None,
-        None,
+        &claimed_series,
+        people::PersonMetadataRefresh {
+            name: "Alice",
+            overview: Some("Updated profile"),
+            provider_ids: &json!({}),
+            external_urls: &json!([]),
+            premiere_date: None,
+            production_locations: &json!([]),
+            image_url: None,
+            image_path: None,
+            primary_image_tag: None,
+        },
     )
     .await
     .unwrap();
@@ -1112,18 +1120,26 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
 
     // Renaming Charlie to Bravo must preserve both identities and their count.
     assert_eq!(fetch_persons("&Limit=2").await["TotalRecordCount"], 8);
-    people::complete_metadata_refresh(
+    let claimed_charlie =
+        people::claim_metadata_refreshes(&pool, std::slice::from_ref(&key_charlie))
+            .await
+            .unwrap()
+            .pop()
+            .expect("fresh Charlie person stub must be claimable");
+    people::complete_claimed_metadata_refresh(
         &pool,
-        &key_charlie,
-        "Bravo",
-        None,
-        &json!({}),
-        &json!([]),
-        None,
-        &json!([]),
-        None,
-        None,
-        None,
+        &claimed_charlie,
+        people::PersonMetadataRefresh {
+            name: "Bravo",
+            overview: None,
+            provider_ids: &json!({}),
+            external_urls: &json!([]),
+            premiere_date: None,
+            production_locations: &json!([]),
+            image_url: None,
+            image_path: None,
+            primary_image_tag: None,
+        },
     )
     .await
     .unwrap();

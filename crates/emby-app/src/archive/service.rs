@@ -18,8 +18,8 @@ use import_sy::{SymediaImportInput, SymediaImportReport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    path::{Component, Path, PathBuf},
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
 use subtle::ConstantTimeEq;
@@ -184,29 +184,6 @@ pub(super) fn disposal_bins(disposal: &ArchiveDisposalConfig) -> BTreeSet<&Path>
         }
     }
     dirs
-}
-
-fn lexical_clean_path(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::Normal(part) => out.push(part),
-            Component::ParentDir | Component::Prefix(_) => return None,
-        }
-    }
-    Some(out)
-}
-
-fn paths_lexically_overlap(a: &Path, b: &Path) -> bool {
-    match (lexical_clean_path(a), lexical_clean_path(b)) {
-        (Some(a), Some(b)) => a.starts_with(&b) || b.starts_with(&a),
-        _ => false,
-    }
 }
 
 pub(super) struct Task {
@@ -485,6 +462,17 @@ impl ArchiveService {
         }
         Ok(rows)
     }
+    fn notify_task_saved(&self, row: ArchiveTaskRow) -> ArchiveTaskRow {
+        self.runtime.reload.notify_one();
+        if row.config.enabled {
+            self.runtime.observe_wake.notify_one();
+            self.runtime.wake.notify_one();
+            self.runtime.deferred_wake.notify_one();
+        }
+        self.runtime.bump_progress();
+        row
+    }
+
     pub async fn create_task(
         &self,
         config: ArchiveTaskConfig,
@@ -496,14 +484,7 @@ impl ArchiveService {
         let row = db::create_task(&self.db, config, secret)
             .await
             .map_err(edit_error)?;
-        self.runtime.reload.notify_one();
-        if row.config.enabled {
-            self.runtime.observe_wake.notify_one();
-            self.runtime.wake.notify_one();
-            self.runtime.deferred_wake.notify_one();
-        }
-        self.runtime.bump_progress();
-        Ok(row)
+        Ok(self.notify_task_saved(row))
     }
     /// None keeps the credential. An explicitly empty value revokes it.
     pub async fn update_task(
@@ -525,14 +506,7 @@ impl ArchiveService {
                 .map_err(edit_error)?,
             id,
         )?;
-        self.runtime.reload.notify_one();
-        if row.config.enabled {
-            self.runtime.observe_wake.notify_one();
-            self.runtime.wake.notify_one();
-            self.runtime.deferred_wake.notify_one();
-        }
-        self.runtime.bump_progress();
-        Ok(row)
+        Ok(self.notify_task_saved(row))
     }
     pub async fn delete_task(&self, id: Uuid) -> AppResult<bool> {
         let deleted = db::delete_task(&self.db, id).await.map_err(edit_error)?;
@@ -563,67 +537,34 @@ impl ArchiveService {
         }
         let storage = self.storage();
         let (source, validated) = self.validate_task_roots(&task, &storage).await?;
-        self.validate_peer_isolation(id, &task, &source, &validated.recycle_bins, &storage)
+        self.validate_peer_isolation(id, &source, &validated.recycle_bins, &storage)
             .await
     }
 
     async fn validate_peer_isolation(
         &self,
         id: Uuid,
-        task: &Task,
         source: &Location,
         task_bins: &[(PathBuf, Location)],
         storage: &Storage,
     ) -> AppResult<()> {
-        let mut peer_locations: HashMap<PathBuf, Location> = HashMap::new();
         for row in self.task_rows().await? {
             if row.id == id {
                 continue;
             }
-            let other_source = Path::new(&row.config.source_path);
-            if paths_lexically_overlap(task.source(), other_source) {
-                return Err(invalid("Overlapping staging directories"));
-            }
-            if task_bins
-                .iter()
-                .any(|(bin, _)| paths_lexically_overlap(other_source, bin))
-            {
-                return Err(invalid("Recycle directory overlaps another source"));
-            }
-            let other_disposal =
-                ArchiveDisposalConfig::parse_persisted_value(&row.config.disposal_config)
-                    .map_err(invalid)?;
-            let other_bins = disposal_bins(&other_disposal);
-            if other_bins
-                .iter()
-                .any(|bin| paths_lexically_overlap(task.source(), bin))
-            {
-                return Err(invalid("Source overlaps another recycle directory"));
-            }
-            let root = locate_peer_path(
-                storage,
-                (task.source(), source),
-                task_bins,
-                &mut peer_locations,
-                other_source,
-            )
-            .await?;
-            if source.overlaps(root) {
+            let root = storage.locate(Path::new(&row.config.source_path)).await?;
+            if source.overlaps(&root) {
                 return Err(invalid("Overlapping staging directories"));
             }
             if task_bins.iter().any(|(_, bin)| root.overlaps(bin)) {
                 return Err(invalid("Recycle directory overlaps another source"));
             }
-            for bin in other_bins {
-                let recycle = locate_peer_path(
-                    storage,
-                    (task.source(), source),
-                    task_bins,
-                    &mut peer_locations,
-                    bin,
-                )
-                .await?;
-                if source.overlaps(recycle) {
+            let other_disposal =
+                ArchiveDisposalConfig::parse_persisted_value(&row.config.disposal_config)
+                    .map_err(invalid)?;
+            for bin in disposal_bins(&other_disposal) {
+                let recycle = storage.locate(bin).await?;
+                if source.overlaps(&recycle) {
                     return Err(invalid("Source overlaps another recycle directory"));
                 }
             }
@@ -762,7 +703,6 @@ impl ArchiveService {
             &task,
             rel_paths,
             super::discovery::DiscoverOptions {
-                recursive: true,
                 refresh_dirs: false,
                 max_visited_entries: Some(super::discovery::WEBHOOK_MAX_VISITED_ENTRIES),
             },
@@ -780,7 +720,6 @@ impl ArchiveService {
                 &task,
                 &[],
                 super::discovery::DiscoverOptions {
-                    recursive: true,
                     refresh_dirs: true,
                     max_visited_entries: None,
                 },
@@ -899,45 +838,11 @@ pub(super) struct ValidatedRoots {
     pub recycle_bins: Vec<(PathBuf, Location)>,
 }
 
-async fn locate_peer_path<'a>(
-    storage: &Storage,
-    own_source: (&Path, &'a Location),
-    own_bins: &'a [(PathBuf, Location)],
-    peer_cache: &'a mut HashMap<PathBuf, Location>,
-    path: &Path,
-) -> AppResult<&'a Location> {
-    if path == own_source.0 {
-        return Ok(own_source.1);
-    }
-    if let Some((_, loc)) = own_bins.iter().find(|(p, _)| p == path) {
-        return Ok(loc);
-    }
-    if !peer_cache.contains_key(path) {
-        let loc = storage.locate(path).await?;
-        peer_cache.insert(path.to_path_buf(), loc);
-    }
-    peer_cache
-        .get(path)
-        .ok_or_else(|| internal("Missing cached archive location"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn lexical_overlap_and_disposal_bin_deduplication() {
-        assert!(paths_lexically_overlap(
-            Path::new("/data/staging"),
-            Path::new("/data/staging/sub")
-        ));
-        assert!(paths_lexically_overlap(
-            Path::new("/data/staging/"),
-            Path::new("/data/staging")
-        ));
-        assert!(!paths_lexically_overlap(
-            Path::new("/data/staging"),
-            Path::new("/data/staging-2")
-        ));
+    fn disposal_bin_deduplication() {
         let disposal = ArchiveDisposalConfig::recycle_dir("/data/recycle");
         assert_eq!(disposal_bins(&disposal).len(), 1);
     }

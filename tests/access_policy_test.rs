@@ -12,7 +12,7 @@ use crate::common::{TestApp, test_pool};
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn stream_limit_keeps_remote_playback_behind_server_urls() {
     use crate::common::{empty_media_insert, insert_test_library, with_isolated_app};
-    use emby_db::repo::{items, playlists, sessions, users};
+    use emby_db::repo::{items, playlists, users};
 
     with_isolated_app(|app, pool| async move {
         let remote = "https://media.invalid/film.mkv?token=source-secret";
@@ -70,9 +70,23 @@ async fn stream_limit_keeps_remote_playback_behind_server_urls() {
                 .await
                 .unwrap()
                 .0;
-        sessions::update_now_playing(&pool, &sid, Some(item), Some(100))
-            .await
-            .unwrap();
+        emby_db::repo::playstate::commit_report(
+            &pool,
+            emby_db::repo::playstate::ReportWrite {
+                session_id: &sid,
+                item_id: item,
+                now_playing: emby_db::repo::playstate::NowPlaying::Start {
+                    position: Some(100),
+                    capabilities: None,
+                },
+                previous: None,
+                history: None,
+                activity: None,
+                tracks: None,
+            },
+        )
+        .await
+        .unwrap();
         for path in [
             format!("/Items?Ids={item}&Fields=MediaSources&EnableUserData=false"),
             format!("/Users/{viewer}/Items?Ids={item}&Fields=MediaSources"),
@@ -950,7 +964,7 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     assert!(
         app.state
             .media_cache
-            .cached_item_detail_locally(&format!("item-detail:shared:{safe_movie_id}"))
+            .cached_shared_detail(safe_movie_id)
             .is_none()
     );
     for blocked in [tag_blocked_id, rating_blocked_id] {
@@ -1155,10 +1169,17 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
         assert_eq!(response.status(), 404);
     }
     assert_eq!(
-        emby_db::repo::playlists::get_items(&pool, playlist_id)
-            .await
-            .unwrap()
-            .len(),
+        emby_db::repo::playlists::get_visible_items_page_with_policy(
+            &pool,
+            playlist_id,
+            &[lib_id],
+            emby_db::repo::VisibilityPolicy::default(),
+            0,
+            100,
+        )
+        .await
+        .unwrap()
+        .len(),
         3
     );
 
@@ -1378,9 +1399,15 @@ async fn private_collection_owner_can_delete_own_collection_but_not_shared_or_ot
     let created: Value = created.json().await.unwrap();
     let owned_col_id: i64 = created["Id"].as_str().unwrap().parse().unwrap();
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, owned_col_id)
-            .await
-            .unwrap(),
+        emby_db::repo::items::query_ordered_version_ids(
+            &pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(owned_col_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         vec![movie_id]
     );
     let shared_col_id = emby_db::repo::collections::insert_with_items(
@@ -1847,8 +1874,12 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
     );
 
     // Episode credits without portraits are omitted by the Emby projection.
-    for key in [&safe_actor_key, &blocked_actor_key] {
-        emby_db::repo::people::set_local_image(&pool, key, "portrait.jpg", "portrait")
+    let safe_person = emby_db::repo::people::get_by_identity(&pool, &safe_actor_key)
+        .await
+        .unwrap()
+        .unwrap();
+    for person_id in [safe_person.id, blocked_person.id] {
+        emby_db::repo::people::set_local_image_by_id(&pool, person_id, "portrait.jpg", "portrait")
             .await
             .unwrap();
     }

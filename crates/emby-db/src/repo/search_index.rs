@@ -97,26 +97,15 @@ fn non_blank_name(column: impl ColumnTrait) -> Expr {
         .ne(Expr::Constant("".into()))
 }
 
-/// Populate `search_text` and `pinyin_sort_name` across `media_entities`,
-/// `people`, and `collections` in bounded batches.
-///
-/// When `force_all` is `false`, only rows with empty index keys are touched,
-/// making startup backfill near-instant on already-indexed databases.
-pub async fn backfill_search_indexes(
-    pool: &PgPool,
-    force_all: bool,
-) -> DbResult<SearchIndexBackfillStats> {
-    let mut stats = SearchIndexBackfillStats::default();
-    backfill_search_indexes_cancellable(pool, force_all, &mut stats, || false).await?;
-    Ok(stats)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackfillStatus {
     Complete,
     Cancelled,
 }
 
+/// Populate `search_text` and `pinyin_sort_name` across `media_entities`,
+/// `people`, and `collections` in bounded batches.
+///
 /// Each UPDATE commits independently. The caller retains the counts even on
 /// cancellation, a later statement failure, or a lost marker acknowledgement.
 pub async fn backfill_search_indexes_cancellable(

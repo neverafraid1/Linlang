@@ -144,6 +144,11 @@ impl RestoreDurability {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn before_sync(&self) -> Option<SyncHook> {
+        self.before_sync.clone()
+    }
+
     pub(super) fn check(&self) -> AppResult<()> {
         if let Some(cause) = &self.failure {
             return Err(AppError::ServiceUnavailable(format!(

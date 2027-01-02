@@ -2,10 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api, subscribeAdminEvents, type MetadataIssueFilter, type MetadataIssuePage } from '../../api'
 import { createSingleFlightPoller } from '../../lib/singleFlightPoller'
 import { useLibraries } from '../../lib/useLibraries'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 import {
   captureViewCacheToken,
   getCachedView,
-  invalidateViewCache,
   setCachedViewIfCurrent,
 } from '../../lib/viewCache'
 import { selectedRows } from '../metadataSelection'
@@ -22,8 +22,6 @@ interface IssueFilters {
   studio: string
   issueFilter: MetadataIssueFilter
 }
-
-export type MetadataIssues = ReturnType<typeof useMetadataIssues>
 
 export function useMetadataIssues(pausePolling: boolean) {
   const cachedList = getCachedView<MetadataIssuePage>(METADATA_CACHE_KEY)
@@ -52,11 +50,10 @@ export function useMetadataIssues(pausePolling: boolean) {
   const [error, setError] = useState('')
   const [awaitingRefresh, setAwaitingRefresh] = useState(false)
   const refreshSubmitSeqRef = useRef(0)
-  const loadRequest = useRef(0)
-  const listRead = useRef<AbortController | null>(null)
   const pausePollingRef = useRef(pausePolling)
   const dirtyRef = useRef(false)
   const filterKey = JSON.stringify([libraryId, itemType, issueFilter, search, genre, studio, page])
+  const loadSlot = useRequestSlot(filterKey)
   const activeFilterKeyRef = useRef<string | null>(null)
   const [loadedFilterKey, setLoadedFilterKey] = useState(cachedList ? filterKey : null)
   const rowsCurrent = loadedFilterKey === filterKey
@@ -65,13 +62,10 @@ export function useMetadataIssues(pausePolling: boolean) {
     pausePollingRef.current = pausePolling
   }, [pausePolling])
 
-  // Invalidate the previous read before the new filter's debounce starts.
   useLayoutEffect(() => {
     activeFilterKeyRef.current = filterKey
     return () => {
       activeFilterKeyRef.current = null
-      loadRequest.current++
-      listRead.current?.abort()
     }
   }, [filterKey])
 
@@ -79,12 +73,9 @@ export function useMetadataIssues(pausePolling: boolean) {
     const silent = options?.silent === true
     if (activeFilterKeyRef.current !== filterKey) return
     dirtyRef.current = false
-    const requestId = ++loadRequest.current
+    const req = loadSlot.begin()
     const submitSeq = refreshSubmitSeqRef.current
     const cacheToken = captureViewCacheToken(METADATA_CACHE_KEY)
-    listRead.current?.abort()
-    const controller = new AbortController()
-    listRead.current = controller
     if (!silent) {
       setLoading(true)
       setError('')
@@ -99,8 +90,8 @@ export function useMetadataIssues(pausePolling: boolean) {
         Studios: studio || undefined,
         StartIndex: page * PAGE_SIZE,
         Limit: PAGE_SIZE,
-      }, controller.signal)
-      if (requestId === loadRequest.current) {
+      }, req.signal)
+      if (req.isCurrent()) {
         if (page > 0 && !result.Items.length && result.TotalRecordCount > 0) {
           setPage(Math.max(0, Math.ceil(result.TotalRecordCount / PAGE_SIZE) - 1))
           return
@@ -118,14 +109,14 @@ export function useMetadataIssues(pausePolling: boolean) {
         }
       }
     } catch (err) {
-      if (requestId === loadRequest.current) {
+      if (req.isCurrent()) {
         setError(err instanceof Error ? err.message : '读取失败')
         if (options?.rethrow) throw err
       }
     } finally {
-      if (requestId === loadRequest.current) setLoading(false)
+      if (req.isCurrent()) setLoading(false)
     }
-  }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey, setPage])
+  }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey, loadSlot, setPage])
 
   const latestLoadRef = useRef(load)
   useLayoutEffect(() => {
@@ -165,7 +156,6 @@ export function useMetadataIssues(pausePolling: boolean) {
       ) {
         return
       }
-      invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
       if (pausePollingRef.current) {
         dirtyRef.current = true
       } else {
@@ -220,12 +210,26 @@ export function useMetadataIssues(pausePolling: boolean) {
   })
 
   return {
-    filters: { ...filters, libraries, updateFilter },
-    summary: { list, issueFilter, rowsCurrent, loading, load, busy: batch.busy, retryIssues: batch.retryIssues },
-    table: { items, selected, selectedCount: selectedItems.length, toggle, toggleAll, rowsCurrent, loading, hasLoaded },
-    batchBar: batch.bar,
-    bulkResult: batch.bulkResult,
-    busy: batch.busy,
-    libraryError, error, loading, load, page, setPage, total, totalPages: Math.ceil(total / PAGE_SIZE),
+    ...filters,
+    libraries,
+    updateFilter,
+    list,
+    items,
+    total,
+    totalPages: Math.ceil(total / PAGE_SIZE),
+    page,
+    setPage,
+    selected,
+    selectedCount: selectedItems.length,
+    clearSelection,
+    toggle,
+    toggleAll,
+    rowsCurrent,
+    loading,
+    hasLoaded,
+    error,
+    libraryError,
+    load,
+    ...batch,
   }
 }

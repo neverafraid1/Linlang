@@ -392,12 +392,20 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     );
     libraries::delete(&pool, second).await.unwrap();
 
+    let external = format!("9911_{suffix}");
     let past = Utc::now() - Duration::days(2);
     let future = Utc::now() + Duration::days(5);
-    episode_catalog::replace_series_catalog(
+    sqlx::query("UPDATE media_entities SET is_locked = FALSE WHERE id = $1")
+        .bind(series_eid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    episode_catalog::publish_scraped_catalog(
         &pool,
-        series_vid,
+        series_eid,
         "tmdb",
+        "tmdb",
+        &external,
         &[
             episode_catalog::RemoteEpisodeCatalogEntry {
                 season_number: 1,
@@ -419,9 +427,13 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     )
     .await
     .unwrap();
+    sqlx::query("UPDATE media_entities SET is_locked = TRUE WHERE id = $1")
+        .bind(series_eid)
+        .execute(&pool)
+        .await
+        .unwrap();
     // An empty successful lookup would clear the previous catalogue. A
     // changed identity or a user lock must reject it before the delete.
-    let external = format!("9911_{suffix}");
     let publish = async |id: &str| {
         episode_catalog::publish_scraped_catalog(&pool, series_eid, "TheMovieDb", "Tmdb", id, &[])
             .await
@@ -439,34 +451,43 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         publish("other").await,
         Err(emby_db::DbError::Conflict(_))
     ));
-    let cat_rows = episode_catalog::get_for_series_ids(&pool, &[series_vid])
+    let query_virtual_kind = async |kind| {
+        episode_catalog::virtual_episode_page_scoped(
+            &pool,
+            &[lib_id],
+            None,
+            VisibilityPolicy::default(),
+            episode_catalog::VirtualEpisodeQuery {
+                series_id: Some(series_vid),
+                kind,
+                start_index: 0,
+                limit: Some(10),
+                include_total: true,
+                primary_image: false,
+                thumb_image: false,
+            },
+        )
         .await
-        .unwrap();
-    assert_eq!(cat_rows.len(), 2);
-    let missing_page = episode_catalog::virtual_episode_page(
-        &pool,
-        &[lib_id],
-        VisibilityPolicy::default(),
-        episode_catalog::VirtualEpisodeQuery {
-            series_id: Some(series_vid),
-            kind: episode_catalog::VirtualEpisodeKind::Missing,
-            start_index: 0,
-            limit: Some(10),
-            include_total: true,
-            primary_image: false,
-            thumb_image: false,
-        },
-    )
-    .await
-    .unwrap();
+        .unwrap()
+    };
+    let missing_page = query_virtual_kind(episode_catalog::VirtualEpisodeKind::Missing).await;
+    let upcoming_page = query_virtual_kind(episode_catalog::VirtualEpisodeKind::Upcoming).await;
     assert_eq!(missing_page.total_count, 1);
     assert_eq!(missing_page.items[0].episode_number, 1);
+    // S01E02 (`ep_vid`) is already present locally, so virtual upcoming excludes it.
+    assert_eq!(upcoming_page.total_count, 0);
     publish(&external).await.unwrap();
-    assert!(
-        episode_catalog::get_for_series_ids(&pool, &[series_vid])
+    assert_eq!(
+        query_virtual_kind(episode_catalog::VirtualEpisodeKind::Missing)
             .await
-            .unwrap()
-            .is_empty()
+            .total_count,
+        0
+    );
+    assert_eq!(
+        query_virtual_kind(episode_catalog::VirtualEpisodeKind::Upcoming)
+            .await
+            .total_count,
+        0
     );
 
     let _ = libraries::delete(&pool, lib_id).await;
@@ -567,23 +588,26 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
 
     assert_device_identifiers_and_options(&app, &dev_id, row.internal_id).await;
     // Session + access token roundtrip, touch_batch, and device deletion.
-    let sess_id = format!("sess_{suffix}");
-    let tok = format!("tok_{suffix}");
-    sessions::upsert_with_access_token(
-        &pool,
-        &sess_id,
-        Some(uid),
-        &dev_id,
-        Some("Apple TV"),
-        Some("Infuse"),
-        Some("8.1"),
-        Some("8.1"),
-        Some("127.0.0.1"),
-        &json!({"PlayableMediaTypes": ["Video"]}),
-        &tok,
-    )
-    .await
-    .unwrap();
+    let (sess_id, tok) = {
+        let tx = emby_db::begin_tx(&pool).await.unwrap();
+        let user_row = users::lock_for_login(&tx, uid).await.unwrap().unwrap();
+        let issued = sessions::login_tx(
+            &tx,
+            &user_row,
+            sessions::SessionDevice {
+                id: &dev_id,
+                name: Some("Apple TV Living Room"),
+                client: Some("Infuse"),
+                version: Some("8.1"),
+                remote: Some("127.0.0.1"),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        (issued.row.id, issued.token)
+    };
     let auth_pool = crate::common::test_pool_with_size(1).await;
     let owner = users::access_profile(&auth_pool, uid)
         .await
@@ -1016,8 +1040,8 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
         item.media_path = Some(folder.into());
         item.nfo_path = Some(format!("{folder}/tvshow.nfo"));
         item.image_paths = vec![format!("{folder}/poster.jpg")];
-        let count =
-            scrape_tracking::enqueue_scrape_queue_items(&pool, std::slice::from_ref(&item)).await?;
+        let (count, _) =
+            scrape_tracking::enqueue_scan_scrapes(&pool, std::slice::from_ref(&item)).await?;
         assert_eq!(count, 1);
         let stored: (String, String, serde_json::Value) = sqlx::query_as(
             "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE version_id = $1",
@@ -1029,10 +1053,13 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
         assert_eq!(stored.1, format!("{folder}/tvshow.nfo"));
         assert_eq!(stored.2, json!([format!("{folder}/poster.jpg")]));
     }
-    scrape_tracking::finish_scrape_attempt(
+    let snap_retry = scrape_tracking::queue_row_snapshot(&pool, item_id).await?;
+    scrape_tracking::settle_scrape_attempt(
         &pool,
         item_id,
         scrape_tracking::ScrapeResult::RetryableFailure("retry"),
+        None,
+        &scrape_tracking::QueueSettlement::Queued(snap_retry),
     )
     .await?;
     let attempt: i32 = sqlx::query_scalar(
@@ -1042,10 +1069,13 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
     .fetch_one(&pool)
     .await?;
     assert_eq!(attempt, 1);
-    scrape_tracking::finish_scrape_attempt(
+    let snap_stop = scrape_tracking::queue_row_snapshot(&pool, item_id).await?;
+    scrape_tracking::settle_scrape_attempt(
         &pool,
         item_id,
         scrape_tracking::ScrapeResult::PermanentFailure("stop"),
+        None,
+        &scrape_tracking::QueueSettlement::Queued(snap_stop),
     )
     .await?;
     let remaining: Option<i32> =
@@ -1069,6 +1099,11 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
     let pool = test_pool().await;
     let name = format!("Renamed TV {}", Uuid::new_v4());
     let library_id = insert_test_library(&pool, &name, "tvshows").await;
+    sqlx::query("UPDATE libraries SET paths = $1 WHERE id = $2")
+        .bind(json!(["/old", "/new", "/tv1", "/tv2", "/tv3"]))
+        .bind(library_id)
+        .execute(&pool)
+        .await?;
     let mut series = empty_media_insert(name.clone(), "Series", library_id);
     series.is_folder = true;
     series.is_synthetic = true;
@@ -1085,7 +1120,11 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
         image_paths: vec!["/old/Show/poster.jpg".into()],
         ..Default::default()
     }];
-    let enqueue = || scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot);
+    let enqueue = async || {
+        scrape_tracking::enqueue_scan_scrapes(&pool, &snapshot)
+            .await
+            .map(|(count, _)| count)
+    };
     let queued_paths = || {
         sqlx::query_as::<_, (String, Option<String>, serde_json::Value)>(
             "SELECT media_path, nfo_path, image_paths FROM metadata_scrape_queue WHERE version_id = $1",
@@ -1094,7 +1133,8 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
         .fetch_one(&pool)
     };
     assert_eq!(enqueue().await?, 1);
-    let renamed = items::migrate_renamed_directory_paths(&pool, library_id, "/old", "/new").await?;
+    let renamed =
+        items::migrate_renamed_directory_paths_in_roots(&pool, library_id, "/old", "/new").await?;
     assert_eq!(renamed.affected_ids, [item_id]);
 
     // The rename has already rewritten the pending row when the scan finishes.
@@ -1109,7 +1149,15 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
     );
 
     // Without a pending row, the stale snapshot has no valid companions to reuse.
-    scrape_tracking::complete_scrape_queue_item(&pool, item_id).await?;
+    let snap_complete = scrape_tracking::queue_row_snapshot(&pool, item_id).await?;
+    scrape_tracking::settle_scrape_attempt(
+        &pool,
+        item_id,
+        scrape_tracking::ScrapeResult::Ok,
+        None,
+        &scrape_tracking::QueueSettlement::Queued(snap_complete),
+    )
+    .await?;
     assert_eq!(enqueue().await?, 1);
     assert_eq!(queued_paths().await?, ("/new/Show".into(), None, json!([])));
 
@@ -1156,7 +1204,9 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
         },
     ];
     assert_eq!(
-        scrape_tracking::enqueue_scrape_queue_items(&pool, &secondary_discovery).await?,
+        scrape_tracking::enqueue_scan_scrapes(&pool, &secondary_discovery)
+            .await?
+            .0,
         2
     );
 
@@ -1185,13 +1235,15 @@ async fn synthetic_series_enqueue_after_rename_preserves_only_rewritten_assets()
         },
     ];
     let split_renamed =
-        items::migrate_renamed_directory_paths(&pool, library_id, "/tv1", "/tv3").await?;
+        items::migrate_renamed_directory_paths_in_roots(&pool, library_id, "/tv1", "/tv3").await?;
     assert_eq!(split_renamed.affected_ids.len(), 2);
 
     // Late arrival of the pre-rename /tv1 scan snapshot must not overwrite /tv2 media_path
     // with /tv3 while retaining /tv2 NFO and image companions.
     assert_eq!(
-        scrape_tracking::enqueue_scrape_queue_items(&pool, &stale_primary_snapshot).await?,
+        scrape_tracking::enqueue_scan_scrapes(&pool, &stale_primary_snapshot)
+            .await?
+            .0,
         2
     );
     let fetch_queued = |id: i64| {
@@ -1297,14 +1349,22 @@ async fn retry_failed_scrapes_waits_for_rename_before_reading_path() -> anyhow::
     let other = empty_media_insert("Target".into(), "Movie", library);
     let target = items::insert(&pool, &other).await?;
     let target_entity = items::entity_id_for_version(&pool, target).await?.unwrap();
+    let queued_snapshot = scrape_tracking::queue_row_snapshot(&pool, id).await?;
     let mut movement = pool.begin().await?;
     let blocker =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id=$1 FOR UPDATE")
             .bind(entity)
             .fetch_one(&mut *movement)
             .await?;
+    let settlement = scrape_tracking::QueueSettlement::Queued(queued_snapshot);
     let (done, moved) = tokio::join!(
-        scrape_tracking::finish_scrape_attempt(&pool, id, scrape_tracking::ScrapeResult::NoMatch),
+        scrape_tracking::settle_scrape_attempt(
+            &pool,
+            id,
+            scrape_tracking::ScrapeResult::NoMatch,
+            None,
+            &settlement,
+        ),
         async {
             let (_, sql) = wait_for_blocked_query(&mut movement, blocker).await?;
             assert!(sql.contains("media_entities"), "{sql}");
@@ -1568,7 +1628,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             .execute(&iso_pool)
             .await
             .unwrap();
-        let decode_err = scrape_tracking::list_due_scrape_queue_items(&iso_pool, 10)
+        let decode_err = scrape_tracking::due_scrape_queue_item_with_snapshot(&iso_pool, bad_vid)
             .await
             .unwrap_err();
         assert!(
@@ -1599,7 +1659,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
         .unwrap()
         .unwrap();
 
-    let queued = scrape_tracking::enqueue_scrape_queue_items(
+    let (queued, _) = scrape_tracking::enqueue_scan_scrapes(
         &pool,
         &[ScrapeQueueItem {
             item_id,
@@ -1620,7 +1680,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     .unwrap();
     assert_eq!(queued, 1);
     // Re-enqueue with force_title_search=true, is_new=false -> must OR both flags to true
-    scrape_tracking::enqueue_scrape_queue_items(
+    scrape_tracking::enqueue_scan_scrapes(
         &pool,
         &[ScrapeQueueItem {
             item_id,
@@ -1640,12 +1700,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     .await
     .unwrap();
 
-    assert!(
-        scrape_tracking::count_pending_scrape_queue(&pool)
-            .await
-            .unwrap()
-            >= 1
-    );
+    assert!(scrape_tracking::scrape_counts(&pool, None).await.unwrap().0 >= 1);
     assert!(
         scrape_tracking::next_due_delay_secs(&pool)
             .await
@@ -1658,25 +1713,32 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             .unwrap()
     );
 
-    let due_items = scrape_tracking::list_due_scrape_queue_items(&pool, 100)
+    let due_items = scrape_tracking::list_resume_candidates(&pool, 100, &[], &[])
         .await
         .unwrap();
-    let due_entry = due_items.iter().find(|i| i.item_id == item_id).unwrap();
+    assert!(due_items.iter().any(|i| i.item_id == item_id));
+    let (due_entry, due_snapshot) =
+        scrape_tracking::due_scrape_queue_item_with_snapshot(&pool, item_id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(due_entry.media_path, movie.path);
     assert!(due_entry.force_title_search);
     assert!(due_entry.is_new);
     assert!(
-        scrape_tracking::list_due_scrapes_excluding_libraries(&pool, 100, &[lib_id])
+        scrape_tracking::list_resume_candidates(&pool, 100, &[lib_id], &[])
             .await
             .unwrap()
             .iter()
             .all(|i| i.item_id != item_id)
     );
 
-    scrape_tracking::finish_scrape_attempt(
+    scrape_tracking::settle_scrape_attempt(
         &pool,
         item_id,
         ScrapeResult::RetryableFailure("https://u:secret@example.org/?api_key=12345 failed"),
+        None,
+        &scrape_tracking::QueueSettlement::Queued(Some(due_snapshot)),
     )
     .await
     .unwrap();
@@ -1711,12 +1773,18 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             .unwrap()
     );
 
-    scrape_tracking::record_scrape_outcome(&pool, entity_id, "ok", Some("ignored"), None)
+    let retried_snapshot = scrape_tracking::queue_row_snapshot(&pool, item_id)
         .await
         .unwrap();
-    scrape_tracking::complete_scrape_queue_item(&pool, item_id)
-        .await
-        .unwrap();
+    scrape_tracking::settle_scrape_attempt(
+        &pool,
+        item_id,
+        ScrapeResult::Ok,
+        None,
+        &scrape_tracking::QueueSettlement::Queued(retried_snapshot),
+    )
+    .await
+    .unwrap();
     assert!(scrape_tracking::can_catch_up(&pool, item_id).await.unwrap());
     assert!(
         !scrape_tracking::scrape_queue_item_due(&pool, item_id)
@@ -1747,17 +1815,19 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     .await
     .unwrap();
     users::delete(&pool, uid).await.unwrap();
-    let act2 = activity::insert_for_deleted_user(
-        &pool,
-        &format!("Deleted_{suffix}"),
-        "UserDeleted",
-        uid,
-        "Info",
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let act2 = {
+        let tx = emby_db::begin_tx(&pool).await.unwrap();
+        let id = activity::insert_deleted_user_tx(
+            &tx,
+            uid,
+            &format!("Deleted_{suffix}"),
+            "Account deleted",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
 
     let (entries, total) = activity::get_entries(
         &pool,
@@ -1790,14 +1860,17 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     )
     .await
     .unwrap();
-    assert!(
-        activity::run_lock_free_maintenance_op(
-            &pool,
-            LockFreeMaintenanceOp::VacuumAnalyzeActivityLog
-        )
+    let mut pass = activity::MaintenancePass::open(&pool).await.unwrap();
+    let plan = pass
+        .plan(&[LockFreeMaintenanceOp::VacuumAnalyzeActivityLog])
         .await
-        .unwrap()
+        .unwrap();
+    assert!(
+        pass.execute(&plan, LockFreeMaintenanceOp::VacuumAnalyzeActivityLog)
+            .await
+            .unwrap()
     );
+    drop(pass);
 
     let _ = libraries::delete(&pool, lib_id).await;
 }

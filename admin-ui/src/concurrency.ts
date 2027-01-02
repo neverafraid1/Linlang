@@ -22,13 +22,3 @@ export async function mapSettledWithConcurrency<T, R>(
 
   return results
 }
-
-export async function forEachWithConcurrency<T>(
-  values: readonly T[],
-  concurrency: number,
-  action: (value: T, index: number) => Promise<unknown>,
-): Promise<void> {
-  const results = await mapSettledWithConcurrency(values, concurrency, action)
-  const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
-  if (failure) throw failure.reason
-}

@@ -39,10 +39,12 @@ async fn invalid_identification_preserves_series_descendants_and_catalog() {
     episode.index_number = Some(1);
     episode.provider_ids = json!({ "Tmdb": format!("{tmdb}:1:1") });
     let (episode_id, episode_entity) = items::insert_migrated_item(&pool, &episode).await.unwrap();
-    episode_catalog::replace_series_catalog(
+    episode_catalog::publish_scraped_catalog(
         &pool,
-        series_id,
+        series_entity,
         "Tmdb",
+        "tmdb",
+        &tmdb,
         &[episode_catalog::RemoteEpisodeCatalogEntry {
             season_number: 1,
             episode_number: 2,
@@ -101,16 +103,20 @@ async fn invalid_identification_preserves_series_descendants_and_catalog() {
         assert_eq!((child.id, child.entity_id), (id, entity));
         assert_eq!(child.provider_ids, input.provider_ids);
     }
-    let catalog = episode_catalog::get_for_series_ids(&pool, &[series_id])
-        .await
-        .unwrap();
+    let catalog: Vec<(String, i32, i32, Option<String>)> = sqlx::query_as(
+        "SELECT provider, season_number, episode_number, name
+         FROM remote_episode_catalog
+         WHERE series_entity_id = $1
+         ORDER BY season_number, episode_number",
+    )
+    .bind(series_entity)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
     assert_eq!(catalog.len(), 1);
-    assert_eq!(catalog[0].provider, "Tmdb");
-    assert_eq!(
-        (catalog[0].season_number, catalog[0].episode_number),
-        (1, 2)
-    );
-    assert_eq!(catalog[0].name.as_deref(), Some("Unaired"));
+    assert_eq!(catalog[0].0, "Tmdb");
+    assert_eq!((catalog[0].1, catalog[0].2), (1, 2));
+    assert_eq!(catalog[0].3.as_deref(), Some("Unaired"));
 
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, admin).await.unwrap();

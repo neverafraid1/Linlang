@@ -8,7 +8,7 @@ import { systemClient } from './api/clients/system.js'
 import { integrationsClient } from './api/clients/integrations.js'
 import { playbackClient } from './api/clients/playback.js'
 import { migrationClient } from './api/clients/migration.js'
-import { archiveClient } from './api/index.js'
+import { archiveClient } from './api/clients/archive.js'
 
 export { ApiError } from './lib/httpError.js'
 export * from './api/models/index.js'
@@ -28,5 +28,3 @@ export const api = {
   ...playbackClient,
   ...migrationClient,
 }
-
-export type CoverGeneratorApiAdapter = typeof api.coverGenerator

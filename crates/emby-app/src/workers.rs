@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,10 +23,9 @@ use crate::indexing::library_changed_item_ids;
 mod rendered_cache;
 pub(crate) use rendered_cache::prune_rendered_image_cache;
 pub use rendered_cache::{
-    DEFAULT_RENDERED_IMAGE_DISK_CACHE_BYTES, RenderedDiskCacheBudget, RenderedDiskReservation,
-    effective_rendered_image_disk_cache_budget, persist_rendered_image,
-    persist_rendered_image_with_budget, rendered_image_disk_cache_bytes,
-    runtime_rendered_image_disk_cache_budget,
+    DEFAULT_RENDERED_IMAGE_DISK_CACHE_BYTES, RenderedDiskCacheBudget,
+    effective_rendered_image_disk_cache_budget, persist_rendered_image_with_budget,
+    rendered_image_disk_cache_bytes,
 };
 
 pub const DEFAULT_LOG_RETENTION_DAYS: i64 = 3;
@@ -456,10 +454,9 @@ pub fn start_log_retention_worker(
 /// cache miss is harmless: the existing per-variant lock recreates it.
 pub fn start_rendered_image_cache_retention_worker(
     cache_dir: PathBuf,
-    budget: Option<NonZeroU64>,
+    budget: Arc<RenderedDiskCacheBudget>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let effective_budget = Some(effective_rendered_image_disk_cache_budget(budget));
     tokio::spawn(async move {
         let mut interval = maintenance_interval(
             RENDERED_IMAGE_CACHE_INITIAL_DELAY,
@@ -467,11 +464,12 @@ pub fn start_rendered_image_cache_retention_worker(
         );
         while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
             let rendered_dir = cache_dir.join("images").join("rendered");
+            let pass_budget = Arc::clone(&budget);
             let result = tokio::task::spawn_blocking(move || {
                 prune_rendered_image_cache(
                     &rendered_dir,
                     RENDERED_IMAGE_CACHE_RETENTION_DAYS,
-                    effective_budget,
+                    Some(&pass_budget),
                 )
             })
             .await
@@ -1721,7 +1719,13 @@ mod tests {
         std::fs::write(&file, b"img").unwrap();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = start_rendered_image_cache_retention_worker(dir.clone(), None, shutdown_rx);
+        let handle = start_rendered_image_cache_retention_worker(
+            dir.clone(),
+            Arc::new(RenderedDiskCacheBudget::new(
+                DEFAULT_RENDERED_IMAGE_DISK_CACHE_BYTES,
+            )),
+            shutdown_rx,
+        );
 
         // Give the spawned task a moment to enter its initial deferred wait.
         tokio::task::yield_now().await;

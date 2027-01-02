@@ -1,6 +1,6 @@
 //! Emby response field projection and image-limit shaping.
 
-use crate::item_dto::{ProjectedDtoMask, is_video_like, row_to_dto_with_mask};
+use crate::item_dto::{is_video_like, row_to_dto_with_sources};
 use emby_db::repo::items::{ItemQuery, MediaItemFields};
 use emby_dto::base_item::BaseItemDto;
 use serde_json::{Map, Value, json};
@@ -48,15 +48,6 @@ pub fn project_items_with_image_options(
         .collect()
 }
 
-pub fn project_item_dto(
-    item: BaseItemDto,
-    projection: ItemProjection,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-) -> Value {
-    project_item_dto_with_image_options(item, projection, fields, enable_images, None, None)
-}
-
 pub fn project_item_dto_with_image_options(
     item: BaseItemDto,
     projection: ItemProjection,
@@ -75,86 +66,7 @@ pub fn project_item_dto_with_image_options(
     project(item)
 }
 
-fn insert_str_if_allowed(
-    object: &mut Map<String, Value>,
-    allowed: &HashSet<&'static str>,
-    key: &'static str,
-    val: Option<String>,
-) {
-    if allowed.contains(key)
-        && let Some(v) = val
-    {
-        object.insert(key.into(), Value::String(v));
-    }
-}
-
-fn project_person_list_dto_fast(
-    dto: BaseItemDto,
-    allowed: &HashSet<&'static str>,
-) -> Map<String, Value> {
-    let mut object = Map::with_capacity(allowed.len());
-    insert_str_if_allowed(&mut object, allowed, "Name", dto.name);
-    insert_str_if_allowed(&mut object, allowed, "ServerId", dto.server_id);
-    insert_str_if_allowed(&mut object, allowed, "Id", dto.id);
-    insert_str_if_allowed(&mut object, allowed, "Type", dto.item_type);
-    insert_str_if_allowed(&mut object, allowed, "DateCreated", dto.date_created);
-    insert_str_if_allowed(
-        &mut object,
-        allowed,
-        "PrimaryImageTag",
-        dto.primary_image_tag,
-    );
-    insert_str_if_allowed(
-        &mut object,
-        allowed,
-        "PrimaryImageItemId",
-        dto.primary_image_item_id,
-    );
-    if allowed.contains("PrimaryImageAspectRatio")
-        && let Some(aspect) = dto.primary_image_aspect_ratio
-    {
-        object.insert("PrimaryImageAspectRatio".into(), json!(aspect));
-    }
-    if allowed.contains("ImageTags") {
-        let tags = dto
-            .image_tags
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        object.insert("ImageTags".into(), Value::Object(tags));
-    }
-    if allowed.contains("BackdropImageTags") {
-        let tags = dto
-            .backdrop_image_tags
-            .into_iter()
-            .map(Value::String)
-            .collect();
-        object.insert("BackdropImageTags".into(), Value::Array(tags));
-    }
-    if allowed.contains("ProviderIds")
-        && let Some(pids) = dto.provider_ids
-    {
-        let map = pids
-            .into_iter()
-            .map(|(k, v)| (k, Value::String(v)))
-            .collect();
-        object.insert("ProviderIds".into(), Value::Object(map));
-    }
-    if allowed.contains("ExternalUrls") {
-        object.insert(
-            "ExternalUrls".into(),
-            serde_json::to_value(dto.external_urls).unwrap_or_else(|_| json!([])),
-        );
-    }
-    if allowed.contains("UserData")
-        && let Some(ud) = dto.user_data
-    {
-        object.insert("UserData".into(), ud);
-    }
-    object
-}
-
-pub(crate) fn finalize_projected_object(
+fn finalize_projected_object(
     object: &mut Map<String, Value>,
     allowed: &HashSet<&'static str>,
     projection: ItemProjection,
@@ -170,13 +82,7 @@ pub(crate) fn finalize_projected_object(
     }
 }
 
-pub(crate) fn parse_requested_image_types_opt(
-    enable_image_types: Option<&str>,
-) -> Option<HashSet<String>> {
-    parse_requested_image_types(enable_image_types)
-}
-
-pub(crate) fn allowed_keys_for_projection(
+fn allowed_keys_for_projection(
     projection: ItemProjection,
     fields: &HashSet<String>,
     item_type: &str,
@@ -201,37 +107,8 @@ pub fn item_projector(
     let fields = requested_fields(fields);
     let requested_image_types = parse_requested_image_types(enable_image_types);
     let include_images = projection.includes_images(enable_images);
-    let is_person_list = matches!(
-        projection,
-        ItemProjection::Person | ItemProjection::PersonByDate
-    );
     let mut allowed_cache = HashMap::new();
     move |dto| {
-        if is_person_list && dto.item_type.as_deref() == Some("Person") {
-            let include_user_data = dto.user_data.as_ref().is_some_and(|v| !v.is_null());
-            let cache_key = (String::from("Person"), include_user_data);
-            let allowed = allowed_cache.entry(cache_key).or_insert_with(|| {
-                allowed_keys_for_projection(
-                    projection,
-                    &fields,
-                    "Person",
-                    include_user_data,
-                    include_images,
-                )
-            });
-            let mut object = project_person_list_dto_fast(dto, allowed);
-            finalize_projected_object(
-                &mut object,
-                allowed,
-                projection,
-                "Person",
-                include_images,
-                requested_image_types.as_ref(),
-                image_type_limit,
-            );
-            return Value::Object(object);
-        }
-
         let item = serde_json::to_value(dto).unwrap_or_default();
         let mut object = match item {
             Value::Object(object) => object,
@@ -938,33 +815,39 @@ pub fn rows_to_list_dtos_with_server_id(
     fields: Option<&str>,
 ) -> Vec<BaseItemDto> {
     let fields = requested_fields(fields);
-    let mut specs: HashMap<String, (MediaItemFields, ProjectedDtoMask)> = HashMap::new();
+    let mut specs: HashMap<String, (MediaItemFields, bool)> = HashMap::new();
     rows.into_iter()
         .map(|row| {
-            let (payload, mask) = if let Some(&cached) = specs.get(&row.r#type) {
+            let (payload, include_media_sources) = if let Some(&cached) = specs.get(&row.r#type) {
                 cached
             } else {
                 let keys = media_payload_keys(projection, &fields, &row.r#type);
-                let spec = (
-                    payload_fields(&keys),
-                    ProjectedDtoMask::from_allowed_keys(&keys),
-                );
+                let include_sources = [
+                    "MediaSources",
+                    "MediaStreams",
+                    "Bitrate",
+                    "MimeType",
+                    "MediaSourceCount",
+                ]
+                .iter()
+                .any(|key| keys.contains(key));
+                let spec = (payload_fields(&keys), include_sources);
                 specs.insert(row.r#type.clone(), spec);
                 spec
             };
-            row_to_list_dto(row, server_id, payload, mask)
+            row_to_list_dto(row, server_id, payload, include_media_sources)
         })
         .collect()
 }
 
 /// A mixed page can carry columns needed by other types, and some lists
 /// reuse a full row. Avoid decoding unrelated JSON or synthesizing unused
-/// `MediaSourceInfo` / hash / date fields in either case.
+/// `MediaSourceInfo` structures in either case.
 fn row_to_list_dto(
     mut row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
     payload: MediaItemFields,
-    mask: ProjectedDtoMask,
+    include_media_sources: bool,
 ) -> BaseItemDto {
     if !payload.provider_ids {
         row.provider_ids = Value::Object(Map::new());
@@ -986,7 +869,7 @@ fn row_to_list_dto(
         }
     }
 
-    row_to_dto_with_mask(row, server_id, mask)
+    row_to_dto_with_sources(row, server_id, include_media_sources)
 }
 
 #[cfg(test)]
@@ -1143,7 +1026,8 @@ mod tests {
                 image_tags: HashMap::from([("Primary".into(), "poster".into())]),
                 ..Default::default()
             };
-            let item = project_item_dto(dto, projection, None, Some(false));
+            let item =
+                project_item_dto_with_image_options(dto, projection, None, Some(false), None, None);
             assert_eq!(selected.images, expected);
             for key in ["ImageTags", "BackdropImageTags", "PrimaryImageAspectRatio"] {
                 assert_eq!(item.get(key).is_some(), expected, "{projection:?} {key}");
@@ -1353,7 +1237,14 @@ mod tests {
                 can_delete: Some(false),
                 ..Default::default()
             };
-            let projected_denied = project_item_dto(denied, ItemProjection::Ancestor, None, None);
+            let projected_denied = project_item_dto_with_image_options(
+                denied,
+                ItemProjection::Ancestor,
+                None,
+                None,
+                None,
+                None,
+            );
             assert_eq!(projected_denied["CanDelete"], json!(false), "{item_type}");
 
             let allowed = BaseItemDto {
@@ -1361,7 +1252,14 @@ mod tests {
                 can_delete: Some(true),
                 ..Default::default()
             };
-            let projected_allowed = project_item_dto(allowed, ItemProjection::Ancestor, None, None);
+            let projected_allowed = project_item_dto_with_image_options(
+                allowed,
+                ItemProjection::Ancestor,
+                None,
+                None,
+                None,
+                None,
+            );
             assert_eq!(projected_allowed["CanDelete"], json!(true), "{item_type}");
 
             let omitted = BaseItemDto {
@@ -1369,7 +1267,14 @@ mod tests {
                 can_delete: None,
                 ..Default::default()
             };
-            let projected_omitted = project_item_dto(omitted, ItemProjection::Ancestor, None, None);
+            let projected_omitted = project_item_dto_with_image_options(
+                omitted,
+                ItemProjection::Ancestor,
+                None,
+                None,
+                None,
+                None,
+            );
             assert_eq!(projected_omitted["CanDelete"], json!(false), "{item_type}");
         }
     }
@@ -1416,7 +1321,7 @@ mod tests {
         rich_row.end_date = Some(chrono::Utc::now());
         rich_row.date_modified = Some(chrono::Utc::now());
 
-        // Fast list browse does not synthesize MediaSources/Etag/PresentationUniqueKey.
+        // Fast list browse does not synthesize MediaSources/MediaStreams/Bitrate.
         let fast_list = rows_to_list_dtos_with_server_id(
             vec![rich_row.clone()],
             Some("srv-1"),
@@ -1424,8 +1329,8 @@ mod tests {
             None,
         );
         assert!(fast_list[0].media_sources.is_empty());
-        assert!(fast_list[0].etag.is_none());
-        assert!(fast_list[0].presentation_unique_key.is_none());
+        assert!(fast_list[0].media_streams.is_empty());
+        assert!(fast_list[0].bitrate.is_none());
 
         // Output JSON matches full `row_to_dto_with_server_id` across all projections, item types, and field combos.
         for item_type in ["Movie", "Episode", "Season", "Series", "Trailer", "BoxSet"] {
@@ -1477,9 +1382,23 @@ mod tests {
                         {
                             let mut d = full_dto;
                             d.people.clear();
-                            project_item_dto(d, projection, fields, enable_images)
+                            project_item_dto_with_image_options(
+                                d,
+                                projection,
+                                fields,
+                                enable_images,
+                                None,
+                                None,
+                            )
                         } else {
-                            project_item_dto(full_dto, projection, fields, enable_images)
+                            project_item_dto_with_image_options(
+                                full_dto,
+                                projection,
+                                fields,
+                                enable_images,
+                                None,
+                                None,
+                            )
                         };
                         assert_eq!(
                             list_json[0], expected_json,
@@ -1507,15 +1426,19 @@ mod tests {
         assert_eq!(strm_dtos[0].run_time_ticks, None);
         assert_eq!(strm_dtos[0].size, Some(0));
         assert_eq!(
-            project_item_dto(
+            project_item_dto_with_image_options(
                 strm_dtos.into_iter().next().unwrap(),
                 ItemProjection::Browse,
                 None,
-                None
+                None,
+                None,
+                None,
             ),
-            project_item_dto(
+            project_item_dto_with_image_options(
                 crate::item_dto::row_to_dto_with_server_id(strm_placeholder, Some("srv-1")),
                 ItemProjection::Browse,
+                None,
+                None,
                 None,
                 None,
             )

@@ -352,17 +352,6 @@ fn item_detail_scopes(key: &str) -> (Option<Uuid>, Option<i64>) {
             parts.next().and_then(|id| id.parse().ok()),
             parts.next().and_then(|id| id.parse().ok()),
         ),
-        (Some("item-detail"), Some("user")) => {
-            let third = parts.next();
-            if let Some(user_id) = third.and_then(|id| id.parse::<Uuid>().ok()) {
-                (
-                    Some(user_id),
-                    parts.next().and_then(|id| id.parse::<i64>().ok()),
-                )
-            } else {
-                (None, third.and_then(|id| id.parse::<i64>().ok()))
-            }
-        }
         (Some("item-detail"), Some("shared")) => {
             (None, parts.next().and_then(|id| id.parse().ok()))
         }
@@ -484,44 +473,6 @@ impl MediaReadCache {
         }
     }
 
-    pub fn cached_item_detail_locally(&self, cache_key: &str) -> Option<serde_json::Value> {
-        serde_json::from_slice(&self.cached_item_detail_response_locally(cache_key)?).ok()
-    }
-
-    pub fn cache_item_detail_locally(
-        &self,
-        cache_key: String,
-        value: serde_json::Value,
-        ttl: Duration,
-    ) {
-        self.insert_local_item_detail_cache(
-            cache_key,
-            LocalItemDetailCacheValue::Encoded(Bytes::from(value.to_string())),
-            None,
-            ttl,
-            None,
-            None,
-        );
-    }
-
-    #[cfg(test)]
-    fn cache_item_detail_locally_if_current(
-        &self,
-        cache_key: String,
-        value: serde_json::Value,
-        ttl: Duration,
-        expected_epoch: u64,
-    ) {
-        self.insert_local_item_detail_cache(
-            cache_key,
-            LocalItemDetailCacheValue::Encoded(Bytes::from(value.to_string())),
-            None,
-            ttl,
-            Some(expected_epoch),
-            None,
-        );
-    }
-
     pub fn cached_item_detail_response_locally(&self, cache_key: &str) -> Option<Bytes> {
         let cache = self
             .item_detail_local_cache
@@ -531,38 +482,6 @@ impl MediaReadCache {
             LocalItemDetailCacheValue::Encoded(value) => Some(value.clone()),
             _ => None,
         }
-    }
-
-    pub fn cache_item_detail_response_locally(
-        &self,
-        cache_key: String,
-        value: Bytes,
-        ttl: Duration,
-    ) {
-        self.insert_local_item_detail_cache(
-            cache_key,
-            LocalItemDetailCacheValue::Encoded(value),
-            None,
-            ttl,
-            None,
-            None,
-        );
-    }
-
-    pub fn cache_item_detail_response_locally_for_user_if_current(
-        &self,
-        cache_key: String,
-        value: Bytes,
-        ttl: Duration,
-        expected_epoch: (u64, u64),
-    ) {
-        self.cache_item_detail_response_locally_for_user_if_current_scoped(
-            cache_key,
-            value,
-            None,
-            ttl,
-            expected_epoch,
-        );
     }
 
     pub fn cache_item_detail_response_locally_for_user_if_current_scoped(
@@ -703,16 +622,6 @@ impl MediaReadCache {
         cache.invalidate_entities_and_items(entity_ids, item_ids);
     }
 
-    pub async fn invalidate_media_entities(&self, entity_ids: &[i64]) {
-        self.invalidate_media_entities_and_versions(entity_ids, &[])
-            .await;
-    }
-
-    pub async fn invalidate_media_versions(&self, item_ids: &[i64]) {
-        self.invalidate_media_entities_and_versions(&[], item_ids)
-            .await;
-    }
-
     /// Atomically invalidates resource-kind hints for removed versions, sibling
     /// details for affected entities (including entities that retain surviving
     /// versions), surviving parent TV folder/detail entries, episode list pages,
@@ -823,6 +732,38 @@ impl MediaReadCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn put_test_json(
+        cache: &MediaReadCache,
+        key: impl Into<String>,
+        value: serde_json::Value,
+        ttl: Duration,
+    ) {
+        cache.insert_local_item_detail_cache(
+            key.into(),
+            LocalItemDetailCacheValue::Encoded(Bytes::from(value.to_string())),
+            None,
+            ttl,
+            None,
+            None,
+        );
+    }
+
+    fn put_test_bytes(cache: &MediaReadCache, key: impl Into<String>, value: Bytes, ttl: Duration) {
+        cache.insert_local_item_detail_cache(
+            key.into(),
+            LocalItemDetailCacheValue::Encoded(value),
+            None,
+            ttl,
+            None,
+            None,
+        );
+    }
+
+    fn get_test_json(cache: &MediaReadCache, key: &str) -> Option<serde_json::Value> {
+        serde_json::from_slice(&cache.cached_item_detail_response_locally(key)?).ok()
+    }
+
     #[tokio::test]
     async fn media_epoch_and_scope_generations_are_shared_across_clones() {
         let state = MediaReadCache::new();
@@ -830,9 +771,8 @@ mod tests {
         let ttl = std::time::Duration::from_secs(60);
         let users = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         let keys = users.map(|id| format!("item-detail:local:user:{id}:42:fields=abc"));
-        let put =
-            |key: &str| state.cache_item_detail_locally(key.into(), serde_json::json!(1), ttl);
-        let hit = |key: &str| reader.cached_item_detail_locally(key).is_some();
+        let put = |key: &str| put_test_json(&state, key, serde_json::json!(1), ttl);
+        let hit = |key: &str| get_test_json(&reader, key).is_some();
         let shared = "item-detail:shared:42";
         let other = "item-detail:shared:420";
         put(shared);
@@ -841,7 +781,7 @@ mod tests {
             put(key);
         }
         let before = reader.media_read_cache_epoch();
-        state.invalidate_media_versions(&[]).await;
+        state.invalidate_media_entities_and_versions(&[], &[]).await;
         state.invalidate_users_media_read_cache(&[]).await;
         assert_eq!(reader.media_read_cache_epoch(), before);
         // Per-user invalidation advances only per-user epochs without advancing
@@ -859,7 +799,9 @@ mod tests {
         assert_eq!(reader.media_read_cache_epoch(), before);
         assert_eq!(reader.user_media_read_cache_epoch(users[2]), (before, 1));
         assert!(!hit(&keys[2]) && hit(&keys[0]));
-        state.invalidate_media_versions(&[42, 42, 999]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[42, 42, 999])
+            .await;
         assert_eq!(reader.media_read_cache_epoch(), before + 1);
         assert_eq!(
             reader.user_media_read_cache_epoch(users[0]),
@@ -885,25 +827,19 @@ mod tests {
         let ttl = std::time::Duration::from_secs(60);
         let short = std::time::Duration::from_secs(10);
         let key = format!("item-detail:local:user:{}:1", Uuid::new_v4());
-        state.cache_item_detail_locally(key.clone(), serde_json::json!(1), short);
-        state.cache_item_detail_locally(key.clone(), serde_json::json!(2), ttl);
-        state.cache_item_detail_locally("item-detail:shared:2".into(), serde_json::json!(2), short);
+        put_test_json(&state, key.clone(), serde_json::json!(1), short);
+        put_test_json(&state, key.clone(), serde_json::json!(2), ttl);
+        put_test_json(&state, "item-detail:shared:2", serde_json::json!(2), short);
         for i in 3..=257 {
-            state.cache_item_detail_locally(
+            put_test_json(
+                &state,
                 format!("item-detail:shared:{i}"),
                 serde_json::json!(i),
                 ttl,
             );
         }
-        assert_eq!(
-            state.cached_item_detail_locally(&key),
-            Some(serde_json::json!(2))
-        );
-        assert!(
-            state
-                .cached_item_detail_locally("item-detail:shared:2")
-                .is_none()
-        );
+        assert_eq!(get_test_json(&state, &key), Some(serde_json::json!(2)));
+        assert!(get_test_json(&state, "item-detail:shared:2").is_none());
         let cache = state.local_item_cache_mut();
         assert_eq!(cache.entries.len(), 256);
         assert_eq!(cache.expiry.len(), 256);
@@ -921,18 +857,15 @@ mod tests {
         let detail = format!("item-detail:local:user:{user}:7");
         let folder = "tv-folder:42:true";
         let put = |id| {
-            state.cache_item_detail_locally(
+            put_test_json(
+                &state,
                 format!("item-detail:shared:{id}"),
                 serde_json::json!(id),
                 Duration::from_secs(30),
             );
         };
         for key in [page.as_str(), detail.as_str(), folder] {
-            state.cache_item_detail_locally(
-                key.into(),
-                serde_json::json!(1),
-                Duration::from_secs(120),
-            );
+            put_test_json(&state, key, serde_json::json!(1), Duration::from_secs(120));
         }
         for id in 100..500 {
             put(id);
@@ -949,7 +882,9 @@ mod tests {
             assert!(cache.entries.contains_key(page.as_str()));
         }
         // An unrelated version still invalidates pages, but not TV parents.
-        state.invalidate_media_versions(&[999]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[999])
+            .await;
         {
             let cache = state.local_item_cache_mut();
             assert_eq!(cache.entries.len(), 254);
@@ -958,7 +893,9 @@ mod tests {
             assert!(!cache.entries.contains_key(page.as_str()));
             assert!(cache.entries.contains_key(folder));
         }
-        state.invalidate_media_versions(&[42]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[42])
+            .await;
         for id in 502..600 {
             put(id);
         }
@@ -1021,22 +958,21 @@ mod tests {
             crate::detail::local_user_item_detail_cache_key(user_id, parent_series_v);
         state.cache_media_resource_kind(sibling_v, MediaResourceKind::MediaVersion);
         state.cache_media_resource_kind(parent_series_v, MediaResourceKind::MediaVersion);
-        state.cache_item_detail_response_locally(
+        put_test_bytes(
+            &state,
             user_primary_key.clone(),
             Bytes::from_static(b"{}"),
             ttl,
         );
-        state.cache_item_detail_response_locally(
-            ep_page_key.clone(),
-            Bytes::from_static(b"{}"),
-            ttl,
-        );
-        state.cache_item_detail_response_locally(
+        put_test_bytes(&state, ep_page_key.clone(), Bytes::from_static(b"{}"), ttl);
+        put_test_bytes(
+            &state,
             parent_folder_key.clone(),
             Bytes::from_static(b"{}"),
             ttl,
         );
-        state.cache_item_detail_response_locally(
+        put_test_bytes(
+            &state,
             parent_detail_key.clone(),
             Bytes::from_static(b"{}"),
             ttl,
@@ -1117,7 +1053,9 @@ mod tests {
             None,
         );
         // Invalidating by sibling version ID alone must still find `entity_id`.
-        state.invalidate_media_versions(&[sibling_v]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[sibling_v])
+            .await;
         assert!(state.cached_shared_detail(primary_v).is_none());
 
         // Restricted or oversized-shared-detail path: NO SharedDetail is cached,
@@ -1141,7 +1079,9 @@ mod tests {
                 .is_some()
         );
         // Sibling version invalidation must evict the scoped per-user entry.
-        state.invalidate_media_versions(&[sibling_v]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[sibling_v])
+            .await;
         assert!(
             state
                 .cached_item_detail_response_locally(&scoped_key)
@@ -1157,28 +1097,29 @@ mod tests {
         let item_b = 101_i64;
         let ttl = std::time::Duration::from_secs(60);
 
-        state.cache_item_detail_locally(
+        put_test_json(
+            &state,
             format!("item-detail:shared:{item_a}"),
             serde_json::json!({"id": "a"}),
             ttl,
         );
-        state.cache_item_detail_response_locally(
+        put_test_bytes(
+            &state,
             format!("item-detail:local:user:{user_id}:{item_a}:fields=abc"),
             bytes::Bytes::from_static(b"{}"),
             ttl,
         );
-        state.cache_item_detail_locally(
+        put_test_json(
+            &state,
             format!("item-detail:shared:{item_b}"),
             serde_json::json!({"id": "b"}),
             ttl,
         );
 
-        state.invalidate_media_versions(&[item_a]).await;
-        assert!(
-            state
-                .cached_item_detail_locally(&format!("item-detail:shared:{item_a}"))
-                .is_none()
-        );
+        state
+            .invalidate_media_entities_and_versions(&[], &[item_a])
+            .await;
+        assert!(get_test_json(&state, &format!("item-detail:shared:{item_a}")).is_none());
         assert!(
             state
                 .cached_item_detail_response_locally(&format!(
@@ -1186,17 +1127,14 @@ mod tests {
                 ))
                 .is_none()
         );
-        assert!(
-            state
-                .cached_item_detail_locally(&format!("item-detail:shared:{item_b}"))
-                .is_some()
-        );
+        assert!(get_test_json(&state, &format!("item-detail:shared:{item_b}")).is_some());
 
         // Dynamic cache limit shrinks cleanly to minimum bound (256)
         state.set_item_detail_cache_limit(512);
         assert_eq!(state.item_detail_cache_limit(), 512);
         for i in 0..300_i64 {
-            state.cache_item_detail_locally(
+            put_test_json(
+                &state,
                 format!("item-detail:shared:{}", 1000 + i),
                 serde_json::json!({"i": i}),
                 ttl,
@@ -1221,12 +1159,14 @@ mod tests {
         let key_a = format!("show-episodes:{user_a}:{series_id}:deadbeef");
         let key_b = format!("show-episodes:{user_b}:{series_id}:cafebabe");
 
-        state.cache_item_detail_response_locally(
+        put_test_bytes(
+            &state,
             key_a.clone(),
             bytes::Bytes::from_static(b"{\"Items\":[\"a\"]}"),
             ttl,
         );
-        state.cache_item_detail_response_locally(
+        put_test_bytes(
+            &state,
             key_b.clone(),
             bytes::Bytes::from_static(b"{\"Items\":[\"b\"]}"),
             ttl,
@@ -1240,13 +1180,11 @@ mod tests {
         assert!(state.cached_item_detail_response_locally(&key_b).is_some());
 
         // The probed episode is not the series itself.
-        state.invalidate_media_versions(&[series_id + 1]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[series_id + 1])
+            .await;
         assert!(state.cached_item_detail_response_locally(&key_b).is_none());
-        state.cache_item_detail_response_locally(
-            key_b.clone(),
-            bytes::Bytes::from_static(b"{}"),
-            ttl,
-        );
+        put_test_bytes(&state, key_b.clone(), bytes::Bytes::from_static(b"{}"), ttl);
 
         // Global invalidation clears remaining users as well.
         state.invalidate_media_read_cache().await;
@@ -1263,7 +1201,9 @@ mod tests {
         // User playstate and single-item detail invalidations must not churn
         // catalog-wide artwork metadata caches.
         state.invalidate_user_media_read_cache(user_id).await;
-        state.invalidate_media_versions(&[42]).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &[42])
+            .await;
         assert_eq!(state.catalog_media_cache_epoch(), start);
 
         // Catalog, resource-kind, and full cache invalidations advance immediately.
@@ -1276,27 +1216,27 @@ mod tests {
     }
 
     #[test]
-    fn item_detail_scopes_extracts_user_and_item_for_all_key_variants() {
+    fn item_detail_scopes_extracts_user_and_item_for_live_key_variants() {
         let user_id = Uuid::new_v4();
-        assert_eq!(
-            super::item_detail_scopes(&format!("item-detail:user:{user_id}:42")),
-            (Some(user_id), Some(42))
-        );
-        assert_eq!(
-            super::item_detail_scopes(&format!("item-detail:user:{user_id}:42:fields=abc")),
-            (Some(user_id), Some(42))
-        );
         assert_eq!(
             super::item_detail_scopes(&format!("item-detail:local:user:{user_id}:99:fields=1")),
             (Some(user_id), Some(99))
         );
         assert_eq!(
-            super::item_detail_scopes("item-detail:user:42"),
+            super::item_detail_scopes("item-detail:shared:77"),
+            (None, Some(77))
+        );
+        assert_eq!(
+            super::item_detail_scopes("tv-folder:42:true"),
             (None, Some(42))
         );
         assert_eq!(
-            super::item_detail_scopes("item-detail:shared:77"),
-            (None, Some(77))
+            super::item_detail_scopes(&format!("show-episodes:{user_id}:42:page")),
+            (Some(user_id), None)
+        );
+        assert_eq!(
+            super::item_detail_scopes(&format!("item-detail:user:{user_id}:42")),
+            (None, None)
         );
     }
 
@@ -1308,38 +1248,42 @@ mod tests {
         let long_ttl = std::time::Duration::from_secs(120);
         let short_ttl = std::time::Duration::from_secs(30);
 
-        let stale_epoch = state.media_read_cache_epoch();
-        state.invalidate_media_versions(&[1]).await;
-        state.cache_item_detail_locally_if_current(
-            "item-detail:shared:1".into(),
-            serde_json::json!({"stale": true}),
+        let stale_epoch = state.user_media_read_cache_epoch(user_id);
+        state
+            .invalidate_media_entities_and_versions(&[], &[1])
+            .await;
+        state.cache_item_detail_response_locally_for_user_if_current_scoped(
+            format!("item-detail:local:user:{user_id}:1"),
+            Bytes::from_static(b"{\"stale\":true}"),
+            None,
             long_ttl,
             stale_epoch,
         );
         assert!(
             state
-                .cached_item_detail_locally("item-detail:shared:1")
+                .cached_item_detail_response_locally(&format!("item-detail:local:user:{user_id}:1"))
                 .is_none(),
             "stale reader must not stamp current epoch after invalidation"
         );
 
-        let current_epoch = state.media_read_cache_epoch();
-        state.cache_item_detail_locally_if_current(
-            format!("item-detail:user:{user_id}:500"),
-            serde_json::json!({"v": 1}),
+        let current_epoch = state.user_media_read_cache_epoch(user_id);
+        let user_key = format!("item-detail:local:user:{user_id}:500");
+        state.cache_item_detail_response_locally_for_user_if_current_scoped(
+            user_key.clone(),
+            Bytes::from_static(b"{\"v\":1}"),
+            None,
             long_ttl,
             current_epoch,
         );
         assert!(
             state
-                .cached_item_detail_locally(&format!("item-detail:user:{user_id}:500"))
+                .cached_item_detail_response_locally(&user_key)
                 .is_some()
         );
-        // Both user and item invalidations reach `item-detail:user:{uuid}:{item_id}`.
         state.invalidate_user_media_read_cache(user_id).await;
         assert!(
             state
-                .cached_item_detail_locally(&format!("item-detail:user:{user_id}:500"))
+                .cached_item_detail_response_locally(&user_key)
                 .is_none()
         );
 
@@ -1347,16 +1291,20 @@ mod tests {
         // trim_to must prune the 128 invalidated long-TTL entries instead of evicting live ones.
         state.invalidate_media_read_cache().await;
         for i in 0..128_i64 {
-            state.cache_item_detail_locally(
+            put_test_json(
+                &state,
                 format!("item-detail:shared:{}", 2000 + i),
                 serde_json::json!(i),
                 long_ttl,
             );
         }
         let dead_ids: Vec<i64> = (2000..2128).collect();
-        state.invalidate_media_versions(&dead_ids).await;
+        state
+            .invalidate_media_entities_and_versions(&[], &dead_ids)
+            .await;
         for i in 0..256_i64 {
-            state.cache_item_detail_locally(
+            put_test_json(
+                &state,
                 format!("item-detail:shared:{}", 3000 + i),
                 serde_json::json!(i),
                 short_ttl,
@@ -1364,9 +1312,7 @@ mod tests {
         }
         for i in 0..256_i64 {
             assert!(
-                state
-                    .cached_item_detail_locally(&format!("item-detail:shared:{}", 3000 + i))
-                    .is_some(),
+                get_test_json(&state, &format!("item-detail:shared:{}", 3000 + i)).is_some(),
                 "live short-TTL entry {i} must survive because invalidated slots were pruned first"
             );
         }

@@ -299,16 +299,20 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
     let greek_movie_off = query_names(&format!("ΝΙΚΟΣ {suffix}"), false, vec![lib_id]).await;
     assert_eq!(greek_movie_off, vec![format!("ΝΙΚΟΣ {suffix}")]);
 
-    let greek_person_off = emby_db::repo::people::list_page_in_libraries(
+    let (greek_person_off, _) = emby_db::repo::people::people_page(
         &pool,
         &[lib_id],
         VisibilityPolicy::default(),
+        None,
         Some(&greek_actor_name),
+        false,
         false,
         false,
         false,
         0,
         20,
+        false,
+        None,
     )
     .await
     .unwrap();
@@ -326,16 +330,20 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         "zxc".to_string(),
         raw_actor_name.clone(),
     ] {
-        let people_rows = emby_db::repo::people::list_page_in_libraries(
+        let (people_rows, _) = emby_db::repo::people::people_page(
             &pool,
             &[lib_id],
             vis,
+            None,
             Some(&term),
             true,
             false,
             false,
+            false,
             0,
             20,
+            false,
+            None,
         )
         .await
         .unwrap();
@@ -351,32 +359,40 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         );
     }
 
-    let people_off_exact = emby_db::repo::people::list_page_in_libraries(
+    let (people_off_exact, _) = emby_db::repo::people::people_page(
         &pool,
         &[lib_id],
         vis,
+        None,
         Some(&trad_actor_name),
+        false,
         false,
         false,
         false,
         0,
         20,
+        false,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(people_off_exact.len(), 1);
     assert_eq!(people_off_exact[0].name, trad_actor_name);
 
-    let people_off_pinyin = emby_db::repo::people::list_page_in_libraries(
+    let (people_off_pinyin, _) = emby_db::repo::people::people_page(
         &pool,
         &[lib_id],
         vis,
+        None,
         Some("zxc"),
+        false,
         false,
         false,
         false,
         0,
         20,
+        false,
+        None,
     )
     .await
     .unwrap();
@@ -385,16 +401,20 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         "people search (chinese=false) must not leak pinyin"
     );
 
-    let people_off_simp = emby_db::repo::people::list_page_in_libraries(
+    let (people_off_simp, _) = emby_db::repo::people::people_page(
         &pool,
         &[lib_id],
         vis,
+        None,
         Some(&format!("周星驰{suffix}")),
+        false,
         false,
         false,
         false,
         0,
         20,
+        false,
+        None,
     )
     .await
     .unwrap();
@@ -780,16 +800,20 @@ async fn test_pg19_short_search_across_repositories() {
         let names = sorted_names(page.items.into_iter().map(|row| row.name));
         assert_eq!(names, expected, "items {case}");
 
-        let rows = people::list_page_in_libraries(
+        let (rows, _) = people::people_page(
             &pool,
             &[library_id],
             VisibilityPolicy::default(),
+            None,
             Some(term),
             chinese,
             false,
             false,
+            false,
             0,
             20,
+            false,
+            None,
         )
         .await
         .unwrap();
@@ -980,23 +1004,31 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
     assert_eq!(fetch_ids(true).await, vec![movie_a.to_string()]);
     assert_eq!(fetch_ids(false).await, vec![movie_b.to_string()]);
 
-    // 2. update_media_info adds subtitle to B -> false -> true
-    emby_db::repo::items::update_media_info(
+    // 2. persist_probed_media adds subtitle to B -> false -> true
+    let observed_b = emby_db::repo::items::get_by_id(&pool, movie_b)
+        .await
+        .unwrap()
+        .unwrap();
+    emby_db::repo::items::persist_probed_media(
         &pool,
-        movie_b,
-        &json!([]),
-        &json!([
-            {"Index": 0, "Type": "Video", "Codec": "hevc"},
-            {"Index": 1, "Type": "Subtitle", "Codec": "ass", "Language": "eng"}
-        ]),
-        Some("hevc"),
-        None,
-        Some(1920),
-        Some(1080),
-        None,
-        Some("mkv"),
-        Some(2048),
-        Some(72_000_000_000),
+        &observed_b,
+        &emby_core::media_info::ProbedMediaFields {
+            media_sources: json!([]),
+            media_streams: json!([
+                {"Index": 0, "Type": "Video", "Codec": "hevc"},
+                {"Index": 1, "Type": "Subtitle", "Codec": "ass", "Language": "eng"}
+            ]),
+            video_codec: Some("hevc".into()),
+            audio_codec: None,
+            width: Some(1920),
+            height: Some(1080),
+            frame_rate: None,
+            container: Some("mkv".into()),
+            size: Some(2048),
+            bitrate: None,
+            run_time_ticks: Some(72_000_000_000),
+            has_av_stream: true,
+        },
     )
     .await
     .unwrap();
@@ -1017,8 +1049,8 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
     assert_eq!(fetch_ids(true).await, vec![movie_b.to_string()]);
     assert_eq!(fetch_ids(false).await, vec![movie_a.to_string()]);
 
-    // 4. invalidate_media_info_for_version clears streams on B -> true -> false
-    emby_db::repo::items::invalidate_media_info_for_version(&pool, movie_b)
+    // 4. replace_media_content clears streams on B -> true -> false
+    emby_db::repo::items::replace_media_content(&pool, movie_b, None)
         .await
         .unwrap();
     assert!(fetch_ids(true).await.is_empty());
@@ -2390,7 +2422,15 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     assert!(!sql.replace('"', "").contains(".primary_image_tag"), "{sql}");
     check_page!(
         "Visible records by person ID",
-        people::get_by_ids_in_libraries(&capture, &page_ids, &visible, VisibilityPolicy::default()),
+        people::requested_person_ids(
+            &capture,
+            &ItemQuery {
+                library_ids: Some(visible.clone()),
+                ids: Some(page_ids.clone()),
+                ..Default::default()
+            },
+            VisibilityPolicy::default(),
+        ),
         [&visible, &page_ids],
         1,
         credit_index,
@@ -2427,16 +2467,20 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     assert_eq!(restricted.get::<i64, _>("id"), page_ids[0]);
     let visible_people = check_page!(
         "Visible people page",
-        people::list_page_in_libraries(
+        people::people_page(
             &capture,
             &visible,
             VisibilityPolicy::default(),
+            None,
             Some(actor),
+            false,
             false,
             false,
             false,
             0,
             20,
+            false,
+            None,
         ),
         [&visible, actor, &pattern, 20_i64, 0_i64],
         1,
@@ -2664,17 +2708,28 @@ async fn assert_stream_reference_plan(pool: &sqlx::PgPool, capture: &sqlx::PgPoo
         .execute(pool)
         .await
         .unwrap();
+    let probe_id: i64 =
+        sqlx::query_scalar("SELECT id FROM media_versions WHERE id % 10 = 3 ORDER BY id LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let observed_probe = items::get_by_id(pool, probe_id).await.unwrap().unwrap();
     clear_search_statements(capture).await;
     for (path, expected) in [
         ("/shared.srt", true),
         ("/nested.srt", false),
         ("/missing.srt", false),
     ] {
-        assert_eq!(
-            items::has_stream_path(capture, path).await.unwrap(),
-            expected,
-            "{path}"
-        );
+        let ((), still_referenced) =
+            items::edit_media_streams_and_check_paths::<_, emby_db::DbError>(
+                capture,
+                &observed_probe,
+                &[path],
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(still_referenced, expected, "{path}");
     }
     let sql: String = sqlx::query_scalar(
         r#"SELECT statement FROM pg_prepared_statements
@@ -3908,22 +3963,20 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         .await;
 
     // 5. Maintenance ANALYZE freshness gate: after running ANALYZE once, immediate re-check skips.
-    let _ = emby_db::repo::activity::run_lock_free_maintenance_op(
-        &pool,
-        emby_db::repo::activity::LockFreeMaintenanceOp::AnalyzeImages,
-    )
-    .await
-    .unwrap();
+    let op = emby_db::repo::activity::LockFreeMaintenanceOp::AnalyzeImages;
+    let mut pass = emby_db::repo::activity::MaintenancePass::open(&pool)
+        .await
+        .unwrap();
+    let plan = pass.plan(&[op]).await.unwrap();
+    let _ = pass.execute(&plan, op).await.unwrap();
+    drop(pass);
     sqlx::query("SELECT pg_stat_clear_snapshot()")
         .execute(&pool)
         .await
         .unwrap();
-    let should_rerun = emby_db::repo::activity::should_run_lock_free_maintenance_op(
-        &pool,
-        emby_db::repo::activity::LockFreeMaintenanceOp::AnalyzeImages,
-    )
-    .await
-    .unwrap();
+    let should_rerun = emby_db::repo::activity::should_run_lock_free_maintenance_op(&pool, op)
+        .await
+        .unwrap();
     assert!(
         !should_rerun,
         "freshly analyzed table with <1000 modified rows must skip redundant ANALYZE"

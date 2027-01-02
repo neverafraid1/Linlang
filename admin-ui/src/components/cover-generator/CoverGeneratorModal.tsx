@@ -1,6 +1,13 @@
 import { invalidateCoverTargetCaches } from '../../lib/viewCache'
-import type { CoverGeneratorApiAdapter } from '../../api'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  api,
+  type CoverAspectRatioDto,
+  type CoverGenerateResponse,
+  type CoverGeneratorConfigResponse,
+  type CoverImageFormatDto,
+  type CoverTargetSummaryDto,
+} from '../../api'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Image as ImageIcon,
   LoaderCircle,
@@ -25,12 +32,7 @@ import {
   formatTargetBadge,
   getTemplateMeta,
   validateHexColor,
-  type CoverAspectRatio,
   type CoverDraft,
-  type CoverGenerateResponse,
-  type CoverGeneratorConfigResponse,
-  type CoverImageFormat,
-  type CoverTargetSummaryDto,
 } from '../../pages/coverGeneratorLogic'
 import { useFeedback } from '../Feedback'
 import { Button } from '../ui/button'
@@ -50,8 +52,6 @@ export interface CoverGeneratorModalProps {
   targetKey: string
   /** Optional fallback display name while config loads */
   targetName?: string
-  /** API adapter for cover generator backend endpoints */
-  apiAdapter: CoverGeneratorApiAdapter
   onClose: () => void
   onApplied?: (result: CoverGenerateResponse) => void
   onSaved?: (config: CoverGeneratorConfigResponse) => void
@@ -65,7 +65,6 @@ function targetKindLabel(target: CoverTargetSummaryDto): string {
 export default function CoverGeneratorModal({
   targetKey,
   targetName,
-  apiAdapter,
   onClose,
   onApplied,
   onSaved,
@@ -79,19 +78,14 @@ export default function CoverGeneratorModal({
   const [draft, setDraft] = useState<CoverDraft | null>(null)
 
   const [randomSeed, setRandomSeed] = useState(1)
-  const { previewUrl, previewing, previewError, handleRetryPreview } = useCoverPreview(apiAdapter, draft, randomSeed)
+  const { previewUrl, previewing, previewError, handleRetryPreview } = useCoverPreview(draft, randomSeed)
 
   const [saving, setSaving] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [actionError, setActionError] = useState('')
 
-  const mountedRef = useRef(true)
   const configSlot = useRequestSlot()
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
-  }, [])
+  const actionSlot = useRequestSlot()
 
   const cancelConfigLoads = useCallback(() => {
     configSlot.invalidate()
@@ -108,8 +102,8 @@ export default function CoverGeneratorModal({
     setLoadingConfig(true)
     setLoadError('')
     try {
-      const fresh = await apiAdapter.getConfig(req.signal)
-      if (!mountedRef.current || !req.isCurrent()) return
+      const fresh = await api.coverGenerator.getConfig(req.signal)
+      if (!req.isCurrent()) return
       setConfig(fresh)
       const matched = fresh.Targets.find(item => item.TargetKey === targetKey)
       if (matched) {
@@ -119,14 +113,14 @@ export default function CoverGeneratorModal({
         setLoadError('未在封面配置中找到目标媒体库或合集')
       }
     } catch (err) {
-      if (!mountedRef.current || !req.isCurrent()) return
+      if (!req.isCurrent()) return
       setLoadError(err instanceof Error ? err.message : '加载封面生成器配置失败')
     } finally {
-      if (mountedRef.current && req.isCurrent()) {
+      if (req.isCurrent()) {
         setLoadingConfig(false)
       }
     }
-  }, [apiAdapter, configSlot, targetKey])
+  }, [configSlot, targetKey])
 
   useEffect(() => {
     void loadConfig()
@@ -145,10 +139,8 @@ export default function CoverGeneratorModal({
   }
 
   const fontActions = useCoverFonts({
-    apiAdapter,
     configSlot,
     onBeforeMutate: cancelConfigLoads,
-    mountedRef,
     setConfig,
     disabled: loadingConfig || saving || generating,
     onUploaded: uploaded => updateDraft(uploaded.IsLatinOnly ? { englishFont: uploaded.Id } : { font: uploaded.Id }),
@@ -159,7 +151,7 @@ export default function CoverGeneratorModal({
     })),
   })
 
-  async function persistConfig(currentDraft: CoverDraft) {
+  async function persistConfig(currentDraft: CoverDraft, isCurrent: () => boolean) {
     if (!config || !target) {
       throw new Error('封面配置尚未就绪')
     }
@@ -170,12 +162,12 @@ export default function CoverGeneratorModal({
       }
     }
     const targetPatch = buildTargetConfigPatch(currentDraft, target, config)
-    const updated = await saveCoverConfig(apiAdapter, {
+    const updated = await saveCoverConfig({
       Targets: {
         [currentDraft.targetKey]: targetPatch,
       },
     })
-    if (mountedRef.current) {
+    if (isCurrent()) {
       setConfig(updated)
     }
     return updated
@@ -183,19 +175,20 @@ export default function CoverGeneratorModal({
 
   async function handleSaveOnly() {
     if (!draft || !config || loadingConfig || busy) return
+    const req = actionSlot.begin()
     cancelConfigLoads()
     setSaving(true)
     setActionError('')
     try {
-      const updated = await persistConfig(draft)
-      if (!mountedRef.current) return
+      const updated = await persistConfig(draft, req.isCurrent)
+      if (!req.isCurrent()) return
       toast.success('封面配置已保存')
       onSaved?.(updated)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       setActionError(err instanceof Error ? err.message : '保存封面配置失败')
     } finally {
-      if (mountedRef.current) {
+      if (req.isCurrent()) {
         setSaving(false)
       }
     }
@@ -203,28 +196,29 @@ export default function CoverGeneratorModal({
 
   async function handleGenerateAndApply() {
     if (!draft || !config || loadingConfig || busy) return
+    const req = actionSlot.begin()
     cancelConfigLoads()
     let saved = false
     setGenerating(true)
     setActionError('')
     try {
-      const updatedConfig = await persistConfig(draft)
+      const updatedConfig = await persistConfig(draft, req.isCurrent)
       saved = true
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       onSaved?.(updatedConfig)
       const payload = buildPreviewPayload(draft, randomSeed)
-      const result = await apiAdapter.generateCover({ ...payload, SaveConfig: false })
+      const result = await api.coverGenerator.generateCover({ ...payload, SaveConfig: false })
       invalidateCoverTargetCaches()
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       toast.success(`已生成并应用封面（${result.Width} × ${result.Height}）`)
       onApplied?.(result)
       onClose()
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       const reason = err instanceof Error ? err.message : '操作失败'
       setActionError(saved ? '配置已保存，封面生成失败：' + reason : reason)
     } finally {
-      if (mountedRef.current) {
+      if (req.isCurrent()) {
         setGenerating(false)
       }
     }
@@ -496,7 +490,7 @@ export default function CoverGeneratorModal({
                             key={ratio.value}
                             type="button"
                             disabled={busy}
-                            onClick={() => updateDraft({ aspectRatio: ratio.value as CoverAspectRatio })}
+                            onClick={() => updateDraft({ aspectRatio: ratio.value as CoverAspectRatioDto })}
                             className={cn(
                               'flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors',
                               active
@@ -536,7 +530,7 @@ export default function CoverGeneratorModal({
                             key={fmt.value}
                             type="button"
                             disabled={busy}
-                            onClick={() => updateDraft({ outputFormat: fmt.value as CoverImageFormat })}
+                            onClick={() => updateDraft({ outputFormat: fmt.value as CoverImageFormatDto })}
                             className={cn(
                               'flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors',
                               active

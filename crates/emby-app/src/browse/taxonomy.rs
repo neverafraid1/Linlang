@@ -21,8 +21,8 @@ use emby_catalog::taxonomy::{
     genre_primary_tags, taxonomy_detail_item, taxonomy_id,
 };
 use emby_catalog::{
-    people::{PersonRecord, person_record_from_stored, person_record_to_dto, person_row_projector},
-    projection::{ItemProjection, apply_image_options_to_values},
+    people::{PersonRecord, person_record_from_stored, person_record_to_dto},
+    projection::{ItemProjection, apply_image_options_to_values, item_projector},
     user_data::{attach_user_data, default_user_data_json, default_user_data_with_favorite},
 };
 use uuid::Uuid;
@@ -730,8 +730,7 @@ pub async fn list_persons(
     };
     let server_id = Some(state.server_id.as_str());
     let mut items = Vec::with_capacity(rows.len());
-    let mut project = person_row_projector(
-        server_id,
+    let mut project = item_projector(
         ItemProjection::Person,
         q.fields.as_deref(),
         q.enable_images,
@@ -740,7 +739,10 @@ pub async fn list_persons(
     );
     for row in rows {
         let person_id = row.id;
-        let mut item = project(row);
+        let mut item = project(person_record_to_dto(
+            person_record_from_stored(row),
+            server_id,
+        ));
         if include_user_data {
             item["UserData"] = default_user_data_with_favorite(
                 favorite.unwrap_or_else(|| favorite_person_ids.contains(&person_id)),

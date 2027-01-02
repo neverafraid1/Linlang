@@ -78,7 +78,11 @@ test('the editor identification preview is read-only and an unavailable preview 
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const calls: string[] = []
   try {
-    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => 'mock' } })
+    const auth = JSON.stringify({ token: 'mock', userId: 'admin', serverId: 'server', epoch: '1' })
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: (key: string) => (key === 'linlang-auth' ? auth : null) },
+    })
     globalThis.fetch = async (path, init) => {
       calls.push(`${init?.method} ${path}`)
       if (calls.length === 1) return Response.json(item)

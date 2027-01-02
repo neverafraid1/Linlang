@@ -3,20 +3,16 @@
 use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
-    sea_query::{NullOrdering, PostgresQueryBuilder},
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
+    QuerySelect, Statement, TransactionTrait, sea_query::PostgresQueryBuilder,
 };
 use sqlx::PgPool;
 
 use super::{VisibilityPolicy, items::ItemQuery, positional_policy_filter};
-use crate::repo::pagination::{PagedResult, SortDirection};
+use crate::repo::pagination::PagedResult;
 use crate::{
-    entities::{
-        media_entities as items, media_entity_provider_ids as bindings,
-        remote_episode_catalog::{Column, Entity as RemoteEpisodeCatalog},
-    },
-    orm::{col_eq_any, orm_db, orm_err},
+    entities::{media_entities as items, media_entity_provider_ids as bindings},
+    orm::{orm_db, orm_err},
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -27,23 +23,6 @@ pub struct RemoteEpisodeCatalogEntry {
     pub overview: Option<String>,
     pub premiere_date: Option<DateTime<Utc>>,
     pub production_year: Option<i32>,
-}
-
-query_result! {
-    #[derive(Debug, Clone)]
-    pub struct RemoteEpisodeCatalogRow {
-        pub series_id: i64,
-        pub provider: String,
-        pub season_number: i32,
-        pub episode_number: i32,
-        pub name: Option<String>,
-        pub overview: Option<String>,
-        pub premiere_date: Option<DateTime<Utc>>,
-        pub production_year: Option<i32>,
-    }
-
-    #[derive(Debug, FromQueryResult)]
-    struct RemoteEpisodeCatalogPartial;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,33 +60,6 @@ pub struct VirtualEpisodeQuery {
     pub include_total: bool,
     pub primary_image: bool,
     pub thumb_image: bool,
-}
-
-/// Atomically replace one series' catalogue after a provider completed a
-/// successful full lookup. Callers deliberately do not invoke this for a
-/// failed lookup, preserving the last usable remote catalogue.
-pub async fn replace_series_catalog(
-    pool: &PgPool,
-    series_id: i64,
-    provider: &str,
-    entries: &[RemoteEpisodeCatalogEntry],
-) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let entity = super::items::lock_item_for_edit(&tx, series_id).await?;
-    if items::Entity::find_by_id(entity)
-        .select_only()
-        .column(items::Column::Id)
-        .filter(items::Column::Type.eq("Series"))
-        .into_tuple::<i64>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?
-        .is_none()
-    {
-        return Err(crate::DbError::ValidationError("Expected a series".into()));
-    }
-    replace_locked(&tx, entity, provider, entries).await?;
-    tx.commit().await.map_err(orm_err)
 }
 
 /// A provider response can arrive after a manual lock, re-identification or
@@ -215,37 +167,6 @@ async fn replace_locked(
     );
     tx.execute_raw(statement).await.map_err(orm_err)?;
     Ok(())
-}
-
-pub async fn get_for_series_ids(
-    pool: &PgPool,
-    series_ids: &[i64],
-) -> DbResult<Vec<RemoteEpisodeCatalogRow>> {
-    if series_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let rows = RemoteEpisodeCatalog::find()
-        .join(
-            JoinType::InnerJoin,
-            crate::entities::remote_episode_catalog::Relation::MediaEntities.def(),
-        )
-        .column_as(items::Column::PrimaryVersionId, "series_id")
-        .filter(col_eq_any(
-            items::Column::PrimaryVersionId,
-            series_ids.to_vec(),
-        ))
-        .order_by_with_nulls(
-            Column::PremiereDate,
-            SortDirection::Ascending.sea_order(),
-            NullOrdering::Last,
-        )
-        .order_by_asc(Column::SeasonNumber)
-        .order_by_asc(Column::EpisodeNumber)
-        .into_model::<RemoteEpisodeCatalogPartial>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 #[derive(Clone, Copy)]
@@ -402,18 +323,6 @@ async fn virtual_episode_page_with_scope(
         }
     }
     Ok(PagedResult { items, total_count })
-}
-
-/// Count and page narrow catalogue keys in one snapshot. The left join keeps
-/// the count available even when the requested page is empty.
-pub async fn virtual_episode_page(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    query: VirtualEpisodeQuery,
-) -> DbResult<PagedResult<VirtualEpisode>> {
-    virtual_episode_page_with_scope(pool, visible_library_ids, SeriesScope::All, policy, query)
-        .await
 }
 
 /// Scoped variant constraining results to a materialized set of canonical

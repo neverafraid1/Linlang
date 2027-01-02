@@ -12,18 +12,14 @@ export interface Snapshot<T> {
 export interface ViewCacheToken {
   readonly key: string
   readonly epoch: number
-  readonly capturedAt: number
+  readonly seq: number
 }
-
-const MAX_PREFIX_INVALIDATION_LOG = 128
 
 let sessionEpoch = 0
 let invalidationSeq = 0
-let floorSeq = 0
 const store = new Map<string, unknown>()
 const pending = new Map<string, Promise<Snapshot<unknown>>>()
-const keyUpdatedAt = new Map<string, number>()
-const prefixInvalidations: Array<{ seq: number; prefixes: readonly string[] }> = []
+const keySeq = new Map<string, number>()
 
 // A shared read owns the cache entry until a mutation, invalidation or logout.
 // Detaching it allows the next subscriber to start a fresh request immediately.
@@ -35,7 +31,7 @@ export function readView<T>(key: string, fetchView: () => Promise<T>, refresh = 
     const accepted = sessionEpoch === epoch && pending.get(key) === request
     if (accepted) {
       store.set(key, value)
-      keyUpdatedAt.set(key, ++invalidationSeq)
+      keySeq.set(key, ++invalidationSeq)
     }
     return {
       value,
@@ -54,32 +50,22 @@ export function getCachedView<T>(key: string): T | undefined {
 }
 
 export function captureViewCacheToken(key: string): ViewCacheToken {
-  return {
-    key,
-    epoch: sessionEpoch,
-    capturedAt: invalidationSeq,
+  let seq = keySeq.get(key)
+  if (seq === undefined) {
+    seq = 0
+    keySeq.set(key, 0)
   }
+  return { key, epoch: sessionEpoch, seq }
 }
 
 export function isViewCacheTokenCurrent(token: ViewCacheToken, key = token.key): boolean {
-  if (token.key !== key || token.epoch !== sessionEpoch || token.capturedAt < floorSeq) {
-    return false
-  }
-  if ((keyUpdatedAt.get(key) ?? 0) > token.capturedAt) {
-    return false
-  }
-  for (const entry of prefixInvalidations) {
-    if (entry.seq > token.capturedAt && entry.prefixes.some(prefix => key.startsWith(prefix))) {
-      return false
-    }
-  }
-  return true
+  return token.key === key && token.epoch === sessionEpoch && keySeq.get(key) === token.seq
 }
 
 export function setCachedView<T>(key: string, value: T): void {
   pending.delete(key)
   store.set(key, value)
-  keyUpdatedAt.set(key, ++invalidationSeq)
+  keySeq.set(key, ++invalidationSeq)
 }
 
 export function setCachedViewIfCurrent<T>(key: string, value: T, token: ViewCacheToken): boolean {
@@ -91,34 +77,27 @@ export function setCachedViewIfCurrent<T>(key: string, value: T, token: ViewCach
 export function deleteCachedView(key: string): void {
   pending.delete(key)
   store.delete(key)
-  keyUpdatedAt.set(key, ++invalidationSeq)
+  keySeq.set(key, ++invalidationSeq)
 }
 
 export function invalidateViewCache(prefixes: string[]): void {
   if (!prefixes.length) return
   const seq = ++invalidationSeq
-  for (const key of new Set([...store.keys(), ...pending.keys()])) {
+  for (const key of new Set([...store.keys(), ...pending.keys(), ...keySeq.keys()])) {
     if (prefixes.some(prefix => key.startsWith(prefix))) {
       pending.delete(key)
       store.delete(key)
-      keyUpdatedAt.set(key, seq)
+      keySeq.set(key, seq)
     }
-  }
-  prefixInvalidations.push({ seq, prefixes: [...prefixes] })
-  if (prefixInvalidations.length > MAX_PREFIX_INVALIDATION_LOG) {
-    const evicted = prefixInvalidations.shift()
-    if (evicted) floorSeq = Math.max(floorSeq, evicted.seq)
   }
 }
 
 export function clearViewCache(): void {
   sessionEpoch++
   invalidationSeq++
-  floorSeq = invalidationSeq
   pending.clear()
   store.clear()
-  keyUpdatedAt.clear()
-  prefixInvalidations.length = 0
+  keySeq.clear()
 }
 
 export function invalidateDashboardCache(): void {
@@ -129,9 +108,14 @@ export function invalidateUserMediaStateCaches(): void {
   invalidateViewCache(['page:home', 'page:media:'])
 }
 
+const mediaMutationPrefixes = ['page:media:', 'page:home', 'page:collections', 'page:metadata:']
 const mediaPrefixes = ['page:collections', 'page:smart-curation', 'page:media:', 'page:home']
 const libraryPrefixes = [...mediaPrefixes, 'page:enhancements', 'page:metadata:', 'page:dashboard']
 const curationPrefixes = [...libraryPrefixes, LIBRARIES_CACHE_KEY, 'page:external-lists']
+
+export function invalidateMediaMutationCaches(): void {
+  invalidateViewCache(mediaMutationPrefixes)
+}
 
 export function invalidateLibraryRelatedCaches(): void {
   deleteCachedView(LIBRARIES_CACHE_KEY)

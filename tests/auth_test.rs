@@ -289,23 +289,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     .await
     .unwrap();
     let device_id = format!("login-{user_id}");
-    let session_1 = format!("sess-1-{}", uuid::Uuid::new_v4().simple());
-    let token_1 = format!("tok-1-{}", uuid::Uuid::new_v4().simple());
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &session_1,
-        Some(user_id),
-        &device_id,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &serde_json::json!({}),
-        &token_1,
-    )
-    .await
-    .unwrap();
+    let (session_1, token_1) = login_for_session_lock_test(&pool, user_id, &device_id).await;
     assert!(
         emby_db::repo::sessions::get_by_token(&pool, &token_1)
             .await
@@ -382,23 +366,7 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     assert!(!sess_after_logout.is_active);
 
     // Issue a second session and revoke it atomically via policy disable.
-    let session_2 = format!("sess-2-{}", uuid::Uuid::new_v4().simple());
-    let token_2 = format!("tok-2-{}", uuid::Uuid::new_v4().simple());
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &session_2,
-        Some(user_id),
-        "dev-2",
-        None,
-        None,
-        None,
-        None,
-        None,
-        &serde_json::json!({}),
-        &token_2,
-    )
-    .await
-    .unwrap();
+    let (_session_2, token_2) = login_for_session_lock_test(&pool, user_id, "dev-2").await;
     let _ = emby_db::repo::users::update_policy(
         &pool,
         user_id,
@@ -581,10 +549,11 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
     assert!(alice.last_login_at.is_none());
     assert!(alice.policy.get("AuthenticationProviderId").is_none());
     assert!(
-        emby_db::repo::sessions::get_active_by_user_and_device(&pool, alice_id, &blocked_device)
+        emby_db::repo::sessions::get_active_by_device(&pool, &blocked_device)
             .await
             .unwrap()
-            .is_none()
+            .into_iter()
+            .all(|session| session.user_id != Some(alice_id))
     );
     app.state
         .runtime_config
@@ -862,7 +831,7 @@ async fn assert_one_device_load_for_cold_requests(app: &TestApp, key: &str, devi
             .unwrap();
     let loads = std::cell::Cell::new(0);
     let requests = futures_util::future::join_all((0..8).map(|_| {
-        accounts.authenticate_token(
+        accounts.authenticate_token_with_epoch(
             key,
             || Some(device.into()),
             |_, _| {
@@ -887,7 +856,7 @@ async fn assert_one_device_load_for_cold_requests(app: &TestApp, key: &str, devi
     };
     let (sessions, ()) = tokio::join!(requests, release);
     for result in sessions {
-        assert_eq!(result.unwrap().device_id, device);
+        assert_eq!(result.unwrap().0.device_id, device);
     }
     assert_eq!(loads.get(), 1);
 }
@@ -987,9 +956,23 @@ async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool, admin_to
     let mut movie = crate::common::empty_media_insert("Relogin".into(), "Movie", library);
     movie.path = Some("/media/relogin.mkv".into());
     let item_id = emby_db::repo::items::insert(pool, &movie).await.unwrap();
-    emby_db::repo::sessions::update_now_playing(pool, &sid, Some(item_id), Some(12345))
-        .await
-        .unwrap();
+    emby_db::repo::playstate::commit_report(
+        pool,
+        emby_db::repo::playstate::ReportWrite {
+            session_id: &sid,
+            item_id,
+            now_playing: emby_db::repo::playstate::NowPlaying::Start {
+                position: Some(12345),
+                capabilities: None,
+            },
+            previous: None,
+            history: None,
+            activity: None,
+            tracks: None,
+        },
+    )
+    .await
+    .unwrap();
     let second: serde_json::Value = app
         .post(&by_id)
         .header("X-Emby-Device-Id", device)

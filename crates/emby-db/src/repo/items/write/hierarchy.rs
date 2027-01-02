@@ -337,32 +337,6 @@ impl ScannedEpisode {
     }
 }
 
-/// Resolve the complete hierarchy under the same locks used by metadata
-/// correction and version moves. An identity change affects one file.
-#[allow(clippy::too_many_arguments)]
-pub async fn update_tv_episode_structure(
-    pool: &PgPool,
-    id: i64,
-    parent_id: i64,
-    series_id: i64,
-    season_id: i64,
-    index_number: Option<i32>,
-    parent_index_number: Option<i32>,
-    managed_extra_patch: &JsonValue,
-) -> DbResult<EpisodeStructureUpdate> {
-    let episode = ScannedEpisode {
-        series_id,
-        season_id,
-        index_number,
-        index_number_end: None,
-        parent_index_number,
-        managed_extra_patch: managed_extra_patch.clone(),
-    };
-    Ok(apply_episode(&orm_db(pool), id, parent_id, episode, None)
-        .await?
-        .unwrap_or(EpisodeStructureUpdate::Unchanged))
-}
-
 const MANAGED_HIERARCHY_KEYS: [&str; 2] = ["SeriesName", "SeasonName"];
 
 async fn current_episode_season_target(

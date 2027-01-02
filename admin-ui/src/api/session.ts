@@ -1,4 +1,4 @@
-import { identityKeys, readIdentity, safeStorage, storeIdentity, type Identity } from '../lib/storage.js'
+import { AUTH_STORAGE_KEY, readIdentity, safeStorage, storeIdentity, type Identity } from '../lib/storage.js'
 import { clearViewCache } from '../lib/viewCache.js'
 import { encodePathSegment } from '../lib/urls.js'
 import { queryString } from './query.js'
@@ -62,7 +62,7 @@ export function checkIdentity() {
 export function watchIdentity() {
   checkIdentity()
   window.addEventListener('storage', event => {
-    if (event.key === null || identityKeys.includes(event.key)) checkIdentity()
+    if (event.key === null || event.key === AUTH_STORAGE_KEY) checkIdentity()
   })
   window.addEventListener('pageshow', checkIdentity)
   document.addEventListener('visibilitychange', checkIdentity)

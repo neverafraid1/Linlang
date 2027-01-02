@@ -32,6 +32,7 @@ interface DeleteOptions extends Pick<ConfirmOptions, 'title' | 'description'> {
 interface PromptOptions {
   title: string
   label?: string
+  placeholder?: string
   defaultValue?: string
   confirmLabel?: string
 }
@@ -194,6 +195,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
                 onChange={event =>
                   setPromptState(current => current ? { ...current, value: event.target.value } : null)
                 }
+                placeholder={promptState?.options.placeholder}
                 autoFocus
                 required
               />

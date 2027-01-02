@@ -287,10 +287,6 @@ pub async fn get_visible_by_ids_projected(
 /// Returns an item's parent chain from its immediate parent towards the root.
 /// The recursive query preserves the API's bounded traversal semantics without
 /// turning a deep breadcrumb request into one database round trip per level.
-pub async fn get_ancestors(pool: &PgPool, id: i64) -> DbResult<Vec<MediaItemRow>> {
-    get_ancestors_projected(pool, id, MediaItemFields::default()).await
-}
-
 pub async fn get_ancestors_projected(
     pool: &PgPool,
     id: i64,
@@ -378,31 +374,6 @@ pub async fn playback_versions(
     Ok((siblings, index))
 }
 
-/// Fetch every physical version in the requested local presentation groups.
-/// A presentation can share canonical metadata with another directory while
-/// remaining a separate item in library browse results.
-pub async fn get_by_presentation_ids(
-    pool: &PgPool,
-    presentation_ids: &[i64],
-) -> DbResult<Vec<MediaItemRow>> {
-    if presentation_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    fetch_items(
-        &orm_db(pool),
-        versions()
-            .and_where(col_eq_any(
-                VerCol::PresentationId,
-                presentation_ids.to_vec(),
-            ))
-            .order_by((MediaVersions, VerCol::PresentationId), Order::Asc)
-            .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        MediaItemFields::default(),
-    )
-    .await
-}
-
 /// Resolve a media source back to the physical version that owns it. Primary
 /// sources use the `mediasource_<version id>` convention; the JSON lookup
 /// preserves support for explicitly stored alternate source IDs.
@@ -439,10 +410,6 @@ pub async fn get_by_entity_media_source_id(
 
 /// A path identifies a version only within a library. An unscoped watcher
 /// event must never pick an arbitrary owner of a shared mount.
-pub async fn get_by_path(pool: &PgPool, path: &str) -> DbResult<Option<MediaItemRow>> {
-    get_by_path_projected(pool, None, path, MediaItemFields::default()).await
-}
-
 pub async fn get_by_path_projected(
     pool: &PgPool,
     library_id: Option<i64>,
@@ -633,26 +600,6 @@ query_result! {
 }
 
 impl MigrationSeasonTarget {
-    /// An earlier episode may have supplied the number of an explicit
-    /// parent. Only an implicit parent requires an unnumbered, unmarked row.
-    pub async fn find_without_season_number(
-        pool: &PgPool,
-        library_id: i64,
-        series_id: i64,
-        source_server_id: &str,
-        source_season_id: Option<&str>,
-    ) -> DbResult<Option<Self>> {
-        Self::find_for_import(
-            pool,
-            library_id,
-            series_id,
-            source_server_id,
-            source_season_id,
-            None,
-        )
-        .await
-    }
-
     /// An exact source identity outranks a numbered fallback, including when
     /// the source supplies a season number for the first time on re-import.
     pub async fn find_for_import(
@@ -764,9 +711,9 @@ async fn keyed_candidates(
     Ok(map)
 }
 
-/// A shared entity marker cannot distinguish siblings. Return all its versions
-/// so a caller can use a physical path or decline an ambiguous association.
-pub async fn entity_versions_by_emby_import(
+/// Resolve physical version candidates marked with a specific Emby import
+/// `(ServerId, ItemId)` pair on `media_versions.extra_data`.
+pub async fn version_candidates_by_emby_import(
     pool: &PgPool,
     source_server_id: &str,
     source_item_ids: &[String],
@@ -774,78 +721,20 @@ pub async fn entity_versions_by_emby_import(
     if source_item_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let source = Expr::cust("media_entities.extra_data->'LinlangEmbyImport'->>'ItemId'");
-    let server = Expr::cust("media_entities.extra_data->'LinlangEmbyImport'->>'ServerId'");
+    let source = Expr::cust("media_versions.extra_data->'LinlangEmbyImport'->>'ItemId'");
+    let server = Expr::cust("media_versions.extra_data->'LinlangEmbyImport'->>'ServerId'");
     keyed_candidates(
         &orm_db(pool),
         versions()
             .expr_as(source.clone(), "lookup_key")
             .expr_as(Expr::col((MediaVersions, VerCol::Id)), "version_id")
             .column((MediaVersions, VerCol::LibraryId))
-            .and_where(EntCol::PrimaryVersionId.is_not_null())
-            .and_where(server.clone().is_not_null())
+            .and_where(VerCol::IsSynthetic.eq(false))
             .and_where(server.eq(source_server_id))
             .and_where(source.eq(PgFunc::any(source_item_ids.to_vec())))
-            .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
             .order_by((MediaVersions, VerCol::Id), Order::Asc),
     )
     .await
-}
-
-#[derive(Default)]
-pub struct EmbyImportMarkers {
-    pub physical: HashMap<String, Vec<MigrationMediaCandidate>>,
-    pub legacy: HashMap<String, Vec<MigrationMediaCandidate>>,
-}
-
-pub async fn emby_import_markers(
-    pool: &PgPool,
-    server_id: &str,
-    ids: &[String],
-) -> DbResult<EmbyImportMarkers> {
-    if ids.is_empty() {
-        return Ok(EmbyImportMarkers::default());
-    }
-    // arch-guard: allow-raw-sql(PostgreSQL nested JSONB text extraction mirrors the entity marker)
-    let source = Expr::cust("media_versions.extra_data->'LinlangEmbyImport'->>'ItemId'");
-    // arch-guard: allow-raw-sql(Keep the JSONB server key literal for the marker predicate)
-    let server = Expr::cust("media_versions.extra_data->'LinlangEmbyImport'->>'ServerId'");
-    let physical = keyed_candidates(
-        &orm_db(pool),
-        versions()
-            .expr_as(source.clone(), "lookup_key")
-            .expr_as(Expr::col((MediaVersions, VerCol::Id)), "version_id")
-            .column((MediaVersions, VerCol::LibraryId))
-            .and_where(VerCol::IsSynthetic.eq(false))
-            .and_where(server.eq(server_id))
-            .and_where(source.eq(PgFunc::any(ids.to_vec())))
-            .order_by((MediaVersions, VerCol::Id), Order::Asc),
-    )
-    .await?;
-    let missing: Vec<_> = ids
-        .iter()
-        .filter(|id| !physical.contains_key(*id))
-        .cloned()
-        .collect();
-    let legacy = entity_versions_by_emby_import(pool, server_id, &missing).await?;
-    Ok(EmbyImportMarkers { physical, legacy })
-}
-
-/// Marker-only consumers (playback history) have no path to disambiguate
-/// legacy siblings. Never substitute the entity's primary version.
-pub async fn version_candidates_by_emby_import(
-    pool: &PgPool,
-    source_server_id: &str,
-    source_item_ids: &[String],
-) -> DbResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
-    let mut markers = emby_import_markers(pool, source_server_id, source_item_ids).await?;
-    markers.physical.extend(
-        markers
-            .legacy
-            .into_iter()
-            .filter(|(_, rows)| rows.len() == 1),
-    );
-    Ok(markers.physical)
 }
 
 /// Resolves remapped physical file paths to candidate versions with their
@@ -1074,14 +963,6 @@ pub async fn path_in_library_exists(pool: &PgPool, library_id: i64, path: &str) 
         .is_some())
 }
 
-pub async fn get_by_path_in_library(
-    pool: &PgPool,
-    library_id: i64,
-    path: &str,
-) -> DbResult<Option<MediaItemRow>> {
-    get_by_path_projected(pool, Some(library_id), path, MediaItemFields::default()).await
-}
-
 /// One snapshot per finalization page, so existing episode paths and new
 /// insertions get the same cast/artwork eligibility on every import.
 pub async fn locked_hierarchy_targets(pool: &PgPool, ids: &[i64]) -> DbResult<HashMap<i64, i64>> {
@@ -1110,13 +991,6 @@ async fn version_value<T: sea_orm::TryGetable>(
         .column((MediaEntities, column))
         .and_where(VerCol::Id.eq(id));
     fetch_optional_value(db, &query).await
-}
-
-/// Returns whether the canonical entity backing `version_id` has `is_locked = TRUE`.
-pub async fn is_version_locked(pool: &PgPool, version_id: i64) -> DbResult<bool> {
-    Ok(version_value(&orm_db(pool), version_id, EntCol::IsLocked)
-        .await?
-        .unwrap_or(false))
 }
 
 query_result! {
@@ -1251,39 +1125,6 @@ pub async fn entity_id_for_version(pool: &PgPool, version_id: i64) -> DbResult<O
         .and_where(VerCol::Id.eq(version_id))
         .to_owned();
     fetch_optional_value(&orm_db(pool), &query).await
-}
-
-/// Resolve the canonical `content_id` for each requested version ID.
-pub async fn content_ids_for_versions(
-    pool: &PgPool,
-    version_ids: &[i64],
-) -> DbResult<HashMap<i64, i64>> {
-    if version_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut query = versions();
-    query
-        .column((MediaVersions, VerCol::Id))
-        .column((MediaEntities, EntCol::ContentId))
-        .and_where(col_eq_any(VerCol::Id, version_ids.to_vec()));
-    Ok(fetch_values(&orm_db(pool), &query)
-        .await?
-        .into_iter()
-        .collect())
-}
-
-/// Filter a batch of candidate version IDs down to the ones that currently
-/// exist in `media_versions`.
-pub async fn existing_version_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<i64>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let query = Query::select()
-        .column(VerCol::Id)
-        .from(MediaVersions)
-        .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
-        .to_owned();
-    fetch_values(&orm_db(pool), &query).await
 }
 
 /// Bulk membership checks only need IDs. The composite entity/library FK
@@ -1478,17 +1319,6 @@ pub async fn removal_candidates(
     fetch_values(&orm_db(pool), &query).await
 }
 
-/// Collect distinct non-null filesystem paths for a folder item and all descendants.
-pub async fn get_item_tree_paths(pool: &PgPool, item_id: i64) -> DbResult<Vec<String>> {
-    let mut query = item_tree(item_id);
-    query
-        .distinct()
-        .column((MediaVersions, VerCol::Path))
-        .and_where(VerCol::Path.is_not_null())
-        .order_by((MediaVersions, VerCol::Path), Order::Asc);
-    fetch_values(&orm_db(pool), &query).await
-}
-
 /// Ordered (version, shared content) IDs for a folder and its visible descendants.
 pub async fn get_item_tree_ids(
     pool: &PgPool,
@@ -1502,49 +1332,6 @@ pub async fn get_item_tree_ids(
         .cond_where(seaorm_visibility_condition("media_entities", policy))
         .order_by((MediaVersions, VerCol::Id), Order::Asc);
     fetch_values(&orm_db(pool), &query).await
-}
-
-/// Ordered primary episode version IDs grouped by `series_id` (one entry per
-/// logical Episode `content_id` so multi-version episodes — even before
-/// remote scraping merges separate entities — do not duplicate when expanding a
-/// Series into a playlist or played batch).
-pub async fn get_episode_ids_by_series(
-    pool: &PgPool,
-    series_ids: &[i64],
-) -> DbResult<HashMap<i64, Vec<i64>>> {
-    ordered_episode_ids(&orm_db(pool), series_ids, "Series").await
-}
-
-/// Ordered primary episode version IDs grouped by `season_id` (one entry per
-/// logical Episode `content_id`).
-pub async fn get_episode_ids_by_seasons(
-    pool: &PgPool,
-    season_ids: &[i64],
-) -> DbResult<HashMap<i64, Vec<i64>>> {
-    ordered_episode_ids(&orm_db(pool), season_ids, "Season").await
-}
-
-async fn ordered_episode_ids(
-    db: &DatabaseConnection,
-    parent_ids: &[i64],
-    kind: &str,
-) -> DbResult<HashMap<i64, Vec<i64>>> {
-    if parent_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let sql = episode_groups_sql("scope.folder_id = ANY($1) AND scope.folder_type = $2");
-    // arch-guard: allow-raw-sql(DISTINCT ON picks one logical episode per parent before ordered aggregation)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [parent_ids.to_vec().into(), kind.into()],
-    );
-    db.query_all_raw(stmt)
-        .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_many_by_index().map_err(orm_err))
-        .collect()
 }
 
 // Choose the representative before sorting episodes, even for a single result.
@@ -2082,19 +1869,6 @@ pub async fn list_library_video_items_after(
         .into_iter()
         .map(|row| decode_media_item_row(&row, fields))
         .collect()
-}
-
-/// Keyset-paginated read of `(id, path)` for non-synthetic physical
-/// versions in a library, bounding reconciliation memory on 150k+ libraries.
-/// Splits initial vs continuation SQL shapes so prepared generic plans always
-/// push `id > $2` into `media_versions_library_id_idx (library_id, id)`.
-pub async fn list_library_physical_paths_after(
-    pool: &PgPool,
-    library_id: i64,
-    after_id: Option<i64>,
-    limit: i64,
-) -> DbResult<Vec<(i64, String)>> {
-    list_scoped_physical_paths_after(pool, library_id, &[], after_id, limit).await
 }
 
 /// Read IDs and observed paths together. A nonempty set of directory prefixes
@@ -2648,22 +2422,6 @@ pub async fn count_library_paths_under_prefix(
         &mut paths_under_prefix(library_id, dir_prefix),
     )
     .await
-}
-
-/// Lists physical media file paths in `library_id` residing directly or
-/// recursively under `dir_prefix`, capped at `limit` rows.
-pub async fn list_library_paths_under_prefix(
-    pool: &PgPool,
-    library_id: i64,
-    dir_prefix: &str,
-    limit: i64,
-) -> DbResult<Vec<String>> {
-    let mut query = paths_under_prefix(library_id, dir_prefix);
-    query
-        .column((MediaVersions, VerCol::Path))
-        .order_by((MediaVersions, VerCol::Id), Order::Asc)
-        .limit(limit.clamp(1, 5000) as u64);
-    fetch_values(&orm_db(pool), &query).await
 }
 
 #[cfg(test)]

@@ -473,14 +473,8 @@ fn apply_hls_budget_to_session(
     video_codec: &str,
     audio_codec: &str,
 ) {
-    if !budget.cap_enforced {
+    if !write_capped_query_bitrates(budget, q) {
         return;
-    }
-    if let Some(video_kbps) = budget.encoded_video_kbps() {
-        q.video_bit_rate = Some(video_kbps.saturating_mul(1_000));
-    }
-    if let Some(audio_kbps) = budget.encoded_audio_kbps() {
-        q.audio_bit_rate = Some(audio_kbps.saturating_mul(1_000));
     }
     *session_id = hls_session_id(q, auth, item_id, device_id, video_codec, audio_codec);
     params.play_session_id = Some(session_id.clone());

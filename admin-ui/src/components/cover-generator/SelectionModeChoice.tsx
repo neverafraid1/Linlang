@@ -1,17 +1,18 @@
 import { Clock, Shuffle, Star } from 'lucide-react'
+import type { CoverSelectionModeDto } from '../../api'
 import { cn } from '../../lib/utils'
-import { COVER_SELECTION_MODES, type CoverSelectionMode } from '../../pages/coverGeneratorLogic'
+import { COVER_SELECTION_MODES } from '../../pages/coverGeneratorLogic'
 
-const SELECTION_MODE_ICONS: Record<CoverSelectionMode, typeof Star> = {
+const SELECTION_MODE_ICONS: Record<CoverSelectionModeDto, typeof Star> = {
   top_rated: Star,
   recently_added: Clock,
   random: Shuffle,
 }
 
 export default function SelectionModeChoice({ value, disabled, onChange }: {
-  value: CoverSelectionMode
+  value: CoverSelectionModeDto
   disabled: boolean
-  onChange: (value: CoverSelectionMode) => void
+  onChange: (value: CoverSelectionModeDto) => void
 }) {
   return (
     <div className="grid grid-cols-3 gap-2">

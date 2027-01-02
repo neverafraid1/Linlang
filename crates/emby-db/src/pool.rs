@@ -578,26 +578,6 @@ impl LockFreeMaintenanceOp {
     }
 }
 
-/// Runs a non-transactional PostgreSQL maintenance statement (`ANALYZE` /
-/// `VACUUM (ANALYZE)`) on a dedicated short-lived connection with OLTP
-/// 1-second slow-statement logging disabled, keeping long catalog sampling off
-/// the request pool.
-pub(crate) async fn execute_lock_free_maintenance(
-    pool: &PgPool,
-    op: LockFreeMaintenanceOp,
-) -> DbResult<()> {
-    use sqlx::{ConnectOptions, Connection, Executor};
-
-    let options = (*pool.connect_options())
-        .clone()
-        .disable_statement_logging();
-    let mut conn = options.connect().await?;
-    let res = conn.execute(op.sql()).await;
-    let _ = conn.close().await;
-    res?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[cfg(feature = "test-support")]
 mod tests {

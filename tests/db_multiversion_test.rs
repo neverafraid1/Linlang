@@ -425,21 +425,34 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
     assert_eq!(preserved_ud.last_played_date, latest.last_played_date);
     assert_eq!(preserved_ud.play_count, 3);
 
-    let col_items = emby_db::repo::collections::get_item_ids(&pool, col_id)
-        .await
-        .unwrap();
+    let col_items = emby_db::repo::items::query_ordered_version_ids(
+        &pool,
+        &emby_db::repo::items::ItemQuery {
+            collection_id: Some(col_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         col_items,
         vec![v2],
         "collection_items must resolve to surviving version V2"
     );
 
-    let pl_items = emby_db::repo::playlists::get_items(&pool, pl_id)
-        .await
-        .unwrap();
+    let pl_items = emby_db::repo::playlists::get_visible_items_page_with_policy(
+        &pool,
+        pl_id,
+        &[lib_id],
+        emby_db::repo::VisibilityPolicy::default(),
+        0,
+        100,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pl_items.iter().map(|e| e.item_id).collect::<Vec<_>>(),
-        vec![Some(v2)],
+        vec![v2],
         "playlist_items must resolve to surviving version V2"
     );
 
@@ -543,19 +556,27 @@ async fn next_up_global_and_tmdb_collection_always_select_primary_version_id() {
     // Give the LARGER UUID a probed run_time_ticks so it becomes primary_version_id,
     // while the SMALLER UUID stays NULL (so ORDER BY version.id ASC would pick the wrong one!).
     let ep2_primary = ep2_a.max(ep2_b);
-    emby_db::repo::items::update_media_info(
+    let ep2_observed = emby_db::repo::items::get_by_id(&pool, ep2_primary)
+        .await
+        .unwrap()
+        .unwrap();
+    emby_db::repo::items::persist_probed_media(
         &pool,
-        ep2_primary,
-        &json!([]),
-        &json!([]),
-        Some("hevc"),
-        Some("aac"),
-        Some(1920),
-        Some(1080),
-        Some(24.0),
-        Some("mkv"),
-        Some(1_000_000),
-        Some(25_000_000_000),
+        &ep2_observed,
+        &emby_core::media_info::ProbedMediaFields {
+            media_sources: json!([]),
+            media_streams: json!([]),
+            video_codec: Some("hevc".into()),
+            audio_codec: Some("aac".into()),
+            width: Some(1920),
+            height: Some(1080),
+            frame_rate: Some(24.0),
+            container: Some("mkv".into()),
+            size: Some(1_000_000),
+            bitrate: None,
+            run_time_ticks: Some(25_000_000_000),
+            has_av_stream: true,
+        },
     )
     .await
     .unwrap();
@@ -743,7 +764,7 @@ async fn people_upsert_stubs_deduplicates_and_unicode_person_lookup_works() {
 }
 
 /// Contract 5 (M4, M5, L2):
-/// - `reset_provider_identity_for_version` clears `tmdb_collection_id`/`tmdb_collection_name`.
+/// - `reset_metadata_fields_for_versions` clears `tmdb_collection_id`/`tmdb_collection_name`.
 /// - `update_chapters` syncs typed `intro_start_ticks`/`intro_end_ticks`/`credits_start_ticks`
 ///   so `list_episode_intros` works strictly from indexed typed columns.
 /// - `POST /Videos/MergeVersions` and `DELETE /Items/{id}` change live library totals
@@ -798,7 +819,7 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
         .authenticate_token(&format!("m5-viewer-{suffix}"), &format!("v-{suffix}"))
         .await;
 
-    // 1. reset_provider_identity_for_version must clear tmdb_collection_id & tmdb_collection_name
+    // 1. reset_metadata_fields_for_versions must clear tmdb_collection_id & tmdb_collection_name
     let mut m1_in = empty_media_insert(format!("Collection Movie {suffix}"), "Movie", lib_id);
     m1_in.path = Some(format!("/tmp/m5-lib/m1-{suffix}.mkv"));
     m1_in.provider_ids = json!({ "Tmdb": format!("90001{suffix}") });
@@ -806,7 +827,7 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
     m1_in.tmdb_collection_name = Some("Old Collection".into());
     let m1 = emby_db::repo::items::insert(&pool, &m1_in).await.unwrap();
 
-    emby_db::repo::items::reset_provider_identity_for_version(&pool, m1)
+    emby_db::repo::items::reset_metadata_fields_for_versions(&pool, &[m1])
         .await
         .unwrap();
     let m1_after = emby_db::repo::items::get_by_id(&pool, m1)
@@ -815,11 +836,11 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
         .unwrap();
     assert_eq!(
         m1_after.tmdb_collection_id, None,
-        "reset_provider_identity_for_version must clear stale tmdb_collection_id"
+        "reset_metadata_fields_for_versions must clear stale tmdb_collection_id"
     );
     assert_eq!(
         m1_after.tmdb_collection_name, None,
-        "reset_provider_identity_for_version must clear stale tmdb_collection_name"
+        "reset_metadata_fields_for_versions must clear stale tmdb_collection_name"
     );
 
     // 2. update_chapters must sync typed intro_start_ticks/intro_end_ticks/credits_start_ticks
@@ -901,9 +922,16 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
             .await
             .unwrap();
         assert_eq!(stale.status(), 400);
-        let keys = emby_db::repo::items::content_ids_for_versions(&pool, &[m2, m3])
-            .await
-            .unwrap();
+        let keys: std::collections::HashMap<i64, i64> = emby_db::repo::items::get_by_ids_projected(
+            &pool,
+            &[m2, m3],
+            emby_db::repo::items::MediaItemFields::BASIC,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.id, r.content_id))
+        .collect();
         assert_ne!(keys[&m2], keys[&m3]);
     }
 
@@ -1063,9 +1091,13 @@ async fn check_split_video_sources(
         app.post_auth(&format!("{endpoint}/Delete"), admin),
     ] {
         assert_eq!(request.send().await.unwrap().status(), 204);
-        let keys = items::content_ids_for_versions(pool, &[first, second])
-            .await
-            .unwrap();
+        let keys: std::collections::HashMap<i64, i64> =
+            items::get_by_ids_projected(pool, &[first, second], items::MediaItemFields::BASIC)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.id, r.content_id))
+                .collect();
         assert_ne!(keys[&first], keys[&second]);
         for id in [first, second] {
             let row = items::get_by_id(pool, id).await.unwrap().unwrap();
@@ -1175,7 +1207,15 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     for token in ["a", "b"] {
         let mut scan = read_scan().await.unwrap().pop().unwrap();
         let target = format!("https://example.test/v?token={token}");
-        items::update_strm_target(&pool, strm_id, &target)
+        let mut fresh_scan = read_scan().await.unwrap().pop().unwrap();
+        fresh_scan
+            .apply_scan(
+                &pool,
+                items::ScanUpdate {
+                    new_target: Some(target),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert!(
@@ -1390,16 +1430,21 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
         ..Default::default()
     };
     assert_eq!(
-        scrape_tracking::enqueue_scrape_queue_items(&pool, &[queued])
+        scrape_tracking::enqueue_scan_scrapes(&pool, &[queued])
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         1
     );
 
-    let conflict =
-        items::migrate_renamed_directory_paths(&pool, lib_id, "/media/Show_1", "/media/ShowA1")
-            .await
-            .unwrap();
+    let conflict = items::migrate_renamed_directory_paths_in_roots(
+        &pool,
+        lib_id,
+        "/media/Show_1",
+        "/media/ShowA1",
+    )
+    .await
+    .unwrap();
     assert!(conflict.conflicted);
     assert!(conflict.affected_ids.is_empty());
     assert_eq!(
@@ -1407,7 +1452,7 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
         episode.path
     );
 
-    let outcome = items::migrate_renamed_directory_paths(
+    let outcome = items::migrate_renamed_directory_paths_in_roots(
         &pool,
         lib_id,
         "/media/Show_1",
@@ -1418,10 +1463,14 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     assert_eq!(outcome.migrated_count, 1);
     assert_eq!(outcome.affected_ids, vec![id]);
     assert!(!outcome.conflicted);
-    let missing =
-        items::migrate_renamed_directory_paths(&pool, lib_id, "/media/Show_1", "/media/missing")
-            .await
-            .unwrap();
+    let missing = items::migrate_renamed_directory_paths_in_roots(
+        &pool,
+        lib_id,
+        "/media/Show_1",
+        "/media/missing",
+    )
+    .await
+    .unwrap();
     assert_eq!(missing, items::RenamedPathOutcome::default());
     let untouched = items::get_by_id(&pool, sibling_id).await.unwrap().unwrap();
     assert_eq!(untouched.path, sibling.path);
@@ -1633,6 +1682,11 @@ async fn secondary_folder_move_keeps_shared_artwork_and_queue(
     use emby_db::repo::{images, items, libraries, scrape_tracking};
     let other =
         crate::common::insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(library)
+        .bind(json!(["/media", "/primary", "/second_100%", "/renamed"]))
+        .execute(pool)
+        .await?;
     let mut runs = Vec::new();
     for lib in [library, other] {
         let mut show = empty_media_insert("Split Show".into(), "Series", lib);
@@ -1676,19 +1730,27 @@ async fn secondary_folder_move_keeps_shared_artwork_and_queue(
             ..Default::default()
         };
         assert_eq!(
-            scrape_tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?,
+            scrape_tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&job))
+                .await?
+                .0,
             1
         );
         runs.push((owner, job, before));
     }
-    let moved =
-        items::migrate_renamed_directory_paths(pool, library, "/second_100%/", "/renamed/").await?;
+    let moved = items::migrate_renamed_directory_paths_in_roots(
+        pool,
+        library,
+        "/second_100%/",
+        "/renamed/",
+    )
+    .await?;
     assert_eq!(moved.migrated_count, 0);
     assert!(!moved.conflicted);
     for (owner, job, before) in runs {
-        let queued = scrape_tracking::due_scrape_queue_item(pool, job.item_id)
+        let queued = scrape_tracking::due_scrape_queue_item_with_snapshot(pool, job.item_id)
             .await?
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(queued.media_path, job.media_path);
         assert_eq!(queued.nfo_path, job.nfo_path);
         let after = images::list_owner_images_ordered(pool, "Entity", owner).await?;
@@ -1740,6 +1802,11 @@ async fn check_mixed_scrape_queue_upsert(existing_row: ExistingQueueRow) -> anyh
         "movies",
     )
     .await;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(lib_id)
+        .bind(json!(["/before", "/after"]))
+        .execute(&pool)
+        .await?;
     let mut movie = empty_media_insert("Movie".into(), "Movie", lib_id);
     movie.source_group = Some("/before".into());
     movie.path = Some("/before/a.mkv".into());
@@ -1760,7 +1827,9 @@ async fn check_mixed_scrape_queue_upsert(existing_row: ExistingQueueRow) -> anyh
         ..Default::default()
     };
     assert_eq!(
-        scrape_tracking::enqueue_scrape_queue_items(&pool, &[existing]).await?,
+        scrape_tracking::enqueue_scan_scrapes(&pool, &[existing])
+            .await?
+            .0,
         1
     );
 
@@ -1791,7 +1860,7 @@ async fn check_mixed_scrape_queue_upsert(existing_row: ExistingQueueRow) -> anyh
     .fetch_one(&mut *batch)
     .await?;
     let (renamed, enqueued) = tokio::join!(
-        items::migrate_renamed_directory_paths(&pool, lib_id, "/before", "/after"),
+        items::migrate_renamed_directory_paths_in_roots(&pool, lib_id, "/before", "/after"),
         async {
             let (_, query) = crate::common::wait_for_blocked_query(&mut batch, pid).await?;
             assert!(query.contains("metadata_scrape_queue"), "{query}");
@@ -1845,12 +1914,12 @@ async fn overlapping_directory_rename_stages_paths_and_keeps_file_conflicts_atom
     movie.path = Some(next_path.clone());
     let second = items::insert(&pool, &movie).await.unwrap();
 
-    let moved = items::migrate_renamed_directory_paths(&pool, lib_id, dir, &nested)
+    let moved = items::migrate_renamed_directory_paths_in_roots(&pool, lib_id, dir, &nested)
         .await
         .unwrap();
     assert_eq!(moved.affected_ids, vec![first, second]);
     let last_path = format!("{nested}/nested/file.mkv");
-    let conflict = items::migrate_renamed_file_path(&pool, lib_id, &next_path, &last_path)
+    let conflict = items::migrate_renamed_file_path_in_roots(&pool, lib_id, &next_path, &last_path)
         .await
         .unwrap();
     assert!(conflict.conflicted);
@@ -1858,9 +1927,10 @@ async fn overlapping_directory_rename_stages_paths_and_keeps_file_conflicts_atom
         items::get_by_id(&pool, second).await.unwrap().unwrap().path,
         Some(last_path)
     );
-    let file = items::migrate_renamed_file_path(&pool, lib_id, &next_path, "/media/new.MP4")
-        .await
-        .unwrap();
+    let file =
+        items::migrate_renamed_file_path_in_roots(&pool, lib_id, &next_path, "/media/new.MP4")
+            .await
+            .unwrap();
     assert_eq!(file.affected_ids, vec![first]);
     let renamed = items::get_by_id(&pool, first).await.unwrap().unwrap();
     assert_eq!(renamed.container.as_deref(), Some("mp4"));
@@ -1882,6 +1952,12 @@ async fn concurrent_target_claim_rolls_back_entire_directory_rename() {
         "movies",
     )
     .await;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(lib_id)
+        .bind(json!(["/before", "/after"]))
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut movie = empty_media_insert("Movie".into(), "Movie", lib_id);
     movie.path = Some("/before/a.mkv".into());
     let a = items::insert(&pool, &movie).await.unwrap();
@@ -1901,7 +1977,7 @@ async fn concurrent_target_claim_rolls_back_entire_directory_rename() {
     .await
     .unwrap();
     let (renamed, ()) = tokio::join!(
-        items::migrate_renamed_directory_paths(&pool, lib_id, "/before", "/after"),
+        items::migrate_renamed_directory_paths_in_roots(&pool, lib_id, "/before", "/after"),
         async {
             crate::common::wait_for_blocked_query(&mut writer, pid)
                 .await
@@ -1964,16 +2040,29 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
         replace_provider_ids: true,
         ..Default::default()
     };
+    let observe = |id: i64| {
+        let pool = pool.clone();
+        async move {
+            let row = items::get_by_id(&pool, id).await?.context("row")?;
+            emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&row)
+                .map_err(anyhow::Error::from)
+        }
+    };
+    let observed_first = observe(first).await?;
     for ids in [json!({}), json!({"TmdbSeries": "123"})] {
         assert!(matches!(
-            binding(ids).bind_scraped(&pool, first, true).await,
+            binding(ids)
+                .bind_scraped_if_unchanged(&pool, &observed_first, true)
+                .await,
             Err(emby_db::DbError::ValidationError(_))
         ));
     }
     // Confirming the same work must preserve aliases of other presentations.
     binding(json!({"Tmdb": old["Tmdb"]}))
-        .bind_scraped(&pool, first, true)
-        .await?;
+        .bind_scraped_if_unchanged(&pool, &observed_first, true)
+        .await?
+        .context("same work bind")?;
+    let observed_first = observe(first).await?;
     let new = json!({"Tmdb": unique_tmdb_id().to_string()});
     // Malformed field locks fail closed at validation before touching the entity.
     let invalid_locks = MediaItemUpdate {
@@ -1981,7 +2070,9 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
         ..binding(new.clone())
     };
     assert!(matches!(
-        invalid_locks.bind_scraped(&pool, first, true).await,
+        invalid_locks
+            .bind_scraped_if_unchanged(&pool, &observed_first, true)
+            .await,
         Err(emby_db::DbError::ValidationError(_))
     ));
     // A PostgreSQL write error fails after the provisional split and binding.
@@ -1990,7 +2081,7 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
         ..binding(new.clone())
     };
     let error = invalid
-        .bind_scraped(&pool, first, true)
+        .bind_scraped_if_unchanged(&pool, &observed_first, true)
         .await
         .err()
         .context("invalid utf8 nul byte in title")?;
@@ -2001,11 +2092,12 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
     assert_eq!(before.tmdb_collection_id, movie.tmdb_collection_id);
 
     let rebound = binding(new.clone())
-        .bind_scraped(&pool, first, true)
-        .await?;
-    assert_ne!(rebound.entity_id, original);
+        .bind_scraped_if_unchanged(&pool, &observed_first, true)
+        .await?
+        .context("rebound")?;
+    assert_ne!(rebound.write.entity_id, original);
     let peer = items::get_by_id(&pool, sibling).await?.context("sibling")?;
-    assert_eq!(peer.entity_id, rebound.entity_id);
+    assert_eq!(peer.entity_id, rebound.write.entity_id);
     assert_eq!(peer.presentation_id, before.presentation_id);
     assert_eq!(peer.provider_ids, new);
     assert_eq!(peer.production_year, movie.production_year);
@@ -2016,9 +2108,11 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
         Some(old)
     );
     // A new provider need not conflict with a previous one to reset a stale collection.
+    let observed_other = observe(other).await?;
     binding(json!({"Tvdb": unique_tmdb_id().to_string()}))
-        .bind_scraped(&pool, other, true)
-        .await?;
+        .bind_scraped_if_unchanged(&pool, &observed_other, true)
+        .await?
+        .context("other bind")?;
     let moved = items::get_by_id(&pool, other).await?.context("other")?;
     assert_eq!(moved.entity_id, original);
     assert_eq!(
@@ -2041,12 +2135,15 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
         ..binding(child_ids.clone())
     };
     items::update_metadata(&pool, children[0], &lock).await?;
-    assert_eq!(
-        items::apply_manual_identification(&pool, children[0], &new).await?,
-        None
+    assert!(
+        items::apply_manual_identification_with_transfer(&pool, children[0], &new)
+            .await?
+            .is_none()
     );
     assert_eq!(
-        items::apply_manual_identification(&pool, show, &new).await?,
+        items::apply_manual_identification_with_transfer(&pool, show, &new)
+            .await?
+            .map(|o| (o.version_id, o.unlocked_descendant_ids)),
         Some((show, vec![children[1]]))
     );
     assert_eq!(
@@ -2220,7 +2317,7 @@ async fn mixed_enqueue_waits_for_version_delete_before_touching_queue() -> anyho
         observed_version_path: None,
         ..Default::default()
     });
-    scrape_tracking::enqueue_scrape_queue_items(&pool, &batch[..1]).await?;
+    scrape_tracking::enqueue_scan_scrapes(&pool, &batch[..1]).await?;
     let mut barrier = pool.begin().await?;
     let pid = sqlx::query_scalar(
         "SELECT pg_backend_pid() FROM media_presentations WHERE entity_id=$1 FOR UPDATE",
@@ -2232,7 +2329,7 @@ async fn mixed_enqueue_waits_for_version_delete_before_touching_queue() -> anyho
         let (writer, query) = wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(query.contains("media_presentations"), "{query}");
         let (enqueue, release) = tokio::join!(
-            scrape_tracking::enqueue_scrape_queue_items(&pool, &batch),
+            scrape_tracking::enqueue_scan_scrapes(&pool, &batch),
             async {
                 let (_, query) = wait_for_blocked_query(&mut barrier, writer).await?;
                 assert!(
@@ -2252,7 +2349,7 @@ async fn mixed_enqueue_waits_for_version_delete_before_touching_queue() -> anyho
             }
         );
         release?;
-        anyhow::Ok(enqueue?)
+        anyhow::Ok(enqueue?.0)
     });
     assert_eq!(deleted?.version_ids, [a]);
     assert_eq!(queued?, 1);
@@ -2279,6 +2376,11 @@ async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
     let library =
         crate::common::insert_test_library(&pool, &format!("queue-{}", Uuid::new_v4()), "movies")
             .await;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(library)
+        .bind(json!(["/before", "/after"]))
+        .execute(&pool)
+        .await?;
     let mut snapshot = Vec::new();
     for stem in ["existing", "fresh"] {
         let mut movie = empty_media_insert(stem.into(), "Movie", library);
@@ -2297,9 +2399,10 @@ async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
             ..Default::default()
         });
     }
-    scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot[..1]).await?;
+    scrape_tracking::enqueue_scan_scrapes(&pool, &snapshot[..1]).await?;
     let renamed =
-        items::migrate_renamed_directory_paths(&pool, library, "/before", "/after").await?;
+        items::migrate_renamed_directory_paths_in_roots(&pool, library, "/before", "/after")
+            .await?;
     assert_eq!(renamed.affected_ids.len(), 2);
     snapshot.reverse();
     snapshot.push(ScrapeQueueItem {
@@ -2307,7 +2410,9 @@ async fn stale_enqueue_retains_renamed_companions_and_discards_unmatched_paths()
         ..snapshot[0].clone()
     });
     assert_eq!(
-        scrape_tracking::enqueue_scrape_queue_items(&pool, &snapshot).await?,
+        scrape_tracking::enqueue_scan_scrapes(&pool, &snapshot)
+            .await?
+            .0,
         2
     );
     let rows: Vec<(String, String, Option<String>, Value)> = sqlx::query_as(
@@ -2433,6 +2538,11 @@ async fn overlapping_rename_updates_versions_presentations_and_queue_across_batc
 
     let pool = test_pool().await;
     let library = insert_test_library(&pool, &format!("rename-{}", Uuid::new_v4()), "movies").await;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(library)
+        .bind(json!(["/root"]))
+        .execute(&pool)
+        .await?;
     // Put the first row's destination in the last batch. All old paths must
     // be staged before any batch can claim a destination.
     sqlx::query(
@@ -2463,7 +2573,8 @@ async fn overlapping_rename_updates_versions_presentations_and_queue_across_batc
     .execute(&pool)
     .await?;
     let outcome =
-        items::migrate_renamed_directory_paths(&pool, library, "/root", "/root/child").await?;
+        items::migrate_renamed_directory_paths_in_roots(&pool, library, "/root", "/root/child")
+            .await?;
     assert!(!outcome.conflicted);
     assert_eq!(outcome.migrated_count, 257);
     let correct: Vec<i64> = sqlx::query_scalar(
@@ -2506,6 +2617,9 @@ async fn probes_and_batch_deletion_pin_libraries_before_versions() -> anyhow::Re
     // Both probe outcomes lock the item before the file,
     // then delete in reverse library order with a repeated ID.
     for (delete, runtime) in [(false, Some(123)), (false, None), (true, None)] {
+        let observed_a = items::get_by_id(&pool, a)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("a"))?;
         let mut barrier = pool.begin().await?;
         let pid = sqlx::query_scalar(
             "SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE",
@@ -2520,19 +2634,23 @@ async fn probes_and_batch_deletion_pin_libraries_before_versions() -> anyhow::Re
                         let removed = items::delete_many(&pool, &[b, a, b]).await?;
                         assert_eq!(removed.version_ids.len(), 2);
                     } else {
-                        items::update_media_info(
+                        items::persist_probed_media(
                             &pool,
-                            a,
-                            &json!([]),
-                            &json!([]),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            runtime,
+                            &observed_a,
+                            &emby_core::media_info::ProbedMediaFields {
+                                media_sources: json!([]),
+                                media_streams: json!([]),
+                                video_codec: None,
+                                audio_codec: None,
+                                width: None,
+                                height: None,
+                                frame_rate: None,
+                                container: None,
+                                size: None,
+                                bitrate: None,
+                                run_time_ticks: runtime,
+                                has_av_stream: runtime.is_some(),
+                            },
                         )
                         .await?;
                     }

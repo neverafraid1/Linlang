@@ -150,7 +150,17 @@ async fn external_list_snapshot_rejects_damage_and_preserves_unchanged_rows() {
             .status()
     };
     let list = async || external_lists::get_by_id(&pool, id).await.unwrap().unwrap();
-    let members = async || collections::get_item_ids(&pool, target).await.unwrap();
+    let members = async || {
+        emby_db::repo::items::query_ordered_version_ids(
+            &pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(target),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
     // PostgreSQL xmin changes on any UPDATE or delete + reinsert, even with the same ID.
     let snapshot =
         async || {
@@ -1220,9 +1230,15 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
             "same-source widening must mark list pending for scheduled refresh without wiping snapshot"
         );
         assert_eq!(
-            emby_db::repo::collections::get_item_ids(&pool, target_collection_id.parse().unwrap(),)
-                .await
-                .unwrap(),
+            emby_db::repo::items::query_ordered_version_ids(
+                &pool,
+                &emby_db::repo::items::ItemQuery {
+                    collection_id: Some(target_collection_id.parse().unwrap()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
             expected
         );
         let page: Value = app
@@ -3577,9 +3593,15 @@ async fn external_list_trakt_provider_and_adopt_existing_collection() {
         .unwrap();
     assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, pre_col_id)
-            .await
-            .unwrap(),
+        emby_db::repo::items::query_ordered_version_ids(
+            &pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(pre_col_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         [m2_id, m1_id]
     );
 

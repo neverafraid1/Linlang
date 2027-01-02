@@ -264,7 +264,7 @@ pub async fn queue_scan_request(
     library_id: Option<i64>,
     refresh: Option<ScheduledRefresh>,
 ) {
-    queue_scan_request_with_path(pending, library_id, refresh, None).await;
+    queue_scan_request_inner(pending, library_id, refresh, None, None, false).await;
 }
 
 pub(super) async fn queue_scan_request_with_token(
@@ -284,15 +284,7 @@ pub async fn queue_incremental_scan_request(
     library_id: i64,
     path: PathBuf,
 ) {
-    queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
-}
-
-pub async fn queue_manual_directory_refresh_request(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
-    library_id: i64,
-    dir: PathBuf,
-) {
-    queue_scan_request_inner(pending, Some(library_id), None, None, Some(dir), true).await;
+    queue_scan_request_inner(pending, Some(library_id), None, None, Some(path), false).await;
 }
 
 fn coalesce_full_scan(
@@ -466,15 +458,6 @@ fn enqueue_library_manual_directory_refresh(
     };
     next.merge_work(refresh, token);
     requests.push_back(next);
-}
-
-pub async fn queue_scan_request_with_path(
-    pending: &tokio::sync::Mutex<PendingScanQueue>,
-    library_id: Option<i64>,
-    refresh: Option<ScheduledRefresh>,
-    incremental_path: Option<PathBuf>,
-) {
-    queue_scan_request_inner(pending, library_id, refresh, None, incremental_path, false).await;
 }
 
 pub(super) async fn queue_scan_request_inner(

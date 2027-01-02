@@ -819,50 +819,6 @@ pub async fn get_by_name_in_libraries(
     .await
 }
 
-/// Retrieve complete, unpaged records for callers that consume every profile.
-pub async fn list_in_libraries(
-    pool: &PgPool,
-    library_ids: Option<&[i64]>,
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<Vec<PersonRow>> {
-    let mut select = scoped_people(library_ids, policy, None, None, false);
-    order_people(&mut select, false, false, false);
-    person_rows(&orm_db(pool), select, None).await
-}
-
-/// Returns one client-facing page of people. Separates search vs non-search SQL
-/// shapes so prepared statements always preserve GIN bigram / B-tree plans.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_page_in_libraries(
-    pool: &PgPool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-    sort_by_date_created: bool,
-    descending: bool,
-    start: i64,
-    limit: i64,
-) -> DbResult<Vec<PersonRow>> {
-    let (rows, _) = people_page(
-        pool,
-        library_ids,
-        policy,
-        None,
-        search_term,
-        enable_chinese_search,
-        sort_by_date_created,
-        descending,
-        false,
-        start,
-        limit,
-        false,
-        None,
-    )
-    .await?;
-    Ok(rows)
-}
-
 /// Resolves a person only when at least one visible library contains a
 /// policy-visible relational credit for it.
 pub async fn get_by_id_in_libraries(
@@ -878,29 +834,6 @@ pub async fn get_by_id_in_libraries(
         person_col(Col::Id).eq(id),
     )
     .await
-}
-
-/// Resolves a set of client-facing person IDs within the caller's visible
-/// libraries and visibility policy. This is the batched counterpart of
-/// [`get_by_id_in_libraries`] for `/Items?Ids=` virtual-person entries.
-pub async fn get_by_ids_in_libraries(
-    pool: &PgPool,
-    ids: &[i64],
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<Vec<PersonRow>> {
-    if ids.is_empty() || library_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut select = scoped_people(Some(library_ids), policy, None, None, false);
-    select
-        .and_where(alias_col_eq_any(
-            Alias::new("person"),
-            Col::Id,
-            ids.to_vec(),
-        ))
-        .order_by_expr(person_col(Col::Id), Order::Asc);
-    person_rows(&orm_db(pool), select, None).await
 }
 
 /// Resolve the public IDs in an administrator's item edit in one round trip.
@@ -1012,39 +945,6 @@ pub async fn release_claimed_metadata_refresh(
         .map_err(orm_err)?
         .rows_affected;
     Ok(updated == 1)
-}
-
-/// Imports without a prior refresh claim can fill an empty portrait only.
-#[allow(clippy::too_many_arguments)]
-pub async fn complete_metadata_refresh(
-    pool: &PgPool,
-    identity_key: &str,
-    name: &str,
-    overview: Option<&str>,
-    provider_ids: &Value,
-    external_urls: &Value,
-    premiere_date: Option<DateTime<Utc>>,
-    production_locations: &Value,
-    image_url: Option<&str>,
-    image_path: Option<&str>,
-    primary_image_tag: Option<&str>,
-) -> DbResult<()> {
-    let empty = PortraitSnapshot {
-        identity_key: identity_key.to_owned(),
-        ..Default::default()
-    };
-    let refresh = PersonMetadataRefresh {
-        name,
-        overview,
-        provider_ids,
-        external_urls,
-        premiere_date,
-        production_locations,
-        image_url,
-        image_path,
-        primary_image_tag,
-    };
-    complete_claimed_metadata_refresh(pool, &empty, refresh).await
 }
 
 pub struct PersonMetadataRefresh<'a> {
@@ -1368,23 +1268,6 @@ async fn set_local_image_by_column(
         ConditionalLocalImageUpdate::Updated(previous) => Ok(previous),
         ConditionalLocalImageUpdate::Stale => Ok(None),
     }
-}
-
-/// Persist a locally cached or uploaded primary portrait for a canonical person
-/// identified by `identity_key`, returning any previously stored path so callers
-/// can clean up unreferenced blobs.
-pub async fn set_local_image(
-    pool: &PgPool,
-    identity_key: &str,
-    image_path: &str,
-    primary_image_tag: &str,
-) -> DbResult<Option<String>> {
-    set_local_image_by_column(
-        &orm_db(pool),
-        Col::IdentityKey.eq(identity_key),
-        Some((image_path, primary_image_tag)),
-    )
-    .await
 }
 
 /// Persist a locally cached or uploaded primary portrait for a canonical person

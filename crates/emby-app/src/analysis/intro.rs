@@ -1,4 +1,4 @@
-use super::{Analysis, AnalysisTaskScope};
+use super::Analysis;
 use anyhow::{Result, anyhow};
 use emby_core::library_options::library_option_bool;
 use emby_db::repo::{items, libraries, tasks};
@@ -50,39 +50,17 @@ impl Drop for CancellationMonitor {
     }
 }
 
-/// Detect recurring audio openings and credits across each eligible TV season.
+/// Detect recurring audio openings and credits across each eligible TV season
+/// scoped to a specific [`tasks::ClaimedTaskRun`] so progress updates and
+/// cancellation checks enforce `(key, started_at)` run identity.
 /// This runs entirely locally: FFmpeg decodes audio and Rust Chromaprint creates
 /// the fingerprints, so no external marker service receives library paths.
-pub async fn detect_intro_markers_for_task(
-    analysis: &Analysis,
-    library_scope: Option<i64>,
-    task_key: Option<&str>,
-) -> Result<()> {
-    detect_intro_markers_with_scope(
-        analysis,
-        library_scope,
-        None,
-        None,
-        task_key.map(AnalysisTaskScope::Key),
-    )
-    .await
-}
-
-/// Detect intro/credits markers scoped to a specific [`tasks::ClaimedTaskRun`]
-/// so progress updates and cancellation checks enforce `(key, started_at)` run identity.
 pub async fn detect_intro_markers_for_run(
     analysis: &Analysis,
     library_scope: Option<i64>,
     task_run: &tasks::ClaimedTaskRun,
 ) -> Result<()> {
-    detect_intro_markers_with_scope(
-        analysis,
-        library_scope,
-        None,
-        None,
-        Some(AnalysisTaskScope::Run(task_run)),
-    )
-    .await
+    detect_intro_markers_scoped(analysis, library_scope, None, None, Some(task_run)).await
 }
 
 pub async fn detect_intro_markers_scoped(
@@ -90,41 +68,7 @@ pub async fn detect_intro_markers_scoped(
     library_scope: Option<i64>,
     series_scope: Option<&HashSet<i64>>,
     external_cancel_rx: Option<watch::Receiver<bool>>,
-    task_key: Option<&str>,
-) -> Result<()> {
-    detect_intro_markers_with_scope(
-        analysis,
-        library_scope,
-        series_scope,
-        external_cancel_rx,
-        task_key.map(AnalysisTaskScope::Key),
-    )
-    .await
-}
-
-pub async fn detect_intro_markers_scoped_for_run(
-    analysis: &Analysis,
-    library_scope: Option<i64>,
-    series_scope: Option<&HashSet<i64>>,
-    external_cancel_rx: Option<watch::Receiver<bool>>,
     task_run: Option<&tasks::ClaimedTaskRun>,
-) -> Result<()> {
-    detect_intro_markers_with_scope(
-        analysis,
-        library_scope,
-        series_scope,
-        external_cancel_rx,
-        task_run.map(AnalysisTaskScope::Run),
-    )
-    .await
-}
-
-async fn detect_intro_markers_with_scope(
-    analysis: &Analysis,
-    library_scope: Option<i64>,
-    series_scope: Option<&HashSet<i64>>,
-    external_cancel_rx: Option<watch::Receiver<bool>>,
-    task_scope: Option<AnalysisTaskScope<'_>>,
 ) -> Result<()> {
     if series_scope.is_some_and(HashSet::is_empty) {
         return Ok(());
@@ -162,10 +106,10 @@ async fn detect_intro_markers_with_scope(
     let series =
         items::list_marker_series(&analysis.db, &enabled_library_ids, series_scope).await?;
     if series.is_empty() {
-        if let Some(scope) = task_scope
-            && !scope.is_cancelling(&analysis.db).await?
+        if let Some(run) = task_run
+            && !tasks::is_run_cancelling_or_superseded(&analysis.db, run).await?
         {
-            scope.set_progress(&analysis.db, 100.0).await?;
+            tasks::set_progress_for_run(&analysis.db, run, 100.0).await?;
         }
         return Ok(());
     }
@@ -179,12 +123,12 @@ async fn detect_intro_markers_with_scope(
         CancellationMonitor(None)
     };
     let mut _task_cancel_guard = None;
-    let _cancellation_monitor = if let Some(scope) = task_scope {
-        let (task_rx, guard) = analysis.jobs.register_task_cancellation(scope.key());
+    let _cancellation_monitor = if let Some(run) = task_run {
+        let (task_rx, guard) = analysis.jobs.register_task_cancellation(&run.key);
         _task_cancel_guard = Some(guard);
         // Perform one DB check after registering the watch channel so a cancel
         // request or superseding run before registration is still observed.
-        let already_cancelled = scope.is_cancelling(&analysis.db).await?;
+        let already_cancelled = tasks::is_run_cancelling_or_superseded(&analysis.db, run).await?;
         CancellationMonitor::new(task_rx, already_cancelled, &cancelled, &cancel_tx)
     } else {
         CancellationMonitor(None)
@@ -259,12 +203,12 @@ async fn detect_intro_markers_with_scope(
             );
         }
         result?;
-        if let Some(scope) = task_scope
+        if let Some(run) = task_run
             && !cancelled.load(Ordering::Relaxed)
         {
             super::report_progress(
                 &analysis.db,
-                scope,
+                run,
                 (series_index + 1) as i64,
                 total_series as i64,
                 &progress,
@@ -423,20 +367,6 @@ async fn collect_authorized_season_groups(
         }
     }
     (revisions, groups)
-}
-
-pub(crate) async fn tasks_is_cancelling(
-    pool: &emby_db::PgPool,
-    task_key: &str,
-) -> emby_db::DbResult<bool> {
-    tasks::is_cancelling(pool, task_key).await
-}
-
-pub(crate) async fn tasks_is_run_cancelling(
-    pool: &emby_db::PgPool,
-    task_run: &tasks::ClaimedTaskRun,
-) -> emby_db::DbResult<bool> {
-    tasks::is_run_cancelling_or_superseded(pool, task_run).await
 }
 
 fn external_ids(provider_ids: &Value, series_id: i64) -> Vec<String> {

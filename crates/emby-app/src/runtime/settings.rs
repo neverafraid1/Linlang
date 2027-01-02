@@ -646,11 +646,11 @@ impl RuntimeConfig {
 
     pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> DomainResult<()> {
         self.ui_culture = Some("zh-CN".to_owned());
+        self.hardware_acceleration = "none".into();
         self.delete_settings_ready = false;
         let mut invalid = self.load_network_services(settings).err();
         for (key, value) in settings {
-            if key != "hardware_acceleration"
-                && !NETWORK_SERVICES.contains(&key.as_str())
+            if !NETWORK_SERVICES.contains(&key.as_str())
                 && key != Scalar::BITRATE.key
                 && key != Flag::REMOTE.key
                 && !ClientNetworkConfig::KEYS.contains(&key.as_str())
@@ -676,15 +676,6 @@ impl RuntimeConfig {
             invalid.get_or_insert_with(|| error.clone());
         }
         self.enable_remote_access = Some(remote_access);
-        // A complete snapshot also resolves the legacy hardware toggle and
-        // combines all network keys. A patch may contain only one.
-        match emby_core::config::resolved_hardware_acceleration_setting(settings) {
-            Ok(backend) => self.hardware_acceleration = backend.to_owned(),
-            Err(error) => {
-                self.hardware_acceleration = "none".into();
-                invalid.get_or_insert(error);
-            }
-        }
         self.client_network = match ClientNetworkConfig::from_settings(settings) {
             Ok(network) => Some(network),
             Err(error) => {

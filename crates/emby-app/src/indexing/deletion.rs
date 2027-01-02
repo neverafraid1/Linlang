@@ -8,7 +8,7 @@ use super::{IndexingService, ensure_delete_settings};
 use crate::runtime::IndexingState;
 use crate::workers::{DeletedMediaEvent, flush_deleted_media_events, record_deleted_media_event};
 use emby_core::concurrency::{lock_unpoisoned, wait_for_shutdown};
-use emby_core::state::{FsEvent, FsEventKind, PathProtectionHandle};
+use emby_core::state::PathProtectionHandle;
 use emby_db::{
     models::LibraryRow,
     repo::{items, libraries},
@@ -278,44 +278,6 @@ async fn current_delete_limits(state: &IndexingService) -> Option<DeleteLimits> 
     state.runtime_config.read().await.delete_limits()
 }
 
-/// Unified realtime deletion handler shared by CloudDrive2 push events and
-/// native filesystem watchers, enforcing mount health, delete-ratio safety
-/// ceilings, library-scoped echo suppression, and bounded retries on DB errors.
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_deleted_fs_event(
-    state: &IndexingService,
-    library_id: Option<i64>,
-    path: &Path,
-    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
-    scan_notify: &tokio::sync::Notify,
-    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
-    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
-    attempt: u8,
-    mount_protection: &SharedMountProtection,
-) {
-    if let Some((id, effects)) = process_deleted_fs_event(
-        state,
-        library_id,
-        path,
-        delete_retries,
-        attempt,
-        DeleteContext::ordinary(mount_protection),
-    )
-    .await
-    {
-        flush_single_delete_effects(
-            state,
-            id,
-            pending_scans,
-            scan_notify,
-            deleted_media_tx,
-            delete_retries,
-            effects,
-        )
-        .await;
-    }
-}
-
 pub(super) async fn process_deleted_fs_event(
     state: &IndexingService,
     library_id: Option<i64>,
@@ -329,9 +291,10 @@ pub(super) async fn process_deleted_fs_event(
     // watcher channel here can deadlock a saturated debounce/router pipeline.
     let lib_id = match library_id {
         Some(id) => id,
-        None => match lookup_deleted_media_row(state, None, &path.to_string_lossy(), false).await {
-            Ok(Some(row)) => row.library_id,
-            Err(DeletedMediaRemovalOutcome::Failed(error)) => {
+        None => match lookup_deleted_library_id(state, &path.to_string_lossy()).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return None,
+            Err(error) => {
                 enqueue_delete_retry(
                     error,
                     delete_retries,
@@ -341,7 +304,6 @@ pub(super) async fn process_deleted_fs_event(
                 );
                 return None;
             }
-            Ok(None) | Err(_) => return None,
         },
     };
     if state.indexing.was_recently_deleted_by_app(lib_id, path)
@@ -364,8 +326,15 @@ pub(super) async fn process_deleted_fs_event(
     };
     match libraries::get_by_id(&state.db, lib_id).await {
         Ok(Some(library)) if !library.is_virtual() => {
-            delete_single_path_locked(state, &library, path, attempt, context, &mut effects, None)
-                .await;
+            delete_file_batch_locked(
+                state,
+                &library,
+                vec![(path.to_path_buf(), attempt)],
+                context,
+                &mut effects,
+                None,
+            )
+            .await;
         }
         Ok(_) => {}
         Err(error) => effects.failed(lib_id, path, attempt, &error),
@@ -394,134 +363,6 @@ pub(super) async fn flush_single_delete_effects(
             queue_incremental_scan_request(pending_scans, lib_id, path).await;
         }
         scan_notify.notify_one();
-    }
-}
-
-/// Check the entire directory against the library's rolling ceiling before
-/// deleting any descendants, including when the candidate list spans pages.
-pub async fn handle_deleted_directory_event(
-    state: &IndexingService,
-    library_id: i64,
-    dir_path: &Path,
-    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
-    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
-    attempt: u8,
-    mount_protection: &SharedMountProtection,
-) {
-    let mut effects = BatchMutationEffects::default();
-    let result = {
-        let scan_lock = state.indexing.library_scan_lock(library_id);
-        let _mutation = scan_lock.lock().await;
-        match libraries::get_by_id(&state.db, library_id).await {
-            Ok(Some(library)) if !library.is_virtual() => delete_directory_descendants_locked(
-                state,
-                &library,
-                dir_path,
-                DeleteContext::ordinary(mount_protection),
-                &mut effects,
-            )
-            .await
-            .map(|_| ()),
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        }
-    };
-    // Emit DeletedMediaEvents for any committed chunks AFTER dropping library_scan_lock.
-    if effects.needs_reconciliation {
-        request_deferred_scan(state, library_id, dir_path).await;
-    }
-    for removed in effects.deleted_events {
-        emit_deleted_media_event(state, deleted_media_tx, removed).await;
-    }
-    if let Err(error) = result {
-        enqueue_delete_retry(
-            error,
-            delete_retries,
-            Some(library_id),
-            dir_path.to_path_buf(),
-            attempt.saturating_add(1),
-        );
-    }
-}
-
-async fn request_deferred_scan(state: &IndexingService, library_id: i64, path: &Path) {
-    let event = FsEvent {
-        library_id: Some(library_id),
-        path: path.to_owned(),
-        kind: FsEventKind::ManualRefresh,
-    };
-    if let Err(error) = state.indexing.fs_event_tx.send(event).await {
-        warn!(library_id, %error, "Could not queue reconciliation after a protected deletion");
-    }
-}
-
-pub(super) async fn delete_single_path_locked(
-    state: &IndexingService,
-    library: &LibraryRow,
-    path: &Path,
-    attempt: u8,
-    context: DeleteContext<'_>,
-    effects: &mut BatchMutationEffects,
-    mut interrupted: Option<&mut InterruptedScans>,
-) {
-    let id = library.id;
-    if state.indexing.is_library_import_active(id)
-        || state.indexing.was_recently_deleted_by_app(id, path)
-        || path_backed_off(context.mount, path)
-        || context.defer(id, path, effects)
-    {
-        return;
-    }
-    let capture = state.events.has_deleted_webhook_subscribers();
-    let row =
-        match lookup_deleted_media_row(state, Some(id), &path.to_string_lossy(), capture).await {
-            Ok(row) => row,
-            Err(DeletedMediaRemovalOutcome::Failed(error)) => {
-                effects.failed(id, path, attempt, &error);
-                return;
-            }
-            Err(_) => return,
-        };
-    match classify_delete_target(path, row, |row| &row.r#type) {
-        DeleteTarget::UnindexedMedia => {}
-        DeleteTarget::Sidecar => {
-            if let Ok(true) = sidecar_parent_exists(state, id, path, context.mount).await {
-                effects.rescan_paths.push(path.to_owned());
-            }
-        }
-        DeleteTarget::Directory => {
-            delete_directory_locked(
-                state,
-                library,
-                path,
-                attempt,
-                context,
-                effects,
-                &mut interrupted,
-            )
-            .await;
-        }
-        DeleteTarget::Indexed(row) => {
-            match remove_indexed_media_row_locked(
-                state,
-                library,
-                row,
-                path,
-                context,
-                capture,
-                &mut effects.needs_reconciliation,
-            )
-            .await
-            {
-                DeletedMediaRemovalOutcome::Removed(removed) => {
-                    effects.deleted_events.push(removed)
-                }
-                DeletedMediaRemovalOutcome::Failed(error) => {
-                    effects.failed(id, path, attempt, &error)
-                }
-                _ => {}
-            }
-        }
     }
 }
 
@@ -709,36 +550,15 @@ where
 /// reserving delete budget so stale events never trip the circuit breaker, then
 /// processes chunks of up to `REALTIME_DELETE_CHUNK_SIZE` (200) items with 1
 /// mount/sentinel/witness check and 1 batched DB transaction per chunk.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn delete_file_batch_locked(
     state: &IndexingService,
     library: &LibraryRow,
     batch: Vec<(PathBuf, u8)>,
-    mount_protection: &SharedMountProtection,
+    context: DeleteContext<'_>,
     effects: &mut BatchMutationEffects,
-    shutdown_rx: Option<&watch::Receiver<bool>>,
-    jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
     mut interrupted: Option<&mut InterruptedScans>,
 ) {
     if state.indexing.is_library_import_active(library.id) {
-        return;
-    }
-    let context = DeleteContext {
-        shutdown: shutdown_rx,
-        jobs_shutdown: jobs_shutdown_rx,
-        ..DeleteContext::ordinary(mount_protection)
-    };
-    if let [(path, attempt)] = batch.as_slice() {
-        delete_single_path_locked(
-            state,
-            library,
-            path,
-            *attempt,
-            context,
-            effects,
-            interrupted,
-        )
-        .await;
         return;
     }
 
@@ -749,7 +569,7 @@ pub(super) async fn delete_file_batch_locked(
         if state
             .indexing
             .was_recently_deleted_by_app(library_id, &path)
-            || path_backed_off(mount_protection, &path)
+            || path_backed_off(context.mount, &path)
             || context.defer(library_id, &path, effects)
         {
             continue;
@@ -766,7 +586,7 @@ pub(super) async fn delete_file_batch_locked(
     }
 
     let (indexed_files, directory_targets) =
-        partition_delete_batch_paths(state, library_id, &unique_paths, mount_protection, effects)
+        partition_delete_batch_paths(state, library_id, &unique_paths, context.mount, effects)
             .await;
 
     if !indexed_files.is_empty() {
@@ -774,10 +594,8 @@ pub(super) async fn delete_file_batch_locked(
             state,
             library,
             indexed_files,
-            mount_protection,
+            context,
             effects,
-            shutdown_rx,
-            jobs_shutdown_rx,
             interrupted.as_deref_mut(),
         )
         .await;
@@ -787,7 +605,7 @@ pub(super) async fn delete_file_batch_locked(
     }
 
     for (dir_path, attempt) in directory_targets {
-        if is_shutdown_signaled(shutdown_rx, jobs_shutdown_rx) {
+        if is_shutdown_signaled(context.shutdown, context.jobs_shutdown) {
             record_library_interrupted(&mut interrupted, library_id);
             break;
         }
@@ -807,15 +625,12 @@ pub(super) async fn delete_file_batch_locked(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_batched_indexed_file_deletes_locked(
     state: &IndexingService,
     library: &LibraryRow,
     indexed_files: Vec<(items::DeleteCandidateRow, u8)>,
-    mount_protection: &SharedMountProtection,
+    context: DeleteContext<'_>,
     effects: &mut BatchMutationEffects,
-    shutdown_rx: Option<&watch::Receiver<bool>>,
-    jobs_shutdown_rx: Option<&watch::Receiver<bool>>,
     mut interrupted: Option<&mut InterruptedScans>,
 ) -> bool {
     let raw_paths: Vec<&Path> = indexed_files
@@ -823,7 +638,7 @@ async fn execute_batched_indexed_file_deletes_locked(
         .map(|(row, _)| Path::new(&row.path))
         .collect();
     let Some(protection) =
-        RealtimeDeleteProtection::for_library_paths(mount_protection, library, &raw_paths).await
+        RealtimeDeleteProtection::for_library_paths(context.mount, library, &raw_paths).await
     else {
         return false;
     };
@@ -844,8 +659,8 @@ async fn execute_batched_indexed_file_deletes_locked(
         protection_ref,
         library.id,
         &state.indexing,
-        shutdown_rx,
-        jobs_shutdown_rx,
+        context.shutdown,
+        context.jobs_shutdown,
         |(row, _)| (Path::new(&row.path), &row.item_type),
         |path| async move { protection_ref.probe_path_missing(&path).await },
     )
@@ -854,11 +669,6 @@ async fn execute_batched_indexed_file_deletes_locked(
         record_library_interrupted(&mut interrupted, library.id);
         return true;
     }
-    let context = DeleteContext {
-        shutdown: shutdown_rx,
-        jobs_shutdown: jobs_shutdown_rx,
-        ..DeleteContext::ordinary(mount_protection)
-    };
     let mut confirmed_files = probed.confirmed;
     confirmed_files.retain(|(row, _)| {
         !context.blocked(
@@ -902,7 +712,7 @@ async fn execute_batched_indexed_file_deletes_locked(
         .chunks(REALTIME_DELETE_CHUNK_SIZE)
         .enumerate()
     {
-        if is_shutdown_signaled(shutdown_rx, jobs_shutdown_rx) {
+        if is_shutdown_signaled(context.shutdown, context.jobs_shutdown) {
             record_library_interrupted(&mut interrupted, library.id);
             return true;
         }
@@ -1276,105 +1086,22 @@ async fn delete_directory_descendants_locked(
     Ok(false)
 }
 
-pub enum DeletedMediaRemovalOutcome {
-    Removed(DeletedMediaEvent),
-    DirectoryContainer { library_id: i64 },
-    NotIndexed,
-    AmbiguousPath,
-    BlockedByMountProtection,
-    Failed(emby_db::DbError),
-}
-
-async fn lookup_deleted_media_row(
+async fn lookup_deleted_library_id(
     state: &IndexingService,
-    library_id: Option<i64>,
     path_str: &str,
-    capture_webhook: bool,
-) -> Result<Option<emby_db::models::MediaItemRow>, DeletedMediaRemovalOutcome> {
+) -> emby_db::DbResult<Option<i64>> {
     let fields = items::MediaItemFields {
         images: false,
-        provider_ids: capture_webhook,
         ..items::MediaItemFields::BASIC
     };
-    items::get_by_path_projected(&state.db, library_id, path_str, fields)
-        .await
-        .map_err(|error| {
-            if matches!(error, emby_db::DbError::Conflict(_)) {
-                warn!(path_str, %error, "Ambiguous deleted media path");
-                DeletedMediaRemovalOutcome::AmbiguousPath
-            } else {
-                DeletedMediaRemovalOutcome::Failed(error)
-            }
-        })
-}
-
-async fn remove_indexed_media_row_locked(
-    state: &IndexingService,
-    library: &LibraryRow,
-    row: emby_db::models::MediaItemRow,
-    path: &Path,
-    context: DeleteContext<'_>,
-    capture_webhook: bool,
-    deferred: &mut bool,
-) -> DeletedMediaRemovalOutcome {
-    let path_str = path.to_string_lossy().to_string();
-    let Some(protection) = RealtimeDeleteProtection::for_path(context.mount, library, path).await
-    else {
-        return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-    };
-    if !protection.path_is_missing(path).await || context.blocked(&protection, path, deferred) {
-        return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-    }
-    let mut budget = match protection
-        .reserve(
-            &state.db,
-            path,
-            1,
-            context.limits(state, &protection, &[path], deferred),
-        )
-        .await
-    {
-        Ok(Some(budget)) => budget,
-        Ok(None) => return DeletedMediaRemovalOutcome::BlockedByMountProtection,
-        Err(error) => return DeletedMediaRemovalOutcome::Failed(error),
-    };
-
-    let candidate = [(row.id, path_str.clone())];
-    if context.blocked(&protection, path, deferred) {
-        return DeletedMediaRemovalOutcome::BlockedByMountProtection;
-    }
-    let cleanup = match items::delete_many_matching_paths(&state.db, library, &candidate).await {
-        Ok(cleanup) => cleanup,
-        Err(error) => {
-            return DeletedMediaRemovalOutcome::Failed(error);
+    match items::get_by_path_projected(&state.db, None, path_str, fields).await {
+        Ok(row) => Ok(row.map(|item| item.library_id)),
+        Err(emby_db::DbError::Conflict(error)) => {
+            warn!(path_str, %error, "Ambiguous deleted media path");
+            Ok(None)
         }
-    };
-
-    // A concurrent removal or rename consumes no budget and owns no cleanup.
-    if cleanup.version_ids.is_empty() {
-        return DeletedMediaRemovalOutcome::NotIndexed;
+        Err(error) => Err(error),
     }
-    budget.commit(1, &cleanup, &protection.roots);
-
-    debug!("Auto-removed deleted file: {path_str}");
-    remove_deleted_media_cache(state, &cleanup).await;
-    if capture_webhook
-        && !state.indexing.is_library_import_active(row.library_id)
-        && matches!(row.r#type.as_str(), "Movie" | "Episode")
-    {
-        state
-            .events
-            .emit_webhook(emby_core::webhook::WebhookEvent::LibraryDeleted {
-                library_id: row.library_id,
-                items: vec![row.to_deleted_webhook_summary()],
-            });
-    }
-    DeletedMediaRemovalOutcome::Removed(DeletedMediaEvent {
-        library_id: row.library_id,
-        item_id: row.id,
-        season_id: row.season_id,
-        series_id: row.series_id,
-    })
 }
 
 #[cfg(test)]

@@ -1,5 +1,4 @@
 import { lazy, Suspense } from 'react'
-import { api } from '../api'
 
 const CoverGeneratorModal = lazy(() => import('./cover-generator/CoverGeneratorModal'))
 const BatchCoverGeneratorModal = lazy(() => import('./cover-generator/BatchCoverGeneratorModal'))
@@ -18,7 +17,7 @@ interface CoverDialogsProps {
 
 export default function CoverDialogs({ dialog, onChange, onSaved, onGenerated }: CoverDialogsProps) {
   if (!dialog) return null
-  const common = { apiAdapter: api.coverGenerator, onClose: () => onChange(null), onSaved }
+  const common = { onClose: () => onChange(null), onSaved }
   return (
     <Suspense fallback={null}>
       {dialog.mode === 'single' ? (

@@ -45,9 +45,12 @@ pub(super) async fn assert_rollback_and_history(app: &TestApp) -> anyhow::Result
             .fetch_one(pool)
             .await?;
     users::delete(pool, uid).await?;
-    let deleted =
-        activity::insert_for_deleted_user(pool, "Removed", "user.deleted", uid, "Info", None, None)
-            .await?;
+    let deleted = {
+        let tx = emby_db::begin_tx(pool).await?;
+        let id = activity::insert_deleted_user_tx(&tx, uid, "Removed", "Account deleted").await?;
+        tx.commit().await?;
+        id
+    };
     let system =
         activity::insert(pool, "Startup", "system", None, None, "Info", None, None).await?;
     let ids = [a, b, deleted, system];

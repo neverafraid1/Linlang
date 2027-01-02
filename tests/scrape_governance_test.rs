@@ -234,7 +234,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         ..Default::default()
     };
     let jobs = std::slice::from_ref(&job);
-    tracking::enqueue_scrape_queue_items(pool, jobs).await?;
+    tracking::enqueue_scan_scrapes(pool, jobs).await?;
     let options = ScrapeOptions {
         outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
@@ -276,7 +276,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     );
     assert!(!tracking::can_catch_up(pool, id).await?);
     assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 0, 1));
-    assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
+    assert_eq!(tracking::enqueue_scan_scrapes(pool, jobs).await?.0, 0);
     for mode in [ScrapeMode::Queued, ScrapeMode::CatchUp] {
         assert!(
             app.state
@@ -352,7 +352,7 @@ async fn verify_catalog_cancel_invalidation(app: &TestApp, library: i64) -> Resu
     let mut job = synthetic_show(pool, library, ids.clone()).await?;
     job.image_paths.clear();
     job.replace_local_image_paths.clear();
-    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&job)).await?;
     let original = tracking::queue_row_snapshot(pool, job.item_id)
         .await?
         .context("queued series")?;
@@ -418,7 +418,7 @@ async fn verify_field_locked_replay(app: &TestApp, library: i64) -> Result<()> {
     .await?;
     job.nfo_path = Some(nfo.to_string_lossy().into_owned());
     job.force_title_search = true;
-    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&job)).await?;
     let queue = QueueSettlement::Queued(tracking::queue_row_snapshot(pool, id).await?);
     let unlocked = observe(pool, id).await?;
     assert_eq!(
@@ -500,7 +500,7 @@ async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<(
         )
         .await?;
         job.nfo_path = Some(path.to_string_lossy().into_owned());
-        tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+        tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&job)).await?;
     }
     let opts = ScrapeOptions {
         read_local_metadata: true,
@@ -531,7 +531,7 @@ async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<(
     // A regular file cannot contain this NFO. Stage a field lock change
     // invisible to intake, then commit it while the read error is settling.
     job.nfo_path = Some(latest.join("child.nfo").to_string_lossy().into_owned());
-    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&job)).await?;
     let mut gate = pool.begin().await?;
     let blocker: i32 = sqlx::query_scalar(
         r#"UPDATE media_entities SET locked_fields = '["Name"]'::jsonb
@@ -555,7 +555,15 @@ async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<(
         Some("ok")
     );
     assert!(tracking::scrape_queue_item_due(pool, job.item_id).await?);
-    tracking::complete_scrape_queue_item(pool, job.item_id).await?;
+    let snap = tracking::queue_row_snapshot(pool, job.item_id).await?;
+    tracking::settle_scrape_attempt(
+        pool,
+        job.item_id,
+        ScrapeResult::FieldLocked,
+        None,
+        &QueueSettlement::Queued(snap),
+    )
+    .await?;
     Ok(())
 }
 
@@ -620,7 +628,7 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
     let item = movie(pool, lib, "Detail failure", true).await?;
     let id = item.item_id;
     let jobs = std::slice::from_ref(&item);
-    assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 1);
+    assert_eq!(tracking::enqueue_scan_scrapes(pool, jobs).await?.0, 1);
     let options = ScrapeOptions {
         outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
@@ -692,7 +700,7 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
         assert_eq!(state.status.as_deref(), Some("failed"));
         assert!(!tracking::can_catch_up(pool, id).await?);
         assert!(!tracking::scrape_queue_item_due(pool, id).await?);
-        assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
+        assert_eq!(tracking::enqueue_scan_scrapes(pool, jobs).await?.0, 0);
         assert_eq!(
             tracking::retry_failed_scrapes(pool, Some(lib), Some("failed")).await?,
             1
@@ -767,7 +775,7 @@ async fn verify_sidecar_recovery(app: &TestApp, token: &str, save_nfo: bool) -> 
         media_path: row.path,
         ..Default::default()
     };
-    assert_eq!(tracking::enqueue_scrape_queue_items(pool, &[job]).await?, 1);
+    assert_eq!(tracking::enqueue_scan_scrapes(pool, &[job]).await?.0, 1);
     let sources = [ScrapeSource {
         name: "TheMovieDb",
         priority: 1,
@@ -979,7 +987,14 @@ async fn check_batch_replay(app: TestApp, pool: PgPool) -> Result<()> {
 }
 
 async fn verify_batch_settlement(pool: &PgPool, reopened: &PgPool) -> Result<()> {
-    let due = tracking::list_due_scrape_queue_items(pool, 1000).await?;
+    let candidates = tracking::list_resume_candidates(pool, 1000, &[], &[]).await?;
+    let mut due = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let (item, _) = tracking::due_scrape_queue_item_with_snapshot(pool, candidate.item_id)
+            .await?
+            .context("due item")?;
+        due.push(item);
+    }
     assert_eq!(due.len(), 256);
     assert!(due.iter().all(|job| job.is_new));
     let rows = || {
@@ -989,7 +1004,7 @@ async fn verify_batch_settlement(pool: &PgPool, reopened: &PgPool) -> Result<()>
         .fetch_all(reopened)
     };
     let committed = rows().await?;
-    tracking::enqueue_scrape_queue_items(pool, &due).await?;
+    tracking::enqueue_scan_scrapes(pool, &due).await?;
     assert!(
         rows().await? == committed,
         "an unchanged batch must not be rewritten"
@@ -1002,9 +1017,16 @@ async fn verify_batch_settlement(pool: &PgPool, reopened: &PgPool) -> Result<()>
     )
     .execute(pool)
     .await?;
-    let error = tracking::finish_scrape_attempt(pool, id, tracking::ScrapeResult::Ok)
-        .await
-        .unwrap_err();
+    let snap = tracking::queue_row_snapshot(pool, id).await?;
+    let error = tracking::settle_scrape_attempt(
+        pool,
+        id,
+        tracking::ScrapeResult::Ok,
+        None,
+        &QueueSettlement::Queued(snap),
+    )
+    .await
+    .unwrap_err();
     assert!(
         format!("{error:#}").contains("interrupt_settle"),
         "{error:#}"
@@ -1029,8 +1051,8 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     job.is_new = true;
     let id = job.item_id;
     let jobs = std::slice::from_ref(&job);
-    tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
-    tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
+    tracking::enqueue_scan_scrapes(&pool, jobs).await?;
+    tracking::enqueue_scan_scrapes(&pool, jobs).await?;
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (1, 0, 0));
     let reopened = test_pool_with_size(1).await;
     reopened.acquire().await?.clear_cached_statements().await?;
@@ -1061,23 +1083,26 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
             assert!(!sql.contains(field), "scrape lookup fetched {field}");
         }
     }
-    let due = tracking::list_due_scrape_queue_items(&reopened, 1000).await?;
-    let saved = due
-        .iter()
-        .find(|item| item.item_id == id)
+    let candidates = tracking::list_resume_candidates(&reopened, 1000, &[], &[]).await?;
+    assert!(candidates.iter().any(|item| item.item_id == id));
+    let (saved, _) = tracking::due_scrape_queue_item_with_snapshot(&reopened, id)
+        .await?
         .context("due job")?;
     assert_eq!(saved.nfo_path, job.nfo_path);
     assert_eq!(saved.image_paths, job.image_paths);
     assert!(saved.is_new && saved.force_title_search);
-    assert!(tracking::count_pending_scrape_queue(&reopened).await? > 0);
+    assert!(tracking::scrape_counts(&reopened, None).await?.0 > 0);
 
-    tracking::finish_scrape_attempt(
+    let snap = tracking::queue_row_snapshot(&pool, id).await?;
+    tracking::settle_scrape_attempt(
         &pool,
         id,
         tracking::ScrapeResult::RetryableFailure("token=hidden\0"),
+        None,
+        &QueueSettlement::Queued(snap),
     )
     .await?;
-    assert_eq!(tracking::enqueue_scrape_queue_items(&pool, jobs).await?, 0);
+    assert_eq!(tracking::enqueue_scan_scrapes(&pool, jobs).await?.0, 0);
     assert!(!tracking::scrape_queue_item_due(&reopened, id).await?);
     let (attempts, last_error): (i32, String) = sqlx::query_as(
         "SELECT attempts, last_error FROM metadata_scrape_queue WHERE version_id = $1",
@@ -1105,10 +1130,13 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
         .await?;
         assert_eq!(queued.0 as usize, attempt + 1);
         assert_eq!(Some(queued.1), failed.next_retry_at);
-        tracking::finish_scrape_attempt(
+        let snap = tracking::queue_row_snapshot(&pool, id).await?;
+        tracking::settle_scrape_attempt(
             &pool,
             id,
             tracking::ScrapeResult::RetryableFailure("offline"),
+            None,
+            &QueueSettlement::Queued(snap),
         )
         .await?;
     }
@@ -1116,17 +1144,20 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     assert_eq!(terminal.status.as_deref(), Some("failed"));
     assert!(terminal.next_retry_at.is_none());
     assert!(!tracking::can_catch_up(&pool, id).await?);
-    assert_eq!(tracking::enqueue_scrape_queue_items(&pool, jobs).await?, 0);
+    assert_eq!(tracking::enqueue_scan_scrapes(&pool, jobs).await?.0, 0);
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 1, 0));
     assert_eq!(
         tracking::retry_failed_scrapes(&pool, Some(lib), Some("failed")).await?,
         1
     );
     assert!(tracking::scrape_queue_item_due(&pool, id).await?);
-    tracking::finish_scrape_attempt(
+    let snap = tracking::queue_row_snapshot(&pool, id).await?;
+    tracking::settle_scrape_attempt(
         &pool,
         id,
         tracking::ScrapeResult::RetryableFailure("after manual retry"),
+        None,
+        &QueueSettlement::Queued(snap),
     )
     .await?;
     let restarted = history(&pool, id).await?;
@@ -1134,13 +1165,29 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
         restarted.next_retry_at,
         restarted.attempted_at.map(|t| t + Duration::minutes(5))
     );
-    tracking::finish_scrape_attempt(&pool, id, tracking::ScrapeResult::Ok).await?;
+    let snap = tracking::queue_row_snapshot(&pool, id).await?;
+    tracking::settle_scrape_attempt(
+        &pool,
+        id,
+        tracking::ScrapeResult::Ok,
+        None,
+        &QueueSettlement::Queued(snap),
+    )
+    .await?;
     let state = history(&pool, id).await?;
     assert!(state.error.is_none() && state.next_retry_at.is_none());
-    tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
-    tracking::complete_scrape_queue_item(&pool, id).await?;
+    tracking::enqueue_scan_scrapes(&pool, jobs).await?;
+    let snap = tracking::queue_row_snapshot(&pool, id).await?;
+    tracking::settle_scrape_attempt(
+        &pool,
+        id,
+        tracking::ScrapeResult::Ok,
+        None,
+        &QueueSettlement::Queued(snap),
+    )
+    .await?;
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 0, 0));
-    tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
+    tracking::enqueue_scan_scrapes(&pool, jobs).await?;
     libraries::delete(&pool, lib).await?;
     assert!(tracking::scrape_target(&reopened, id).await?.is_none());
     assert!(item_library_options(&reopened, id).await?.is_none());
@@ -1254,7 +1301,7 @@ async fn race_settlements(
 async fn verify_superseded_success(pool: &PgPool, library: i64) -> Result<()> {
     let job = movie(pool, library, "Concurrent", false).await?;
     let id = job.item_id;
-    tracking::enqueue_scrape_queue_items(pool, &[job]).await?;
+    tracking::enqueue_scan_scrapes(pool, &[job]).await?;
     let observed = observe(pool, id).await?;
     race_settlements(
         pool,
@@ -1334,7 +1381,7 @@ async fn verify_superseded_rebind(pool: &PgPool, library: i64) -> Result<()> {
             .await?
             .is_none()
     );
-    tracking::enqueue_scrape_queue_items(pool, &[target]).await?;
+    tracking::enqueue_scan_scrapes(pool, &[target]).await?;
     let bound = items::MediaItemUpdate {
         provider_ids: Some(ids),
         ..Default::default()
@@ -1389,12 +1436,19 @@ async fn verify_competing_sibling(pool: &PgPool, library: i64) -> Result<()> {
     );
     let sibling_id = sibling.item_id;
     for queue in [QueueSettlement::CatchUp, QueueSettlement::Manual(None)] {
-        tracking::complete_scrape_queue_item(pool, sibling_id).await?;
+        sqlx::query("DELETE FROM metadata_scrape_queue WHERE version_id = $1")
+            .bind(sibling_id)
+            .execute(pool)
+            .await?;
         assert!(tracking::can_catch_up(pool, id).await?);
         let (enqueued, settled) = contend_on_owner(
             pool,
             LockGate::Version(sibling_id),
-            tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&sibling)),
+            async {
+                tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&sibling))
+                    .await
+                    .map(|(n, _)| n)
+            },
             tracking::settle_scrape_attempt(pool, id, ScrapeResult::Ok, Some(&observed), &queue),
         )
         .await?;
@@ -1436,7 +1490,7 @@ async fn verify_synthetic_transfer(pool: &PgPool, library: i64, coalesced: bool)
     let source = synthetic_show(pool, library, json!({})).await?;
     let target = synthetic_show(pool, library, ids.clone()).await?;
     let (from, to) = (source.item_id, target.item_id);
-    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&source)).await?;
+    tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&source)).await?;
     let original = tracking::queue_row_snapshot(pool, from)
         .await?
         .context("source")?;
@@ -1452,7 +1506,11 @@ async fn verify_synthetic_transfer(pool: &PgPool, library: i64, coalesced: bool)
         let (enqueued, bound) = contend_on_owner(
             pool,
             LockGate::Version(to),
-            tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&target)),
+            async {
+                tracking::enqueue_scan_scrapes(pool, std::slice::from_ref(&target))
+                    .await
+                    .map(|(n, _)| n)
+            },
             bind,
         )
         .await?;
@@ -1565,7 +1623,7 @@ async fn verify_identification_transfer(
         IdentifyQueue::SourceMetadata | IdentifyQueue::SourceWatcher => vec![source],
     };
     assert_eq!(
-        tracking::enqueue_scrape_queue_items(pool, &jobs).await?,
+        tracking::enqueue_scan_scrapes(pool, &jobs).await?.0,
         jobs.len() as u64
     );
     let watcher = matches!(
@@ -1614,7 +1672,7 @@ async fn edit_secondary_root(
 ) -> emby_db::DbResult<()> {
     match edit {
         DirectoryEdit::Rename => {
-            let changed = items::migrate_renamed_directory_paths(
+            let changed = items::migrate_renamed_directory_paths_in_roots(
                 pool,
                 library,
                 OTHER_ROOT,
@@ -1643,10 +1701,13 @@ async fn verify_secondary_artwork(pool: &PgPool) -> Result<()> {
     for edit in [DirectoryEdit::Rename, DirectoryEdit::Detach] {
         for publish_first in [false, true] {
             let library = insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
-            libraries::update_locked_with(pool, library, |_| {
-                Ok(Some((Some(json!(["/media/lib/Root1", OTHER_ROOT])), None)))
-            })
-            .await?;
+            let roots = match edit {
+                DirectoryEdit::Rename => {
+                    json!(["/media/lib/Root1", OTHER_ROOT, "/media/lib/Renamed"])
+                }
+                DirectoryEdit::Detach => json!(["/media/lib/Root1", OTHER_ROOT]),
+            };
+            libraries::update_locked_with(pool, library, |_| Ok(Some((Some(roots), None)))).await?;
             verify_secondary_publication(pool, library, edit, publish_first).await?;
             libraries::delete(pool, library).await?;
         }
@@ -1693,12 +1754,12 @@ async fn verify_secondary_publication(
 ) -> Result<()> {
     let mut job = synthetic_show(pool, library, json!({})).await?;
     let id = job.item_id;
-    items::update_version_path(pool, id, PRIMARY_SHOW).await?;
+    items::MediaItemInsert::update_synthetic_version_path(pool, id, PRIMARY_SHOW).await?;
     job.observed_version_path = Some(PRIMARY_SHOW.into());
     job.media_path = Some(PRIMARY_SHOW.into());
     job.image_paths = vec![OLD_POSTER.into()];
     job.replace_local_image_paths.clone_from(&job.image_paths);
-    tracking::enqueue_scrape_queue_items(pool, &[job]).await?;
+    tracking::enqueue_scan_scrapes(pool, &[job]).await?;
     let observed = observe(pool, id).await?;
     let original = tracking::queue_row_snapshot(pool, id)
         .await?
@@ -1877,12 +1938,21 @@ async fn scrape_issues_and_retry_are_admin_only_and_scoped_to_the_library() -> R
     )
     .await?;
     crate::common::set_artwork(pool, failed.item_id, &[("Primary", "issue-poster")]).await;
-    tracking::finish_scrape_attempt(pool, missed.item_id, tracking::ScrapeResult::NoMatch).await?;
+    tracking::settle_scrape_attempt(
+        pool,
+        missed.item_id,
+        tracking::ScrapeResult::NoMatch,
+        None,
+        &QueueSettlement::Manual(None),
+    )
+    .await?;
     for job in [&failed, &outside] {
-        tracking::finish_scrape_attempt(
+        tracking::settle_scrape_attempt(
             pool,
             job.item_id,
             tracking::ScrapeResult::RetryableFailure("error api_key=hidden\0"),
+            None,
+            &QueueSettlement::Manual(None),
         )
         .await?;
     }
@@ -1966,7 +2036,7 @@ async fn run_ambiguous_search(
 ) -> Result<()> {
     let pool = &app.state.db;
     let jobs = std::slice::from_ref(job);
-    assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 1);
+    assert_eq!(tracking::enqueue_scan_scrapes(pool, jobs).await?.0, 1);
     let sources = [
         ScrapeSource {
             name: "TheMovieDb",
@@ -2020,7 +2090,7 @@ async fn run_ambiguous_search(
     assert!(first < second, "{error}");
     assert!(state.next_retry_at.is_none());
     assert!(!tracking::can_catch_up(pool, job.item_id).await?);
-    assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
+    assert_eq!(tracking::enqueue_scan_scrapes(pool, jobs).await?.0, 0);
     // A recursive refresh of a parent is not a manual selection.
     assert_eq!(
         app.state.scraping().manual(request(), None).await?,
@@ -2219,12 +2289,15 @@ async fn scrape_apply_bypasses_a_deferred_job_and_acknowledges_it() -> Result<()
     let lib = insert_test_library(pool, &suffix, "movies").await;
     let job = movie(pool, lib, "Identify", false).await?;
     let id = job.item_id;
-    tracking::enqueue_scrape_queue_items(pool, &[job]).await?;
+    tracking::enqueue_scan_scrapes(pool, &[job]).await?;
     for minutes in [5, 15] {
-        tracking::finish_scrape_attempt(
+        let snap = tracking::queue_row_snapshot(pool, id).await?;
+        tracking::settle_scrape_attempt(
             pool,
             id,
             tracking::ScrapeResult::RetryableFailure("offline"),
+            None,
+            &QueueSettlement::Queued(snap),
         )
         .await?;
         let failed = history(pool, id).await?;
@@ -2273,7 +2346,14 @@ async fn scrape_catch_up_skips_backoff_before_pagination() -> Result<()> {
     )
     .await;
     let deferred = episodes[1];
-    tracking::finish_scrape_attempt(&pool, deferred, tracking::ScrapeResult::NoMatch).await?;
+    tracking::settle_scrape_attempt(
+        &pool,
+        deferred,
+        tracking::ScrapeResult::NoMatch,
+        None,
+        &QueueSettlement::Manual(None),
+    )
+    .await?;
     let page = items::list_recent_episodes_for_catch_up_page(&pool, lib, 7, None, 1).await?;
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, episodes[0]);

@@ -87,7 +87,9 @@ test('requests encode paths and queries once, forward cancellation and attach im
   const calls: URL[] = []
   const controller = new AbortController()
   try {
-    const values = new Map([['token', 'a&b'], ['userId', 'abc']])
+    const values = new Map([
+      ['linlang-auth', JSON.stringify({ token: 'a&b', userId: 'abc', serverId: 'server', epoch: '1' })],
+    ])
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
       getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => values.set(key, value),

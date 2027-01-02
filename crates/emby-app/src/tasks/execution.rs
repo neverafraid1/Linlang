@@ -21,68 +21,19 @@ pub trait ScanHandle: Send + Sync {
     ) -> BoxFuture<'_, Result<(), String>>;
 }
 
-pub trait BackgroundTaskHooks: Send + Sync {
-    fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>>;
-    fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>>;
-    fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>>;
-
-    fn detect_markers_for_run<'a>(
+pub trait BackgroundTaskHooks: Send + Sync + 'static {
+    fn detect_markers<'a>(
         &'a self,
-        _run: &'a ClaimedTaskRun,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.detect_markers()
-    }
-
-    fn refresh_chapter_images_for_run<'a>(
+        task_run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>>;
+    fn refresh_chapter_images<'a>(
         &'a self,
-        _run: &'a ClaimedTaskRun,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.refresh_chapter_images()
-    }
-
-    fn refresh_recent_episodes_for_run<'a>(
+        task_run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>>;
+    fn refresh_recent_episodes<'a>(
         &'a self,
-        _run: &'a ClaimedTaskRun,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.refresh_recent_episodes()
-    }
-}
-
-pub struct RunScopedBackgroundJobs(pub crate::analysis::BackgroundJobs);
-
-impl BackgroundTaskHooks for RunScopedBackgroundJobs {
-    fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
-        BackgroundTaskHooks::detect_markers(&self.0)
-    }
-
-    fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>> {
-        BackgroundTaskHooks::refresh_chapter_images(&self.0)
-    }
-
-    fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
-        BackgroundTaskHooks::refresh_recent_episodes(&self.0)
-    }
-
-    fn detect_markers_for_run<'a>(
-        &'a self,
-        run: &'a ClaimedTaskRun,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.0.detect_markers_for_run(run)
-    }
-
-    fn refresh_chapter_images_for_run<'a>(
-        &'a self,
-        run: &'a ClaimedTaskRun,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.0.refresh_chapter_images_for_run(run)
-    }
-
-    fn refresh_recent_episodes_for_run<'a>(
-        &'a self,
-        run: &'a ClaimedTaskRun,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.0.refresh_recent_episodes_for_run(run)
-    }
+        task_run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 #[derive(Clone)]
@@ -105,12 +56,12 @@ impl TaskExecution {
                 };
                 return self.scan.refresh_library(cancel_rx).await;
             }
-            super::INTRO_MARKERS_TASK_KEY => return self.hooks.detect_markers_for_run(&run).await,
+            super::INTRO_MARKERS_TASK_KEY => return self.hooks.detect_markers(&run).await,
             super::REFRESH_CHAPTER_IMAGES_TASK_KEY => {
-                return self.hooks.refresh_chapter_images_for_run(&run).await;
+                return self.hooks.refresh_chapter_images(&run).await;
             }
             super::REFRESH_RECENT_EPISODES_TASK_KEY => {
-                return self.hooks.refresh_recent_episodes_for_run(&run).await;
+                return self.hooks.refresh_recent_episodes(&run).await;
             }
             super::CLEAN_PLAYBACK_REPORTING_TASK_KEY => {
                 return prune_playback_history(&state, &run).await;
@@ -220,7 +171,7 @@ async fn run_refresh_library_covers_task(
     else {
         return Ok(());
     };
-    let outcome = crate::cover_generator::generate_batch_covers_for_run(
+    let outcome = crate::cover_generator::generate_batch_covers(
         &state.library.images,
         crate::cover_generator::BatchGenerateParams::default(),
         Some(run),

@@ -1,9 +1,9 @@
 import type {
   CreateExternalListRequest,
-  ExternalList,
-  ExternalListOutputMode,
-  ExternalListPreset,
-  ExternalListProvider,
+  ExternalListDto,
+  ExternalListOutputModeDto,
+  ExternalListPresetDto,
+  ExternalListProviderDto,
   UpdateExternalListRequest,
 } from '../api'
 import {
@@ -13,39 +13,6 @@ import {
   type VirtualCollectionType,
 } from './virtualLibraryLogic.js'
 
-export const FALLBACK_EXTERNAL_LIST_PRESETS: ExternalListPreset[] = [
-  {
-    Id: 'imdb_top_250',
-    Name: 'IMDb Top 250',
-    Description: 'IMDb 历史高分电影 Top 250（通过 MDBList 公开 JSON，免 API Key）',
-    Provider: 'mdblist',
-    SourceUrl: 'https://mdblist.com/lists/seannaber/imdb-top-250/json',
-    SourceListId: '',
-    CollectionType: 'movies',
-    ShowMissingItems: true,
-  },
-  {
-    Id: 'mcu_movies',
-    Name: '漫威电影宇宙 (MCU)',
-    Description: '按上映顺序整理的漫威系列电影榜单',
-    Provider: 'mdblist',
-    SourceUrl: 'https://mdblist.com/lists/seannaber/mcu/json',
-    SourceListId: '',
-    CollectionType: 'movies',
-    ShowMissingItems: true,
-  },
-  {
-    Id: 'dc_movies',
-    Name: 'DC 电影宇宙',
-    Description: 'DC 超级英雄系列电影榜单',
-    Provider: 'mdblist',
-    SourceUrl: 'https://mdblist.com/lists/seannaber/dc/json',
-    SourceListId: '',
-    CollectionType: 'movies',
-    ShowMissingItems: true,
-  },
-]
-
 export const AUTO_REFRESH_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 0, label: '仅手动刷新' },
   { value: 6, label: '每 6 小时' },
@@ -54,7 +21,7 @@ export const AUTO_REFRESH_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 72, label: '每 3 天' },
 ]
 
-export function externalListProviderLabel(provider: ExternalListProvider): string {
+export function externalListProviderLabel(provider: ExternalListProviderDto): string {
   switch (provider) {
     case 'mdblist':
       return 'MDBList'
@@ -67,7 +34,7 @@ export function externalListProviderLabel(provider: ExternalListProvider): strin
   }
 }
 
-export function externalListOutputModeLabel(mode: ExternalListOutputMode): string {
+export function externalListOutputModeLabel(mode: ExternalListOutputModeDto): string {
   switch (mode) {
     case 'virtual_library':
       return '虚拟媒体库'
@@ -78,7 +45,7 @@ export function externalListOutputModeLabel(mode: ExternalListOutputMode): strin
   }
 }
 
-export function externalListStatusBadge(list: ExternalList): {
+export function externalListStatusBadge(list: ExternalListDto): {
   label: string
   tone: 'success' | 'danger' | 'neutral' | 'warning'
 } {
@@ -105,7 +72,7 @@ export function externalListStatusBadge(list: ExternalList): {
   return { label: '未同步', tone: 'neutral' }
 }
 
-export function formatExternalListProgress(list: ExternalList): string {
+export function formatExternalListProgress(list: ExternalListDto): string {
   if (list.TotalEntries > 0) {
     return `已入库 ${list.MatchedEntries} / ${list.TotalEntries} 条`
   }
@@ -116,7 +83,7 @@ export function formatExternalListProgress(list: ExternalList): string {
 }
 
 export function formatExternalListSource(
-  list: Pick<ExternalList, 'Provider' | 'SourceUrl' | 'SourceListId'>,
+  list: Pick<ExternalListDto, 'Provider' | 'SourceUrl' | 'SourceListId'>,
 ): string {
   if (list.Provider === 'tmdb_list') {
     const id = list.SourceListId.trim()
@@ -264,19 +231,9 @@ function normalizeTraktPathSegments(
   return null
 }
 
-export function parseTraktListSource(
-  raw: string,
-): { sourceUrl: string; sourceListId: string } | null {
+function extractTraktPath(raw: string): { path: string; hasTraktHost: boolean } | null {
   const trimmed = raw.trim()
   if (!trimmed || /\s/.test(trimmed)) return null
-
-  if (/^[1-9]\d*$/.test(trimmed)) {
-    const canonicalId = `lists/${trimmed}`
-    return {
-      sourceUrl: `https://trakt.tv/${canonicalId}`,
-      sourceListId: canonicalId,
-    }
-  }
 
   if (trimmed.includes('://')) {
     let parsed: URL
@@ -285,79 +242,67 @@ export function parseTraktListSource(
     } catch {
       return null
     }
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
       return null
     }
-    if (parsed.username || parsed.password) return null
     const host = parsed.hostname.replace(/\.+$/, '').toLowerCase()
     if (host !== 'trakt.tv' && host !== 'www.trakt.tv' && host !== 'app.trakt.tv') {
       return null
     }
-    return normalizeTraktPathSegments(parsed.pathname)
+    return { path: parsed.pathname, hasTraktHost: true }
   }
 
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null
 
   const withoutQuery = trimmed.split(/[?#]/)[0] ?? trimmed
-  const strippedHost = withoutQuery.replace(/^(?:(?:www|app)\.)?trakt\.tv\//i, '')
-  return normalizeTraktPathSegments(strippedHost)
+  const hasTraktHost = /^(?:(?:www|app)\.)?trakt\.tv\//i.test(withoutQuery)
+  const path = hasTraktHost
+    ? withoutQuery.replace(/^(?:(?:www|app)\.)?trakt\.tv\//i, '')
+    : withoutQuery
+  return { path, hasTraktHost }
 }
 
-export function normalizeTraktListSourceUrl(raw: string): string | null {
-  return parseTraktListSource(raw)?.sourceUrl ?? null
+export function parseTraktListSource(
+  raw: string,
+): { sourceUrl: string; sourceListId: string } | null {
+  const trimmed = raw.trim()
+  if (/^[1-9]\d*$/.test(trimmed)) {
+    const canonicalId = `lists/${trimmed}`
+    return {
+      sourceUrl: `https://trakt.tv/${canonicalId}`,
+      sourceListId: canonicalId,
+    }
+  }
+  const extracted = extractTraktPath(trimmed)
+  return extracted ? normalizeTraktPathSegments(extracted.path) : null
 }
 
 export function inferTraktChartCollectionType(
   rawInput: string,
 ): 'movies' | 'tvshows' | null {
-  const trimmed = rawInput.trim()
-  if (!trimmed || /\s/.test(trimmed)) return null
-
-  const parsed = parseTraktListSource(trimmed)
+  const parsed = parseTraktListSource(rawInput)
   if (parsed) {
     if (parsed.sourceListId.startsWith('shows/')) return 'tvshows'
     if (parsed.sourceListId.startsWith('movies/')) return 'movies'
     return null
   }
-
-  let traktPathname: string | null = null
-  if (trimmed.includes('://')) {
-    try {
-      const url = new URL(trimmed)
-      if (
-        (url.protocol === 'http:' || url.protocol === 'https:') &&
-        !url.username &&
-        !url.password
-      ) {
-        const host = url.hostname.replace(/\.+$/, '').toLowerCase()
-        if (host === 'trakt.tv' || host === 'www.trakt.tv' || host === 'app.trakt.tv') {
-          traktPathname = url.pathname
-        }
-      }
-    } catch {
-      return null
-    }
-  } else if (/^(?:(?:www|app)\.)?trakt\.tv\//i.test(trimmed)) {
-    const withoutQuery = trimmed.split(/[?#]/)[0] ?? trimmed
-    traktPathname = withoutQuery.replace(/^(?:(?:www|app)\.)?trakt\.tv/i, '')
+  const extracted = extractTraktPath(rawInput)
+  if (!extracted?.hasTraktHost) return null
+  const segments = extracted.path.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+  if (segments.length >= 2) {
+    const kind = segments[0].toLowerCase()
+    if (kind === 'shows') return 'tvshows'
+    if (kind === 'movies') return 'movies'
   }
-
-  if (traktPathname) {
-    const segments = traktPathname
-      .replace(/^\/+|\/+$/g, '')
-      .split('/')
-      .filter(Boolean)
-    if (segments.length >= 2) {
-      const kind = segments[0].toLowerCase()
-      if (kind === 'shows') return 'tvshows'
-      if (kind === 'movies') return 'movies'
-    }
-  }
-
   return null
 }
 
-export function detectExternalListProvider(raw: string): ExternalListProvider | null {
+export function detectExternalListProvider(raw: string): ExternalListProviderDto | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   if (/^(?:https?:\/\/)?(?:(?:www|app)\.)?trakt\.tv\//i.test(trimmed)) {
@@ -405,13 +350,13 @@ export interface ExternalListFormDraft {
   name: string
   overview: string
   adoptCollectionId: string | null
-  provider: ExternalListProvider
+  provider: ExternalListProviderDto
   sourceUrl: string
   sourceListId: string
-  outputMode: ExternalListOutputMode
+  outputMode: ExternalListOutputModeDto
   showMissingItems: boolean
   collectionType: VirtualCollectionType
-  sourceScope: ExternalList["SourceScope"]
+  sourceScope: ExternalListDto["SourceScope"]
   sourceLibraryIds: string[]
   pinnedItemIdsText: string
   maxItems: string
@@ -432,10 +377,10 @@ export type ExternalListValidationResult =
     }
 
 export function createExternalListDraft(
-  initial?: Partial<ExternalList> | null,
+  initial?: Partial<ExternalListDto> | null,
   adoptTarget?: ExternalListAdoptTarget | null,
 ): ExternalListFormDraft {
-  const provider: ExternalListProvider =
+  const provider: ExternalListProviderDto =
     initial?.Provider === 'tmdb_list'
       ? 'tmdb_list'
       : initial?.Provider === 'trakt_list'
@@ -472,7 +417,7 @@ export function createExternalListDraft(
 
 export function applyExternalListPreset(
   draft: ExternalListFormDraft,
-  preset: ExternalListPreset,
+  preset: ExternalListPresetDto,
 ): ExternalListFormDraft {
   const preserveAdoptedName = Boolean(draft.adoptCollectionId && draft.name.trim())
   const inferredTraktType =
@@ -570,7 +515,7 @@ export function validateExternalListDraft(
     sourceLibraryIds.push(trimmedId)
   }
 
-  const outputMode: ExternalListOutputMode = draft.adoptCollectionId
+  const outputMode: ExternalListOutputModeDto = draft.adoptCollectionId
     ? 'collection'
     : draft.outputMode
   const adoptCollectionId = draft.adoptCollectionId?.trim() || ''

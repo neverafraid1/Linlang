@@ -40,7 +40,7 @@ pub use catalog::{
 pub use emby_db::repo::tasks::{
     CancelTaskResult, ClaimedTaskRun, ScheduledTaskRow, TaskCompletion, TaskCompletionStatus,
 };
-pub use execution::{BackgroundTaskHooks, RunScopedBackgroundJobs, ScanHandle};
+pub use execution::{BackgroundTaskHooks, ScanHandle};
 pub use scheduler::TaskScheduler;
 pub use service::{DEFAULT_TASK_QUEUE_CAPACITY, StartTaskResult, TaskCommand, TaskService};
 pub use supervisor::TaskSupervisor;

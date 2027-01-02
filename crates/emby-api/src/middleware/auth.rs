@@ -553,42 +553,6 @@ fn invalid_or_expired_access_token_response() -> Response {
     .into_response()
 }
 
-/// Capture only the original peer and forwarding chain. Preserve duplicate
-/// headers and non-UTF8 bytes so the checked resolver sees exactly the same
-/// evidence after an HTTP upgrade as it did at initial authentication.
-struct WsNetworkEvidence {
-    headers: HeaderMap,
-    peer: Option<std::net::IpAddr>,
-}
-
-impl WsNetworkEvidence {
-    fn capture(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> Self {
-        let mut forwarded = HeaderMap::new();
-        for name in ["x-forwarded-for", "forwarded", "x-real-ip", "x-client-ip"] {
-            for value in headers.get_all(name) {
-                forwarded.append(name, value.clone());
-            }
-        }
-        Self {
-            headers: forwarded,
-            peer,
-        }
-    }
-
-    fn client_ip(
-        &self,
-        network: &emby_app::runtime::ClientNetworkPolicy,
-    ) -> Option<std::net::IpAddr> {
-        crate::access::resolve_client_network_with_networks(
-            &self.headers,
-            self.peer,
-            network.is_behind_proxy,
-            &network.local_networks,
-        )
-        .ip
-    }
-}
-
 pub async fn auth_middleware(
     State(state): State<Accounts>,
     mut req: Request<Body>,
@@ -709,17 +673,6 @@ pub async fn auth_middleware(
         session_id: session.session_id,
     });
     req.extensions_mut().insert(RequestAuthEpoch(epoch));
-    if is_websocket_path(req.uri().path())
-        || req.headers().contains_key(axum::http::header::UPGRADE)
-        || req.method() == axum::http::Method::CONNECT
-    {
-        let evidence = WsNetworkEvidence::capture(req.headers(), peer_ip);
-        return emby_app::runtime::with_ws_network(
-            move |network| evidence.client_ip(network),
-            next.run(req),
-        )
-        .await;
-    }
     next.run(req).await
 }
 #[cfg(test)]
@@ -1397,7 +1350,8 @@ mod tests {
         state: &ServiceFactory,
         user_id: uuid::Uuid,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use emby_app::runtime::{ClientNetworkConfig, WsConnectionKind, with_ws_network};
+        use crate::access::RequestNetworkEvidence;
+        use emby_app::runtime::{ClientNetworkConfig, WsConnectionKind};
         let mut headers = HeaderMap::new();
         headers.append("x-forwarded-for", "203.0.113.20".parse()?);
         headers.append("x-forwarded-for", "10.0.0.1".parse()?);
@@ -1411,18 +1365,15 @@ mod tests {
                 (true, false, true, false),
                 (false, false, true, true),
             ] {
-                let evidence = WsNetworkEvidence::capture(&headers, peer);
+                let evidence = RequestNetworkEvidence::capture(&headers, peer);
                 assert_eq!(
                     evidence.headers.get_all("x-forwarded-for").iter().count(),
                     2
                 );
-                let mut permit = with_ws_network(move |cfg| evidence.client_ip(cfg), async {
-                    state
-                        .session_cache
-                        .try_admit_ws_connection(user_id, kind)
-                        .unwrap_or_else(|error| panic!("socket admission: {error:?}"))
-                })
-                .await;
+                let mut permit = state
+                    .session_cache
+                    .try_admit_ws_connection(user_id, kind)
+                    .unwrap_or_else(|error| panic!("socket admission: {error:?}"));
                 {
                     let mut rt = state.runtime_config.write().await;
                     // With both access flags enabled, the newly published
@@ -1458,7 +1409,14 @@ mod tests {
                     if revoke {
                         cache.ws_connections.clear();
                     }
-                    crate::access::is_ws_auth_still_active(&accounts, &auth, "dev-1").await
+                    crate::access::is_ws_auth_still_active(
+                        &accounts,
+                        &auth,
+                        "dev-1",
+                        Some(&evidence),
+                    )
+                    .await
+                        && permit.is_registered()
                 })
                 .await?;
                 assert_eq!(result, expected, "{kind:?}");
@@ -1470,7 +1428,7 @@ mod tests {
             "x-forwarded-for",
             axum::http::HeaderValue::from_bytes(b"\xff")?,
         );
-        let evidence = WsNetworkEvidence::capture(&headers, peer);
+        let evidence = RequestNetworkEvidence::capture(&headers, peer);
         assert!(
             evidence
                 .client_ip(

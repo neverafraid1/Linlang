@@ -292,7 +292,7 @@ pub(in crate::repo) async fn lock_item_for_edit(
 
 /// Resolve owners optimistically. Roll back only the locks of a stale plan
 /// if a competing writer moved a file before its original item was locked.
-pub(super) async fn lock_item_rows(
+async fn lock_item_rows(
     tx: &DatabaseTransaction,
     versions: &[i64],
     parent_versions: &[i64],

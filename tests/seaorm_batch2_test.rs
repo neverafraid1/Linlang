@@ -515,7 +515,14 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
     );
     // The old path must fail even with a current identity and an authorized
     // replacement for a slot that would otherwise actually change.
-    items::update_version_path(&pool, version, &format!("/renamed/{name}.mkv")).await?;
+    let renamed_outcome = items::migrate_renamed_file_path_in_roots(
+        &pool,
+        library,
+        initial.path.as_deref().unwrap(),
+        &format!("/media/renamed-{name}.mkv"),
+    )
+    .await?;
+    assert_eq!(renamed_outcome.migrated_count, 1);
     assert!(
         images::publish_local_images(
             &pool,
@@ -725,11 +732,19 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
             .unwrap(),
             allowed
         );
+        let row_identity = ObservedScrapeIdentity::from_row(row)?;
+        let before_slots = images::entity_image_slots(&pool, entity).await?;
         assert_eq!(
-            images::replace_entity_images(&pool, row, None, std::slice::from_ref(&staged))
-                .await
-                .unwrap()
-                .is_some(),
+            images::replace_unchanged_entity_images(
+                &pool,
+                row,
+                &row_identity,
+                std::slice::from_ref(&staged),
+                &before_slots,
+            )
+            .await
+            .unwrap()
+            .is_some(),
             allowed
         );
         let poster = images::get_owner_image(&pool, "Entity", entity, "Primary", 0)
@@ -738,7 +753,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
             .unwrap();
         assert_eq!(poster.tag, if allowed { "new" } else { "poster" });
     }
-    // Hierarchy coordinate drift must also invalidate both publish_scraped_image and replace_entity_images.
+    // Hierarchy coordinate drift must also invalidate both publish_scraped_image and replace_unchanged_entity_images.
     let mut drifted_identity =
         emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&current).unwrap();
     drifted_identity.index_number = Some(999);
@@ -756,12 +771,14 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
         .await
         .unwrap()
     );
+    let before_drifted = images::entity_image_slots(&pool, entity).await?;
     assert!(
-        images::replace_entity_images(
+        images::replace_unchanged_entity_images(
             &pool,
             &current,
-            Some(&drifted_identity),
+            &drifted_identity,
             std::slice::from_ref(&staged),
+            &before_drifted,
         )
         .await
         .unwrap()
@@ -769,23 +786,37 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
     );
     let poster = || images::get_owner_image(&pool, "Entity", entity, "Primary", 0);
     let stable = poster().await.unwrap().unwrap();
-    let (changed, paths) =
-        images::replace_entity_images(&pool, &current, None, std::slice::from_ref(&staged))
-            .await
-            .unwrap()
-            .unwrap();
-    assert!(!changed);
-    assert!(paths.is_empty());
+    let current_identity = ObservedScrapeIdentity::from_row(&current)?;
+    let before_stable = images::entity_image_slots(&pool, entity).await?;
+    let replacement = images::replace_unchanged_entity_images(
+        &pool,
+        &current,
+        &current_identity,
+        std::slice::from_ref(&staged),
+        &before_stable,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!replacement.changed);
+    assert!(replacement.removed_paths.is_empty());
     assert_eq!(poster().await.unwrap().unwrap().id, stable.id);
     // If the same bytes repaired a missing blob, a stale deletion must fail.
     let mut repaired = staged;
     repaired.reused_blob = false;
+    let before_repair = images::entity_image_slots(&pool, entity).await?;
     assert!(
-        images::replace_entity_images(&pool, &current, None, std::slice::from_ref(&repaired))
-            .await
-            .unwrap()
-            .unwrap()
-            .0
+        images::replace_unchanged_entity_images(
+            &pool,
+            &current,
+            &current_identity,
+            std::slice::from_ref(&repaired),
+            &before_repair,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .changed
     );
     assert_ne!(poster().await.unwrap().unwrap().id, stable.id);
     assert_eq!(
@@ -831,9 +862,19 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() -> 
         .await
         .unwrap();
     snapshot.entity_id = -1;
-    let err = images::replace_entity_images(&pool, &snapshot, None, &[])
-        .await
-        .unwrap_err();
+    let missing_identity = ObservedScrapeIdentity::from_row(&snapshot)?;
+    let empty_slots = images::entity_image_slots(&pool, -1).await?;
+    let Err(err) = images::replace_unchanged_entity_images(
+        &pool,
+        &snapshot,
+        &missing_identity,
+        &[],
+        &empty_slots,
+    )
+    .await
+    else {
+        panic!("expected missing entity image replacement to fail");
+    };
     assert!(err.is_db_not_found(), "{err:?}");
 
     sqlx::query("INSERT INTO people (identity_key, name, image_path) VALUES ($1, $1, $2)")
@@ -1013,23 +1054,62 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
     let extra = playlists::insert(&pool, "Not requested", user, None)
         .await
         .unwrap();
-    let selected = playlists::get_by_user(&pool, user, Some(&[playlist_id, playlist_id]), &[])
-        .await
-        .unwrap();
+    let sort = emby_db::repo::SortSpec::parse(None, None);
+    let (selected, _) = playlists::folder_page(
+        &pool,
+        &playlists::FolderScope {
+            user_id: user,
+            requested: Some(&[playlist_id, playlist_id]),
+            excluded: &[],
+            authorized_versions: None,
+        },
+        None,
+        &sort,
+        0,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].id, playlist_id);
     assert_eq!(selected[0].name, name);
     assert!(
-        playlists::get_by_user(&pool, user, Some(&[extra]), &[extra.to_string()])
-            .await
-            .unwrap()
-            .is_empty()
+        playlists::folder_page(
+            &pool,
+            &playlists::FolderScope {
+                user_id: user,
+                requested: Some(&[extra]),
+                excluded: &[extra.to_string()],
+                authorized_versions: None,
+            },
+            None,
+            &sort,
+            0,
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .is_empty()
     );
     assert!(
-        playlists::get_by_user(&pool, Uuid::new_v4(), Some(&[playlist_id]), &[])
-            .await
-            .unwrap()
-            .is_empty()
+        playlists::folder_page(
+            &pool,
+            &playlists::FolderScope {
+                user_id: Uuid::new_v4(),
+                requested: Some(&[playlist_id]),
+                excluded: &[],
+                authorized_versions: None,
+            },
+            None,
+            &sort,
+            0,
+            None,
+        )
+        .await
+        .unwrap()
+        .0
+        .is_empty()
     );
     let authorized_versions = [v1];
     let scope = playlists::FolderScope {
@@ -1038,7 +1118,6 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         excluded: &[],
         authorized_versions: Some(&authorized_versions),
     };
-    let sort = emby_db::repo::SortSpec::parse(None, None);
     for limit in [0, 1] {
         let (page, total) = playlists::folder_page(&pool, &scope, None, &sort, 0, Some(limit))
             .await
@@ -1074,7 +1153,16 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
     assert_eq!(counts.get(&playlist_id), Some(&2));
     assert!(!counts.contains_key(&extra));
     playlists::delete(&pool, extra).await.unwrap();
-    let entries = playlists::get_items(&pool, playlist_id).await.unwrap();
+    let entries = playlists::get_visible_items_page_with_policy(
+        &pool,
+        playlist_id,
+        &[library],
+        emby_db::repo::VisibilityPolicy::default(),
+        0,
+        10,
+    )
+    .await
+    .unwrap();
     let (e1, e2, e3) = (
         entries[0].entry_id,
         entries[1].entry_id,
@@ -1084,9 +1172,9 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
     assert_eq!(
         entries
             .iter()
-            .map(|e| (e.entry_id, e.item_id, e.sort_order))
+            .map(|e| (e.entry_id, e.item_id))
             .collect::<Vec<_>>(),
-        [(e1, Some(v1), 0), (e2, Some(v2), 1), (e3, Some(v1), 2)]
+        [(e1, v1), (e2, v2), (e3, v1)]
     );
 
     let tags = [String::from("  FAMILY ")];
@@ -1130,20 +1218,56 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         );
     }
 
-    // Move e3 away from its final position so ignoring repeated IDs cannot pass.
-    playlists::reorder_entries(&pool, playlist_id, &[e3, e2, e1])
+    // Move e3 to the front, verify no-op at same index, then move e3 back to the end.
+    assert!(
+        playlists::move_visible_entry(
+            &pool,
+            playlist_id,
+            e3,
+            0,
+            &[library],
+            emby_db::repo::VisibilityPolicy::default(),
+        )
         .await
-        .unwrap();
-    playlists::reorder_entries(&pool, playlist_id, &[e3, e1, e3])
+        .unwrap()
+    );
+    assert!(
+        !playlists::move_visible_entry(
+            &pool,
+            playlist_id,
+            e3,
+            0,
+            &[library],
+            emby_db::repo::VisibilityPolicy::default(),
+        )
         .await
-        .unwrap();
-    let reordered = playlists::get_items(&pool, playlist_id).await.unwrap();
+        .unwrap()
+    );
+    assert!(
+        playlists::move_visible_entry(
+            &pool,
+            playlist_id,
+            e3,
+            2,
+            &[library],
+            emby_db::repo::VisibilityPolicy::default(),
+        )
+        .await
+        .unwrap()
+    );
+    let reordered = playlists::get_visible_items_page_with_policy(
+        &pool,
+        playlist_id,
+        &[library],
+        emby_db::repo::VisibilityPolicy::default(),
+        0,
+        10,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        reordered
-            .iter()
-            .map(|e| (e.entry_id, e.sort_order))
-            .collect::<Vec<_>>(),
-        [(e1, 1), (e2, 1), (e3, 2)]
+        reordered.iter().map(|e| e.entry_id).collect::<Vec<_>>(),
+        [e1, e2, e3]
     );
 
     // Remove just one duplicate, then append more than the former batch size.
@@ -1163,12 +1287,21 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
     .await
     .unwrap();
     assert_eq!(inserts, [(2, 2)]);
-    let appended = playlists::get_items(&pool, playlist_id).await.unwrap();
+    let appended = playlists::get_visible_items_page_with_policy(
+        &pool,
+        playlist_id,
+        &[library],
+        emby_db::repo::VisibilityPolicy::default(),
+        0,
+        2_000,
+    )
+    .await
+    .unwrap();
     assert_eq!(appended.len(), 1_003);
     assert_eq!((appended[0].entry_id, appended[1].entry_id), (e2, e3));
     let last = appended.last().unwrap();
     assert!(last.entry_id > e3);
-    assert_eq!((last.item_id, last.sort_order), (Some(v2), 1_003));
+    assert_eq!(last.item_id, v2);
 
     let import = async |name: &str, refs: &[ResolvedMediaRef], replace, incomplete| {
         playlists::upsert_imported_with_refs(
@@ -1215,9 +1348,18 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         playlists::get_by_id(&pool, id).await.unwrap().unwrap().name,
         "Original"
     );
-    let preserved = playlists::get_items(&pool, id).await.unwrap();
+    let preserved = playlists::get_visible_items_page_with_policy(
+        &pool,
+        id,
+        &[library],
+        emby_db::repo::VisibilityPolicy::default(),
+        0,
+        10,
+    )
+    .await
+    .unwrap();
     assert_eq!(preserved.len(), 1);
-    assert_eq!(preserved[0].item_id, Some(v1));
+    assert_eq!(preserved[0].item_id, v1);
 
     let tmdb = crate::common::unique_tmdb_id().to_string();
     let key = format!("movie:tmdb:{tmdb}");
@@ -1247,12 +1389,41 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         playlists::get_by_id(&pool, id).await.unwrap().unwrap().name,
         "Replacement"
     );
-    let replaced = playlists::get_items(&pool, id).await.unwrap();
+    let visible_replaced = playlists::get_visible_items_page_with_policy(
+        &pool,
+        id,
+        &[library],
+        emby_db::repo::VisibilityPolicy::default(),
+        0,
+        10,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        replaced.iter().map(|e| e.item_id).collect::<Vec<_>>(),
+        visible_replaced
+            .iter()
+            .map(|e| e.item_id)
+            .collect::<Vec<_>>(),
+        [v2, v2]
+    );
+    let replaced: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT p.entry_id, p.content_id,
+                (SELECT e.primary_version_id FROM media_entities e
+                 WHERE e.content_id = p.content_id AND e.primary_version_id IS NOT NULL
+                 ORDER BY e.date_created ASC, e.id ASC LIMIT 1)
+         FROM playlist_items p
+         WHERE p.playlist_id = $1
+         ORDER BY p.sort_order, p.entry_id",
+    )
+    .bind(id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        replaced.iter().map(|e| e.2).collect::<Vec<_>>(),
         [Some(v2), None, Some(v2)]
     );
-    assert!(replaced.iter().all(|e| e.entry_id != preserved[0].entry_id));
+    assert!(replaced.iter().all(|e| e.0 != preserved[0].entry_id));
     assert_eq!(
         playlists::remove_entries(&pool, id, &[preserved[0].entry_id])
             .await
@@ -1260,7 +1431,7 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         0
     );
     assert_eq!(
-        replaced[1].content_id,
+        replaced[1].1,
         crate::common::content_for_alias(&pool, &key).await
     );
 }

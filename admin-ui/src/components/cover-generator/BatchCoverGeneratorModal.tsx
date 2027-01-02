@@ -1,6 +1,11 @@
 import { invalidateCoverTargetCaches } from '../../lib/viewCache'
-import type { CoverGeneratorApiAdapter } from '../../api'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  api,
+  type CoverBatchGenerateResponse,
+  type CoverGeneratorConfigResponse,
+  type CoverTargetSummaryDto,
+} from '../../api'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   CheckCircle2,
   Folder,
@@ -32,9 +37,6 @@ import {
   groupCoverTargets,
   normalizeHexColor,
   validateHexColor,
-  type CoverBatchGenerateResponse,
-  type CoverGeneratorConfigResponse,
-  type CoverTargetSummaryDto,
 } from '../../pages/coverGeneratorLogic'
 import { useFeedback } from '../Feedback'
 import SafeImage from '../SafeImage'
@@ -50,8 +52,6 @@ import SelectionModeChoice from './SelectionModeChoice'
 import { useCoverFonts } from './useCoverFonts'
 
 export interface BatchCoverGeneratorModalProps {
-  /** API adapter for cover generator backend endpoints */
-  apiAdapter: CoverGeneratorApiAdapter
   onClose: () => void
   onCompleted?: (result: CoverBatchGenerateResponse) => void
   onSaved?: (config: CoverGeneratorConfigResponse) => void
@@ -60,7 +60,6 @@ export interface BatchCoverGeneratorModalProps {
 }
 
 export default function BatchCoverGeneratorModal({
-  apiAdapter,
   onClose,
   onCompleted,
   onSaved,
@@ -81,15 +80,8 @@ export default function BatchCoverGeneratorModal({
   const [runningBatch, setRunningBatch] = useState(false)
   const [batchResult, setBatchResult] = useState<CoverBatchGenerateResponse | null>(null)
 
-  const mountedRef = useRef(true)
   const configSlot = useRequestSlot()
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
+  const actionSlot = useRequestSlot()
 
   const cancelConfigLoads = useCallback(() => {
     configSlot.invalidate()
@@ -115,19 +107,19 @@ export default function BatchCoverGeneratorModal({
       setLoading(true)
       setError('')
       try {
-        const fresh = await apiAdapter.getConfig(req.signal)
-        if (!mountedRef.current || !req.isCurrent()) return
+        const fresh = await api.coverGenerator.getConfig(req.signal)
+        if (!req.isCurrent()) return
         applyLoadedConfig(fresh, resetSelection)
       } catch (err) {
-        if (!mountedRef.current || !req.isCurrent()) return
+        if (!req.isCurrent()) return
         setError(err instanceof Error ? err.message : '加载批量封面配置失败')
       } finally {
-        if (mountedRef.current && req.isCurrent()) {
+        if (req.isCurrent()) {
           setLoading(false)
         }
       }
     },
-    [apiAdapter, applyLoadedConfig, configSlot],
+    [applyLoadedConfig, configSlot],
   )
 
   useEffect(() => {
@@ -154,10 +146,8 @@ export default function BatchCoverGeneratorModal({
   }
 
   const fontActions = useCoverFonts({
-    apiAdapter,
     configSlot,
     onBeforeMutate: cancelConfigLoads,
-    mountedRef,
     setConfig,
     disabled: loading || savingDefaults || runningBatch,
     onUploaded: uploaded => updateDefaults(uploaded.IsLatinOnly ? { DefaultEnglishFont: uploaded.Id } : { DefaultFont: uploaded.Id }),
@@ -189,7 +179,7 @@ export default function BatchCoverGeneratorModal({
     setSelectedKeys([])
   }
 
-  async function saveGlobalDefaults() {
+  async function saveGlobalDefaults(isCurrent: () => boolean) {
     if (!defaults) throw new Error('封面配置尚未就绪')
     let normalizedColor = normalizeHexColor(defaults.DefaultBgColor) ?? DEFAULT_COVER_BG_COLOR
     if (defaults.DefaultColorMode === 'custom') {
@@ -200,8 +190,8 @@ export default function BatchCoverGeneratorModal({
       normalizedColor = checked.value
     }
 
-    const updated = await saveCoverConfig(apiAdapter, { ...defaults, DefaultBgColor: normalizedColor })
-    if (mountedRef.current) {
+    const updated = await saveCoverConfig({ ...defaults, DefaultBgColor: normalizedColor })
+    if (isCurrent()) {
       applyLoadedConfig(updated, false)
     }
     return updated
@@ -209,19 +199,20 @@ export default function BatchCoverGeneratorModal({
 
   async function handleSaveDefaults() {
     if (busy) return
+    const req = actionSlot.begin()
     cancelConfigLoads()
     setSavingDefaults(true)
     setError('')
     try {
-      const updated = await saveGlobalDefaults()
-      if (!mountedRef.current) return
+      const updated = await saveGlobalDefaults(req.isCurrent)
+      if (!req.isCurrent()) return
       toast.success('全局封面默认配置已保存')
       onSaved?.(updated)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       setError(err instanceof Error ? err.message : '保存全局默认配置失败')
     } finally {
-      if (mountedRef.current) {
+      if (req.isCurrent()) {
         setSavingDefaults(false)
       }
     }
@@ -234,6 +225,7 @@ export default function BatchCoverGeneratorModal({
       setError('请至少选择一个媒体库或合集')
       return
     }
+    const req = actionSlot.begin()
     cancelConfigLoads()
     const batch = consumeBatchConsent(selectedKeys, forceOverwriteManual)
     setForceOverwriteManual(batch.forceOverwriteManual)
@@ -242,14 +234,14 @@ export default function BatchCoverGeneratorModal({
     setBatchResult(null)
     try {
       if (defaultsDirty) {
-        const updated = await saveGlobalDefaults()
+        const updated = await saveGlobalDefaults(req.isCurrent)
         saved = true
-        if (!mountedRef.current) return
+        if (!req.isCurrent()) return
         onSaved?.(updated)
       }
-      const result = await apiAdapter.generateBatch(batch.request)
+      const result = await api.coverGenerator.generateBatch(batch.request)
       invalidateCoverTargetCaches()
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       setBatchResult(result)
       const summary = formatBatchResultSummary(result)
       if (result.Failed > 0) {
@@ -260,21 +252,21 @@ export default function BatchCoverGeneratorModal({
       onCompleted?.(result)
       // Reload config so thumbnails and status pills reflect the newly generated covers.
       const postBatchReq = configSlot.begin()
-      const fresh = await apiAdapter.getConfig(postBatchReq.signal).catch(() => {
-        if (mountedRef.current && postBatchReq.isCurrent()) {
+      const fresh = await api.coverGenerator.getConfig(postBatchReq.signal).catch(() => {
+        if (postBatchReq.isCurrent()) {
           setError('批量生成已完成，配置刷新失败，请重新加载')
         }
         return null
       })
-      if (fresh && mountedRef.current && postBatchReq.isCurrent()) {
+      if (fresh && postBatchReq.isCurrent()) {
         applyLoadedConfig(fresh, false)
       }
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       const reason = err instanceof Error ? err.message : '批量生成封面失败'
       setError(saved ? '默认配置已保存，批量生成失败：' + reason : reason)
     } finally {
-      if (mountedRef.current) {
+      if (req.isCurrent()) {
         setRunningBatch(false)
       }
     }

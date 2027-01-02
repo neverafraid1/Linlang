@@ -1,4 +1,5 @@
 import type { UserNotificationInfo } from '../api'
+import { parseLiveIntegerDraft } from '../lib/numericInput.js'
 import { parseCustomHeadersText, parseOutboundOrigin, parseOutboundUrl } from '../lib/outbound.js'
 
 export type NotificationChannel = 'webhooks' | 'telegram'
@@ -223,12 +224,6 @@ function telegramId(value: string, kind: 'chat' | 'topic'): string | undefined {
   return id.toString()
 }
 
-function boundedDecimal(value: string, min: number, max: number): number | undefined {
-  if (!/^[0-9]+$/.test(value)) return undefined
-  const parsed = Number(value)
-  return parsed >= min && parsed <= max ? parsed : undefined
-}
-
 type PayloadResult = { payload?: UserNotificationInfo; error?: string }
 
 function buildTelegramPayload(form: EditorFormState): PayloadResult {
@@ -252,16 +247,16 @@ function buildTelegramPayload(form: EditorFormState): PayloadResult {
   const messageThreadId = telegramId(topic, 'topic')
   if (topic && !messageThreadId) return { error: '话题 ID 必须为正的 64 位整数' }
 
-  const debounce = boundedDecimal(form.debounceSeconds, 5, 300)
-  if (debounce === undefined) return { error: '防抖静默时间必须为 5 到 300 之间的整数' }
-  const maxBatch = boundedDecimal(form.maxBatchSeconds, 15, 900)
-  if (maxBatch === undefined || maxBatch < debounce) {
+  const debounce = parseLiveIntegerDraft(form.debounceSeconds, 5, 300)
+  if (debounce === null) return { error: '防抖静默时间必须为 5 到 300 之间的整数' }
+  const maxBatch = parseLiveIntegerDraft(form.maxBatchSeconds, 15, 900)
+  if (maxBatch === null || maxBatch < debounce) {
     return { error: '单批最大等待时间必须为 15 到 900 之间的整数，且不能小于防抖静默时间' }
   }
-  const editWindow = boundedDecimal(form.editWindowMinutes, 0, 60)
-  if (editWindow === undefined) return { error: '原地编辑窗口必须为 0 到 60 之间的整数' }
-  const threshold = boundedDecimal(form.bulkDigestThreshold, 0, 50)
-  if (threshold === undefined || threshold === 1) return { error: '跨片折叠阈值必须为 0 或 2 到 50 之间的整数' }
+  const editWindow = parseLiveIntegerDraft(form.editWindowMinutes, 0, 60)
+  if (editWindow === null) return { error: '原地编辑窗口必须为 0 到 60 之间的整数' }
+  const threshold = parseLiveIntegerDraft(form.bulkDigestThreshold, 0, 50)
+  if (threshold === null || threshold === 1) return { error: '跨片折叠阈值必须为 0 或 2 到 50 之间的整数' }
 
   const payload: UserNotificationInfo = {
     NotifierKey: TELEGRAM_NOTIFIER_KEY,

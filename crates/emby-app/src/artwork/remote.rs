@@ -164,6 +164,7 @@ pub struct RemoteImages {
     remote_image_download_semaphore: Arc<tokio::sync::Semaphore>,
     image_http_client: Arc<ProxyHttpClientCache>,
     external_cache: Arc<ExternalArtworkCache>,
+    rendered_disk_budget: Arc<crate::workers::RenderedDiskCacheBudget>,
 }
 impl crate::runtime::ServiceFactory {
     pub fn remote_images(&self) -> RemoteImages {
@@ -178,6 +179,7 @@ impl crate::runtime::ServiceFactory {
             remote_image_download_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             image_http_client: Arc::new(ProxyHttpClientCache::new()),
             external_cache: Arc::default(),
+            rendered_disk_budget: Arc::clone(&self.rendered_disk_budget),
         }
     }
 }
@@ -191,6 +193,10 @@ impl ImageStoreContext for RemoteImages {
     }
 }
 impl RemoteImages {
+    pub fn rendered_disk_budget(&self) -> &Arc<crate::workers::RenderedDiskCacheBudget> {
+        &self.rendered_disk_budget
+    }
+
     pub fn try_claim_remote_image_download(&self, key: String) -> Option<InflightGuard<String>> {
         self.remote_image_download_pending.try_claim(key)
     }

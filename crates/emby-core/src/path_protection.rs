@@ -241,21 +241,6 @@ impl PathProtectionRegistry {
     }
 
     /// Returns `true` if `path` is covered by an active protection entry for
-    /// `library_id` (or unresolved `None` scope) other than `exclude_handle`.
-    pub fn has_other_protection_for(
-        &self,
-        library_id: Option<i64>,
-        path: &Path,
-        exclude_handle: Option<&PathProtectionHandle>,
-    ) -> bool {
-        self.has_other_protection_excluding(
-            library_id,
-            path,
-            exclude_handle.map_or(&[], std::slice::from_ref),
-        )
-    }
-
-    /// Returns `true` if `path` is covered by an active protection entry for
     /// `library_id` (or unresolved `None` scope) other than any handle in
     /// `exclude_handles`.
     pub fn has_other_protection_excluding(
@@ -270,20 +255,6 @@ impl PathProtectionRegistry {
     /// Returns `true` if `path` is covered by another active rename **source**
     /// entry for `library_id` (or unresolved `None` scope), ignoring destination
     /// paths and non-source handoff guards.
-    pub fn has_other_source_protection_excluding(
-        &self,
-        library_id: Option<i64>,
-        path: &Path,
-        exclude_handles: &[PathProtectionHandle],
-    ) -> bool {
-        self.has_other_source_protection_excluding_at(
-            library_id,
-            path,
-            exclude_handles,
-            Instant::now(),
-        )
-    }
-
     pub fn has_other_source_protection_excluding_at(
         &self,
         library_id: Option<i64>,
@@ -402,16 +373,19 @@ mod tests {
         assert_eq!(own.id(), peer.id());
         assert!(shared.is_protected(1, &path));
         assert_eq!(view.active_count(), 2);
-        assert!(view.has_other_protection_for(Some(1), &path, Some(&own)));
-        assert!(!view.has_other_source_protection_excluding(
+        let now = Instant::now();
+        assert!(view.has_other_protection_excluding(Some(1), &path, std::slice::from_ref(&own)));
+        assert!(!view.has_other_source_protection_excluding_at(
             Some(1),
             &path,
-            std::slice::from_ref(&own)
+            std::slice::from_ref(&own),
+            now,
         ));
-        assert!(view.has_other_source_protection_excluding(
+        assert!(view.has_other_source_protection_excluding_at(
             None,
             &path,
-            std::slice::from_ref(&peer)
+            std::slice::from_ref(&peer),
+            now,
         ));
         drop(own);
         assert!(view.has_any_for_library(1));
@@ -483,25 +457,29 @@ mod tests {
         let foreign = PathProtectionHandle::from(other_registry.protect_path(Some(1), b.clone()));
 
         // Only h1 protects B -> excluding h1 returns false, while a foreign handle does not exclude h1.
-        assert!(!registry.has_other_protection_for(Some(1), &b, Some(&h1)));
-        assert!(registry.has_other_protection_for(Some(1), &b, Some(&foreign)));
-        assert!(registry.has_other_protection_for(Some(1), &b, None));
+        assert!(!registry.has_other_protection_excluding(Some(1), &b, std::slice::from_ref(&h1)));
+        assert!(registry.has_other_protection_excluding(
+            Some(1),
+            &b,
+            std::slice::from_ref(&foreign)
+        ));
+        assert!(registry.has_other_protection_excluding(Some(1), &b, &[]));
 
-        // Adding h2 (B -> C) makes has_other_protection_for(B, exclude h1) return true.
+        // Adding h2 (B -> C) makes has_other_protection_excluding(B, &[h1]) return true.
         let h2 = PathProtectionHandle::from(registry.protect_pair(Some(1), b.clone(), c));
-        assert!(registry.has_other_protection_for(Some(1), &b, Some(&h1)));
-        assert!(registry.has_other_protection_for(None, &b, Some(&h1)));
-        assert!(!registry.has_other_protection_for(Some(2), &b, Some(&h1)));
+        assert!(registry.has_other_protection_excluding(Some(1), &b, std::slice::from_ref(&h1)));
+        assert!(registry.has_other_protection_excluding(None, &b, std::slice::from_ref(&h1)));
+        assert!(!registry.has_other_protection_excluding(Some(2), &b, std::slice::from_ref(&h1)));
         assert!(!registry.has_other_protection_excluding(Some(1), &b, &[h1.clone(), h2.clone()]));
 
         // Unresolved (None) protection also counts as another protection for any library.
         let unresolved = PathProtectionHandle::from(registry.protect_path(None, b.clone()));
         assert!(registry.has_other_protection_excluding(Some(1), &b, &[h1.clone(), h2.clone()]));
-        assert!(registry.has_other_protection_for(Some(99), &b, None));
+        assert!(registry.has_other_protection_excluding(Some(99), &b, &[]));
 
         drop(unresolved);
         drop(h2);
-        assert!(!registry.has_other_protection_for(Some(1), &b, Some(&h1)));
+        assert!(!registry.has_other_protection_excluding(Some(1), &b, std::slice::from_ref(&h1)));
         drop(h1);
         assert!(registry.is_empty());
     }

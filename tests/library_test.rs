@@ -1244,14 +1244,31 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
             .any(|c| c["MarkerType"] == "CreditsStart")
     );
 
-    // 3. update_strm_target + merge_intro_markers write typed columns and NEVER pollute extra_data
-    emby_db::repo::items::update_strm_target(
+    // 3. ScanUpdate new_target + merge_intro_markers write typed columns and NEVER pollute extra_data
+    let item_row = emby_db::repo::items::get_by_id(&pool, item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut item_scan = emby_db::repo::items::get_scanner_items_by_paths(
         &pool,
-        item_id,
-        "https://cdn.example.invalid/stream.mkv",
+        item_row.library_id,
+        &[item_row.path.unwrap()],
     )
     .await
+    .unwrap()
+    .pop()
     .unwrap();
+    item_scan
+        .apply_scan(
+            &pool,
+            emby_db::repo::items::ScanUpdate {
+                new_target: Some("https://cdn.example.invalid/stream.mkv".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
     let (version_extra, strm_target, intro_start_ticks): (
         serde_json::Value,
         Option<String>,
@@ -1558,22 +1575,42 @@ async fn test_xhigh_review_regressions() {
     assert_eq!(tag_body["TotalRecordCount"], 1);
     assert_eq!(tag_body["Items"][0]["Id"], ep1_pub.to_string());
 
-    // 2. update_tv_episode_structure preserves LockData & never copies StrmTarget to media_entities
-    emby_db::repo::items::update_strm_target(&pool, ep1_id, "https://cdn.example.invalid/ep1.mkv")
+    // 2. ScanUpdate episode reconcile preserves LockData & never copies StrmTarget to media_entities
+    let ep1_row = emby_db::repo::items::get_by_id(&pool, ep1_id)
         .await
+        .unwrap()
         .unwrap();
-    emby_db::repo::items::update_tv_episode_structure(
+    let mut ep1_scan = emby_db::repo::items::get_scanner_items_by_paths(
         &pool,
-        ep1_id,
-        season_id,
-        series_id,
-        season_id,
-        Some(1),
-        Some(1),
-        &serde_json::json!({ "SeriesName": "更新后的剧名", "SeasonName": "Season 1" }),
+        tv_lib_id,
+        &[ep1_row.path.unwrap()],
     )
     .await
+    .unwrap()
+    .pop()
     .unwrap();
+    ep1_scan
+        .apply_scan(
+            &pool,
+            emby_db::repo::items::ScanUpdate {
+                new_target: Some("https://cdn.example.invalid/ep1.mkv".into()),
+                episode: Some(emby_db::repo::items::ScannedEpisode {
+                    series_id,
+                    season_id,
+                    index_number: Some(1),
+                    index_number_end: None,
+                    parent_index_number: Some(1),
+                    managed_extra_patch: serde_json::json!({
+                        "SeriesName": "更新后的剧名",
+                        "SeasonName": "Season 1"
+                    }),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
     let (entity_extra, entity_is_locked): (serde_json::Value, bool) = sqlx::query_as(
         "SELECT e.extra_data, e.is_locked FROM media_entities e JOIN media_versions v ON v.entity_id = e.id WHERE v.id = $1",
     )
@@ -1644,7 +1681,7 @@ async fn test_xhigh_review_regressions() {
     .unwrap();
     let movie1_pub = movie1_id;
 
-    emby_db::repo::items::invalidate_media_info_for_version(&pool, movie1_id)
+    emby_db::repo::items::replace_media_content(&pool, movie1_id, None)
         .await
         .unwrap();
     let invalidated = emby_db::repo::items::get_by_id(&pool, movie1_id)
@@ -1972,13 +2009,26 @@ async fn test_stage4_consolidation_regressions() {
     )
     .await
     .unwrap();
-    emby_db::repo::items::update_strm_target(
+    let mut movie_scan = emby_db::repo::items::get_scanner_items_by_paths(
         &pool,
-        movie_id,
-        "https://cdn.example.invalid/stage4.mp4",
+        movie_row.library_id,
+        &[movie_row.path.clone().unwrap()],
     )
     .await
+    .unwrap()
+    .pop()
     .unwrap();
+    movie_scan
+        .apply_scan(
+            &pool,
+            emby_db::repo::items::ScanUpdate {
+                new_target: Some("https://cdn.example.invalid/stage4.mp4".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
 
     let (is_locked, tmdb_col_id, entity_extra): (bool, Option<String>, serde_json::Value) =
         sqlx::query_as(

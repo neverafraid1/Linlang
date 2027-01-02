@@ -65,16 +65,6 @@ fn validate_list(values: &[String], field: &'static str) -> Result<(), ArchiveCo
 
 // Serde can accept positional arrays for nested structs, and silently fills
 // missing Option fields with None. An omitted episode range would widen a rule.
-fn decode<T: serde::de::DeserializeOwned + Serialize>(raw: &str) -> Result<T, ArchiveConfigError> {
-    let config: T = serde_json::from_str(raw)?;
-    validate_number_tokens(raw, false)?;
-    let original: Value = serde_json::from_str(raw)?;
-    if !lossless(&original, &serde_json::to_value(&config)?) {
-        return Err(Invalid("incomplete or noncanonical persisted object"));
-    }
-    Ok(config)
-}
-
 fn decode_value<T: serde::de::DeserializeOwned + Serialize>(
     value: &Value,
 ) -> Result<T, ArchiveConfigError> {
@@ -193,15 +183,6 @@ fn lossless(input: &Value, encoded: &Value) -> bool {
 macro_rules! persisted_config {
     ($($ty:ty),+) => {$(
         impl $ty {
-            pub fn parse_persisted(raw: Option<&str>) -> Result<Self, ArchiveConfigError> {
-                let config = match raw {
-                    None => Self::default(),
-                    Some(raw) => decode(raw)?,
-                };
-                config.validate()?;
-                Ok(config)
-            }
-
             pub fn parse_persisted_value(value: &Value) -> Result<Self, ArchiveConfigError> {
                 let config: Self = decode_value(value)?;
                 config.validate()?;
@@ -214,6 +195,7 @@ macro_rules! persisted_config {
 persisted_config!(
     ArchiveFilterConfig,
     ArchiveWashConfig,
+    ArchiveDisposalConfig,
     ArchiveQualityProfileConfig,
     ArchiveNamingRuleConfig
 );
@@ -403,24 +385,6 @@ impl ArchiveDisposalConfig {
             lower_quality_source_disposal: source.clone(),
             hard_reject_source_disposal: source,
         }
-    }
-
-    pub fn parse_persisted(
-        raw: Option<&str>,
-        recycle_path: &str,
-    ) -> Result<Self, ArchiveConfigError> {
-        let config = match raw {
-            None => Self::recycle_dir(recycle_path),
-            Some(raw) => decode(raw)?,
-        };
-        config.validate()?;
-        Ok(config)
-    }
-
-    pub fn parse_persisted_value(value: &Value) -> Result<Self, ArchiveConfigError> {
-        let config: Self = decode_value(value)?;
-        config.validate()?;
-        Ok(config)
     }
 
     pub fn validate(&self) -> Result<(), ArchiveConfigError> {
@@ -956,12 +920,20 @@ mod tests {
     #[test]
     fn only_absent_settings_default() {
         let default = ArchiveFilterConfig::default();
-        assert_eq!(ArchiveFilterConfig::parse_persisted(None).unwrap(), default);
-        let mut json = serde_json::to_value(default).unwrap();
+        let mut json = serde_json::to_value(&default).unwrap();
+        assert_eq!(
+            ArchiveFilterConfig::parse_persisted_value(&json).unwrap(),
+            default
+        );
         json["trigger_mode"] = "manual".into();
-        assert!(ArchiveFilterConfig::parse_persisted(Some(&json.to_string())).is_err());
-        for raw in ["null", "{}", "[]", "{broken"] {
-            assert!(ArchiveWashConfig::parse_persisted(Some(raw)).is_err());
+        assert!(ArchiveFilterConfig::parse_persisted_value(&json).is_err());
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!("broken"),
+        ] {
+            assert!(ArchiveWashConfig::parse_persisted_value(&bad).is_err());
         }
         let mut naming = serde_json::to_value(ArchiveNamingRuleConfig::default()).unwrap();
         naming["categories"]["tv"][0]["genre"] = 12.into();
@@ -978,17 +950,26 @@ mod tests {
     fn persisted_weights_accept_exact_integers_but_reject_precision_loss() {
         let mut profile = serde_json::to_value(ArchiveQualityProfileConfig::default()).unwrap();
         profile["dimensions"][0]["weight"] = 1.into();
-        assert!(ArchiveQualityProfileConfig::parse_persisted(Some(&profile.to_string())).is_ok());
+        assert!(ArchiveQualityProfileConfig::parse_persisted_value(&profile).is_ok());
         profile["dimensions"][0]["weight"] = 9_007_199_254_740_993_u64.into();
-        assert!(ArchiveQualityProfileConfig::parse_persisted(Some(&profile.to_string())).is_err());
+        assert!(ArchiveQualityProfileConfig::parse_persisted_value(&profile).is_err());
     }
 
     fn profile_with_score(token: &str) -> Result<ArchiveQualityProfileConfig, ArchiveConfigError> {
-        // Insert the token into raw JSON so the test never rounds it through Value.
-        let mut profile = serde_json::to_value(ArchiveQualityProfileConfig::default())?;
-        profile["dimensions"][0]["tiers"][0]["score"] = "SCORE".into();
-        let raw = profile.to_string().replace(r#""SCORE""#, token);
-        ArchiveQualityProfileConfig::parse_persisted(Some(&raw))
+        #[derive(Serialize, Deserialize)]
+        struct ProfileEnvelope {
+            profile: ArchiveQualityProfileConfig,
+        }
+        // Insert the token into raw JSON so request-field validation checks it before Value rounding.
+        let mut envelope = serde_json::json!({
+            "profile": ArchiveQualityProfileConfig::default(),
+        });
+        envelope["profile"]["dimensions"][0]["tiers"][0]["score"] = "SCORE".into();
+        let raw = envelope.to_string().replace(r#""SCORE""#, token);
+        let parsed: ProfileEnvelope = serde_json::from_str(&raw)?;
+        validate_config_fields(&raw, &parsed, &["profile"])?;
+        let value = serde_json::to_value(&parsed.profile)?;
+        ArchiveQualityProfileConfig::parse_persisted_value(&value)
     }
 
     #[test]
@@ -1024,29 +1005,36 @@ mod tests {
 
     #[test]
     fn numeric_validation_skips_escaped_json_strings() {
+        #[derive(Serialize)]
+        struct FilterEnvelope<'a> {
+            filter: &'a ArchiveFilterConfig,
+        }
         let mut filter = ArchiveFilterConfig::default();
         filter
             .ignore_keywords
             .push(r#"\"18446744073709551617 1e400""#.into());
-        let raw = serde_json::to_string(&filter).unwrap();
+        let envelope = FilterEnvelope { filter: &filter };
+        let raw = serde_json::to_string(&envelope).unwrap();
+        validate_config_fields(&raw, &envelope, &["filter"]).unwrap();
+        let value = serde_json::to_value(&filter).unwrap();
         assert_eq!(
-            ArchiveFilterConfig::parse_persisted(Some(&raw)).unwrap(),
+            ArchiveFilterConfig::parse_persisted_value(&value).unwrap(),
             filter
         );
     }
 
     #[test]
     fn persisted_disposal_rejects_positional_fields_and_invalid_retention() {
-        let cfg = ArchiveDisposalConfig::parse_persisted(None, "/recycle").unwrap();
+        let cfg = ArchiveDisposalConfig::recycle_dir("/recycle");
         let mut json = serde_json::to_value(&cfg).unwrap();
-        let load = |value: &serde_json::Value| {
-            ArchiveDisposalConfig::parse_persisted(Some(&value.to_string()), "/different")
-        };
-        assert_eq!(load(&json).unwrap(), cfg);
+        assert_eq!(
+            ArchiveDisposalConfig::parse_persisted_value(&json).unwrap(),
+            cfg
+        );
         json["replaced_old_disposal"]["recycle_dir"]["retention_days"] = 0.into();
-        assert!(load(&json).is_err());
+        assert!(ArchiveDisposalConfig::parse_persisted_value(&json).is_err());
         json["replaced_old_disposal"]["recycle_dir"] = serde_json::json!(["/recycle", 30]);
-        assert!(load(&json).is_err());
+        assert!(ArchiveDisposalConfig::parse_persisted_value(&json).is_err());
     }
 
     #[test]
@@ -1056,10 +1044,10 @@ mod tests {
             "match_title_or_pattern": {"literal":"Show"}, "from_season":1,
             "target_season":2, "episode_offset":5, "target_provider_id":null
         }}]);
-        assert!(ArchiveNamingRuleConfig::parse_persisted(Some(&json.to_string())).is_err());
+        assert!(ArchiveNamingRuleConfig::parse_persisted_value(&json).is_err());
         json["rewrite_rules"][0]["season_episode_offset"]["episode_range"] =
             serde_json::Value::Null;
-        assert!(ArchiveNamingRuleConfig::parse_persisted(Some(&json.to_string())).is_ok());
+        assert!(ArchiveNamingRuleConfig::parse_persisted_value(&json).is_ok());
     }
 
     #[test]
@@ -1164,9 +1152,9 @@ mod tests {
             ]
         );
         assert_eq!((profile.size_weight, profile.max_size_bonus), (0.15, 1.5));
-        let json = serde_json::to_string(&profile).unwrap();
+        let json = serde_json::to_value(&profile).unwrap();
         assert_eq!(
-            ArchiveQualityProfileConfig::parse_persisted(Some(&json)).unwrap(),
+            ArchiveQualityProfileConfig::parse_persisted_value(&json).unwrap(),
             profile
         );
         let naming = ArchiveNamingRuleConfig::default();

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, subscribeAdminEvents, type BaseItem, type RemoteSearchResult } from '../../api'
 import { identificationReview, metadataRefreshResult } from '../../lib/identification'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 import { useFeedback } from '../Feedback'
 import { identificationConfirmation } from './IdentificationReview'
 import { matchesSearchProvider } from './searchProviders'
@@ -31,8 +32,8 @@ export function useItemIdentification({
   const [scrapeError, setScrapeError] = useState('')
   const [searchResults, setSearchResults] = useState<RemoteSearchResult[]>([])
   const [searchPage, setSearchPage] = useState(0)
-  const searchSeqRef = useRef(0)
-  const searchRead = useRef<AbortController | null>(null)
+  const searchSlot = useRequestSlot(itemId)
+  const lifeSlot = useRequestSlot(itemId)
   const seriesLookup = useRef<string | null>(null)
   const searchEdited = useRef(false)
   const [searching, setSearching] = useState(false)
@@ -41,7 +42,6 @@ export function useItemIdentification({
   const [searchYear, setSearchYear] = useState('')
   const [manualIds, setManualIds] = useState<Record<string, string>>({})
   const [recursiveRefresh, setRecursiveRefresh] = useState(false)
-  const mounted = useRef(true)
   const notifyRefreshRef = useRef(notifyRefresh)
   const pendingRefreshRef = useRef<{
     submittedLabel: string
@@ -64,23 +64,18 @@ export function useItemIdentification({
     }
   }, [])
 
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      searchSeqRef.current++
-      searchRead.current?.abort()
-      clearPendingTimer()
-      const pending = pendingRefreshRef.current
-      pendingRefreshRef.current = null
-      pending?.releaseWait?.()
-    }
+  useLayoutEffect(() => () => {
+    clearPendingTimer()
+    const pending = pendingRefreshRef.current
+    pendingRefreshRef.current = null
+    pending?.releaseWait?.()
   }, [clearPendingTimer, itemId])
 
   useEffect(() => {
     if (!isAdmin || !itemId) return
+    const rev = lifeSlot.current()
     return subscribeAdminEvents(event => {
-      if (!mounted.current) return
+      if (!lifeSlot.isCurrent(rev)) return
       if (event.MessageType === 'AdminEventsReconnected') {
         if (pendingRefreshRef.current) {
           notifyRefreshRef.current()
@@ -106,14 +101,13 @@ export function useItemIdentification({
       pending?.releaseWait?.()
       notifyRefreshRef.current()
     })
-  }, [clearPendingTimer, isAdmin, itemId])
+  }, [clearPendingTimer, isAdmin, itemId, lifeSlot])
 
   const resetSearch = useCallback(() => {
-    searchSeqRef.current++
-    searchRead.current?.abort()
+    searchSlot.invalidate()
     setSearching(false)
     setSearchResults([])
-  }, [])
+  }, [searchSlot])
 
   useEffect(() => {
     setScrapeMsg('')
@@ -143,16 +137,17 @@ export function useItemIdentification({
     if (item.Type !== 'Episode' && item.Type !== 'Season') return
     if (searchEdited.current || !item.SeriesId || seriesLookup.current === item.SeriesId) return
     seriesLookup.current = item.SeriesId
-    const seq = searchSeqRef.current
+    const rev = searchSlot.current()
     void api.getItem(item.SeriesId, 'ProductionYear').then(series => {
-      if (!mounted.current || seq !== searchSeqRef.current) return
+      if (!searchSlot.isCurrent(rev)) return
       if (series.Name) setSearchName(series.Name)
       if (series.ProductionYear) setSearchYear(String(series.ProductionYear))
     }).catch(() => undefined)
-  }, [isAdmin, active, detailLoading, itemId, item?.Id, item?.Type, item?.SeriesId])
+  }, [isAdmin, active, detailLoading, itemId, item?.Id, item?.Type, item?.SeriesId, searchSlot])
 
   async function runAndWaitForRefresh(trigger: () => Promise<void>, mode: 'identify' | 'refresh') {
     if (!item) return
+    const rev = lifeSlot.current()
     clearPendingTimer()
     pendingRefreshRef.current?.releaseWait?.()
     const submitted = mode === 'identify' ? '识别请求已提交' : '刷新请求已提交'
@@ -176,7 +171,7 @@ export function useItemIdentification({
       }
       throw error
     }
-    if (!mounted.current) {
+    if (!lifeSlot.isCurrent(rev)) {
       onRefresh?.()
       return
     }
@@ -188,7 +183,7 @@ export function useItemIdentification({
     // Release the button spinner after 20s (e.g. locked/virtual-library no-op 204),
     // without unsubscribing adminEvents or blind-fetching stale data into viewCache.
     job.timer = window.setTimeout(() => {
-      if (!mounted.current || pendingRefreshRef.current !== job || job.settledByWs) return
+      if (!lifeSlot.isCurrent(rev) || pendingRefreshRef.current !== job || job.settledByWs) return
       job.timer = undefined
       job.releaseWait = undefined
       setScrapeMsg(`${submitted}，尚未收到后台刮削结果，请稍后查看。`)
@@ -198,13 +193,14 @@ export function useItemIdentification({
   }
 
   async function runScrape(trigger: () => Promise<void>, mode: 'refresh' | 'probe' | 'identify' = 'refresh') {
+    const rev = lifeSlot.current()
     setScraping(true)
     setScrapeMsg(mode === 'probe' ? '探测中，请稍候...' : '正在提交请求…')
     setScrapeError('')
     try {
       if (mode === 'probe') {
         await trigger()
-        if (!mounted.current) return
+        if (!lifeSlot.isCurrent(rev)) return
         setScrapeMsg('媒体探测完成')
         notifyRefresh()
       } else {
@@ -231,9 +227,7 @@ export function useItemIdentification({
   async function handleSearch() {
     if (!item || searching || !searchName.trim()) return
     searchEdited.current = true
-    const seq = ++searchSeqRef.current
-    const controller = new AbortController()
-    searchRead.current = controller
+    const req = searchSlot.begin()
     setSearchPage(0)
     setSearchResults([])
     setSearching(true)
@@ -247,9 +241,9 @@ export function useItemIdentification({
         year,
         item.Id,
         searchProvider || undefined,
-        controller.signal,
+        req.signal,
       )
-      if (!mounted.current || seq !== searchSeqRef.current) return
+      if (!req.isCurrent()) return
       setSearchResults(results)
       const matched = searchProvider
         ? results.filter(result => matchesSearchProvider(result, searchProvider))
@@ -262,10 +256,10 @@ export function useItemIdentification({
         )
       }
     } catch (e) {
-      if (!mounted.current || seq !== searchSeqRef.current) return
+      if (!req.isCurrent()) return
       setScrapeError(e instanceof Error ? e.message : '搜索失败')
     } finally {
-      if (mounted.current && seq === searchSeqRef.current) setSearching(false)
+      if (req.isCurrent()) setSearching(false)
     }
   }
 

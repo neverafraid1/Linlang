@@ -11,9 +11,10 @@ test('virtual episodes request only the selected series, kind and page for the s
     ParentIndexNumber: 2, IndexNumber: 8, PremiereDate: '2026-10-09T00:00:00.0000000Z',
   }
   try {
+    const auth = JSON.stringify({ token: 'test', userId: 'viewer', serverId: 'server', epoch: '1' })
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
-      value: { getItem: (key: string) => key === 'userId' ? 'viewer' : 'test' },
+      value: { getItem: (key: string) => (key === 'linlang-auth' ? auth : null) },
     })
     globalThis.fetch = async (path, init) => {
       const url = new URL(String(path), 'http://localhost')

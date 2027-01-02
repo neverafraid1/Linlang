@@ -450,64 +450,6 @@ fn movie_tvdb_metadata_enabled_from_options(lib_opts: &serde_json::Value) -> boo
             .any(|fetcher| fetcher.eq_ignore_ascii_case("TheTvDb"))
 }
 
-fn needs_image_scrape_with_remote_flag(
-    item_type: &str,
-    media_path: Option<&Path>,
-    image_tags: &serde_json::Value,
-    backdrop_image_tags: &serde_json::Value,
-    local_image_paths: &[PathBuf],
-    remote_primary_enabled: impl FnOnce() -> bool,
-) -> bool {
-    let has_primary = image_tags
-        .get("Primary")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|tag| !tag.is_empty());
-    if has_primary {
-        return has_empty_local_artwork_slot(
-            item_type,
-            media_path,
-            image_tags,
-            backdrop_image_tags,
-            local_image_paths,
-        );
-    }
-    if !local_image_paths.is_empty() {
-        return true;
-    }
-    remote_primary_enabled()
-}
-
-fn needs_tvdb_crosswalk_with_flag(
-    item_type: &str,
-    provider_ids: &serde_json::Value,
-    tvdb_available: bool,
-    movie_tvdb_enabled: impl FnOnce() -> bool,
-) -> bool {
-    if !tvdb_available || !item_type.eq_ignore_ascii_case("Movie") {
-        return false;
-    }
-    let Some(provider_ids) = provider_ids.as_object() else {
-        return false;
-    };
-    if provider_ids
-        .get("Tvdb")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| !id.trim().is_empty())
-    {
-        return false;
-    }
-    let has_stable_identity = ["Tmdb", "Imdb"].iter().any(|provider| {
-        provider_ids
-            .get(*provider)
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty())
-    });
-    if !has_stable_identity {
-        return false;
-    }
-    movie_tvdb_enabled()
-}
-
 /// Library-scoped scrape plan validated once per scan/job, pre-building the
 /// five canonical [`crate::scraper::ScrapeOptions`] variants and O(1) decision
 /// flags used by scan planning and post-scan enrichment.
@@ -597,10 +539,6 @@ impl LibraryScrapePlan {
         self.series_reads_local_metadata
     }
 
-    pub fn movie_tvdb_crosswalk_enabled(&self) -> bool {
-        self.movie_tvdb_crosswalk
-    }
-
     pub fn remote_primary_enabled(&self, item_type: &str) -> bool {
         if item_type.eq_ignore_ascii_case("Movie") {
             self.movie_remote_primary
@@ -649,21 +587,6 @@ impl LibraryScrapePlan {
         }
     }
 
-    pub fn item_needs_image_scrape(
-        &self,
-        item_type: &str,
-        image_tags: &serde_json::Value,
-        local_image_paths: &[PathBuf],
-    ) -> bool {
-        self.item_needs_image_scrape_with_backdrops(
-            item_type,
-            None,
-            image_tags,
-            &serde_json::Value::Null,
-            local_image_paths,
-        )
-    }
-
     pub fn item_needs_image_scrape_with_backdrops(
         &self,
         item_type: &str,
@@ -672,14 +595,20 @@ impl LibraryScrapePlan {
         backdrop_image_tags: &serde_json::Value,
         local_image_paths: &[PathBuf],
     ) -> bool {
-        needs_image_scrape_with_remote_flag(
-            item_type,
-            media_path,
-            image_tags,
-            backdrop_image_tags,
-            local_image_paths,
-            || self.remote_primary_enabled(item_type),
-        )
+        let has_primary = image_tags
+            .get("Primary")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|tag| !tag.is_empty());
+        if has_primary {
+            return has_empty_local_artwork_slot(
+                item_type,
+                media_path,
+                image_tags,
+                backdrop_image_tags,
+                local_image_paths,
+            );
+        }
+        !local_image_paths.is_empty() || self.remote_primary_enabled(item_type)
     }
 
     pub fn item_needs_tvdb_crosswalk(
@@ -688,72 +617,47 @@ impl LibraryScrapePlan {
         provider_ids: &serde_json::Value,
         tvdb_available: bool,
     ) -> bool {
-        needs_tvdb_crosswalk_with_flag(item_type, provider_ids, tvdb_available, || {
-            self.movie_tvdb_crosswalk
+        if !tvdb_available || !self.movie_tvdb_crosswalk || !item_type.eq_ignore_ascii_case("Movie")
+        {
+            return false;
+        }
+        let Some(provider_ids) = provider_ids.as_object() else {
+            return false;
+        };
+        if provider_ids
+            .get("Tvdb")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            return false;
+        }
+        ["Tmdb", "Imdb"].iter().any(|provider| {
+            provider_ids
+                .get(*provider)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
         })
     }
 }
 
 #[cfg(test)]
-pub fn item_needs_image_scrape(
-    item_type: &str,
-    image_tags: &serde_json::Value,
-    lib_opts: &serde_json::Value,
-    local_image_paths: &[PathBuf],
-) -> bool {
-    item_needs_image_scrape_with_backdrops(
-        item_type,
-        None,
-        image_tags,
-        &serde_json::Value::Null,
-        lib_opts,
-        local_image_paths,
-    )
-}
-
-pub fn item_needs_image_scrape_with_backdrops(
-    item_type: &str,
-    media_path: Option<&Path>,
-    image_tags: &serde_json::Value,
-    backdrop_image_tags: &serde_json::Value,
-    lib_opts: &serde_json::Value,
-    local_image_paths: &[PathBuf],
-) -> bool {
-    needs_image_scrape_with_remote_flag(
-        item_type,
-        media_path,
-        image_tags,
-        backdrop_image_tags,
-        local_image_paths,
-        || {
-            if crate::scraper::matching_type_options(lib_opts, item_type).is_none() {
-                return false;
-            }
-            // Delegate directly to `ScrapeOptions` so partial `ImageOptions` overrides
-            // (e.g. customizing only Backdrop limits) follow the exact same rule as
-            // `scrape_item_full`: unlisted image types retain their Emby defaults, and
-            // only an explicit `Primary` entry with `Limit: 0` disables poster scraping.
-            let scrape_opts =
-                crate::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
-            remote_primary_image_enabled(true, &scrape_opts)
-        },
-    )
-}
-
-pub fn item_needs_tvdb_crosswalk(
-    item_type: &str,
-    provider_ids: &serde_json::Value,
-    lib_opts: &serde_json::Value,
-    tvdb_available: bool,
-) -> bool {
-    needs_tvdb_crosswalk_with_flag(item_type, provider_ids, tvdb_available, || {
-        movie_tvdb_metadata_enabled_from_options(lib_opts)
-    })
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_needs_primary(
+        plan: &LibraryScrapePlan,
+        item_type: &str,
+        image_tags: &serde_json::Value,
+    ) -> bool {
+        plan.item_needs_image_scrape_with_backdrops(
+            item_type,
+            None,
+            image_tags,
+            &serde_json::Value::Null,
+            &[],
+        )
+    }
+
     #[test]
     fn missing_configured_primary_image_is_requeued() {
         let options = serde_json::json!({
@@ -764,46 +668,38 @@ mod tests {
                 "ImageOptions": [{"Type": "Primary", "Limit": 1}]
             }]
         });
+        let plan = LibraryScrapePlan::from_library_options(&options).unwrap();
 
-        assert!(item_needs_image_scrape(
-            "Movie",
-            &serde_json::json!({}),
-            &options,
-            &[],
-        ));
-        assert!(!item_needs_image_scrape(
+        assert!(plan_needs_primary(&plan, "Movie", &serde_json::json!({})));
+        assert!(!plan_needs_primary(
+            &plan,
             "Movie",
             &serde_json::json!({"Primary": "existing-tag"}),
-            &options,
-            &[],
         ));
         // Even when Primary exists, a full scan notices missing non-Primary local
         // artwork slots (e.g. fanart.jpg / clearlogo.png) without overwriting existing slots.
-        assert!(item_needs_image_scrape_with_backdrops(
+        assert!(plan.item_needs_image_scrape_with_backdrops(
             "Movie",
             Some(Path::new("/media/movies/Inception/Inception.mkv")),
             &serde_json::json!({"Primary": "existing-tag"}),
             &serde_json::json!([]),
-            &options,
             &[PathBuf::from("/media/movies/Inception/fanart.jpg")],
         ));
-        assert!(!item_needs_image_scrape_with_backdrops(
+        assert!(!plan.item_needs_image_scrape_with_backdrops(
             "Movie",
             Some(Path::new("/media/movies/Inception/Inception.mkv")),
             &serde_json::json!({"Primary": "existing-tag", "Logo": "logo-tag"}),
             &serde_json::json!(["backdrop-tag"]),
-            &options,
             &[
                 PathBuf::from("/media/movies/Inception/fanart.jpg"),
                 PathBuf::from("/media/movies/Inception/clearlogo.png"),
             ],
         ));
-        assert!(item_needs_image_scrape_with_backdrops(
+        assert!(plan.item_needs_image_scrape_with_backdrops(
             "Movie",
             Some(Path::new("/media/movies/Inception/Inception.mkv")),
             &serde_json::json!({"Primary": "existing-tag"}),
             &serde_json::json!(["backdrop-tag"]),
-            &options,
             &[
                 PathBuf::from("/media/movies/Inception/fanart.jpg"),
                 PathBuf::from("/media/movies/Inception/clearlogo.png"),
@@ -840,12 +736,8 @@ mod tests {
             }]
         });
 
-        assert!(item_needs_image_scrape(
-            "Movie",
-            &serde_json::json!({}),
-            &options,
-            &[],
-        ));
+        let plan = LibraryScrapePlan::from_library_options(&options).unwrap();
+        assert!(plan_needs_primary(&plan, "Movie", &serde_json::json!({})));
     }
 
     #[test]
@@ -859,12 +751,8 @@ mod tests {
             }]
         });
 
-        assert!(item_needs_image_scrape(
-            "Movie",
-            &serde_json::json!({}),
-            &options,
-            &[],
-        ));
+        let plan = LibraryScrapePlan::from_library_options(&options).unwrap();
+        assert!(plan_needs_primary(&plan, "Movie", &serde_json::json!({})));
     }
 
     #[test]
@@ -877,12 +765,8 @@ mod tests {
             }]
         });
 
-        assert!(!item_needs_image_scrape(
-            "Movie",
-            &serde_json::json!({}),
-            &options,
-            &[],
-        ));
+        let plan = LibraryScrapePlan::from_library_options(&options).unwrap();
+        assert!(!plan_needs_primary(&plan, "Movie", &serde_json::json!({})));
     }
 
     #[test]
@@ -899,12 +783,8 @@ mod tests {
         let scrape_options = crate::scraper::ScrapeOptions::from_library_options(&options, "Movie");
         assert!(scrape_options.image_fetchers_configured);
         assert!(scrape_options.image_fetcher_order.is_empty());
-        assert!(!item_needs_image_scrape(
-            "Movie",
-            &serde_json::json!({}),
-            &options,
-            &[],
-        ));
+        let plan = LibraryScrapePlan::from_library_options(&options).unwrap();
+        assert!(!plan_needs_primary(&plan, "Movie", &serde_json::json!({})));
     }
 
     #[test]
@@ -1231,7 +1111,6 @@ mod tests {
             .unwrap()
             .with_scan_context("Movies & TV", true);
         assert!(!plan.series_reads_local_metadata());
-        assert!(!plan.movie_tvdb_crosswalk_enabled());
         assert!(plan.remote_primary_enabled("Movie"));
         assert!(!plan.remote_primary_enabled("Episode"));
 
@@ -1259,16 +1138,38 @@ mod tests {
         assert_eq!(boxset_opts.library_name.as_deref(), Some("Movies & TV"));
         assert!(!boxset_opts.defer_collection_sync);
 
-        for kind in ["Movie", "Series", "Season", "Episode", "Video", "BoxSet"] {
-            assert_eq!(
-                plan.item_needs_image_scrape(kind, &serde_json::json!({}), &[]),
-                item_needs_image_scrape(kind, &serde_json::json!({}), &opts, &[]),
-                "image scrape mismatch for {kind}"
+        assert!(!plan_needs_primary(
+            &plan,
+            "Episode",
+            &serde_json::json!({})
+        ));
+        for kind in ["Movie", "Series", "Season", "Video", "BoxSet"] {
+            assert!(
+                plan_needs_primary(&plan, kind, &serde_json::json!({})),
+                "expected default remote primary requirement for {kind}"
             );
         }
-        assert_eq!(
-            plan.item_needs_tvdb_crosswalk("Movie", &serde_json::json!({"Tmdb": "123"}), true,),
-            item_needs_tvdb_crosswalk("Movie", &serde_json::json!({"Tmdb": "123"}), &opts, true,)
-        );
+        assert!(!plan.item_needs_tvdb_crosswalk(
+            "Movie",
+            &serde_json::json!({"Tmdb": "123"}),
+            true,
+        ));
+
+        let tvdb_plan = LibraryScrapePlan::from_library_options(&serde_json::json!({})).unwrap();
+        assert!(tvdb_plan.item_needs_tvdb_crosswalk(
+            "Movie",
+            &serde_json::json!({"Tmdb": "123"}),
+            true,
+        ));
+        assert!(!tvdb_plan.item_needs_tvdb_crosswalk(
+            "Movie",
+            &serde_json::json!({"Tmdb": "123", "Tvdb": "456"}),
+            true,
+        ));
+        assert!(!tvdb_plan.item_needs_tvdb_crosswalk(
+            "Series",
+            &serde_json::json!({"Tmdb": "123"}),
+            true,
+        ));
     }
 }

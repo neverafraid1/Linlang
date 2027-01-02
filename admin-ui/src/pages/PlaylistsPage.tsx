@@ -5,7 +5,6 @@ import { selectedOnPage } from '../lib/paginatedQuery'
 import { pageAfterRemoval } from '../lib/pagination'
 import MediaPickerModal from '../components/MediaPickerModal'
 import MediaItemList from '../components/MediaItemList'
-import CreateNameDialog from '../components/CreateNameDialog'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
@@ -17,9 +16,8 @@ import { cn } from '../lib/utils'
 const PLAYLISTS_CACHE_KEY = 'page:playlists'
 
 export default function PlaylistsPage() {
-  const { confirmDelete, toast } = useFeedback()
+  const { confirmDelete, prompt, toast } = useFeedback()
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [showCreate, setShowCreate] = useState(false)
   const [addingToId, setAddingToId] = useState<string | null>(null)
   const {
     items: playlists, total: playlistTotal, page: playlistPage, loading, hasLoaded, error, setError, load: loadPage,
@@ -86,13 +84,29 @@ export default function PlaylistsPage() {
     loadItems(selected.Id, itemPage)
   }
 
+  async function handleCreate() {
+    const name = await prompt({
+      title: '新建播放列表',
+      label: '名称',
+      confirmLabel: '创建',
+    })
+    if (!name) return
+    try {
+      await api.createPlaylist(name)
+      toast.success('播放列表已创建')
+      loadPlaylists(playlistPage)
+    } catch (err) {
+      toast.exception(err, '创建失败')
+    }
+  }
+
   return (
     <div>
       <PageHeader
         title="播放列表"
         count={playlistTotal}
         actions={
-          <Button variant="primary" onClick={() => setShowCreate(true)}>
+          <Button variant="primary" onClick={() => void handleCreate()}>
             <Plus className="h-4 w-4" />
             新建播放列表
           </Button>
@@ -181,16 +195,6 @@ export default function PlaylistsPage() {
           )}
         </div>
       </div>
-
-      <CreateNameDialog
-        open={showCreate}
-        onClose={() => setShowCreate(false)}
-        title="新建播放列表"
-        label="名称"
-        successMessage="播放列表已创建"
-        create={api.createPlaylist}
-        onCreated={() => loadPlaylists(playlistPage)}
-      />
 
       {selected && addingToId === selected.Id && (
         <MediaPickerModal

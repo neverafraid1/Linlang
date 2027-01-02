@@ -1040,8 +1040,8 @@ mod decoupling_unit_tests {
         Ok(())
     }
 
-    #[test]
-    fn nfo_person_and_collection_survive_scrape_and_export() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn nfo_person_and_collection_survive_scrape_and_export() -> anyhow::Result<()> {
         let nfo = emby_scanner::nfo::parse_str(
             r#"<movie>
             <country>Japan</country><set><name>Collection</name><tmdbid>55</tmdbid></set>
@@ -1065,7 +1065,10 @@ mod decoupling_unit_tests {
         assert_eq!(person_id(&merged.actors[0]), "tmdb-person-42");
         assert_eq!(merged.actors[0].image_url.as_deref(), Some("profile.jpg"));
         let data = build_nfo_data(&merged, "Movie");
-        let xml = emby_scanner::nfo_writer::patch_nfo_xml(&data, None);
+        let tmp_dir = tempfile::tempdir()?;
+        let nfo_path = tmp_dir.path().join("movie.nfo");
+        emby_scanner::nfo_writer::write_nfo(&nfo_path, &data).await?;
+        let xml = tokio::fs::read_to_string(&nfo_path).await?;
         let parsed = emby_scanner::nfo::parse_str(&xml)?;
         assert_eq!(parsed.actors[0].provider_ids["Imdb"], "nm123");
         assert_eq!(parsed.actors[0].provider_ids["Tmdb"], "42");
@@ -2228,19 +2231,19 @@ mod decoupling_unit_tests {
     #[tokio::test]
     async fn compute_tag_uses_content_hash_and_detects_byte_changes() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
+        let roots = [dir.path().to_path_buf()];
         let file = dir.path().join("poster.jpg");
         tokio::fs::write(&file, b"not a picture").await?;
         assert!(
-            compute_tag(&file)
-                .await
+            compute_tag_blocking(&file, &roots)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
         );
         tokio::fs::write(&file, b"\xff\xd8\xffposter-bytes-v1").await?;
-        let tag = compute_tag(&file).await?.0;
+        let tag = compute_tag_blocking(&file, &roots)?.0;
         tokio::fs::write(&file, b"\xff\xd8\xffposter-bytes-v1").await?;
-        assert_eq!(tag, compute_tag(&file).await?.0);
+        assert_eq!(tag, compute_tag_blocking(&file, &roots)?.0);
         tokio::fs::write(&file, b"\xff\xd8\xffposter-bytes-v2").await?;
-        assert_ne!(tag, compute_tag(&file).await?.0);
+        assert_ne!(tag, compute_tag_blocking(&file, &roots)?.0);
         Ok(())
     }
 
@@ -2348,10 +2351,9 @@ mod decoupling_unit_tests {
             local_sidecar_only: true,
             ..Default::default()
         };
-        // With `local_sidecar_only = true`, `scrape_item_full` returns the
-        // `scrape_version` result directly without invoking `finish_scrape_attempt`
-        // (which would otherwise resolve/delete `metadata_scrape_queue` rows).
-        let err = scrape_item_full(
+        // With `local_sidecar_only = true`, `scrape_tracked` skips
+        // `settle_scrape_attempt` (never resolving/deleting `metadata_scrape_queue` rows).
+        let err = scrape_tracked(
             &pool,
             Path::new("."),
             &NoArtwork,
@@ -2368,8 +2370,17 @@ mod decoupling_unit_tests {
                 proxy_url: None,
                 options: &sidecar_opts,
             },
+            None,
+            ScrapeAdmission {
+                queue: QueueSettlement::Manual(None),
+                observed_version_path: None,
+                cancel: None,
+                shutdown: None,
+                catalog_written: Default::default(),
+            },
         )
         .await
+        .result
         .expect_err("closed pool fails initial row load");
         assert!(err.to_string().to_ascii_lowercase().contains("closed"));
         Ok(())
@@ -2516,7 +2527,10 @@ mod decoupling_unit_tests {
         // NFO writeback uses DB-locked values rather than rejected scraped
         // candidates and never serializes DB-only locks into <lockedfields>.
         let nfo_data = build_effective_nfo_data(&row, &scraped, &update, "Movie");
-        let fresh_xml = emby_scanner::nfo_writer::patch_nfo_xml(&nfo_data, None);
+        let tmp_dir = tempfile::tempdir()?;
+        let fresh_path = tmp_dir.path().join("fresh.nfo");
+        emby_scanner::nfo_writer::write_nfo(&fresh_path, &nfo_data).await?;
+        let fresh_xml = tokio::fs::read_to_string(&fresh_path).await?;
         assert!(!fresh_xml.contains("<lockedfields>"));
         let parsed = emby_scanner::nfo::parse_str(&fresh_xml)?;
         assert_eq!(parsed.title.as_deref(), Some("DB Locked Name"));
@@ -2539,7 +2553,10 @@ mod decoupling_unit_tests {
         // Existing disk NFO with no <lockedfields> keeps DB-locked values intact
         // and still does not gain a <lockedfields> tag.
         let existing_xml = "<movie><title>DB Locked Name</title><plot>DB Locked Overview</plot><tmdbid>111</tmdbid></movie>";
-        let patched = emby_scanner::nfo_writer::patch_nfo_xml(&nfo_data, Some(existing_xml));
+        let existing_path = tmp_dir.path().join("existing.nfo");
+        tokio::fs::write(&existing_path, existing_xml).await?;
+        emby_scanner::nfo_writer::write_nfo(&existing_path, &nfo_data).await?;
+        let patched = tokio::fs::read_to_string(&existing_path).await?;
         assert!(!patched.contains("<lockedfields>"));
         assert!(!patched.contains("Scraped Name"));
         assert!(!patched.contains("Scraped Overview"));

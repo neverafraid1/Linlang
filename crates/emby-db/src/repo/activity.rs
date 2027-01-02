@@ -15,7 +15,6 @@ use crate::{
     entities::activity_log::{Column as ActCol, Entity as ActivityLog, Model as ActivityModel},
     models::ActivityLogRow,
     orm::{MaintenanceConnection, orm_db, orm_err},
-    pool::execute_lock_free_maintenance,
     repo::pagination::derived_total_from_page,
 };
 
@@ -97,32 +96,6 @@ pub async fn insert_tx(
         user_id,
         None,
         item_id,
-        severity,
-        short_overview,
-        overview,
-    )
-    .await
-}
-
-/// Insert an activity entry for a user that has already been removed from
-/// `users`: preserves the stable numeric `activity_user_id` while writing
-/// `user_id = NULL` so the `activity_log_user_id_fkey` constraint is satisfied.
-pub async fn insert_for_deleted_user(
-    pool: &PgPool,
-    name: &str,
-    log_type: &str,
-    deleted_user_id: Uuid,
-    severity: &str,
-    short_overview: Option<&str>,
-    overview: Option<&str>,
-) -> DbResult<i64> {
-    insert_on(
-        &orm_db(pool),
-        name,
-        log_type,
-        None,
-        Some(deleted_user_id),
-        None,
         severity,
         short_overview,
         overview,
@@ -362,28 +335,6 @@ pub async fn should_run_lock_free_maintenance_op(
         .plan(&[op])
         .await?
         .needs(op))
-}
-
-/// Executes a single lock-free PostgreSQL maintenance statement outside any
-/// transaction block on a short-lived maintenance connection with OLTP
-/// 1-second slow-statement warnings suppressed (so background `ANALYZE` /
-/// `VACUUM` neither occupies a request-pool slot nor logs false-alarm OLTP
-/// warnings). Returns `Ok(true)` if executed, or `Ok(false)` if skipped because
-/// planner statistics were already fresh.
-pub async fn run_lock_free_maintenance_op(
-    pool: &PgPool,
-    op: LockFreeMaintenanceOp,
-) -> DbResult<bool> {
-    if !should_run_lock_free_maintenance_op(pool, op).await? {
-        return Ok(false);
-    }
-    if pool.is_closed() {
-        return Err(crate::DbError::InternalError(
-            "Maintenance pool closed".into(),
-        ));
-    }
-    execute_lock_free_maintenance(pool, op).await?;
-    Ok(true)
 }
 
 #[cfg(test)]

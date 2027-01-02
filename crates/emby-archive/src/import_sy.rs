@@ -1112,8 +1112,8 @@ mod tests {
             r#"{"release_group":[{"regex":"(?i)Bad","score":-500}]}"#,
         ] {
             let report = weights(raw).unwrap();
-            let json = serde_json::to_string(&report.profile).unwrap();
-            let profile = ArchiveQualityProfileConfig::parse_persisted(Some(&json)).unwrap();
+            let json = serde_json::to_value(&report.profile).unwrap();
+            let profile = ArchiveQualityProfileConfig::parse_persisted_value(&json).unwrap();
             for (filename, rejected) in [
                 ("Bad Boys.1995.1080p-GOOD.mkv", false),
                 ("Bad Boys.1995.1080p.mkv", false),

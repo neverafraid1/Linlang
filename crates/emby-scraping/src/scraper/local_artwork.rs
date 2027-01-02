@@ -501,22 +501,8 @@ pub(super) async fn write_artwork_copy(
 /// 计算图片文件的 tag
 const MAX_LOCAL_IMAGE_HASH_BYTES: u64 = 32 * 1024 * 1024;
 
-#[cfg(test)]
-pub(super) async fn compute_tag(path: &Path) -> io::Result<(String, u64)> {
-    let path = path.to_owned();
-    let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
-    bounded_read(LOCAL_READS.clone(), READ_DEADLINE, None, None, move || {
-        compute_tag_blocking(&path, &[root])
-    })
-    .await
-    .map_err(|err| match err {
-        MetadataError::IoError(error) => error,
-        other => io::Error::other(other),
-    })
-}
-
 // runtime-guard: allow-blocking(spawn_blocking-artwork-hashing)
-fn compute_tag_blocking(path: &Path, roots: &[PathBuf]) -> io::Result<(String, u64)> {
+pub(super) fn compute_tag_blocking(path: &Path, roots: &[PathBuf]) -> io::Result<(String, u64)> {
     use sha2::{Digest, Sha256};
     use std::hash::{DefaultHasher, Hash, Hasher};
     let (file, length) = open_artwork(path, roots)?;
@@ -635,8 +621,9 @@ mod tests {
         tokio::fs::write(&empty, b"").await?;
         tokio::fs::create_dir(&subdir).await?;
 
-        let Err(missing_err) = compute_tag(&missing).await else {
-            anyhow::bail!("missing sidecar must return NotFound from compute_tag");
+        let roots = [dir.path().to_path_buf()];
+        let Err(missing_err) = compute_tag_blocking(&missing, &roots) else {
+            anyhow::bail!("missing sidecar must return NotFound from compute_tag_blocking");
         };
         assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
         assert!(matches!(
@@ -644,8 +631,8 @@ mod tests {
             LocalImageErrorDisposition::Skip(_)
         ));
 
-        let Err(empty_err) = compute_tag(&empty).await else {
-            anyhow::bail!("empty sidecar must return InvalidData from compute_tag");
+        let Err(empty_err) = compute_tag_blocking(&empty, &roots) else {
+            anyhow::bail!("empty sidecar must return InvalidData from compute_tag_blocking");
         };
         assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidData);
         assert!(matches!(
@@ -653,8 +640,8 @@ mod tests {
             LocalImageErrorDisposition::Skip(_)
         ));
 
-        let Err(dir_err) = compute_tag(&subdir).await else {
-            anyhow::bail!("directory sidecar must return NotFound from compute_tag");
+        let Err(dir_err) = compute_tag_blocking(&subdir, &roots) else {
+            anyhow::bail!("directory sidecar must return NotFound from compute_tag_blocking");
         };
         assert_eq!(dir_err.kind(), std::io::ErrorKind::NotFound);
         assert!(matches!(

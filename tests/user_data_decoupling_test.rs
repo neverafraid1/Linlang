@@ -12,8 +12,8 @@ use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
 };
-use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full};
-use serde_json::json;
+use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,6 +23,87 @@ use uuid::Uuid;
 fn random_numeric_id(prefix: u32) -> String {
     let n = (Uuid::new_v4().as_u128() % 900_000 + 100_000) as u32;
     format!("{prefix}{n}")
+}
+
+async fn collection_item_ids(pool: &emby_db::PgPool, collection_id: i64) -> DbResult<Vec<i64>> {
+    emby_db::repo::items::query_ordered_version_ids(
+        pool,
+        &emby_db::repo::items::ItemQuery {
+            collection_id: Some(collection_id),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[derive(sqlx::FromRow)]
+struct RawPlaylistEntry {
+    entry_id: i64,
+    sort_order: i32,
+    content_id: i64,
+}
+
+async fn raw_playlist_entries(
+    pool: &emby_db::PgPool,
+    playlist_id: i64,
+) -> DbResult<Vec<RawPlaylistEntry>> {
+    sqlx::query_as::<_, RawPlaylistEntry>(
+        "SELECT entry_id, sort_order, content_id
+         FROM playlist_items
+         WHERE playlist_id = $1
+         ORDER BY sort_order ASC, entry_id ASC",
+    )
+    .bind(playlist_id)
+    .fetch_all(pool)
+    .await
+    .map_err(emby_db::DbError::from)
+}
+
+async fn observe_scrape_identity(
+    pool: &emby_db::PgPool,
+    version_id: i64,
+) -> DbResult<emby_db::repo::scrape_tracking::ObservedScrapeIdentity> {
+    let row = emby_db::repo::items::get_by_id(pool, version_id)
+        .await?
+        .ok_or_else(|| emby_db::DbError::NotFound(format!("Item {version_id} not found")))?;
+    emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&row)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_episode_structure_scan(
+    pool: &emby_db::PgPool,
+    library_id: i64,
+    path: &str,
+    series_id: i64,
+    season_id: i64,
+    index_number: Option<i32>,
+    parent_index_number: Option<i32>,
+    managed_extra_patch: Value,
+) -> DbResult<emby_db::repo::items::EpisodeStructureUpdate> {
+    let path_string = path.to_owned();
+    let mut scan_row =
+        emby_db::repo::items::get_scanner_items_by_paths(pool, library_id, &[path_string])
+            .await?
+            .pop()
+            .ok_or_else(|| emby_db::DbError::NotFound(format!("Scanner item {path} not found")))?;
+    let write = scan_row
+        .apply_scan(
+            pool,
+            emby_db::repo::items::ScanUpdate {
+                episode: Some(emby_db::repo::items::ScannedEpisode {
+                    series_id,
+                    season_id,
+                    index_number,
+                    index_number_end: None,
+                    parent_index_number,
+                    managed_extra_patch,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or_else(|| emby_db::DbError::Conflict(format!("Stale scan row for {path}")))?;
+    Ok(write.episode)
 }
 
 /// Offline directory rename (`绝命毒师/...` -> `绝命毒师 (2008)/...`):
@@ -169,12 +250,7 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
         .unwrap(),
         0
     );
-    assert!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(collection_item_ids(&pool, col_id).await.unwrap().is_empty());
     assert_eq!(
         emby_db::repo::playlists::get_visible_item_count_with_policy(
             &pool,
@@ -322,9 +398,7 @@ async fn offline_tv_directory_rename_preserves_series_season_episode_state_and_c
 
     // Collections & Playlists automatically reconnect to the renamed versions!
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap(),
+        collection_item_ids(&pool, col_id).await.unwrap(),
         vec![series2_id]
     );
     let restored_pl = emby_db::repo::playlists::get_visible_items_page_with_policy(
@@ -445,9 +519,7 @@ async fn movie_quality_upgrade_and_cross_library_preserve_user_state_collections
     assert!(ud_4k.is_favorite);
 
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap(),
+        collection_item_ids(&pool, col_id).await.unwrap(),
         vec![id_4k]
     );
     let query = emby_db::repo::items::ItemQuery {
@@ -581,16 +653,11 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
     assert_eq!(promoted.playback_position_ticks, 12_345_678);
     assert!(promoted.is_favorite);
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap(),
+        collection_item_ids(&pool, col_id).await.unwrap(),
         vec![m1_id]
     );
     assert_eq!(
-        emby_db::repo::playlists::get_items(&pool, pl_id)
-            .await
-            .unwrap()[0]
-            .content_id,
+        raw_playlist_entries(&pool, pl_id).await.unwrap()[0].content_id,
         crate::common::content_for_alias(&pool, &format!("movie:tmdb:{tmdb_watch_first}")).await
     );
 
@@ -750,8 +817,10 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
 -> DbResult<()> {
     use emby_db::repo::{
         collections,
-        items::{self, AttachCanonicalOutcome, MediaItemUpdate, MergeVersionsResult},
-        libraries, playlists, playstate, users,
+        items::{self, MediaItemUpdate, MergeVersionsResult},
+        libraries, playlists, playstate,
+        scrape_tracking::ScrapeAttachOutcome,
+        users,
     };
 
     let pool = test_pool().await;
@@ -785,25 +854,23 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     .await?;
 
     assert_eq!(
-        items::apply_manual_identification(&pool, primary, &new_ids).await?,
+        items::apply_manual_identification_with_transfer(&pool, primary, &new_ids)
+            .await?
+            .map(|o| (o.version_id, o.unlocked_descendant_ids)),
         Some((primary, vec![]))
     );
     assert!(playstate::get(&pool, user, primary).await?.is_none());
-    assert!(
-        collections::get_item_ids(&pool, old_collection)
-            .await?
-            .is_empty()
-    );
+    assert!(collection_item_ids(&pool, old_collection).await?.is_empty());
     movie.path = Some(format!("/media/{suffix}/original.mkv"));
     let original = items::insert(&pool, &movie).await?;
     let history = playstate::get(&pool, user, original).await?.unwrap();
     assert!(history.played && history.is_favorite);
     assert_eq!(
-        collections::get_item_ids(&pool, old_collection).await?,
+        collection_item_ids(&pool, old_collection).await?,
         vec![original]
     );
 
-    assert!(items::reset_provider_identity_for_version(&pool, primary).await?);
+    items::reset_metadata_fields_for_versions(&pool, &[primary]).await?;
     assert_eq!(
         items::get_provider_ids_for_version(&pool, primary).await?,
         Some(json!({}))
@@ -827,10 +894,19 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
         },
     )
     .await?;
-    assert_eq!(
-        items::canonical_hierarchy_version_id(&pool, primary).await?,
-        None
-    );
+    let hierarchy_version = async |id: i64| -> DbResult<Option<i64>> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT e.primary_version_id
+             FROM media_versions v
+             JOIN media_entities e ON e.id = v.entity_id
+             WHERE v.id = $1 AND v.is_synthetic AND e.type IN ('Series', 'Season')",
+        )
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(emby_db::DbError::from)
+    };
+    assert_eq!(hierarchy_version(primary).await?, None);
 
     // Only the provisional secondary's state should follow the manual merge.
     movie.path = Some(format!("/media/{suffix}/alternate.mkv"));
@@ -854,7 +930,7 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
         &[primary, secondary],
     )
     .await?;
-    let before = playlists::get_items(&pool, playlist).await?;
+    let before = raw_playlist_entries(&pool, playlist).await?;
     assert_eq!(before.len(), 2);
     assert_ne!(before[0].content_id, before[1].content_id);
     assert!(matches!(
@@ -872,7 +948,7 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     );
     assert_eq!(state.playback_position_ticks, 123_456);
     assert!(!state.is_favorite);
-    let after = playlists::get_items(&pool, playlist).await?;
+    let after = raw_playlist_entries(&pool, playlist).await?;
     assert_eq!(after.len(), before.len());
     for (old, new) in before.iter().zip(&after) {
         assert_eq!(new.entry_id, old.entry_id);
@@ -915,39 +991,45 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     series.name = "Duplicate".into();
     series.path = None;
     let duplicate = items::insert(&pool, &series).await?;
-    assert_eq!(
-        items::attach_version_to_existing_entity(
+    let observed_duplicate = observe_scrape_identity(&pool, duplicate).await?;
+    assert!(matches!(
+        MediaItemUpdate::attach_version_if_unchanged(
             &pool,
-            duplicate,
+            &observed_duplicate,
             target_entity,
             &json!({"Tmdb": random_numeric_id(844)}),
-            None
+            None,
         )
         .await?,
-        AttachCanonicalOutcome::TargetChanged
+        Some(ScrapeAttachOutcome::TargetChanged)
+    ));
+    assert_eq!(hierarchy_version(duplicate).await?, Some(duplicate));
+    assert!(matches!(
+        MediaItemUpdate::attach_version_if_unchanged(
+            &pool,
+            &observed_duplicate,
+            target_entity,
+            &ids,
+            None,
+        )
+        .await?,
+        Some(ScrapeAttachOutcome::Attached { version_id, .. }) if version_id == target
+    ));
+    assert_eq!(hierarchy_version(duplicate).await?, None);
+    assert_eq!(hierarchy_version(target).await?, Some(target));
+    assert!(
+        items::get_by_id_projected(&pool, target, items::MediaItemFields::BASIC)
+            .await?
+            .is_some_and(|r| r.is_locked())
     );
-    assert_eq!(
-        items::canonical_hierarchy_version_id(&pool, duplicate).await?,
-        Some(duplicate)
-    );
-    assert_eq!(
-        items::attach_version_to_existing_entity(&pool, duplicate, target_entity, &ids, None)
-            .await?,
-        AttachCanonicalOutcome::Attached(target)
-    );
-    assert_eq!(
-        items::canonical_hierarchy_version_id(&pool, duplicate).await?,
-        None
-    );
-    assert_eq!(
-        items::canonical_hierarchy_version_id(&pool, target).await?,
-        Some(target)
-    );
-    assert!(!items::reset_provider_identity_for_version(&pool, target).await?);
-    assert_eq!(
-        items::apply_manual_identification(&pool, target, &json!({"Tmdb": random_numeric_id(846)}))
-            .await?,
-        None
+    assert!(
+        items::apply_manual_identification_with_transfer(
+            &pool,
+            target,
+            &json!({"Tmdb": random_numeric_id(846)}),
+        )
+        .await?
+        .is_none()
     );
     // Merging a series into its indirect browse descendant would redirect
     // the intermediate folder back to its own child.
@@ -963,18 +1045,20 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     child.provider_ids = descendant_ids.clone();
     child.parent_id = Some(middle);
     let (child_id, child_entity, _) = items::insert_with_status(&pool, &child).await?;
+    let observed_ancestor = observe_scrape_identity(&pool, ancestor).await?;
     assert!(matches!(
-        items::attach_version_to_existing_entity(
+        MediaItemUpdate::attach_version_if_unchanged(
             &pool,
-            ancestor,
+            &observed_ancestor,
             child_entity,
             &descendant_ids,
-            None
+            None,
         )
         .await,
         Err(emby_db::DbError::Conflict(_))
     ));
-    let chain = items::get_ancestors(&pool, child_id).await?;
+    let chain =
+        items::get_ancestors_projected(&pool, child_id, items::MediaItemFields::default()).await?;
     assert_eq!(
         chain.iter().map(|row| row.id).collect::<Vec<_>>(),
         [middle, ancestor]
@@ -1173,11 +1257,15 @@ async fn spawn_tiny_png_server() -> (String, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn multi_version_scrape_deduplication_and_single_flight() {
+    let app = crate::common::TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let cache_dir = tempfile::tempdir().unwrap();
     let media_dir = tempfile::tempdir().unwrap();
     let (poster_url, server_handle) = spawn_tiny_png_server().await;
+    let mut service = app.state.scraping();
+    service.db = pool.clone();
+    service.cache_dir = cache_dir.path().to_owned();
 
     let tmdb_inception = random_numeric_id(61);
     let tmdb_interstellar = random_numeric_id(62);
@@ -1235,26 +1323,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     v1_in.source_group = Some(group.clone());
     let v1_id = emby_db::repo::items::insert(&pool, &v1_in).await.unwrap();
 
-    let out1 = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: v1_id,
-            name: "Inception",
-            year: Some(2010),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: v1_in.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let out1 = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: v1_id,
+                name: "Inception",
+                year: Some(2010),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: v1_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(matches!(out1, ScrapeOutcome::Updated { .. }));
     assert_eq!(provider.snapshot(), (1, 1, 1));
     let canonical_entity_id = emby_db::repo::items::get_by_id(&pool, v1_id)
@@ -1270,26 +1357,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     v2_in.source_group = Some(group.clone());
     let v2_id = emby_db::repo::items::insert(&pool, &v2_in).await.unwrap();
 
-    let out2 = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: v2_id,
-            name: "Inception",
-            year: Some(2010),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: v2_in.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let out2 = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: v2_id,
+                name: "Inception",
+                year: Some(2010),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: v2_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(out2, ScrapeOutcome::ReusedExisting);
     assert_eq!(
         provider.snapshot(),
@@ -1312,26 +1398,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     v3_in.source_group = Some(group.clone());
     let v3_id = emby_db::repo::items::insert(&pool, &v3_in).await.unwrap();
 
-    let out3 = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: v3_id,
-            name: "Interstellar",
-            year: Some(2014),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: v3_in.path.as_deref().map(Path::new),
-            nfo_path: Some(&nfo_path),
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let out3 = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: v3_id,
+                name: "Interstellar",
+                year: Some(2014),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: v3_in.path.as_deref().map(Path::new),
+                nfo_path: Some(&nfo_path),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(matches!(out3, ScrapeOutcome::Updated { .. }));
     let v3_entity = emby_db::repo::items::get_by_id(&pool, v3_id)
         .await
@@ -1351,26 +1436,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     ));
     let v4_id = emby_db::repo::items::insert(&pool, &v4_in).await.unwrap();
 
-    let out4 = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: v4_id,
-            name: "Inception",
-            year: Some(2010),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: v4_in.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let out4 = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: v4_id,
+                name: "Inception",
+                year: Some(2010),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: v4_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(out4, ScrapeOutcome::ReusedExisting);
     assert_eq!(
         provider.snapshot(),
@@ -1391,26 +1475,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     v5_in.path = Some(format!("/movies-other/{suffix}/Inception.2010.mkv"));
     let v5_id = emby_db::repo::items::insert(&pool, &v5_in).await.unwrap();
 
-    let out5 = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: v5_id,
-            name: "Inception",
-            year: Some(2010),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: v5_in.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let out5 = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: v5_id,
+                name: "Inception",
+                year: Some(2010),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: v5_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(out5, ScrapeOutcome::ReusedExisting);
     assert_eq!(
         provider.snapshot(),
@@ -1450,26 +1533,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     ep1_in.path = Some(format!("/tv/{suffix}/Show/S01/S01E01.1080p.mkv"));
     let ep1_id = emby_db::repo::items::insert(&pool, &ep1_in).await.unwrap();
 
-    let ep1_out = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: ep1_id,
-            name: "S01E01",
-            year: None,
-            item_type: "Episode",
-            sources: &sources,
-            media_path: ep1_in.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let ep1_out = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: ep1_id,
+                name: "S01E01",
+                year: None,
+                item_type: "Episode",
+                sources: &sources,
+                media_path: ep1_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(matches!(ep1_out, ScrapeOutcome::Updated { .. }));
     let ep1_entity = emby_db::repo::items::get_by_id(&pool, ep1_id)
         .await
@@ -1487,26 +1569,25 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     ep2_in.path = Some(format!("/tv-4k/{suffix}/Show/S01/S01E01.2160p.mkv"));
     let ep2_id = emby_db::repo::items::insert(&pool, &ep2_in).await.unwrap();
 
-    let ep2_out = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: ep2_id,
-            name: "S01E01",
-            year: None,
-            item_type: "Episode",
-            sources: &sources,
-            media_path: ep2_in.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scrape_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let ep2_out = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: ep2_id,
+                name: "S01E01",
+                year: None,
+                item_type: "Episode",
+                sources: &sources,
+                media_path: ep2_in.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scrape_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(ep2_out, ScrapeOutcome::ReusedExisting);
     assert_eq!(
         provider.snapshot(),
@@ -1537,10 +1618,7 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let p2_id = emby_db::repo::items::insert(&pool, &p2_in).await.unwrap();
 
     let (res_p1, res_p2) = tokio::join!(
-        scrape_item_full(
-            &pool,
-            cache_dir.path(),
-            &emby_app::artwork::ArtworkStore,
+        service.manual(
             emby_scraping::scraper::ScrapeRequest {
                 item_id: p1_id,
                 name: "Parallel Film",
@@ -1554,11 +1632,9 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
                 proxy_url: None,
                 options: &scrape_opts,
             },
+            None,
         ),
-        scrape_item_full(
-            &pool,
-            cache_dir.path(),
-            &emby_app::artwork::ArtworkStore,
+        service.manual(
             emby_scraping::scraper::ScrapeRequest {
                 item_id: p2_id,
                 name: "Parallel Film",
@@ -1572,6 +1648,7 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
                 proxy_url: None,
                 options: &scrape_opts,
             },
+            None,
         ),
     );
     let out_p1 = res_p1.unwrap();
@@ -1630,9 +1707,6 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
         lock_during_images: Some((pool.clone(), id, cancel, lock_all)),
         search_map: HashMap::from([("protected".into(), external.clone())]),
     };
-    let app = crate::common::TestApp::spawn().await;
-    let mut service = app.state.scraping();
-    service.cache_dir = cache_dir.path().to_owned();
     // A failed lookup can still import an on-disk poster. Only that attempt
     // should invalidate the catalog, and both attempts must report the error.
     let mut failed = empty_media_insert("Failed lookup".into(), "Movie", movie_lib);
@@ -1806,9 +1880,13 @@ async fn series_rename_lookup_reuses_existing_series_by_path_provider_and_year()
     .await
     .unwrap();
     let renamed_dir = format!("/tmp/series-lookup/{suffix}/Breaking Bad (2008) [tmdbid-{tmdb_bb}]");
-    emby_db::repo::items::update_version_path(&pool, unscraped_id, &renamed_dir)
-        .await
-        .unwrap();
+    emby_db::repo::items::MediaItemInsert::update_synthetic_version_path(
+        &pool,
+        unscraped_id,
+        &renamed_dir,
+    )
+    .await
+    .unwrap();
 
     // Match by exact folder path
     let by_path = emby_db::repo::items::find_synthetic_series_by_path(&pool, lib_id, &renamed_dir)
@@ -2058,10 +2136,7 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
         "Re-identified Series B Episode must NOT inherit Series A watch state or favorite"
     );
     assert!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap()
-            .is_empty(),
+        collection_item_ids(&pool, col_id).await.unwrap().is_empty(),
         "Series A collection membership must NOT migrate onto Series B"
     );
     assert_eq!(
@@ -2221,7 +2296,7 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
 
 /// Regression Suite 2 (#12, #13, #14, #23):
 /// - Dual-library same Movie/Series deduplicates Resume, count_resume_items, and global NextUp.
-/// - Restricted user's `get_recently_played_item_ids_for_user` picks the visible library's copy.
+/// - Restricted user's recently-played DatePlayed LATERAL query picks the visible library's copy.
 /// - Series/Season episode expansion yields 1 primary version per logical Episode (no multi-version dupes).
 /// - Moving a visible playlist item across an offline leading slot preserves offline slot order.
 #[tokio::test]
@@ -2333,17 +2408,27 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     emby_db::repo::playstate::mark_played(&pool, user_b_only, m_b_id, Utc::now())
         .await
         .unwrap();
-    let recent_for_b = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
+    let recent_for_b: Vec<i64> = emby_db::repo::items::query_items(
         &pool,
-        user_b_only,
-        None,
-        &[lib_b],
-        emby_db::repo::VisibilityPolicy::default(),
-        None,
-        10,
+        &emby_db::repo::items::ItemQuery {
+            user_id: Some(user_b_only),
+            library_ids: Some(vec![lib_b]),
+            is_played: Some(true),
+            sort_by: Some("DatePlayed".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            limit: Some(10),
+            fields: emby_db::repo::items::MediaItemFields::BASIC,
+            ..Default::default()
+        },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .items
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
     assert_eq!(
         recent_for_b,
         vec![m_b_id],
@@ -2351,17 +2436,29 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     );
 
     // A virtual library can include just the later copy of a visible movie.
-    let scoped = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
+    let scoped: Vec<i64> = emby_db::repo::items::query_items(
         &pool,
-        user_b_only,
-        Some("Movie"),
-        &[lib_a, lib_b],
-        emby_db::repo::VisibilityPolicy::default(),
-        Some(&[m_b_id]),
-        1,
+        &emby_db::repo::items::ItemQuery {
+            user_id: Some(user_b_only),
+            item_type: Some("Movie".into()),
+            library_ids: Some(vec![lib_a, lib_b]),
+            ids: Some(vec![m_b_id]),
+            is_played: Some(true),
+            sort_by: Some("DatePlayed".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            limit: Some(1),
+            fields: emby_db::repo::items::MediaItemFields::BASIC,
+            ..Default::default()
+        },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .items
+    .into_iter()
+    .map(|r| r.id)
+    .collect();
     assert_eq!(scoped, [m_b_id]);
 
     // 3. Global NextUp deduplication across libraries (#12) + Episode expansion dedup (#13)
@@ -2434,43 +2531,40 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     assert_eq!(next_up[0].index_number, Some(2));
 
     // Expanding Series/Season in Lib A must return 2 episodes (1 per logical Episode, not 3 versions!)
-    let expanded_series = emby_db::repo::items::get_episode_ids_by_series(&pool, &[series_ids[0]])
+    let targets = emby_db::repo::items::playlist_targets(&pool, &[series_ids[0], season_ids[0]])
         .await
         .unwrap();
     assert_eq!(
-        expanded_series
+        targets
             .get(&series_ids[0])
-            .map(Vec::len)
+            .map(|t| t.item_ids.len())
             .unwrap_or(0),
         2,
-        "get_episode_ids_by_series must emit 1 primary version per logical Episode"
+        "playlist_targets for Series must emit 1 primary version per logical Episode"
     );
-    let expanded_season = emby_db::repo::items::get_episode_ids_by_seasons(&pool, &[season_ids[0]])
-        .await
-        .unwrap();
     assert_eq!(
-        expanded_season
+        targets
             .get(&season_ids[0])
-            .map(Vec::len)
+            .map(|t| t.item_ids.len())
             .unwrap_or(0),
         2,
-        "get_episode_ids_by_seasons must emit 1 primary version per logical Episode"
+        "playlist_targets for Season must emit 1 primary version per logical Episode"
     );
 
-    let file = expanded_series[&series_ids[0]][0];
-    let targets =
+    let file = targets[&series_ids[0]].item_ids[0];
+    let file_targets =
         emby_db::repo::items::playlist_targets(&pool, &[series_ids[0], season_ids[0], file])
             .await
             .unwrap();
     assert_eq!(
-        targets[&series_ids[0]].item_ids,
-        expanded_series[&series_ids[0]]
+        file_targets[&series_ids[0]].item_ids,
+        targets[&series_ids[0]].item_ids
     );
     assert_eq!(
-        targets[&season_ids[0]].item_ids,
-        expanded_season[&season_ids[0]]
+        file_targets[&season_ids[0]].item_ids,
+        targets[&season_ids[0]].item_ids
     );
-    assert_eq!(targets[&file].item_ids, vec![file]);
+    assert_eq!(file_targets[&file].item_ids, vec![file]);
 
     // 4. Playlist move across leading offline entry (#14)
     let mut off_m = empty_media_insert("Offline X".into(), "Movie", lib_a);
@@ -2515,28 +2609,19 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
     );
 
     // Map visible reorder (move Visible A from visible index 0 -> visible index 1) onto persisted order
-    let all_entries = emby_db::repo::playlists::get_items(&pool, pl_id)
+    let all_entries = raw_playlist_entries(&pool, pl_id).await.unwrap();
+    assert!(
+        emby_db::repo::playlists::move_visible_entry(
+            &pool,
+            pl_id,
+            visible_before[0].entry_id,
+            1,
+            &[lib_a],
+            Default::default(),
+        )
         .await
-        .unwrap();
-    let visible_entry_ids: std::collections::HashSet<i64> =
-        visible_before.iter().map(|r| r.entry_id).collect();
-    let mut visible_slots = Vec::new();
-    let mut visible_ordered = Vec::new();
-    for (idx, row) in all_entries.iter().enumerate() {
-        if visible_entry_ids.contains(&row.entry_id) {
-            visible_slots.push(idx);
-            visible_ordered.push(row.entry_id);
-        }
-    }
-    let moving = visible_ordered.remove(0);
-    visible_ordered.insert(1, moving);
-    let mut full_reordered: Vec<i64> = all_entries.iter().map(|r| r.entry_id).collect();
-    for (slot, entry_id) in visible_slots.into_iter().zip(visible_ordered.into_iter()) {
-        full_reordered[slot] = entry_id;
-    }
-    emby_db::repo::playlists::reorder_entries(&pool, pl_id, &full_reordered)
-        .await
-        .unwrap();
+        .unwrap()
+    );
 
     let visible_after = emby_db::repo::playlists::get_visible_items_page_with_policy(
         &pool,
@@ -2552,9 +2637,7 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
         visible_after.iter().map(|r| r.item_id).collect::<Vec<_>>(),
         vec![vis_b_id, vis_a_id]
     );
-    let all_after = emby_db::repo::playlists::get_items(&pool, pl_id)
-        .await
-        .unwrap();
+    let all_after = raw_playlist_entries(&pool, pl_id).await.unwrap();
     assert_eq!(
         all_after[0].entry_id, all_entries[0].entry_id,
         "Offline entry must stay anchored at its original slot"
@@ -2569,7 +2652,7 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
 
 /// Regression Suite 3 (#2, #3, #5, #19, #20a):
 /// - Incoming NFO `{Tmdb: 222, Imdb: shared}` does NOT bind onto existing `{Tmdb: 111, Imdb: shared}`.
-/// - `attach_version_to_existing_entity` returns `TargetChanged` without mutating DB if target reset/missing.
+/// - `MediaItemUpdate::attach_version_if_unchanged` returns `TargetChanged` without mutating DB if target reset/missing.
 /// - Manual Identify (`read_local_metadata=false, replace_metadata=true`) + subsequent normal refresh
 ///   never reverts a movie back to an old folder `[tmdbid-111]` tag.
 /// - Misplaced `Bruce.Almighty.2003.1080p.mkv` in `Evan Almighty (2007) [tmdbid-2698]/` does NOT inherit 2698.
@@ -2577,11 +2660,15 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_refresh() {
+    let app = crate::common::TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let cache_dir = tempfile::tempdir().unwrap();
     let media_dir = tempfile::tempdir().unwrap();
     let (poster_url, server_handle) = spawn_tiny_png_server().await;
+    let mut service = app.state.scraping();
+    service.db = pool.clone();
+    service.cache_dir = cache_dir.path().to_owned();
 
     let tmdb_111 = random_numeric_id(21);
     let tmdb_222 = random_numeric_id(22);
@@ -2630,26 +2717,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
-    scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: m_a_id,
-            name: "Movie A",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: m_a.path.as_deref().map(Path::new),
-            nfo_path: Some(&a_nfo),
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scan_opts,
-        },
-    )
-    .await
-    .unwrap();
+    service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: m_a_id,
+                name: "Movie A",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: m_a.path.as_deref().map(Path::new),
+                nfo_path: Some(&a_nfo),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let entity_a = emby_db::repo::items::get_by_id(&pool, m_a_id)
         .await
         .unwrap()
@@ -2666,26 +2752,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     )
     .await
     .unwrap();
-    let out_b = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: m_b_id,
-            name: "Movie B",
-            year: Some(2021),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: m_b.path.as_deref().map(Path::new),
-            nfo_path: Some(&b_nfo),
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scan_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let out_b = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: m_b_id,
+                name: "Movie B",
+                year: Some(2021),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: m_b.path.as_deref().map(Path::new),
+                nfo_path: Some(&b_nfo),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(matches!(out_b, ScrapeOutcome::Updated { .. }));
     let row_b = emby_db::repo::items::get_by_id(&pool, m_b_id)
         .await
@@ -2709,19 +2794,20 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         .unwrap()
         .unwrap()
         .entity_id;
-    let attach_missing = emby_db::repo::items::attach_version_to_existing_entity(
+    let observed_orphan = observe_scrape_identity(&pool, orphan_id).await.unwrap();
+    let attach_missing = emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
         &pool,
-        orphan_id,
+        &observed_orphan,
         999_999_999,
         &json!({ "Tmdb": tmdb_111 }),
         None,
     )
     .await
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         attach_missing,
-        emby_db::repo::items::AttachCanonicalOutcome::TargetChanged
-    );
+        Some(emby_db::repo::scrape_tracking::ScrapeAttachOutcome::TargetChanged)
+    ));
     let orphan_after = emby_db::repo::items::get_by_id(&pool, orphan_id)
         .await
         .unwrap()
@@ -2756,26 +2842,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
-    scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: manual_id,
-            name: "Film",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: manual_m.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &identify_opts,
-        },
-    )
-    .await
-    .unwrap();
+    service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: manual_id,
+                name: "Film",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: manual_m.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &identify_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let after_identify = emby_db::repo::items::get_by_id(&pool, manual_id)
         .await
         .unwrap()
@@ -2796,26 +2881,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
-    scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: manual_id,
-            name: "Film",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: manual_m.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &normal_refresh_opts,
-        },
-    )
-    .await
-    .unwrap();
+    service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: manual_id,
+                name: "Film",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: manual_m.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &normal_refresh_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let after_refresh = emby_db::repo::items::get_by_id(&pool, manual_id)
         .await
         .unwrap()
@@ -2835,26 +2919,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         "/movies/{suffix}/Evan Almighty (2007) [tmdbid-{tmdb_evan}]/Evan.Almighty.2007.1080p.mkv"
     ));
     let evan_id = emby_db::repo::items::insert(&pool, &evan).await.unwrap();
-    scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: evan_id,
-            name: "Evan Almighty",
-            year: Some(2007),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: evan.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scan_opts,
-        },
-    )
-    .await
-    .unwrap();
+    service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: evan_id,
+                name: "Evan Almighty",
+                year: Some(2007),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: evan.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let evan_entity = emby_db::repo::items::get_by_id(&pool, evan_id)
         .await
         .unwrap()
@@ -2866,26 +2949,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         "/movies/{suffix}/Evan Almighty (2007) [tmdbid-{tmdb_evan}]/Bruce.Almighty.2003.1080p.mkv"
     ));
     let bruce_id = emby_db::repo::items::insert(&pool, &bruce).await.unwrap();
-    let bruce_out = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: bruce_id,
-            name: "Bruce Almighty",
-            year: Some(2003),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: bruce.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scan_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let bruce_out = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: bruce_id,
+                name: "Bruce Almighty",
+                year: Some(2003),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: bruce.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(matches!(bruce_out, ScrapeOutcome::Updated { .. }));
     let bruce_row = emby_db::repo::items::get_by_id(&pool, bruce_id)
         .await
@@ -2905,26 +2987,25 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     )
     .await
     .unwrap();
-    let nfo_refresh_out = scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: m_a_id,
-            name: "Movie A",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: m_a.path.as_deref().map(Path::new),
-            nfo_path: Some(&a_nfo),
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &normal_refresh_opts,
-        },
-    )
-    .await
-    .unwrap();
+    let nfo_refresh_out = service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: m_a_id,
+                name: "Movie A",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: m_a.path.as_deref().map(Path::new),
+                nfo_path: Some(&a_nfo),
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &normal_refresh_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     assert!(matches!(nfo_refresh_out, ScrapeOutcome::Updated { .. }));
     let edited_row = emby_db::repo::items::get_by_id(&pool, m_a_id)
         .await
@@ -2941,7 +3022,7 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
 
 /// Regression Suite 4 (#6):
 /// Renaming one version of a shared multi-version Episode from S01E01 to S01E02
-/// via `update_tv_episode_structure` detaches ONLY that version onto its own
+/// via `ScanUpdate::apply` detaches ONLY that version onto its own
 /// entity and key, leaving the sibling version on S01E01 with its watch state untouched.
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
@@ -3009,16 +3090,16 @@ async fn multi_version_episode_rename_detaches_only_renamed_version() {
         .await
         .unwrap();
 
-    // Online rename discovers v2 is actually S01E02 -> update_tv_episode_structure on v2 ONLY
-    emby_db::repo::items::update_tv_episode_structure(
+    // Online rename discovers v2 is actually S01E02 -> ScanUpdate on v2 ONLY
+    apply_episode_structure_scan(
         &pool,
-        v2_id,
-        sea_id,
+        lib_id,
+        v2.path.as_deref().unwrap(),
         ser_id,
         sea_id,
         Some(2),
         Some(1),
-        &json!({ "SeriesName": "Show", "SeasonName": "Season 1" }),
+        json!({ "SeriesName": "Show", "SeasonName": "Season 1" }),
     )
     .await
     .unwrap();
@@ -3059,7 +3140,7 @@ async fn multi_version_episode_rename_detaches_only_renamed_version() {
 /// Regression Suite 5 (#7, #8, #10, #16):
 /// Real multi-connection PostgreSQL concurrency tests proving:
 /// - #7: `collections::upsert_imported` + `items::update_metadata` never deadlock.
-/// - #8: `playstate::set_favorite` + `attach_version_to_existing_entity` never loses favorites.
+/// - #8: `playstate::set_favorite` + `attach_version_if_unchanged` never loses favorites.
 /// - #10: Concurrent cross-library enrichment onto the same brand-new TMDB key fuses user state.
 /// - #16: Concurrent Series TMDB update + Episode insert never leaves Episode on stale key.
 #[tokio::test]
@@ -3147,15 +3228,13 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
         res_meta.expect("update_metadata must not deadlock against upsert_imported");
 
         assert_eq!(
-            emby_db::repo::collections::get_item_ids(&pool, col_id)
-                .await
-                .unwrap(),
+            collection_item_ids(&pool, col_id).await.unwrap(),
             vec![m_id]
         );
         let _ = emby_db::repo::collections::delete(&pool, col_id).await;
     }
 
-    // ── #8: Concurrent `playstate::set_favorite` vs `attach_version_to_existing_entity` (15 rounds)
+    // ── #8: Concurrent `playstate::set_favorite` vs `attach_version_if_unchanged` (15 rounds)
     for round in 0..15 {
         let tmdb_id = random_numeric_id(80 + round);
         let mut canon = empty_media_insert(format!("Canon {round}"), "Movie", lib_a);
@@ -3180,13 +3259,14 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
         let mut prov = empty_media_insert(format!("Prov {round}"), "Movie", lib_a);
         prov.path = Some(format!("/tmp/conc-a/{suffix}/prov-{round}.mkv"));
         let prov_id = emby_db::repo::items::insert(&pool, &prov).await.unwrap();
+        let observed_prov = observe_scrape_identity(&pool, prov_id).await.unwrap();
 
         let attach_provider_ids = json!({ "Tmdb": tmdb_id });
         let (res_fav, res_attach) = tokio::join!(
             emby_db::repo::playstate::set_favorite(&pool, user_id, prov_id, true),
-            emby_db::repo::items::attach_version_to_existing_entity(
+            emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
                 &pool,
-                prov_id,
+                &observed_prov,
                 canon_entity,
                 &attach_provider_ids,
                 None,
@@ -3195,7 +3275,7 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
         res_fav.expect("set_favorite must succeed without deadlock");
         assert!(matches!(
             res_attach.expect("attach must succeed"),
-            emby_db::repo::items::AttachCanonicalOutcome::Attached(_)
+            Some(emby_db::repo::scrape_tracking::ScrapeAttachOutcome::Attached { .. })
         ));
         let ud = emby_db::repo::playstate::get(&pool, user_id, prov_id)
             .await
@@ -3316,16 +3396,20 @@ async fn concurrent_pg_transactions_are_deadlock_free_and_race_safe() {
 /// 6. Single-version scraped S01E01 renamed to S01E02 clears old E01 provider identity & returns
 ///    `EpisodeStructureUpdate::IdentityReset`, keeping a newly added E01 isolated.
 /// 7. Two unscraped Episode entities sharing the same logical `user_data_key` collapse to 1 item
-///    in `get_episode_ids_by_series` / `get_episode_ids_by_seasons` (P2-1).
-/// 8. `users::insert_with_playstate_copy` preserves `playback_position_updated_at` (P2-3).
+///    in `playlist_targets` (P2-1).
+/// 8. `users::create_tx` preserves `playback_position_updated_at` (P2-3).
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn round2_identity_absorption_protection_series_reset_and_single_episode_rename() {
+    let app = crate::common::TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let cache_dir = tempfile::tempdir().unwrap();
     let media_dir = tempfile::tempdir().unwrap();
     let (poster_url, server_handle) = spawn_tiny_png_server().await;
+    let mut service = app.state.scraping();
+    service.db = pool.clone();
+    service.cache_dir = cache_dir.path().to_owned();
 
     let user_id = emby_db::repo::users::insert(
         &pool,
@@ -3437,7 +3521,7 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     assert_eq!(ud_b.playback_position_ticks, 24_000_000_000);
     assert!(ud_b.is_favorite);
     assert!(
-        !emby_db::repo::collections::get_item_ids(&pool, absorb_col)
+        !collection_item_ids(&pool, absorb_col)
             .await
             .unwrap()
             .is_empty(),
@@ -3487,26 +3571,25 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     let id_111 = emby_db::repo::items::insert(&pool, &existing_111)
         .await
         .unwrap();
-    scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: id_111,
-            name: "Real 111",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: existing_111.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scan_reuse_opts,
-        },
-    )
-    .await
-    .unwrap();
+    service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: id_111,
+                name: "Real 111",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: existing_111.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_reuse_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let entity_111 = emby_db::repo::items::get_by_id(&pool, id_111)
         .await
         .unwrap()
@@ -3534,26 +3617,25 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     .unwrap();
 
     // Scanner re-enqueues with `reuse_existing_canonical = true`!
-    scrape_item_full(
-        &pool,
-        cache_dir.path(),
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: id_222,
-            name: "Manual 222",
-            year: Some(2020),
-            item_type: "Movie",
-            sources: &sources,
-            media_path: manual_222.path.as_deref().map(Path::new),
-            nfo_path: None,
-            image_paths: &[],
-            language: "zh-CN",
-            proxy_url: None,
-            options: &scan_reuse_opts,
-        },
-    )
-    .await
-    .unwrap();
+    service
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: id_222,
+                name: "Manual 222",
+                year: Some(2020),
+                item_type: "Movie",
+                sources: &sources,
+                media_path: manual_222.path.as_deref().map(Path::new),
+                nfo_path: None,
+                image_paths: &[],
+                language: "zh-CN",
+                proxy_url: None,
+                options: &scan_reuse_opts,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let row_222 = emby_db::repo::items::get_by_id(&pool, id_222)
         .await
         .unwrap()
@@ -3708,25 +3790,24 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
 
     // P2-1: Even while unscraped as 2 separate entities with the same logical user_data_key,
     // Series/Season expansion returns 1 representative version!
+    let mp_targets = emby_db::repo::items::playlist_targets(&pool, &[mp_ser_id, mp_sea_id])
+        .await
+        .unwrap();
     assert_eq!(
-        emby_db::repo::items::get_episode_ids_by_series(&pool, &[mp_ser_id])
-            .await
-            .unwrap()
+        mp_targets
             .get(&mp_ser_id)
-            .map(Vec::len)
+            .map(|t| t.item_ids.len())
             .unwrap_or(0),
         1,
-        "Unscraped dual-entity same logical Episode must deduplicate in get_episode_ids_by_series"
+        "Unscraped dual-entity same logical Episode must deduplicate in playlist_targets (Series)"
     );
     assert_eq!(
-        emby_db::repo::items::get_episode_ids_by_seasons(&pool, &[mp_sea_id])
-            .await
-            .unwrap()
+        mp_targets
             .get(&mp_sea_id)
-            .map(Vec::len)
+            .map(|t| t.item_ids.len())
             .unwrap_or(0),
         1,
-        "Unscraped dual-entity same logical Episode must deduplicate in get_episode_ids_by_seasons"
+        "Unscraped dual-entity same logical Episode must deduplicate in playlist_targets (Season)"
     );
 
     // Scrape BOTH presentations to the same Episode TMDB ID so they share 1 entity with 2 presentations!
@@ -3756,7 +3837,7 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
 
     // P1-5: Atomic Series manual identification clears multi-presentation E01 in place WITHOUT splitting P1/P2!
     let mp_series_new_tmdb = format!("{mp_series_tmdb}9");
-    let (canonical_ser_id, unlocked_reps) = emby_db::repo::items::apply_manual_identification(
+    let mp_identified = emby_db::repo::items::apply_manual_identification_with_transfer(
         &pool,
         mp_ser_id,
         &json!({ "Tmdb": mp_series_new_tmdb }),
@@ -3764,8 +3845,8 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     .await
     .unwrap()
     .expect("Unlocked Series must re-identify atomically");
-    assert_eq!(canonical_ser_id, mp_ser_id);
-    assert_eq!(unlocked_reps.len(), 2); // Season 1 + Episode 1
+    assert_eq!(mp_identified.version_id, mp_ser_id);
+    assert_eq!(mp_identified.unlocked_descendant_ids.len(), 2); // Season 1 + Episode 1
     let e1_after = emby_db::repo::items::get_by_id(&pool, ep_p1_id)
         .await
         .unwrap()
@@ -3813,15 +3894,15 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     )
     .await
     .unwrap();
-    let outcome = emby_db::repo::items::update_tv_episode_structure(
+    let outcome = apply_episode_structure_scan(
         &pool,
-        single_ep_id,
-        mp_sea_id,
+        lib_tv,
+        single_ep.path.as_deref().unwrap(),
         mp_ser_id,
         mp_sea_id,
         Some(2),
         Some(1),
-        &json!({ "SeriesName": "MP Show", "SeasonName": "Season 1" }),
+        json!({ "SeriesName": "MP Show", "SeasonName": "Season 1" }),
     )
     .await
     .unwrap();
@@ -3848,17 +3929,21 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     assert_eq!(single_bindings, 0);
 
     // ── 7. P2-3: Copying user playstate preserves `playback_position_updated_at`
-    let copied_user = emby_db::repo::users::create_with_optional_playstate_copy(
-        &pool,
-        &format!("r2-copied-user-{suffix}"),
-        "",
-        &json!({ "IsAdministrator": false, "EnableAllFolders": true }),
-        &json!({}),
-        Some(user_id),
-    )
-    .await
-    .unwrap()
-    .id;
+    let copied_user = {
+        let tx = emby_db::begin_tx(&pool).await.unwrap();
+        let u = emby_db::repo::users::create_tx(
+            &tx,
+            &format!("r2-copied-user-{suffix}"),
+            "",
+            &json!({ "IsAdministrator": false, "EnableAllFolders": true }),
+            &json!({}),
+            Some(user_id),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        u.id
+    };
     let (src_ts, dst_ts): (
         Option<chrono::DateTime<Utc>>,
         Option<chrono::DateTime<Utc>>,
@@ -3892,8 +3977,8 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
 /// Deterministic barrier & multi-connection PostgreSQL concurrency tests proving:
 /// - P1-7: Two libraries sharing the SAME IMDb key concurrently upgrading to TMDB migrate state EXACTLY ONCE.
 /// - P1-8: Explicit transaction barrier mutating target entity from `{Tmdb: 111}` to `{Tvdb: 999}` while
-///   `attach_version_to_existing_entity` waits -> returns `TargetChanged` with ZERO version move!
-/// - P1-9: Multi-version Episode split (`update_tv_episode_structure`) concurrently against parent Series
+///   `attach_version_if_unchanged` waits -> returns `TargetChanged` with ZERO version move!
+/// - P1-9: Multi-version Episode split (`ScanUpdate::apply`) concurrently against parent Series
 ///   `update_metadata` produces ZERO `40P01` deadlock!
 /// - P1-10a: Cross-library `set_played_many` (`K1 < K2`, only `K2` exists!) concurrently against
 ///   `update_metadata` migrating `K1` and `K2` produces ZERO deadlock!
@@ -3996,7 +4081,7 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
     }
 
     // ── P1-8: Explicit PostgreSQL transaction barrier mutates target `{Tmdb: 111}` -> `{Tvdb: 999}`
-    // while `attach_version_to_existing_entity` is waiting on the entity lock!
+    // while `attach_version_if_unchanged` is waiting on the entity lock!
     {
         let tmdb_old = random_numeric_id(420);
         let tvdb_new = random_numeric_id(421);
@@ -4042,11 +4127,12 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
             .await
             .unwrap();
 
+        let observed_incoming = observe_scrape_identity(&pool, incoming_id).await.unwrap();
         let pool_attach = pool.clone();
         let attach_handle = tokio::spawn(async move {
-            emby_db::repo::items::attach_version_to_existing_entity(
+            emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
                 &pool_attach,
-                incoming_id,
+                &observed_incoming,
                 target_entity,
                 &json!({ "Tmdb": tmdb_old }),
                 None,
@@ -4077,9 +4163,11 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         barrier_tx.commit().await.unwrap();
 
         let attach_result = attach_handle.await.unwrap().unwrap();
-        assert_eq!(
-            attach_result,
-            emby_db::repo::items::AttachCanonicalOutcome::TargetChanged,
+        assert!(
+            matches!(
+                attach_result,
+                Some(emby_db::repo::scrape_tracking::ScrapeAttachOutcome::TargetChanged)
+            ),
             "Waiting attach MUST return TargetChanged after target switches to unrelated Tvdb identity"
         );
         let incoming_after = emby_db::repo::items::get_by_id(&pool, incoming_id)
@@ -4092,7 +4180,7 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         );
     }
 
-    // ── P1-9: Episode split (`update_tv_episode_structure`) vs parent Series update (15 rounds)
+    // ── P1-9: Episode split (`ScanUpdate::apply`) vs parent Series update (15 rounds)
     for round in 0..15 {
         let ser_tmdb = random_numeric_id(430 + round);
         let mut ser = empty_media_insert(format!("SplitRace Show {round}"), "Series", lib_a);
@@ -4136,16 +4224,17 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         };
         let extra_patch =
             json!({ "SeriesName": format!("SplitRace Show {round}"), "SeasonName": "Season 1" });
+        let ep2_path = ep2.path.as_deref().unwrap();
         let (r_split, r_series) = tokio::join!(
-            emby_db::repo::items::update_tv_episode_structure(
+            apply_episode_structure_scan(
                 &pool,
-                ep2_id,
-                sea_id,
+                lib_a,
+                ep2_path,
                 ser_id,
                 sea_id,
                 Some(2),
                 Some(1),
-                &extra_patch,
+                extra_patch,
             ),
             emby_db::repo::items::update_metadata(&pool, ser_id, &ser_update),
         );
@@ -4325,9 +4414,7 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         r_add.expect("add_items must not deadlock");
         r_mig.expect("key migration must not deadlock");
 
-        let members = emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap();
+        let members = collection_item_ids(&pool, col_id).await.unwrap();
         assert_eq!(
             members,
             vec![keep_m_id],
@@ -4362,23 +4449,7 @@ async fn http_playlist_move_pins_middle_offline_slot() {
     )
     .await
     .unwrap();
-    let token = format!("tok-pl-move-{suffix}");
-    let session_id = format!("sess-pl-move-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &session_id,
-        Some(user_id),
-        "test-dev",
-        Some("TestDevice"),
-        Some("TestClient"),
-        Some("1.0"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let token = app.authenticate_token(&username, "test-dev").await;
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
         &format!("HTTP Pl Lib {suffix}"),
@@ -4406,9 +4477,7 @@ async fn http_playlist_move_pins_middle_offline_slot() {
     )
     .await
     .unwrap();
-    let before = emby_db::repo::playlists::get_items(&pool, pl_id)
-        .await
-        .unwrap();
+    let before = raw_playlist_entries(&pool, pl_id).await.unwrap();
     assert_eq!(before.len(), 3);
     let (entry_a, entry_x, entry_b) = (before[0].entry_id, before[1].entry_id, before[2].entry_id);
 
@@ -4428,9 +4497,7 @@ async fn http_playlist_move_pins_middle_offline_slot() {
         .unwrap();
     assert_eq!(resp.status(), 204);
 
-    let after = emby_db::repo::playlists::get_items(&pool, pl_id)
-        .await
-        .unwrap();
+    let after = raw_playlist_entries(&pool, pl_id).await.unwrap();
     assert_eq!(
         after.iter().map(|r| r.entry_id).collect::<Vec<_>>(),
         vec![entry_b, entry_x, entry_a],
@@ -4463,9 +4530,7 @@ async fn http_playlist_move_pins_middle_offline_slot() {
         barrier.commit().await.unwrap();
     });
     assert_eq!(response.unwrap().status(), 204);
-    let fresh = emby_db::repo::playlists::get_items(&pool, pl_id)
-        .await
-        .unwrap();
+    let fresh = raw_playlist_entries(&pool, pl_id).await.unwrap();
     assert_eq!(
         fresh.iter().map(|r| r.entry_id).collect::<Vec<_>>(),
         [entry_x, entry_a, entry_b]
@@ -4506,12 +4571,12 @@ async fn wait_until_blocked_on_pid(pool: &sqlx::PgPool, barrier_pid: i32) {
 ///   MUST NOT migrate 111's state into 222, and 111's original history stays intact.
 /// - P1-B: Manual Identify (`replace_provider_ids=true`) redirecting onto an UNLOCKED existing
 ///   IMDb-only entity B upgrades B's OWN IMDb history to TMDB without leaking source A's state.
-/// - P1-C: Safe Series absorption via `attach_version_to_existing_entity` (`write_provider_bindings=false`)
+/// - P1-C: Safe Series absorption via `attach_version_if_unchanged` (`write_provider_bindings=false`)
 ///   migrates BOTH Series AND repointed Episode coordinate keys (`episode:imdb:tt100:s1:e1` -> `episode:tmdb:200:s1:e1`).
 /// - P1-D: Deterministic `pg_blocking_pids()` barrier on normal `update_metadata` proves concurrent
 ///   target re-identification (`111` -> `222`) triggers retry and NEVER binds A onto `222`.
-/// - P1-E: Deterministic `pg_blocking_pids()` barrier on `update_tv_episode_structure` proves concurrent
-///   `attach_version_to_existing_entity` adding V2 while V1 is blocked triggers retry and detaches ONLY V1.
+/// - P1-E: Deterministic `pg_blocking_pids()` barrier on `ScanUpdate::apply` proves concurrent
+///   `attach_version_if_unchanged` adding V2 while V1 is blocked triggers retry and detaches ONLY V1.
 /// - P1-F: Mixed cross-library hierarchy upgrade (`Series` cascade in Lib A + coordinate-only `Episode`
 ///   update in Lib B sharing `episode:tmdb_id:900`) serializes on Tier 1d and migrates cleanly.
 /// - P1-G: Cross-provider source priority (`[tmdbid-111]` in path vs explicit NFO `<imdbid>tt222</imdbid>`)
@@ -4522,11 +4587,15 @@ async fn wait_until_blocked_on_pid(pool: &sqlx::PgPool, barrier_pid: i32) {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
+    let app = crate::common::TestApp::spawn().await;
     let pool = test_pool_with_size(16).await;
     let suffix = Uuid::new_v4().simple().to_string();
     let cache_dir = tempfile::tempdir().unwrap();
     let media_dir = tempfile::tempdir().unwrap();
     let (poster_url, server_handle) = spawn_tiny_png_server().await;
+    let mut service = app.state.scraping();
+    service.db = pool.clone();
+    service.cache_dir = cache_dir.path().to_owned();
 
     let user_id = emby_db::repo::users::insert(
         &pool,
@@ -4749,19 +4818,23 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             .unwrap()
             .entity_id;
 
-        let res = emby_db::repo::items::attach_version_to_existing_entity(
+        let observed_ser_a = observe_scrape_identity(&pool, ser_a_id).await.unwrap();
+        let res = emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
             &pool,
-            ser_a_id,
+            &observed_ser_a,
             ser_b_entity,
             &json!({ "Tmdb": ser_tmdb, "Imdb": ser_imdb }),
             None,
         )
         .await
         .unwrap();
-        assert_eq!(
+        assert!(matches!(
             res,
-            emby_db::repo::items::AttachCanonicalOutcome::Attached(ser_b_id)
-        );
+            Some(emby_db::repo::scrape_tracking::ScrapeAttachOutcome::Attached {
+                version_id,
+                ..
+            }) if version_id == ser_b_id
+        ));
 
         let ep_ud = emby_db::repo::playstate::get(&pool, user_id, ep_a_id)
             .await
@@ -4872,7 +4945,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         );
     }
 
-    // ── P1-E: Real `pg_blocking_pids()` barrier on `update_tv_episode_structure` vs concurrent attach
+    // ── P1-E: Real `pg_blocking_pids()` barrier on `ScanUpdate::apply` vs concurrent attach
     {
         let ser_tmdb = random_numeric_id(608);
         let ep_tmdb = format!("{ser_tmdb}0101");
@@ -4931,6 +5004,17 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         v2.path = Some(format!("/tv/{suffix}/p1e-v2.mkv"));
         let v2_id = emby_db::repo::items::insert(&pool, &v2).await.unwrap();
 
+        let observed_v2 = observe_scrape_identity(&pool, v2_id).await.unwrap();
+        let mut scan_v1 = emby_db::repo::items::get_scanner_items_by_paths(
+            &pool,
+            lib_b,
+            std::slice::from_ref(v1.path.as_ref().unwrap()),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
         // Pause the attach at V1 after locking E01. A concurrent edit must
         // wait on the item before it can discover the new sibling.
         let mut barrier_tx = pool.begin().await.unwrap();
@@ -4944,9 +5028,9 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let pool_attach = pool.clone();
         let providers = json!({ "Tmdb": ep_tmdb });
         let attach_handle = tokio::spawn(async move {
-            emby_db::repo::items::attach_version_to_existing_entity(
+            emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
                 &pool_attach,
-                v2_id,
+                &observed_v2,
                 e01_entity,
                 &providers,
                 Some(emby_db::repo::items::EpisodeCoords::new(ser_id, 1, 1, None)),
@@ -4961,17 +5045,25 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
 
         let pool_struct = pool.clone();
         let struct_handle = tokio::spawn(async move {
-            emby_db::repo::items::update_tv_episode_structure(
-                &pool_struct,
-                v1_id,
-                sea_id,
-                ser_id,
-                sea_id,
-                Some(2),
-                Some(1),
-                &json!({ "SeriesName": "P1E Show", "SeasonName": "Season 1" }),
-            )
-            .await
+            scan_v1
+                .apply_scan(
+                    &pool_struct,
+                    emby_db::repo::items::ScanUpdate {
+                        episode: Some(emby_db::repo::items::ScannedEpisode {
+                            series_id: ser_id,
+                            season_id: sea_id,
+                            index_number: Some(2),
+                            index_number_end: None,
+                            parent_index_number: Some(1),
+                            managed_extra_patch: json!({
+                                "SeriesName": "P1E Show",
+                                "SeasonName": "Season 1",
+                            }),
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
         });
         let (_, query) = crate::common::wait_for_blocked_query(&mut barrier_tx, attach_pid)
             .await
@@ -4980,12 +5072,15 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         // Let V2 join E01 before the edit rechecks its candidate siblings.
         barrier_tx.commit().await.unwrap();
         let attach_v2 = attach_handle.await.unwrap().unwrap();
-        assert_eq!(
+        assert!(matches!(
             attach_v2,
-            emby_db::repo::items::AttachCanonicalOutcome::Attached(v2_id)
-        );
+            Some(emby_db::repo::scrape_tracking::ScrapeAttachOutcome::Attached {
+                version_id,
+                ..
+            }) if version_id == v2_id
+        ));
 
-        let outcome = struct_handle.await.unwrap().unwrap();
+        let outcome = struct_handle.await.unwrap().unwrap().unwrap().episode;
         assert_eq!(
             outcome,
             emby_db::repo::items::EpisodeStructureUpdate::IdentityReset
@@ -5000,7 +5095,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             .unwrap();
         assert_ne!(
             v1_after.entity_id, v2_after.entity_id,
-            "P1-E: Concurrent attach of V2 must cause update_tv_episode_structure to retry and detach ONLY V1"
+            "P1-E: Concurrent attach of V2 must cause ScanUpdate::apply to retry and detach ONLY V1"
         );
         assert_eq!(v1_after.index_number, Some(2));
         assert_eq!(v2_after.index_number, Some(1));
@@ -5133,26 +5228,25 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             "/movies/{suffix}/Movie Path A (2020) [tmdbid-{tmdb_a}]/Movie Path A.mkv"
         ));
         let ma_id = emby_db::repo::items::insert(&pool, &ma).await.unwrap();
-        scrape_item_full(
-            &pool,
-            cache_dir.path(),
-            &emby_app::artwork::ArtworkStore,
-            emby_scraping::scraper::ScrapeRequest {
-                item_id: ma_id,
-                name: "Movie Path A",
-                year: Some(2020),
-                item_type: "Movie",
-                sources: &sources,
-                media_path: ma.path.as_deref().map(Path::new),
-                nfo_path: None,
-                image_paths: &[],
-                language: "zh-CN",
-                proxy_url: None,
-                options: &scan_opts,
-            },
-        )
-        .await
-        .unwrap();
+        service
+            .manual(
+                emby_scraping::scraper::ScrapeRequest {
+                    item_id: ma_id,
+                    name: "Movie Path A",
+                    year: Some(2020),
+                    item_type: "Movie",
+                    sources: &sources,
+                    media_path: ma.path.as_deref().map(Path::new),
+                    nfo_path: None,
+                    image_paths: &[],
+                    language: "zh-CN",
+                    proxy_url: None,
+                    options: &scan_opts,
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let entity_a = emby_db::repo::items::get_by_id(&pool, ma_id)
             .await
             .unwrap()
@@ -5192,26 +5286,25 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let mut mc = empty_media_insert("New Copy".into(), "Movie", lib_a);
         mc.path = Some(format!("/movies/{suffix}/New Copy [tmdbid-{tmdb_a}].mkv"));
         let mc_id = emby_db::repo::items::insert(&pool, &mc).await.unwrap();
-        let out_c = scrape_item_full(
-            &pool,
-            cache_dir.path(),
-            &emby_app::artwork::ArtworkStore,
-            emby_scraping::scraper::ScrapeRequest {
-                item_id: mc_id,
-                name: "New Copy",
-                year: Some(2020),
-                item_type: "Movie",
-                sources: &sources,
-                media_path: mc.path.as_deref().map(Path::new),
-                nfo_path: Some(&nfo_path),
-                image_paths: &[],
-                language: "zh-CN",
-                proxy_url: None,
-                options: &scan_opts,
-            },
-        )
-        .await
-        .unwrap();
+        let out_c = service
+            .manual(
+                emby_scraping::scraper::ScrapeRequest {
+                    item_id: mc_id,
+                    name: "New Copy",
+                    year: Some(2020),
+                    item_type: "Movie",
+                    sources: &sources,
+                    media_path: mc.path.as_deref().map(Path::new),
+                    nfo_path: Some(&nfo_path),
+                    image_paths: &[],
+                    language: "zh-CN",
+                    proxy_url: None,
+                    options: &scan_opts,
+                },
+                None,
+            )
+            .await
+            .unwrap();
         assert_eq!(out_c, ScrapeOutcome::ReusedExisting);
         let entity_c = emby_db::repo::items::get_by_id(&pool, mc_id)
             .await
@@ -5268,33 +5361,48 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
     // ── Arch 1: Manual Identify of Series A onto LOCKED Series B preserves B's remote_episode_catalog
     {
         let ser_tmdb_b = random_numeric_id(680);
+        let ser_tmdb_a = random_numeric_id(681);
+        let aired = Utc::now() - chrono::Duration::days(1);
         let mut ser_b = empty_media_insert("Locked Catalog Series B".into(), "Series", lib_b);
         ser_b.is_folder = true;
         ser_b.is_synthetic = true;
-        let ser_b_id = emby_db::repo::items::insert(&pool, &ser_b).await.unwrap();
+        let (ser_b_id, ser_b_entity, _) = emby_db::repo::items::insert_with_status(&pool, &ser_b)
+            .await
+            .unwrap();
         emby_db::repo::items::update_metadata(
             &pool,
             ser_b_id,
             &emby_db::repo::items::MediaItemUpdate {
                 provider_ids: Some(json!({ "Tmdb": ser_tmdb_b })),
-                extra_data: Some(json!({ "LockData": true })),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-        emby_db::repo::episode_catalog::replace_series_catalog(
+        emby_db::repo::episode_catalog::publish_scraped_catalog(
             &pool,
-            ser_b_id,
+            ser_b_entity,
             "TheMovieDb",
+            "tmdb",
+            &ser_tmdb_b,
             &[emby_db::repo::episode_catalog::RemoteEpisodeCatalogEntry {
                 season_number: 1,
                 episode_number: 1,
                 name: Some("Locked Original Pilot".into()),
                 overview: Some("Original overview".into()),
-                premiere_date: None,
+                premiere_date: Some(aired),
                 production_year: Some(2020),
             }],
+        )
+        .await
+        .unwrap();
+        emby_db::repo::items::update_metadata(
+            &pool,
+            ser_b_id,
+            &emby_db::repo::items::MediaItemUpdate {
+                extra_data: Some(json!({ "LockData": true })),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -5302,17 +5410,31 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let mut ser_a = empty_media_insert("Source Catalog Series A".into(), "Series", lib_b);
         ser_a.is_folder = true;
         ser_a.is_synthetic = true;
-        let ser_a_id = emby_db::repo::items::insert(&pool, &ser_a).await.unwrap();
-        emby_db::repo::episode_catalog::replace_series_catalog(
+        let (ser_a_id, ser_a_entity, _) = emby_db::repo::items::insert_with_status(&pool, &ser_a)
+            .await
+            .unwrap();
+        emby_db::repo::items::update_metadata(
             &pool,
             ser_a_id,
+            &emby_db::repo::items::MediaItemUpdate {
+                provider_ids: Some(json!({ "Tmdb": ser_tmdb_a })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        emby_db::repo::episode_catalog::publish_scraped_catalog(
+            &pool,
+            ser_a_entity,
             "TheMovieDb",
+            "tmdb",
+            &ser_tmdb_a,
             &[emby_db::repo::episode_catalog::RemoteEpisodeCatalogEntry {
                 season_number: 1,
                 episode_number: 1,
                 name: Some("Wrong Show Episode 1".into()),
                 overview: Some("Stale overview".into()),
-                premiere_date: None,
+                premiere_date: Some(aired),
                 production_year: Some(2015),
             }],
         )
@@ -5332,9 +5454,24 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         .await
         .unwrap();
 
-        let catalog_b = emby_db::repo::episode_catalog::get_for_series_ids(&pool, &[ser_b_id])
-            .await
-            .unwrap();
+        let catalog_b = emby_db::repo::episode_catalog::virtual_episode_page_scoped(
+            &pool,
+            &[lib_b],
+            None,
+            emby_db::repo::VisibilityPolicy::default(),
+            emby_db::repo::episode_catalog::VirtualEpisodeQuery {
+                series_id: Some(ser_b_id),
+                kind: emby_db::repo::episode_catalog::VirtualEpisodeKind::Missing,
+                start_index: 0,
+                limit: Some(100),
+                include_total: true,
+                primary_image: false,
+                thumb_image: false,
+            },
+        )
+        .await
+        .unwrap()
+        .items;
         assert_eq!(catalog_b.len(), 1);
         assert_eq!(
             catalog_b[0].name.as_deref(),
@@ -5468,11 +5605,14 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
     {
         let tmdb_a = format!("{}", base + 11);
         let tmdb_b = format!("{}", base + 12);
+        let aired = Utc::now() - chrono::Duration::days(1);
 
         let mut ser_a = empty_media_insert("CatShow A".into(), "Series", tv_lib);
         ser_a.is_folder = true;
         ser_a.is_synthetic = true;
-        let ser_a_id = emby_db::repo::items::insert(&pool, &ser_a).await.unwrap();
+        let (ser_a_id, ser_a_entity, _) = emby_db::repo::items::insert_with_status(&pool, &ser_a)
+            .await
+            .unwrap();
         emby_db::repo::items::update_metadata(
             &pool,
             ser_a_id,
@@ -5483,16 +5623,18 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         )
         .await
         .unwrap();
-        emby_db::repo::episode_catalog::replace_series_catalog(
+        emby_db::repo::episode_catalog::publish_scraped_catalog(
             &pool,
-            ser_a_id,
+            ser_a_entity,
             "TheMovieDb",
+            "tmdb",
+            &tmdb_a,
             &[emby_db::repo::episode_catalog::RemoteEpisodeCatalogEntry {
                 season_number: 1,
                 episode_number: 2,
                 name: Some("Wrong Show Ep2".into()),
                 overview: None,
-                premiere_date: None,
+                premiere_date: Some(aired),
                 production_year: Some(2020),
             }],
         )
@@ -5502,7 +5644,9 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         let mut ser_b = empty_media_insert("CatShow B".into(), "Series", tv_lib);
         ser_b.is_folder = true;
         ser_b.is_synthetic = true;
-        let ser_b_id = emby_db::repo::items::insert(&pool, &ser_b).await.unwrap();
+        let (ser_b_id, ser_b_entity, _) = emby_db::repo::items::insert_with_status(&pool, &ser_b)
+            .await
+            .unwrap();
         emby_db::repo::items::update_metadata(
             &pool,
             ser_b_id,
@@ -5513,16 +5657,18 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         )
         .await
         .unwrap();
-        emby_db::repo::episode_catalog::replace_series_catalog(
+        emby_db::repo::episode_catalog::publish_scraped_catalog(
             &pool,
-            ser_b_id,
+            ser_b_entity,
             "TheMovieDb",
+            "tmdb",
+            &tmdb_b,
             &[emby_db::repo::episode_catalog::RemoteEpisodeCatalogEntry {
                 season_number: 1,
                 episode_number: 1,
                 name: Some("Correct Pilot".into()),
                 overview: None,
-                premiere_date: None,
+                premiere_date: Some(aired),
                 production_year: Some(2021),
             }],
         )
@@ -5541,9 +5687,24 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         .await
         .unwrap();
 
-        let catalog_b = emby_db::repo::episode_catalog::get_for_series_ids(&pool, &[ser_b_id])
-            .await
-            .unwrap();
+        let catalog_b = emby_db::repo::episode_catalog::virtual_episode_page_scoped(
+            &pool,
+            &[tv_lib],
+            None,
+            emby_db::repo::VisibilityPolicy::default(),
+            emby_db::repo::episode_catalog::VirtualEpisodeQuery {
+                series_id: Some(ser_b_id),
+                kind: emby_db::repo::episode_catalog::VirtualEpisodeKind::Missing,
+                start_index: 0,
+                limit: Some(100),
+                include_total: true,
+                primary_image: false,
+                thumb_image: false,
+            },
+        )
+        .await
+        .unwrap()
+        .items;
         assert_eq!(
             catalog_b.len(),
             1,
@@ -5717,32 +5878,50 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         v2.path = Some(format!("/tmp/r4/{suffix}/p1i-v2.mkv"));
         let v2_id = emby_db::repo::items::insert(&pool, &v2).await.unwrap();
 
+        let observed_v2_before = observe_scrape_identity(&pool, v2_id).await.unwrap();
         // V2 concurrently moves to E02 before stale attach call arrives
-        emby_db::repo::items::update_tv_episode_structure(
+        apply_episode_structure_scan(
             &pool,
-            v2_id,
-            season_id,
+            tv_lib,
+            v2.path.as_deref().unwrap(),
             ser_id,
             season_id,
             Some(2),
             Some(1),
-            &json!({}),
+            json!({}),
         )
         .await
         .unwrap();
 
-        let outcome = emby_db::repo::items::attach_version_to_existing_entity(
+        let stale_snapshot_outcome =
+            emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
+                &pool,
+                &observed_v2_before,
+                v1_entity_id,
+                &json!({ "Tmdb": ep1_tmdb }),
+                Some(emby_db::repo::items::EpisodeCoords::new(ser_id, 1, 1, None)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            stale_snapshot_outcome.is_none(),
+            "Conditional attach MUST reject stale ObservedScrapeIdentity after V2 moved to E02"
+        );
+        let observed_v2_after = observe_scrape_identity(&pool, v2_id).await.unwrap();
+        let outcome = emby_db::repo::items::MediaItemUpdate::attach_version_if_unchanged(
             &pool,
-            v2_id,
+            &observed_v2_after,
             v1_entity_id,
             &json!({ "Tmdb": ep1_tmdb }),
             Some(emby_db::repo::items::EpisodeCoords::new(ser_id, 1, 1, None)),
         )
         .await
         .unwrap();
-        assert_eq!(
-            outcome,
-            emby_db::repo::items::AttachCanonicalOutcome::TargetChanged,
+        assert!(
+            matches!(
+                outcome,
+                Some(emby_db::repo::scrape_tracking::ScrapeAttachOutcome::TargetChanged)
+            ),
             "Conditional attach MUST reject stale source coordinates after V2 moved to E02"
         );
         let v2_row = emby_db::repo::items::get_by_id(&pool, v2_id)
@@ -5785,7 +5964,9 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         let mut ser_b = empty_media_insert("Identify B".into(), "Series", tv_lib);
         ser_b.is_folder = true;
         ser_b.is_synthetic = true;
-        let ser_b_id = emby_db::repo::items::insert(&pool, &ser_b).await.unwrap();
+        let (ser_b_id, ser_b_entity, _) = emby_db::repo::items::insert_with_status(&pool, &ser_b)
+            .await
+            .unwrap();
         emby_db::repo::items::update_metadata(
             &pool,
             ser_b_id,
@@ -5798,7 +5979,7 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         .unwrap();
 
         // Identifying A with `{Tmdb: tmdb_b, Imdb: imdb_wrong}` must succeed by stripping weaker conflicting IMDb
-        let (canonical_id, unlocked_children) = emby_db::repo::items::apply_manual_identification(
+        let identified_a = emby_db::repo::items::apply_manual_identification_with_transfer(
             &pool,
             ser_a_id,
             &json!({ "Tmdb": tmdb_b, "Imdb": imdb_wrong }),
@@ -5806,15 +5987,32 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         .await
         .unwrap()
         .expect("Unlocked Series A must succeed");
-        assert_eq!(canonical_id, ser_b_id);
-        assert_eq!(unlocked_children, vec![ep_a_id]);
+        assert_eq!(identified_a.version_id, ser_b_id);
+        assert_eq!(identified_a.unlocked_descendant_ids, vec![ep_a_id]);
         let b_row = emby_db::repo::items::get_by_id(&pool, ser_b_id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(b_row.provider_ids["Imdb"], json!(imdb_b));
 
-        // Locked Series returns Ok(None) with ZERO mutations to descendants/catalog
+        // Populate catalog while unlocked, then lock Series -> returns Ok(None) with ZERO mutations
+        emby_db::repo::episode_catalog::publish_scraped_catalog(
+            &pool,
+            ser_b_entity,
+            "TheMovieDb",
+            "tmdb",
+            &tmdb_b,
+            &[emby_db::repo::episode_catalog::RemoteEpisodeCatalogEntry {
+                season_number: 1,
+                episode_number: 2,
+                name: Some("Locked Catalog Ep2".into()),
+                overview: None,
+                premiere_date: Some(Utc::now() - chrono::Duration::days(1)),
+                production_year: Some(2022),
+            }],
+        )
+        .await
+        .unwrap();
         emby_db::repo::items::update_metadata(
             &pool,
             ser_b_id,
@@ -5825,22 +6023,7 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         )
         .await
         .unwrap();
-        emby_db::repo::episode_catalog::replace_series_catalog(
-            &pool,
-            ser_b_id,
-            "TheMovieDb",
-            &[emby_db::repo::episode_catalog::RemoteEpisodeCatalogEntry {
-                season_number: 1,
-                episode_number: 1,
-                name: Some("Locked Catalog Ep1".into()),
-                overview: None,
-                premiere_date: None,
-                production_year: Some(2022),
-            }],
-        )
-        .await
-        .unwrap();
-        let locked_res = emby_db::repo::items::apply_manual_identification(
+        let locked_res = emby_db::repo::items::apply_manual_identification_with_transfer(
             &pool,
             ser_b_id,
             &json!({ "Tmdb": format!("{}", base + 99) }),
@@ -5848,9 +6031,24 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
         .await
         .unwrap();
         assert!(locked_res.is_none());
-        let cat_after = emby_db::repo::episode_catalog::get_for_series_ids(&pool, &[ser_b_id])
-            .await
-            .unwrap();
+        let cat_after = emby_db::repo::episode_catalog::virtual_episode_page_scoped(
+            &pool,
+            &[tv_lib],
+            None,
+            emby_db::repo::VisibilityPolicy::default(),
+            emby_db::repo::episode_catalog::VirtualEpisodeQuery {
+                series_id: Some(ser_b_id),
+                kind: emby_db::repo::episode_catalog::VirtualEpisodeKind::Missing,
+                start_index: 0,
+                limit: Some(100),
+                include_total: true,
+                primary_image: false,
+                thumb_image: false,
+            },
+        )
+        .await
+        .unwrap()
+        .items;
         assert_eq!(cat_after.len(), 1);
     }
 
@@ -5889,21 +6087,29 @@ async fn wait_for_blocked_peer(writer: &mut sqlx::PgConnection) {
 }
 
 async fn probe_runtime(pool: &sqlx::PgPool, id: i64) -> DbResult<()> {
-    emby_db::repo::items::update_media_info(
+    let observed = emby_db::repo::items::get_by_id(pool, id)
+        .await?
+        .ok_or_else(|| emby_db::DbError::NotFound(format!("Item {id} not found")))?;
+    emby_db::repo::items::persist_probed_media(
         pool,
-        id,
-        &json!([]),
-        &json!([]),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(200),
+        &observed,
+        &emby_core::media_info::ProbedMediaFields {
+            media_sources: json!([]),
+            media_streams: json!([]),
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            frame_rate: None,
+            container: None,
+            size: None,
+            bitrate: None,
+            run_time_ticks: Some(200),
+            has_av_stream: true,
+        },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn primary_version(pool: &sqlx::PgPool, entity_id: i64) -> Option<i64> {
@@ -6123,7 +6329,7 @@ async fn episode_people_round_trip_preserves_identities_roles_and_hidden_credits
     people::set_favorite(&pool, user, person.id, true)
         .await
         .unwrap();
-    people::set_local_image(&pool, &actor, "portrait.jpg", "portrait")
+    people::set_local_image_by_id(&pool, person.id, "portrait.jpg", "portrait")
         .await
         .unwrap();
     let stored = items::get_by_id(&pool, version)
@@ -6281,6 +6487,12 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
     let pool = test_pool_with_size(2).await;
     let suffix = Uuid::new_v4();
     let lib = crate::common::insert_test_library(&pool, &format!("paths-{suffix}"), "movies").await;
+    sqlx::query("UPDATE libraries SET paths = $2 WHERE id = $1")
+        .bind(lib)
+        .bind(json!([format!("/{suffix}")]))
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut row = empty_media_insert("Movie".into(), "Movie", lib);
     let initial = format!("/{suffix}/a.mkv");
     let renamed = format!("/{suffix}/renamed.mkv");
@@ -6397,7 +6609,10 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
         Err(emby_db::DbError::Conflict(_))
     ));
     // Repeat the blocked move against deletion too, independently of the scan update.
-    items::update_version_path(&pool, first, &intermediate)
+    sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
+        .bind(first)
+        .bind(&intermediate)
+        .execute(&pool)
         .await
         .unwrap();
     let mut writer = pool.begin().await.unwrap();

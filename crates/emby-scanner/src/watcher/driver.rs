@@ -55,25 +55,6 @@ async fn filter_drained_events(drained: Vec<PendingFsEvent>) -> Vec<DebouncedFsE
 
 /// Merge native and translated events in one bounded debounce window so
 /// both inputs share the same per-library path ordering.
-pub async fn run_debounce_loop(
-    raw_rx: mpsc::Receiver<FsEvent>,
-    watcher_rx: mpsc::Receiver<WatcherEvent>,
-    debounced_tx: mpsc::Sender<FsEvent>,
-    debounce_duration: Duration,
-    max_pending_events: usize,
-) {
-    run_debounce_loop_until(
-        raw_rx,
-        watcher_rx,
-        debounced_tx,
-        debounce_duration,
-        debounce_duration.saturating_mul(4),
-        max_pending_events,
-        std::future::pending(),
-    )
-    .await;
-}
-
 pub async fn run_debounce_loop_until(
     raw_rx: mpsc::Receiver<FsEvent>,
     watcher_rx: mpsc::Receiver<WatcherEvent>,

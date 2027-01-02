@@ -15,16 +15,17 @@ interface TelegramEditorFieldsProps {
   onChange: (updater: (prev: EditorFormState) => EditorFormState) => void
 }
 
+type TimingFieldKey = 'debounceSeconds' | 'maxBatchSeconds' | 'editWindowMinutes' | 'bulkDigestThreshold'
+
 const timingFields: ReadonlyArray<{
-  key: 'debounceSeconds' | 'maxBatchSeconds' | 'editWindowMinutes' | 'bulkDigestThreshold'
+  key: TimingFieldKey
   label: string
   hint: string
-  patch: (value: string) => Partial<EditorFormState>
 }> = [
-  { key: 'debounceSeconds', label: '防抖静默 (秒)', hint: '5–300', patch: debounceSeconds => ({ debounceSeconds }) },
-  { key: 'maxBatchSeconds', label: '单批最大等待 (秒)', hint: '15–900，且 ≥ 防抖静默', patch: maxBatchSeconds => ({ maxBatchSeconds }) },
-  { key: 'editWindowMinutes', label: '原地编辑窗口 (分钟)', hint: '0–60，0 表示关闭原地编辑', patch: editWindowMinutes => ({ editWindowMinutes }) },
-  { key: 'bulkDigestThreshold', label: '跨片折叠阈值 (部)', hint: '0 表示关闭，或 2–50', patch: bulkDigestThreshold => ({ bulkDigestThreshold }) },
+  { key: 'debounceSeconds', label: '防抖静默 (秒)', hint: '5–300' },
+  { key: 'maxBatchSeconds', label: '单批最大等待 (秒)', hint: '15–900，且 ≥ 防抖静默' },
+  { key: 'editWindowMinutes', label: '原地编辑窗口 (分钟)', hint: '0–60，0 表示关闭原地编辑' },
+  { key: 'bulkDigestThreshold', label: '跨片折叠阈值 (部)', hint: '0 表示关闭，或 2–50' },
 ]
 
 export function TelegramEditorFields({ form, disabled, onChange }: TelegramEditorFieldsProps) {
@@ -36,7 +37,7 @@ export function TelegramEditorFields({ form, disabled, onChange }: TelegramEdito
   const needsNewToken = hasSavedToken && isTelegramApiBaseUrlChanged(form)
   const customProxy = normalizeTelegramApiBaseUrl(form.apiBaseUrl) !== DEFAULT_TELEGRAM_API_BASE_URL
 
-  function update(fields: Partial<EditorFormState>) {
+  function update(fields: Partial<EditorFormState> | Partial<Record<TimingFieldKey, string>>) {
     onChange(prev => ({ ...prev, ...fields }))
   }
 
@@ -154,14 +155,14 @@ export function TelegramEditorFields({ form, disabled, onChange }: TelegramEdito
             />
           </Field>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {timingFields.map(({ key, label, hint, patch }) => (
+            {timingFields.map(({ key, label, hint }) => (
               <Field key={key} label={label} hint={hint}>
                 <Input
                   aria-label={label}
                   inputMode="numeric"
                   disabled={disabled}
                   value={form[key]}
-                  onChange={event => update(patch(event.target.value))}
+                  onChange={event => update({ [key]: event.target.value })}
                 />
               </Field>
             ))}

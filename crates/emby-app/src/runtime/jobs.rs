@@ -374,16 +374,7 @@ impl MaintenanceAdmission {
 
     /// All fallible preflight work precedes this one-way transition. Workers
     /// must never restart with stale state after the pool has been closed.
-    #[cfg(test)]
     pub(crate) async fn quiesce(&self) -> crate::AppResult<()> {
-        self.quiesce_with(async {}, async {}).await
-    }
-
-    pub(crate) async fn quiesce_with(
-        &self,
-        extra_before_lease_drain: impl Future<Output = ()>,
-        extra_after_jobs_drained: impl Future<Output = ()>,
-    ) -> crate::AppResult<()> {
         {
             let mut state = self.state();
             if state.phase != AdmissionPhase::Open {
@@ -396,14 +387,8 @@ impl MaintenanceAdmission {
         let hooks = self.take_quiesce_hooks();
         self.stop_workers();
         let pre_ok = match hooks.before_lease_drain {
-            Some(pre) => {
-                let (ok, ()) = tokio::join!(pre(), extra_before_lease_drain);
-                ok
-            }
-            None => {
-                extra_before_lease_drain.await;
-                true
-            }
+            Some(pre) => pre().await,
+            None => true,
         };
         if !pre_ok {
             self.failed.store(true, Ordering::Release);
@@ -423,14 +408,8 @@ impl MaintenanceAdmission {
             );
         }
         let post_ok = match hooks.after_jobs_drained {
-            Some(post) => {
-                let (ok, ()) = tokio::join!(post(), extra_after_jobs_drained);
-                ok
-            }
-            None => {
-                extra_after_jobs_drained.await;
-                true
-            }
+            Some(post) => post().await,
+            None => true,
         };
         if !post_ok {
             self.failed.store(true, Ordering::Release);

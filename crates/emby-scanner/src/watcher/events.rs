@@ -19,15 +19,6 @@ pub(super) fn is_self_write_candidate(path: &Path, kind: &FsEventKind) -> bool {
         && crate::has_recent_linlang_self_write_candidate(path)
 }
 
-#[cfg(test)]
-pub(super) fn map_notify_event(
-    library_id: i64,
-    roots: &[PathBuf],
-    event: NotifyEvent,
-) -> Vec<WatcherEvent> {
-    map_notify_event_with_protection(library_id, roots, event, None)
-}
-
 fn map_native_both_rename(
     library_id: i64,
     roots: &[PathBuf],

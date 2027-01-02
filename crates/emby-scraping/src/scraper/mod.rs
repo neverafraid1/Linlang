@@ -37,7 +37,7 @@ use emby_db::repo::{
     scrape_tracking::{
         ObservedScrapeIdentity, QueueSettlement, ScrapeAttachOutcome, ScrapeResult,
         SettlementOutcome, TransferredScrapeQueue, normalize_observed_provider_map,
-        queue_row_snapshot, sanitize_scrape_error, scrape_target, settle_scrape_attempt,
+        sanitize_scrape_error, scrape_target, settle_scrape_attempt,
     },
 };
 use emby_metadata::images::StoredImageBlob;
@@ -71,7 +71,6 @@ mod sources;
 #[cfg(test)]
 mod tests;
 
-pub use crate::queue::LibraryScrapePlan;
 pub use artwork::*;
 pub use collections::*;
 pub use enrichment::ActorEnrichmentRuntime;
@@ -115,7 +114,7 @@ impl ScrapeSingleFlight {
 static GLOBAL_SCRAPE_SINGLE_FLIGHT: LazyLock<ScrapeSingleFlight> =
     LazyLock::new(ScrapeSingleFlight::new);
 
-/// Structured outcome of a [`scrape_item_full`] attempt so callers (such as
+/// Structured outcome of a metadata scrape attempt so callers (such as
 /// manual refreshes, scanners, and catch-up tasks) can distinguish real
 /// updates (plus any touched TMDB collection), deduplicated canonical entity
 /// reuse, locked skips, and misses.
@@ -291,40 +290,6 @@ pub(crate) struct TrackedScrapeReport {
     pub(crate) result: anyhow::Result<ScrapeOutcome>,
     pub(crate) surviving_version_id: i64,
     pub(crate) queue_settled: bool,
-}
-
-/// Scrape one version, recording the result against the surviving version.
-pub async fn scrape_item_full(
-    pool: &PgPool,
-    cache_dir: &Path,
-    artwork: &dyn crate::artwork::ArtworkPort,
-    request: ScrapeRequest<'_>,
-) -> anyhow::Result<ScrapeOutcome> {
-    let queue = if request.options.local_sidecar_only {
-        QueueSettlement::Manual(None)
-    } else {
-        QueueSettlement::Manual(
-            queue_row_snapshot(pool, request.item_id)
-                .await?
-                .filter(crate::execution::metadata_only),
-        )
-    };
-    scrape_tracked(
-        pool,
-        cache_dir,
-        artwork,
-        request,
-        None,
-        ScrapeAdmission {
-            queue,
-            observed_version_path: None,
-            cancel: None,
-            shutdown: None,
-            catalog_written: Default::default(),
-        },
-    )
-    .await
-    .result
 }
 
 enum AdmittedScrapeTarget {

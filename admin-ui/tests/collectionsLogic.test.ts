@@ -31,9 +31,10 @@ test('manual creation sends selected media in order and requests ownership on re
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const calls: URL[] = []
   try {
+    const auth = JSON.stringify({ token: 'test', userId: 'viewer', serverId: 'server', epoch: '1' })
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
-      value: { getItem: (key: string) => key === 'userId' ? 'viewer' : 'test' },
+      value: { getItem: (key: string) => (key === 'linlang-auth' ? auth : null) },
     })
     globalThis.fetch = async (path, init) => {
       const url = new URL(String(path), 'http://localhost')

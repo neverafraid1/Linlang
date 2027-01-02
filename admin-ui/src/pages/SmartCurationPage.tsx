@@ -3,7 +3,7 @@ import { mediaId } from '../lib/urls'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { Globe, Layers, RefreshCw, Sparkles, WandSparkles } from 'lucide-react'
-import { api, type ExternalList, type VirtualLibrary } from '../api'
+import { api, type ExternalListDto, type VirtualLibraryDto } from '../api'
 import { useFeedback } from '../components/Feedback'
 import { Button } from '../components/ui/button'
 import { PageHeader } from '../components/ui/primitives'
@@ -184,7 +184,7 @@ export default function SmartCurationPage() {
     void loadPhysicalLibraries()
   }
 
-  async function handleSyncSmartCollection(item: VirtualLibrary) {
+  async function handleSyncSmartCollection(item: VirtualLibraryDto) {
     if (!syncingRules.begin(item.Id)) return
     try {
       const res = await api.syncSmartCollection(item.Id)
@@ -200,7 +200,7 @@ export default function SmartCurationPage() {
     }
   }
 
-  function handleDeleteRule(item: VirtualLibrary) {
+  function handleDeleteRule(item: VirtualLibraryDto) {
     const isCollection = item.OutputMode === 'collection'
     return confirmDelete({
       title: isCollection
@@ -217,7 +217,7 @@ export default function SmartCurationPage() {
     })
   }
 
-  async function handleSyncExternalList(list: ExternalList) {
+  async function handleSyncExternalList(list: ExternalListDto) {
     if (!syncingLists.begin(list.Id)) return
     try {
       const res = await api.syncExternalList(list.Id)
@@ -237,7 +237,7 @@ export default function SmartCurationPage() {
     }
   }
 
-  function handleDeleteExternalList(list: ExternalList) {
+  function handleDeleteExternalList(list: ExternalListDto) {
     const targetDesc =
       list.OutputMode === 'collection'
         ? '将同时删除关联的智能合集，不会删除磁盘上的任何媒体文件。'

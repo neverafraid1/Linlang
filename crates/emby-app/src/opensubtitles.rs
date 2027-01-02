@@ -329,7 +329,7 @@ impl OpenSubtitlesClient {
 
     pub async fn download(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
         if self.config.api_key.is_empty() {
-            return self.download_xmlrpc(subtitle_id).await;
+            return self.download_xmlrpc_from(XMLRPC_API, subtitle_id).await;
         }
 
         let file_id: i64 = subtitle_id
@@ -373,10 +373,6 @@ impl OpenSubtitlesClient {
         })
     }
 
-    async fn post_xmlrpc(&self, operation: &str, body: String) -> AppResult<String> {
-        self.post_xmlrpc_to(XMLRPC_API, operation, body).await
-    }
-
     async fn post_xmlrpc_to(&self, url: &str, operation: &str, body: String) -> AppResult<String> {
         let response = self
             .http
@@ -395,10 +391,6 @@ impl OpenSubtitlesClient {
             return Err(classify_opensubtitles_http_status(operation, status));
         }
         response_text_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await
-    }
-
-    async fn xmlrpc_login(&self) -> AppResult<String> {
-        self.xmlrpc_login_to(XMLRPC_API).await
     }
 
     async fn xmlrpc_login_to(&self, url: &str) -> AppResult<String> {
@@ -435,10 +427,6 @@ impl OpenSubtitlesClient {
         })
     }
 
-    async fn download_xmlrpc(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
-        self.download_xmlrpc_from(XMLRPC_API, subtitle_id).await
-    }
-
     async fn download_xmlrpc_from(
         &self,
         url: &str,
@@ -460,7 +448,9 @@ impl OpenSubtitlesClient {
             opensubtitles_error("OpenSubtitles XML-RPC download response missing subtitle data")
         })?;
         let decoded = decode_xmlrpc_subtitle(encoded).await?;
-        let format = resolve_xmlrpc_subtitle_format(id_format, &decoded);
+        let format = sniff_subtitle_format(&decoded)
+            .or(id_format)
+            .unwrap_or("srt");
         let file_name = format!("opensubtitles-{file_id}.{format}");
         Ok(DownloadedSubtitle {
             data: bytes::Bytes::from(decoded),
@@ -470,7 +460,7 @@ impl OpenSubtitlesClient {
     }
 
     async fn search_xmlrpc(&self, search: OpenSubtitlesSearch) -> AppResult<Vec<Value>> {
-        let token = self.xmlrpc_login().await?;
+        let token = self.xmlrpc_login_to(XMLRPC_API).await?;
 
         let mut criteria = Vec::new();
         if let Some(language) = search.languages.filter(|v| !v.is_empty()) {
@@ -489,7 +479,9 @@ impl OpenSubtitlesClient {
             criteria.push(("episode", episode.to_string()));
         }
         let search_body = xmlrpc_search_call(&token, &criteria);
-        let search_text = self.post_xmlrpc("XML-RPC search", search_body).await?;
+        let search_text = self
+            .post_xmlrpc_to(XMLRPC_API, "XML-RPC search", search_body)
+            .await?;
         let (status, subtitles) = parse_xmlrpc_search(search_text).await?;
         if let Some(error) = classify_opensubtitles_xmlrpc_status("XML-RPC search", &status) {
             return Err(error);
@@ -624,24 +616,21 @@ fn xmlrpc_download_call(token: &str, file_id: &str) -> String {
     )
 }
 
-async fn parse_xmlrpc_fields(xml: String, fields: &[&str]) -> AppResult<HashMap<String, String>> {
-    let fields: Vec<String> = fields.iter().map(|field| (*field).to_string()).collect();
-    tokio::task::spawn_blocking(move || {
-        fields
-            .into_iter()
-            .filter_map(|field| xmlrpc_struct_value(&xml, &field).map(|value| (field, value)))
-            .collect()
-    })
-    .await
-    .map_err(|error| opensubtitles_error(format!("OpenSubtitles XML-RPC parse failed: {error}")))
+async fn parse_xmlrpc_fields(
+    xml: String,
+    fields: &'static [&'static str],
+) -> AppResult<HashMap<String, String>> {
+    tokio::task::spawn_blocking(move || parse_xmlrpc_response(&xml, fields, false).0)
+        .await
+        .map_err(|error| {
+            opensubtitles_error(format!("OpenSubtitles XML-RPC parse failed: {error}"))
+        })
 }
 
 async fn parse_xmlrpc_search(xml: String) -> AppResult<(String, Vec<Value>)> {
     tokio::task::spawn_blocking(move || {
-        (
-            xmlrpc_struct_value(&xml, "status").unwrap_or_default(),
-            xmlrpc_subtitles(&xml),
-        )
+        let (mut fields, subtitles) = parse_xmlrpc_response(&xml, &["status"], true);
+        (fields.remove("status").unwrap_or_default(), subtitles)
     })
     .await
     .map_err(|error| opensubtitles_error(format!("OpenSubtitles XML-RPC parse failed: {error}")))
@@ -694,136 +683,138 @@ fn is_xmlrpc_scalar_tag(name: &str) -> bool {
     matches!(name, "string" | "int" | "i4" | "double" | "boolean")
 }
 
-fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
-    let mut current_name: Option<String> = None;
-    let mut capture_name = false;
-    let mut capture_value = false;
-    let mut text_buf = String::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref() == "name" => {
-                capture_name = true;
-                text_buf.clear();
-            }
-            Ok(Event::Start(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) => {
-                capture_value = current_name.as_deref() == Some(target);
-                if capture_value {
-                    text_buf.clear();
-                }
-            }
-            Ok(Event::Text(e)) if capture_name || capture_value => {
-                text_buf.push_str(&e.xml10_content());
-            }
-            Ok(Event::CData(e)) if capture_name || capture_value => {
-                text_buf.push_str(&e);
-            }
-            Ok(Event::GeneralRef(e)) if capture_name || capture_value => {
-                append_xml_general_ref(&mut text_buf, &e);
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == "name" && capture_name => {
-                current_name = Some(text_buf.trim().to_string());
-                text_buf.clear();
-                capture_name = false;
-            }
-            Ok(Event::End(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) && capture_value => {
-                return Some(text_buf.trim().to_string());
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == "member" => {
-                current_name = None;
-                capture_name = false;
-                capture_value = false;
-                text_buf.clear();
-            }
-            Ok(Event::Eof) => break,
-            Err(error) => {
-                tracing::warn!(target, %error, "Failed to parse OpenSubtitles XML-RPC member");
-                return None;
-            }
-            _ => {}
-        }
-    }
-    None
+struct XmlRpcScan<'a> {
+    wanted_fields: &'a [&'a str],
+    collect_subtitles: bool,
+    in_result_data: bool,
+    in_subtitle: bool,
+    capture_name: bool,
+    capture_field: bool,
+    capture_sub_member: bool,
+    current_name: Option<String>,
+    text_buf: String,
+    fields: HashMap<String, String>,
+    current_sub: serde_json::Map<String, Value>,
+    subtitles: Vec<Value>,
 }
 
-fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
+impl XmlRpcScan<'_> {
+    fn capturing(&self) -> bool {
+        self.capture_name || self.capture_field || self.capture_sub_member
+    }
+
+    fn on_start(&mut self, tag: &str) {
+        if tag == "name" {
+            self.capture_name = true;
+            self.text_buf.clear();
+        } else if is_xmlrpc_scalar_tag(tag) {
+            self.capture_field = self.current_name.as_deref().is_some_and(|name| {
+                self.wanted_fields.contains(&name) && !self.fields.contains_key(name)
+            });
+            self.capture_sub_member = self.in_subtitle && self.current_name.is_some();
+            if self.capture_field || self.capture_sub_member {
+                self.text_buf.clear();
+            }
+        } else if self.collect_subtitles && self.in_result_data && tag == "struct" {
+            self.in_subtitle = true;
+            self.current_sub = serde_json::Map::new();
+        }
+    }
+
+    fn finish_scalar(&mut self) -> bool {
+        let value = self.text_buf.trim().to_string();
+        if let Some(name) = self.current_name.as_deref() {
+            if self.capture_field {
+                self.fields.insert(name.to_string(), value.clone());
+            }
+            if self.capture_sub_member {
+                self.current_sub
+                    .insert(name.to_string(), Value::String(value));
+            }
+        }
+        self.text_buf.clear();
+        self.capture_field = false;
+        self.capture_sub_member = false;
+        !self.collect_subtitles && self.fields.len() == self.wanted_fields.len()
+    }
+
+    fn on_end(&mut self, tag: &str) -> bool {
+        if tag == "name" && self.capture_name {
+            let name = self.text_buf.trim().to_string();
+            if self.collect_subtitles && name == "data" {
+                self.in_result_data = true;
+            }
+            self.current_name = Some(name);
+            self.text_buf.clear();
+            self.capture_name = false;
+            return false;
+        }
+        if is_xmlrpc_scalar_tag(tag) && (self.capture_field || self.capture_sub_member) {
+            return self.finish_scalar();
+        }
+        if tag == "member" {
+            self.current_name = None;
+            self.capture_name = false;
+            self.capture_field = false;
+            self.capture_sub_member = false;
+            self.text_buf.clear();
+        } else if tag == "struct" && self.in_subtitle {
+            if let Some(value) = xmlrpc_subtitle_info(&self.current_sub) {
+                self.subtitles.push(value);
+            }
+            self.in_subtitle = false;
+        }
+        false
+    }
+}
+
+fn parse_xmlrpc_response(
+    xml: &str,
+    wanted_fields: &[&str],
+    collect_subtitles: bool,
+) -> (HashMap<String, String>, Vec<Value>) {
     let mut reader = Reader::from_str(xml);
-    let mut in_result_data = false;
-    let mut in_subtitle = false;
-    let mut capture_name = false;
-    let mut capture_value = false;
-    let mut current_name: Option<String> = None;
-    let mut text_buf = String::new();
-    let mut current = serde_json::Map::new();
-    let mut results = Vec::new();
+    let mut scan = XmlRpcScan {
+        wanted_fields,
+        collect_subtitles,
+        in_result_data: false,
+        in_subtitle: false,
+        capture_name: false,
+        capture_field: false,
+        capture_sub_member: false,
+        current_name: None,
+        text_buf: String::new(),
+        fields: HashMap::new(),
+        current_sub: serde_json::Map::new(),
+        subtitles: Vec::new(),
+    };
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref() == "name" => {
-                capture_name = true;
-                text_buf.clear();
+            Ok(Event::Start(e)) => scan.on_start(e.name().as_ref()),
+            Ok(Event::Text(e)) if scan.capturing() => scan.text_buf.push_str(&e.xml10_content()),
+            Ok(Event::CData(e)) if scan.capturing() => scan.text_buf.push_str(&e),
+            Ok(Event::GeneralRef(e)) if scan.capturing() => {
+                append_xml_general_ref(&mut scan.text_buf, &e);
             }
-            Ok(Event::Start(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) => {
-                capture_value = in_subtitle && current_name.is_some();
-                if capture_value {
-                    text_buf.clear();
+            Ok(Event::End(e)) => {
+                if scan.on_end(e.name().as_ref()) {
+                    break;
                 }
-            }
-            Ok(Event::Start(e)) if e.name().as_ref() == "struct" && in_result_data => {
-                in_subtitle = true;
-                current = serde_json::Map::new();
-            }
-            Ok(Event::Text(e)) if capture_name || capture_value => {
-                text_buf.push_str(&e.xml10_content());
-            }
-            Ok(Event::CData(e)) if capture_name || capture_value => {
-                text_buf.push_str(&e);
-            }
-            Ok(Event::GeneralRef(e)) if capture_name || capture_value => {
-                append_xml_general_ref(&mut text_buf, &e);
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == "name" && capture_name => {
-                let name = text_buf.trim().to_string();
-                if name == "data" {
-                    in_result_data = true;
-                }
-                current_name = Some(name);
-                text_buf.clear();
-                capture_name = false;
-            }
-            Ok(Event::End(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) && capture_value => {
-                if let Some(name) = current_name.as_deref() {
-                    current.insert(name.to_string(), Value::String(text_buf.trim().to_string()));
-                }
-                text_buf.clear();
-                capture_value = false;
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == "member" => {
-                current_name = None;
-                capture_name = false;
-                capture_value = false;
-                text_buf.clear();
-            }
-            Ok(Event::End(e)) if e.name().as_ref() == "struct" && in_subtitle => {
-                if let Some(value) = xmlrpc_subtitle_info(&current) {
-                    results.push(value);
-                }
-                in_subtitle = false;
             }
             Ok(Event::Eof) => break,
             Err(error) => {
                 tracing::warn!(
-                    parsed_results = results.len(),
+                    parsed_subtitles = scan.subtitles.len(),
                     %error,
-                    "Failed to parse OpenSubtitles XML-RPC subtitle response"
+                    "Failed to parse OpenSubtitles XML-RPC response"
                 );
                 break;
             }
             _ => {}
         }
     }
-    results
+    (scan.fields, scan.subtitles)
 }
 
 fn normalize_xmlrpc_subtitle_format(raw: &str) -> Option<&'static str> {
@@ -856,22 +847,17 @@ fn parse_xmlrpc_subtitle_id(subtitle_id: &str) -> AppResult<(Option<&'static str
         }
         return Err(invalid());
     };
-    if let Some((raw_format, file_id)) = rest.split_once(':') {
-        let format = normalize_xmlrpc_subtitle_format(raw_format).ok_or_else(invalid)?;
-        if !is_numeric_subtitle_id(file_id) {
-            return Err(invalid());
-        }
-        return Ok((Some(format), file_id));
-    }
-    if !is_numeric_subtitle_id(rest) {
+    let (raw_format, file_id) = rest.split_once(':').ok_or_else(invalid)?;
+    let format = normalize_xmlrpc_subtitle_format(raw_format).ok_or_else(invalid)?;
+    if !is_numeric_subtitle_id(file_id) {
         return Err(invalid());
     }
-    Ok((None, rest))
+    Ok((Some(format), file_id))
 }
 
 /// Validate a remote subtitle provider identifier accepted by OpenSubtitles
-/// REST (`opensubtitles:{id}`) and XML-RPC (`opensubtitles-xmlrpc:{format}:{id}`
-/// or legacy `opensubtitles-xmlrpc:{id}`) endpoints.
+/// REST (`opensubtitles:{id}`) and XML-RPC (`opensubtitles-xmlrpc:{format}:{id}`)
+/// endpoints.
 pub fn is_valid_remote_subtitle_id(subtitle_id: &str) -> bool {
     if let Some(rest) = subtitle_id.strip_prefix("opensubtitles:") {
         return is_numeric_subtitle_id(rest);
@@ -1011,22 +997,6 @@ fn sniff_subtitle_format(data: &[u8]) -> Option<&'static str> {
         return Some("srt");
     }
     None
-}
-
-fn resolve_xmlrpc_subtitle_format(id_format: Option<&'static str>, data: &[u8]) -> &'static str {
-    match (sniff_subtitle_format(data), id_format) {
-        (Some("ass"), Some("ssa")) => {
-            let head = decode_subtitle_sniff_head(data).to_ascii_lowercase();
-            if head.contains("[v4+ styles]") || head.contains("v4.00+") {
-                "ass"
-            } else {
-                "ssa"
-            }
-        }
-        (Some(sniffed), _) => sniffed,
-        (None, Some(declared)) => declared,
-        (None, None) => "srt",
-    }
 }
 
 fn xmlrpc_subtitle_info(raw: &serde_json::Map<String, Value>) -> Option<Value> {
@@ -1330,7 +1300,6 @@ mod tests {
         for valid in [
             "123",
             "opensubtitles:456",
-            "opensubtitles-xmlrpc:789",
             "opensubtitles-xmlrpc:ass:101",
             "opensubtitles-xmlrpc:vtt:102",
             "opensubtitles-xmlrpc:ssa:103",
@@ -1339,6 +1308,7 @@ mod tests {
         }
         for invalid in [
             "",
+            "opensubtitles-xmlrpc:789",
             "opensubtitles-xmlrpc:exe:101",
             "opensubtitles-xmlrpc:ass:abc",
             "opensubtitles-xmlrpc:ass:1:2",
@@ -1367,13 +1337,13 @@ mod tests {
                 "opensubtitles-101.ass",
             ),
             (
-                "opensubtitles-xmlrpc:202",
-                b"\xef\xbb\xbf[Script Info]\nTitle: Legacy\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Legacy ASS\n",
+                "202",
+                b"\xef\xbb\xbf[Script Info]\nTitle: BareNumeric\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Bare ASS\n",
                 "ass",
                 "opensubtitles-202.ass",
             ),
             (
-                "opensubtitles-xmlrpc:203",
+                "opensubtitles-xmlrpc:vtt:203",
                 b"\xef\xbb\xbfWEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello VTT\n",
                 "vtt",
                 "opensubtitles-203.vtt",
@@ -1385,7 +1355,7 @@ mod tests {
                 "opensubtitles-204.vtt",
             ),
             (
-                "opensubtitles-xmlrpc:205",
+                "opensubtitles-xmlrpc:srt:205",
                 b"1\n00:00:01,000 --> 00:00:02,000\nPlain SRT\n",
                 "srt",
                 "opensubtitles-205.srt",

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, type BaseItem } from '../../api'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 
 export const ITEM_FIELDS = [
   'Overview',
@@ -44,57 +45,42 @@ export function useItemDetail(
   const [item, setItem] = useState<BaseItem | null>(() => toBaseItem(itemId, initialItem))
   const [detailLoading, setDetailLoading] = useState(true)
   const [detailError, setDetailError] = useState('')
-  const detailRead = useRef<AbortController | null>(null)
-  const mounted = useRef(true)
-  const detailRequestSeq = useRef(0)
+  const detailSlot = useRequestSlot(itemId)
   const initialItemRef = useRef(initialItem)
   initialItemRef.current = initialItem
 
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      detailRequestSeq.current++
-      detailRead.current?.abort()
-    }
-  }, [itemId])
-
   const loadDetail = useCallback(async (showSpinner = false) => {
-    const seq = ++detailRequestSeq.current
-    detailRead.current?.abort()
-    const controller = new AbortController()
-    detailRead.current = controller
+    const req = detailSlot.begin()
     if (showSpinner) setDetailLoading(true)
     setDetailError('')
     try {
-      const full = await api.getItem(itemId, ITEM_FIELDS, controller.signal)
-      if (!mounted.current || seq !== detailRequestSeq.current) return
+      const full = await api.getItem(itemId, ITEM_FIELDS, req.signal)
+      if (!req.isCurrent()) return
       setItem(full)
     } catch (error) {
-      if (!mounted.current || seq !== detailRequestSeq.current) return
+      if (!req.isCurrent()) return
       setDetailError(error instanceof Error ? error.message : '加载媒体详情失败')
     } finally {
-      if (mounted.current && seq === detailRequestSeq.current) setDetailLoading(false)
+      if (req.isCurrent()) setDetailLoading(false)
     }
-  }, [itemId])
+  }, [detailSlot, itemId])
 
   useEffect(() => {
     const preview = toBaseItem(itemId, initialItemRef.current)
     setItem(preview)
     if (initialItemComplete && preview?.Id === itemId) {
-      detailRequestSeq.current++
-      detailRead.current?.abort()
+      detailSlot.invalidate()
       setDetailLoading(false)
       setDetailError('')
     } else {
       void loadDetail(!preview)
     }
-  }, [itemId, initialItemComplete, loadDetail])
+  }, [detailSlot, itemId, initialItemComplete, loadDetail])
 
   // A new detail read invalidates even a review already waiting for confirmation.
   function captureDetail() {
-    const seq = detailRequestSeq.current
-    return () => mounted.current && seq === detailRequestSeq.current
+    const rev = detailSlot.current()
+    return () => detailSlot.isCurrent(rev)
   }
 
   const notifyRefresh = useCallback(() => {

@@ -167,12 +167,16 @@ pub(super) async fn stream_log_lines(
     ws: WebSocketUpgrade,
     State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
+    headers: axum::http::HeaderMap,
+    connect_info: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     // The same event goes to the rolling file and the broadcast channel.
     // Subscribe before checking the file and use only one live source.
     let log_rx = state.log_broadcast_tx.subscribe();
     open_log_file(&state, &auth, &name).await?;
+    let peer_ip = connect_info.map(|Extension(axum::extract::ConnectInfo(addr))| addr.ip());
+    let evidence = crate::access::RequestNetworkEvidence::capture(&headers, peer_ip);
     let permit = state
         .session_cache
         .try_admit_ws_connection(auth.user_id, emby_app::runtime::WsConnectionKind::LogStream)
@@ -185,7 +189,7 @@ pub(super) async fn stream_log_lines(
                 .to_string();
     let log_rx = active.then_some(log_rx);
     Ok(crate::state::configure_ws_upgrade(ws)
-        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, permit))
+        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, permit, evidence))
         .into_response())
 }
 
@@ -252,6 +256,7 @@ async fn stream_log_file(
     auth: AuthenticatedUser,
     mut log_rx: Option<tokio::sync::broadcast::Receiver<String>>,
     mut permit: emby_app::runtime::WsAdmissionPermit,
+    evidence: crate::access::RequestNetworkEvidence,
 ) {
     let session_key = format!("log-stream:{}:{}", auth.session_id, uuid::Uuid::new_v4());
     let Some(mut revocation_rx) = permit.register(session_key, &auth, &auth.device_id) else {
@@ -259,9 +264,15 @@ async fn stream_log_file(
         return;
     };
 
-    if !crate::access::is_ws_auth_still_active(&state.accounts, &auth, &auth.device_id).await
-        || !permit.is_registered()
-    {
+    let active = crate::access::is_ws_auth_still_active(
+        &state.accounts,
+        &auth,
+        &auth.device_id,
+        Some(&evidence),
+    )
+    .await;
+    drop(evidence);
+    if !active || !permit.is_registered() {
         crate::state::send_ws_close(&mut socket).await;
         return;
     }

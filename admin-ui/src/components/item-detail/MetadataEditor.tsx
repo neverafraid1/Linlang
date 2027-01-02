@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { api, type ImageEntry, type ItemMetadataUpdate } from '../../api'
-import { invalidateViewCache } from '../../lib/viewCache'
+import { useRequestSlot } from '../../lib/useRequestSlot'
+import { invalidateMediaMutationCaches } from '../../lib/viewCache'
 import { useFeedback } from '../Feedback'
 import { Button } from '../ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../ui/dialog'
@@ -32,11 +33,10 @@ export default function MetadataEditor({
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
   const busy = saving || imageBusy
-  const mounted = useRef(false)
-  const loadSeq = useRef(0)
+  const slot = useRequestSlot(itemId)
 
-  const load = useCallback(async (signal: AbortSignal) => {
-    const seq = ++loadSeq.current
+  const load = useCallback(async () => {
+    const req = slot.begin()
     setLoading(true)
     setError('')
     try {
@@ -44,35 +44,28 @@ export default function MetadataEditor({
         api.getItem(
           itemId,
           'OriginalTitle,SortName,Overview,ProviderIds,Genres,Tags,LockedFields,LockData,CommunityRating,OfficialRating,ProductionYear,Taglines',
-          signal,
+          req.signal,
         ),
-        api.getItemImages(itemId, signal),
+        api.getItemImages(itemId, req.signal),
       ])
-      if (!mounted.current || seq !== loadSeq.current) return
+      if (!req.isCurrent()) return
       const form = metadataForm(detail)
       setOriginal(form)
       setItem(form)
       setInitialImages(localImages)
     } catch (err) {
-      if (mounted.current && seq === loadSeq.current) setError(err instanceof Error ? err.message : '读取失败')
+      if (req.isCurrent()) setError(err instanceof Error ? err.message : '读取失败')
     } finally {
-      if (mounted.current && seq === loadSeq.current) setLoading(false)
+      if (req.isCurrent()) setLoading(false)
     }
-  }, [itemId])
+  }, [itemId, slot])
 
   useLayoutEffect(() => {
-    mounted.current = true
-    const controller = new AbortController()
-    void load(controller.signal)
-    return () => {
-      mounted.current = false
-      loadSeq.current++
-      controller.abort()
-    }
+    void load()
   }, [load])
 
   async function save() {
-    if (!mounted.current || !item || !original || busy) return
+    if (!item || !original || busy) return
     let payload: ItemMetadataUpdate
     try {
       payload = metadataChanges(original, item)
@@ -81,19 +74,20 @@ export default function MetadataEditor({
       return
     }
     if (!Object.keys(payload).length) return
+    const req = slot.begin()
     setSaving(true)
     setError('')
     try {
       await api.updateItemMetadata(itemId, payload)
-      invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
-      if (!mounted.current) return
+      invalidateMediaMutationCaches()
+      if (!req.isCurrent()) return
       setOriginal(item)
       toast.success('元数据已保存')
       onSaved()
     } catch (err) {
-      if (mounted.current) setError(err instanceof Error ? err.message : '保存失败')
+      if (req.isCurrent()) setError(err instanceof Error ? err.message : '保存失败')
     } finally {
-      if (mounted.current) setSaving(false)
+      if (req.isCurrent()) setSaving(false)
     }
   }
 

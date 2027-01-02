@@ -271,13 +271,6 @@ pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<ExternalListRo
     scope::load(&orm_db(pool), id).await
 }
 
-pub async fn get_by_target_library_id(
-    pool: &PgPool,
-    library_id: i64,
-) -> DbResult<Option<ExternalListRow>> {
-    Ok(get_by_target_library_ids(pool, &[library_id]).await?.pop())
-}
-
 pub async fn get_by_target_library_ids(
     pool: &PgPool,
     library_ids: &[i64],

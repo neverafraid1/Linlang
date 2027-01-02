@@ -1,12 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Database, Globe, Link2, LoaderCircle, Sparkles, WandSparkles } from 'lucide-react'
 import {
   api,
-  type ExternalList,
-  type ExternalListPreset,
-  type ExternalListProvider,
+  type ExternalListDto,
+  type ExternalListPresetDto,
+  type ExternalListProviderDto,
   type Library,
 } from '../api'
+import { useCachedList } from '../lib/useCachedList'
 import { cn } from '../lib/utils'
 import {
   applyExternalListPreset,
@@ -14,7 +15,6 @@ import {
   AUTO_REFRESH_OPTIONS,
   createExternalListDraft,
   externalListOutputModeLabel,
-  FALLBACK_EXTERNAL_LIST_PRESETS,
   inferTraktChartCollectionType,
   validateExternalListDraft,
   type ExternalListAdoptTarget,
@@ -39,7 +39,7 @@ import {
 } from '../pages/smart-curation/CurationFields'
 
 interface ExternalListModalProps {
-  list?: ExternalList
+  list?: ExternalListDto
   adoptTarget?: ExternalListAdoptTarget
   physicalLibraries: Library[]
   onClose: () => void
@@ -66,27 +66,14 @@ export default function ExternalListModal({
   const [draft, setDraft] = useState<ExternalListFormDraft>(() =>
     createExternalListDraft(list, adoptTarget),
   )
-  const [presets, setPresets] = useState<ExternalListPreset[]>(FALLBACK_EXTERNAL_LIST_PRESETS)
+  const { items: presets } = useCachedList(
+    'static:external-list-presets',
+    { fetchPage: api.getExternalListPresets },
+    { enabled: !isEditing, silentRefresh: true },
+  )
   const [activePresetId, setActivePresetId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-
-  useEffect(() => {
-    if (isEditing) return
-    let active = true
-    api.getExternalListPresets()
-      .then(result => {
-        if (active && result.Items?.length) {
-          setPresets(result.Items)
-        }
-      })
-      .catch(() => {
-        // Keep local fallback presets when endpoint is unavailable.
-      })
-    return () => {
-      active = false
-    }
-  }, [isEditing])
 
   function updateDraft(patch: Partial<ExternalListFormDraft>) {
     setDraft(current => ({ ...current, ...patch }))
@@ -97,7 +84,7 @@ export default function ExternalListModal({
     setDraft(current => applyExternalListSourceInput(current, raw))
   }
 
-  function handleSelectPreset(preset: ExternalListPreset) {
+  function handleSelectPreset(preset: ExternalListPresetDto) {
     setActivePresetId(preset.Id)
     setError('')
     setDraft(current => applyExternalListPreset(current, preset))
@@ -152,7 +139,7 @@ export default function ExternalListModal({
     }
   }
 
-  const providerCards: ReadonlyArray<IconChoiceOption<ExternalListProvider>> = [
+  const providerCards: ReadonlyArray<IconChoiceOption<ExternalListProviderDto>> = [
     {
       value: 'mdblist',
       title: 'MDBList 公开榜单',
@@ -200,7 +187,7 @@ export default function ExternalListModal({
               syncBy="外部榜单"
             />
 
-            {!isEditing && (
+            {!isEditing && presets.length > 0 && (
               <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
                 <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
                   <WandSparkles className="h-4 w-4 text-accent shrink-0" />

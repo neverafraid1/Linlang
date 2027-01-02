@@ -13,7 +13,7 @@ import {
   type LibraryImageOptionDraft,
   type LibraryNumericDraft,
 } from '../lib/libraryOptions'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { GripVertical } from 'lucide-react'
 import { api, type LocalizationCountry, type LocalizationOption } from '../api'
 import {
@@ -30,7 +30,6 @@ import {
   type TypeOption,
 } from '../types/library'
 import { resolveEnabledProviders } from '../lib/libraryProviders'
-import { validateNumericDraft } from '../lib/numericInput'
 import { cn } from '../lib/utils'
 import { Button } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
@@ -343,16 +342,14 @@ export default function LibraryOptionsEditor({
   const sampleIgnoreMb = Math.round((options.SampleIgnoreSize ?? 0) / (1024 * 1024))
   const sampleIgnoreDraft = numericDraft.sampleIgnoreMb ?? String(sampleIgnoreMb)
   const minCollectionItemsDraft = numericDraft.minCollectionItems ?? String(options.MinCollectionItems ?? 2)
-  const numericValidation = applyLibraryNumericDrafts(options, collectionType, numericDraft, providers)
+  const numericValidation = useMemo(
+    () => applyLibraryNumericDrafts(options, collectionType, numericDraft, providers),
+    [options, collectionType, numericDraft, providers],
+  )
   const hasNumericErrors = numericValidation.errors.length > 0
-  const minCollectionItemsError = collectionType === 'movies' && numericDraft.minCollectionItems !== undefined
-    ? validateNumericDraft(
-        numericDraft.minCollectionItems,
-        LIBRARY_MIN_COLLECTION_ITEMS_MIN,
-        LIBRARY_MIN_COLLECTION_ITEMS_MAX,
-      ).error
-    : null
-  const showMinCollectionItems = Boolean(options.ImportCollections) || Boolean(minCollectionItemsError)
+  const showMinCollectionItems =
+    Boolean(options.ImportCollections) ||
+    numericValidation.errors.some(err => err.startsWith('合集最少电影数：'))
 
   function updateImageOptionDraft(mediaType: string, imageType: string, field: 'Limit' | 'MinWidth', raw: string) {
     const key = imageOptionDraftKey(mediaType, imageType)
@@ -608,12 +605,11 @@ export default function LibraryOptionsEditor({
               <Button
                 variant="primary"
                 onClick={() => {
-                  const resolved = applyLibraryNumericDrafts(options, collectionType, numericDraft, providers)
-                  if (!resolved.options) return
+                  if (!numericValidation.options) return
                   onSave(
-                    ignoredExtensionsText === (resolved.options.IgnoreFileExtensions || []).join(', ')
-                      ? resolved.options
-                      : { ...resolved.options, IgnoreFileExtensions: parseIgnoredExtensions(ignoredExtensionsText) },
+                    ignoredExtensionsText === (numericValidation.options.IgnoreFileExtensions || []).join(', ')
+                      ? numericValidation.options
+                      : { ...numericValidation.options, IgnoreFileExtensions: parseIgnoredExtensions(ignoredExtensionsText) },
                   )
                 }}
                 disabled={saving || hasNumericErrors}

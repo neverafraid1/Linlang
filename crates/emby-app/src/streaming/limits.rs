@@ -346,17 +346,12 @@ impl StreamSlots {
         }
     }
 
-    pub(crate) fn evict_items(&self, item_ids: &HashSet<i64>) {
-        if item_ids.is_empty() {
-            return;
-        }
+    fn retain_all(&self, mut keep: impl FnMut(&Slot) -> bool) {
         let mut removed = false;
         self.0.slots.retain(|_, slots| {
             let before = slots.len();
-            slots.retain(|slot| !item_ids.contains(&slot.item));
-            if slots.len() != before {
-                removed = true;
-            }
+            slots.retain(&mut keep);
+            removed |= slots.len() != before;
             !slots.is_empty()
         });
         if removed {
@@ -364,17 +359,12 @@ impl StreamSlots {
         }
     }
 
-    pub(crate) fn evict_session(&self, user_id: Uuid, session_id: &str) {
-        if session_id.is_empty() {
-            return;
-        }
+    fn retain_user(&self, user_id: Uuid, mut keep: impl FnMut(&Slot) -> bool) {
         let mut removed = false;
         self.0.slots.remove_if_mut(&user_id, |_, slots| {
             let before = slots.len();
-            slots.retain(|slot| &*slot.session != session_id);
-            if slots.len() != before {
-                removed = true;
-            }
+            slots.retain(&mut keep);
+            removed |= slots.len() != before;
             slots.is_empty()
         });
         if removed {
@@ -382,39 +372,27 @@ impl StreamSlots {
         }
     }
 
-    pub(crate) fn evict_session_id(&self, session_id: &str) {
-        if session_id.is_empty() {
-            return;
+    pub(crate) fn evict_items(&self, item_ids: &HashSet<i64>) {
+        if !item_ids.is_empty() {
+            self.retain_all(|slot| !item_ids.contains(&slot.item));
         }
-        let mut removed = false;
-        self.0.slots.retain(|_, slots| {
-            let before = slots.len();
-            slots.retain(|slot| &*slot.session != session_id);
-            if slots.len() != before {
-                removed = true;
-            }
-            !slots.is_empty()
-        });
-        if removed {
-            self.0.idle_notify.notify_waiters();
+    }
+
+    pub(crate) fn evict_session(&self, user_id: Uuid, session_id: &str) {
+        if !session_id.is_empty() {
+            self.retain_user(user_id, |slot| &*slot.session != session_id);
+        }
+    }
+
+    pub(crate) fn evict_session_id(&self, session_id: &str) {
+        if !session_id.is_empty() {
+            self.retain_all(|slot| &*slot.session != session_id);
         }
     }
 
     pub(crate) fn evict_session_ids(&self, session_ids: &HashSet<&str>) {
-        if session_ids.is_empty() {
-            return;
-        }
-        let mut removed = false;
-        self.0.slots.retain(|_, slots| {
-            let before = slots.len();
-            slots.retain(|slot| !session_ids.contains(&*slot.session));
-            if slots.len() != before {
-                removed = true;
-            }
-            !slots.is_empty()
-        });
-        if removed {
-            self.0.idle_notify.notify_waiters();
+        if !session_ids.is_empty() {
+            self.retain_all(|slot| !session_ids.contains(&*slot.session));
         }
     }
 
@@ -425,35 +403,12 @@ impl StreamSlots {
     }
 
     pub(crate) fn evict_user_except(&self, user_id: Uuid, keep_session_id: Option<&str>) {
-        let mut removed = false;
-        self.0.slots.remove_if_mut(&user_id, |_, slots| {
-            let before = slots.len();
-            slots.retain(|slot| keep_session_id == Some(&*slot.session));
-            if slots.len() != before {
-                removed = true;
-            }
-            slots.is_empty()
-        });
-        if removed {
-            self.0.idle_notify.notify_waiters();
-        }
+        self.retain_user(user_id, |slot| keep_session_id == Some(&*slot.session));
     }
 
     pub(crate) fn evict_device(&self, device_id: &str) {
-        if device_id.is_empty() {
-            return;
-        }
-        let mut removed = false;
-        self.0.slots.retain(|_, slots| {
-            let before = slots.len();
-            slots.retain(|slot| slot.device_id != device_id);
-            if slots.len() != before {
-                removed = true;
-            }
-            !slots.is_empty()
-        });
-        if removed {
-            self.0.idle_notify.notify_waiters();
+        if !device_id.is_empty() {
+            self.retain_all(|slot| slot.device_id != device_id);
         }
     }
 
@@ -461,24 +416,16 @@ impl StreamSlots {
     /// so callers can also cancel orphaned transcodes when the session cache has expired.
     pub(crate) fn evict_token_hash(&self, token_hash: &[u8; 32]) -> Vec<String> {
         let mut evicted_sessions = Vec::new();
-        let mut removed = false;
-        self.0.slots.retain(|_, slots| {
-            slots.retain(|slot| {
-                if slot.token_hash.as_ref() == Some(token_hash) {
-                    removed = true;
-                    let sid = slot.session.as_ref();
-                    if !sid.is_empty() && !evicted_sessions.iter().any(|existing| existing == sid) {
-                        evicted_sessions.push(sid.to_owned());
-                    }
-                    return false;
-                }
-                true
-            });
-            !slots.is_empty()
+        self.retain_all(|slot| {
+            if slot.token_hash.as_ref() != Some(token_hash) {
+                return true;
+            }
+            let sid = slot.session.as_ref();
+            if !sid.is_empty() && !evicted_sessions.iter().any(|existing| existing == sid) {
+                evicted_sessions.push(sid.to_owned());
+            }
+            false
         });
-        if removed {
-            self.0.idle_notify.notify_waiters();
-        }
         evicted_sessions
     }
 

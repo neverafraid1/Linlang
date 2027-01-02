@@ -359,10 +359,12 @@ mod tests {
         let mut cache = MediaReadCache::new();
         cache.set_byte_limits(7, 5);
         let put = |key: &str, value: &'static [u8], ttl| {
-            cache.cache_item_detail_response_locally(
+            cache.cache_item_detail_response_locally_for_user_if_current_scoped(
                 key.into(),
                 Bytes::from_static(value),
+                None,
                 Duration::from_secs(ttl),
+                (cache.media_read_cache_epoch(), 0),
             )
         };
         put("a", b"one", 40);

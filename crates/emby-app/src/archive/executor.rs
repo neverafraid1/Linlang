@@ -1,10 +1,10 @@
 use super::probe::{cached_probe, context, has_video, incumbents, notification, spec_for, streams};
 use super::{
     config::*,
-    discovery::{eligibility, paths_to_scan},
+    discovery::{DiscoverOptions, eligibility, walk_staging},
     recovery::Winner,
     service::{CategoryTarget, Task},
-    storage::{Stamp, Storage, name, text},
+    storage::{Stamp, Storage, text},
     *,
 };
 use emby_archive::{
@@ -72,56 +72,43 @@ impl ArchiveService {
         }
         let task = self.task(task_id).await?;
         let storage = self.storage();
-        let explicit_subpaths = !subpaths.is_empty();
-        let mut paths: Vec<(PathBuf, bool)> = paths_to_scan(&task, &storage, subpaths)
-            .await?
-            .into_iter()
-            .map(|p| (p, explicit_subpaths))
-            .collect();
-        let mut results = Vec::new();
-        while let Some((p, required)) = paths.pop() {
-            let Some(stamp) = stat_dry_run_entry(&storage, &p, required).await? else {
-                continue;
-            };
-            match eligibility(&task, &p, &stamp)? {
-                FileEligibility::InsideDiscPackage => continue,
-                FileEligibility::Ignored => {
-                    if stamp.dir && !name(&p)?.eq_ignore_ascii_case("bdmv") {
-                        paths.extend(
-                            storage
-                                .list(&p, false)
-                                .await?
-                                .into_iter()
-                                .map(|child| (child, false)),
-                        );
-                    }
-                    continue;
+        let task_ref = &task;
+        let storage_ref = &storage;
+        walk_staging(
+            task_ref,
+            storage_ref,
+            subpaths,
+            DiscoverOptions {
+                refresh_dirs: false,
+                max_visited_entries: None,
+            },
+            true,
+            Some(limit),
+            |p, stamp, kind| async move {
+                if kind == FileEligibility::Ignored {
+                    return Ok(None);
                 }
-                _ => {}
-            }
-            let result = Candidate {
-                service: self,
-                task: &task,
-                storage: &storage,
-                stamp: &stamp,
-                job: None,
-                manual: None,
-            }
-            .evaluate()
-            .await?
-            .patch;
-            results.push(json!({
-                "source_path": p,
-                "decision": result.decision,
-                "target_path": result.target_path,
-                "score_report": result.score_report,
-                "candidate_matches": result.candidate_matches
-            }));
-            if results.len() == limit {
-                break;
-            }
-        }
-        Ok(results)
+                let result = Candidate {
+                    service: self,
+                    task: task_ref,
+                    storage: storage_ref,
+                    stamp: &stamp,
+                    job: None,
+                    manual: None,
+                }
+                .evaluate()
+                .await?
+                .patch;
+                Ok(Some(json!({
+                    "source_path": p,
+                    "decision": result.decision,
+                    "target_path": result.target_path,
+                    "score_report": result.score_report,
+                    "candidate_matches": result.candidate_matches
+                })))
+            },
+        )
+        .await
     }
 
     pub(super) async fn writer_loop(&self, mut stop: watch::Receiver<bool>) {
@@ -231,7 +218,7 @@ impl ArchiveService {
     }
 
     async fn run_next(&self, pending: &mut Reviews) -> AppResult<Option<tokio::time::Instant>> {
-        match db::claim_next_queued_job_outcome(&self.db).await? {
+        match db::claim_next_queued_job(&self.db).await? {
             db::ClaimArchiveJobOutcome::Empty => Ok(None),
             db::ClaimArchiveJobOutcome::Contended => {
                 Ok(Some(tokio::time::Instant::now() + CONTENDED_CLAIM_BACKOFF))
@@ -242,9 +229,9 @@ impl ArchiveService {
                 // The dispatcher owns the lease through reconciliation and the final CAS.
                 let mut lease = None;
                 if let Err(error) = self.execute(&job, pending, &mut lease).await {
-                    error!(job=%job.id,%error,"Archive execution failed");
-                    self.settle_error(&job, &error, pending, lease.as_ref())
-                        .await?;
+                    error!(job = %job.id, %error, "Archive execution failed");
+                    let active = lease.take();
+                    self.settle_error(&job, error, pending, active).await?;
                 }
                 Ok(None)
             }
@@ -346,9 +333,9 @@ impl ArchiveService {
     async fn settle_error(
         &self,
         job: &ArchiveJobRow,
-        e: &AppError,
+        e: AppError,
         pending: &mut Reviews,
-        lease: Option<&storage::Lease>,
+        lease: Option<storage::Lease>,
     ) -> AppResult<()> {
         // A lost commit response cannot authorize rollback or a second move.
         let Some(current) = db::get_job_for_settlement(&self.db, job.id).await? else {
@@ -357,12 +344,13 @@ impl ArchiveService {
         if current.execution_id != job.execution_id {
             return Err(conflict("Lost archive owner"));
         }
-        let patch = JobPatch {
-            error_message: Some(e.to_string()),
-            ..Default::default()
-        };
         match current.status.as_str() {
             "evaluating" => {
+                drop(lease);
+                let patch = JobPatch {
+                    error_message: Some(e.to_string()),
+                    ..Default::default()
+                };
                 self.transition(&current, "needs_confirmation", patch)
                     .await?;
                 if !should_notify_evaluation_error(current.decision.as_deref()) {
@@ -378,15 +366,14 @@ impl ArchiveService {
                     "evaluation_error".into(),
                 )
             }
-            "moving" => self.recover_operation(&current, lease).await,
+            "moving" => self.recover_operation(&current, lease.as_ref(), None).await,
             "disposing_old" | "rejecting_source" => {
-                if current.status == "disposing_old"
-                    && let Err(error) = self.reconcile_publication(&current).await
-                {
-                    return self.quarantine(&current, error).await;
-                }
-                self.transition(&current, "failed_needs_review", patch)
-                    .await
+                drop(lease);
+                let mut plan = match super::recovery::from_job(&current) {
+                    Ok(plan) => plan,
+                    Err(plan_err) => return self.quarantine(&current, plan_err).await,
+                };
+                self.settle_post_disposal(&current, &mut plan, Err(e)).await
             }
             _ => Ok(()),
         }
@@ -502,18 +489,6 @@ impl ArchiveService {
 }
 fn should_notify_evaluation_error(decision: Option<&str>) -> bool {
     decision != Some("manual")
-}
-
-async fn stat_dry_run_entry(
-    storage: &Storage,
-    path: &Path,
-    required: bool,
-) -> AppResult<Option<Stamp>> {
-    if required {
-        storage.require(path).await.map(Some)
-    } else {
-        storage.stat(path).await
-    }
 }
 
 fn handle_episode_overlap(
@@ -1356,6 +1331,8 @@ mod tests {
     #[tokio::test]
     async fn dry_run_stat_requires_explicit_subpaths_and_skips_missing_enumerated_files()
     -> anyhow::Result<()> {
+        use super::super::discovery::stat_staging_entry;
+
         let tmp = tempfile::tempdir()?;
         let root = std::fs::canonicalize(tmp.path())?;
         let existing = root.join("film.mkv");
@@ -1366,21 +1343,21 @@ mod tests {
         let storage = Storage::new(&state.indexing);
 
         assert!(
-            stat_dry_run_entry(&storage, &existing, true)
+            stat_staging_entry(&storage, &existing, true)
                 .await?
                 .is_some()
         );
         assert!(
-            stat_dry_run_entry(&storage, &existing, false)
+            stat_staging_entry(&storage, &existing, false)
                 .await?
                 .is_some()
         );
         assert!(matches!(
-            stat_dry_run_entry(&storage, &vanished, true).await,
+            stat_staging_entry(&storage, &vanished, true).await,
             Err(AppError::Conflict(_))
         ));
         assert!(
-            stat_dry_run_entry(&storage, &vanished, false)
+            stat_staging_entry(&storage, &vanished, false)
                 .await?
                 .is_none()
         );

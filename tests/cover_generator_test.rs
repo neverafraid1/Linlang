@@ -433,7 +433,12 @@ async fn shared_cover_safety(app: &TestApp, pool: &sqlx::PgPool) -> anyhow::Resu
     // must select A's later copy when the owner cannot access B.
     let second = cover_movie(app, pool, &admin, b, "B").await?;
     let first = cover_movie(app, pool, &admin, a, "A").await?;
-    let contents = items::content_ids_for_versions(pool, &[first, second]).await?;
+    let contents: std::collections::HashMap<i64, i64> =
+        items::get_by_ids_projected(pool, &[first, second], items::MediaItemFields::BASIC)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row.content_id))
+            .collect();
     assert_eq!(contents[&first], contents[&second]);
     let entity = items::entity_id_for_version(pool, first)
         .await?
@@ -691,23 +696,26 @@ async fn collection_cover_pages_preserve_rank_pins_and_seed() -> anyhow::Result<
         }
     }
     let excluded = [versions[25]];
-    let page = collections::cover_entity_ids(
+    let scope = collections::PublicCollectionSampleScope::default();
+    let page = collections::scoped_cover_entity_ids(
         &pool,
         collection,
         &excluded,
         collections::CoverOrder::Rating,
         0,
         3,
+        &scope,
     )
     .await?;
     assert_eq!(page, [Some(entity(31)), Some(entity(0)), Some(entity(1))]);
-    let pool_ids = collections::cover_entity_ids(
+    let pool_ids = collections::scoped_cover_entity_ids(
         &pool,
         collection,
         &excluded,
         collections::CoverOrder::Membership,
         0,
-        3,
+        collections::COVER_PAGE_SIZE,
+        &scope,
     )
     .await?;
     assert_eq!(pool_ids.len(), 31);
@@ -805,9 +813,17 @@ async fn cover_generator_batch_respects_manual_covers_and_exclusions() {
     scoped.db = crate::common::test_pool_with_size(1).await;
     let images = scoped.image_store();
     let batch = async |keys| {
-        emby_app::cover_generator::generate_batch_covers(&images, Some(keys), false, None, None)
-            .await
-            .unwrap()
+        emby_app::cover_generator::generate_batch_covers(
+            &images,
+            emby_app::cover_generator::BatchGenerateParams {
+                target_keys: Some(keys),
+                force: false,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap()
     };
     assert!(batch(Vec::new()).await.results.is_empty());
     let missing = format!("collection:{}", i64::MAX);
@@ -1196,18 +1212,24 @@ async fn cover_generator_requires_admin_and_rejects_bad_font_uploads() {
     users::update_policy(&pool, member_id, &policy)
         .await
         .unwrap();
-    assert!(
-        users::list_active_policies(&policies)
+    {
+        let tx = emby_db::begin_tx(&policies).await.unwrap();
+        let active = users::list_active_non_admin_cover_policies_tx(&tx)
             .await
-            .unwrap()
-            .contains(&policy)
-    );
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(active.iter().any(|entry| entry.policy == policy));
+    }
     policy["IsDisabled"] = json!(true);
     users::update_policy(&pool, member_id, &policy)
         .await
         .unwrap();
-    let active = users::list_active_policies(&policies).await.unwrap();
-    assert!(!active.contains(&policy));
+    let tx = emby_db::begin_tx(&policies).await.unwrap();
+    let active = users::list_active_non_admin_cover_policies_tx(&tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!active.iter().any(|entry| entry.policy == policy));
     let reads: Vec<String> = sqlx::query_scalar(
         r#"SELECT statement FROM pg_prepared_statements
            WHERE statement LIKE 'SELECT % FROM "users" WHERE%'
@@ -1435,7 +1457,9 @@ async fn snapshot_authorization(
         .execute(pool)
         .await?;
     let snapshot = DbTransaction::begin_repeatable_read_read_only(pool).await?;
-    let old = users::get_policy_tx(&snapshot, viewer).await?;
+    let old = users::cover_policies_tx(&snapshot, &[viewer])
+        .await?
+        .remove(&viewer);
     assert_eq!(old, Some(json!({"BlockedTags":["restricted"]})));
     // Both committed states deny access. Only the old policy paired with
     // the new tags would allow this viewer.

@@ -8,6 +8,7 @@ import { Switch } from '../components/ui/switch'
 import { watchSocket, type SocketStatus } from '../lib/socket'
 import { retryDelay, transient } from '../lib/httpError'
 import { formatBytes } from '../lib/format'
+import { useRequestSlot } from '../lib/useRequestSlot'
 import { cn } from '../lib/utils'
 import {
   fetchLogTail,
@@ -69,7 +70,7 @@ export default function LogsPage() {
   const [listError, setListError] = useState('')
   const [streamError, setStreamError] = useState('')
   const [retry, setRetry] = useState(0)
-  const listRequest = useRef<AbortController | null>(null)
+  const listSlot = useRequestSlot()
   const [snapshot, setSnapshot] = useState<LogSnapshot>({ log: '', lines: EMPTY_LINES, total: 0 })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -98,14 +99,13 @@ export default function LogsPage() {
   const directoryTimer = useRef<number | undefined>(undefined)
   const refreshList = useCallback(async function readDirectory(attempt = 0) {
     window.clearTimeout(directoryTimer.current)
-    listRequest.current?.abort()
+    listSlot.invalidate()
     if (document.hidden) return
-    const controller = new AbortController()
-    listRequest.current = controller
+    const req = listSlot.begin()
     let recheck: number | undefined
     try {
-      const { Items: files, serverTime } = await api.getLogs(controller.signal)
-      if (controller.signal.aborted) return
+      const { Items: files, serverTime } = await api.getLogs(req.signal)
+      if (!req.isCurrent()) return
       if (serverTime !== undefined) serverOffset.current = serverTime - Date.now()
       const today = utcDay(Date.now() + serverOffset.current)
       const selection = logSelection(files, today, pinnedLog.current)
@@ -118,7 +118,7 @@ export default function LogsPage() {
       // The first write to today's file may lag UTC midnight.
       if (selection.waiting && attempt < 6) recheck = 2000 * 2 ** attempt
     } catch (reason) {
-      if (controller.signal.aborted) return
+      if (!req.isCurrent()) return
       setDay(utcDay(Date.now() + serverOffset.current))
       setListError(reason instanceof Error ? reason.message : '日志列表加载失败')
       setLoading(false)
@@ -130,7 +130,7 @@ export default function LogsPage() {
     directoryTimer.current = window.setTimeout(
       () => void readDirectory(retrySoon ? attempt + 1 : 0), retrySoon ? recheck : midnight,
     )
-  }, [selectLog])
+  }, [listSlot, selectLog])
 
   useEffect(() => {
     const update = () => void refreshList()
@@ -138,10 +138,10 @@ export default function LogsPage() {
     document.addEventListener('visibilitychange', update)
     return () => {
       window.clearTimeout(directoryTimer.current)
-      listRequest.current?.abort()
+      listSlot.invalidate()
       document.removeEventListener('visibilitychange', update)
     }
-  }, [refreshList])
+  }, [listSlot, refreshList])
 
   useEffect(() => {
     setStreamError('')

@@ -87,9 +87,6 @@ impl ServiceFactory {
     }
 }
 impl ContentDeletion {
-    pub fn attach_transcode_manager(&self, tm: Arc<emby_media::transcode::TranscodeManager>) {
-        self.removals.streams.attach_transcode_manager(tm);
-    }
     pub async fn delete_items(&self, user_id: Uuid, is_admin: bool, ids: &[i64]) -> AppResult<()> {
         let mut seen = HashSet::with_capacity(ids.len());
         let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
@@ -448,13 +445,6 @@ fn deduplicate_plans(plans: Vec<Plan>) -> Vec<Plan> {
 }
 
 impl RemovalEffects {
-    pub(crate) fn attach_transcode_manager(
-        &self,
-        tm: Arc<emby_media::transcode::TranscodeManager>,
-    ) {
-        self.streams.attach_transcode_manager(tm);
-    }
-
     pub(crate) fn evict_active_items(&self, item_ids: &HashSet<i64>) {
         if item_ids.is_empty() {
             return;

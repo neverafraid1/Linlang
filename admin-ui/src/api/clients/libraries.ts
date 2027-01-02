@@ -10,8 +10,8 @@ import type {
   VirtualLibraryTemplatesResponse,
   VirtualLibraryPreviewRequest,
   VirtualLibraryPreviewResponse,
-  VirtualLibrary,
-  ExternalList,
+  VirtualLibraryDto,
+  ExternalListDto,
   Library,
   MediaPathInfo,
 } from '../models/index.js'
@@ -85,9 +85,9 @@ export const librariesClient = {
 
   getVirtualLibraryTemplates: noBody<VirtualLibraryTemplatesResponse>('GET', '/Linlang/VirtualLibraries/Templates'),
 
-  createVirtualLibrary: postBody<UpsertVirtualLibraryRequest, VirtualLibrary>('/Linlang/VirtualLibraries'),
+  createVirtualLibrary: postBody<UpsertVirtualLibraryRequest, VirtualLibraryDto>('/Linlang/VirtualLibraries'),
 
-  async updateVirtualLibrary(id: string, payload: UpsertVirtualLibraryRequest): Promise<VirtualLibrary> {
+  async updateVirtualLibrary(id: string, payload: UpsertVirtualLibraryRequest): Promise<VirtualLibraryDto> {
     return requestJson('PUT', `/Linlang/VirtualLibraries/${encodePathSegment(id)}`, payload)
   },
 
@@ -106,9 +106,9 @@ export const librariesClient = {
 
   getExternalListPresets: noBody<ExternalListPresetsResponse>('GET', '/Linlang/ExternalLists/Presets'),
 
-  createExternalList: postBody<CreateExternalListRequest, ExternalList>('/Linlang/ExternalLists'),
+  createExternalList: postBody<CreateExternalListRequest, ExternalListDto>('/Linlang/ExternalLists'),
 
-  async updateExternalList(id: string, payload: UpdateExternalListRequest): Promise<ExternalList> {
+  async updateExternalList(id: string, payload: UpdateExternalListRequest): Promise<ExternalListDto> {
     return requestJson('PUT', `/Linlang/ExternalLists/${encodePathSegment(id)}`, payload)
   },
 

@@ -277,9 +277,12 @@ impl Case {
             observe_after_at: self.due(job.id).await?,
         };
         assert_eq!(jobs::promote_due_observations(&self.db, &[check]).await?, 1);
-        let claimed = jobs::claim_next_queued_job(&self.db)
-            .await?
-            .context("missing claim")?;
+        let jobs::ClaimArchiveJobOutcome::Claimed(claimed) =
+            jobs::claim_next_queued_job(&self.db).await?
+        else {
+            anyhow::bail!("missing claim");
+        };
+        let claimed = *claimed;
         assert_eq!(claimed.id, job.id);
         Ok(claimed)
     }
@@ -707,9 +710,12 @@ async fn archive_jobs_decode_retry_resolution_and_operation_journals() {
         }))?;
         service.resolve_job(manual.id, request.clone()).await?;
         check_jobs_page(&c, &token, manual.id, "queued", 0).await?;
-        let claimed = jobs::claim_next_queued_job(&c.db)
-            .await?
-            .context("manual job")?;
+        let jobs::ClaimArchiveJobOutcome::Claimed(claimed) =
+            jobs::claim_next_queued_job(&c.db).await?
+        else {
+            anyhow::bail!("manual job");
+        };
+        let claimed = *claimed;
         assert_eq!(claimed.operation_plan, Some(json!(request)));
         c.transition(
             &claimed,
@@ -919,8 +925,22 @@ async fn archive_edition_buckets_coexist_and_active_playback_defers_wash() {
         assert_eq!(primary, best.id);
         let input = c.staged(&best).await?;
         let (_, _, session) = c.app.create_and_login_user(&c.db, "player", false).await;
-        emby_db::repo::sessions::update_now_playing(&c.db, &session, Some(best.id), Some(123))
-            .await?;
+        playstate::commit_report(
+            &c.db,
+            playstate::ReportWrite {
+                session_id: &session,
+                item_id: best.id,
+                now_playing: playstate::NowPlaying::Start {
+                    position: Some(123),
+                    capabilities: None,
+                },
+                previous: None,
+                history: None,
+                activity: None,
+                tracks: None,
+            },
+        )
+        .await?;
         sqlx::query("UPDATE sessions SET capabilities=$1 WHERE id=$2")
             .bind(json!({"LinlangSessionState": {
                 "PlayerState": {"MediaSourceId": format!("mediasource_{}", best.id)}

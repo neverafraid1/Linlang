@@ -1,5 +1,5 @@
 import { Globe, Layers, Pencil, RefreshCw, Trash2, WandSparkles } from 'lucide-react'
-import { type ExternalList } from '../../api'
+import { type ExternalListDto } from '../../api'
 import { Button } from '../../components/ui/button'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState } from '../../components/ui/primitives'
 import { formatDateTime, formatRelativeTime } from '../../lib/format'
@@ -18,7 +18,7 @@ import type { CurationPanelProps, ExternalListModalState } from './types'
 export default function ExternalListPanel({
   data: { items, error, loading, hasLoaded, load }, pendingIds, physicalNameById,
   onEdit, onSync, onDelete, onDesignCover,
-}: CurationPanelProps<ExternalList, ExternalListModalState>) {
+}: CurationPanelProps<ExternalListDto, ExternalListModalState>) {
   return (
     <>
       {error && (

@@ -9,7 +9,7 @@ use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    SelectExt, Statement,
+    Statement,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, LockBehavior, LockType, OnConflict, Query, UpdateStatement},
 };
@@ -767,16 +767,8 @@ pub async fn recover_interrupted_tasks_with<T: Into<ScheduledOccurrence>>(
     Ok(())
 }
 
-/// Claim in due order up to the reserved capacity. The caller's transaction holds the locks.
-pub async fn claim_due_tasks_tx(tx: &DbTransaction, limit: usize) -> DbResult<Vec<String>> {
-    Ok(claim_due_task_runs_tx(tx, limit)
-        .await?
-        .into_iter()
-        .map(|run| run.key)
-        .collect())
-}
-
-/// Return the exact start timestamps assigned by the update, in due order.
+/// Claim in due order up to the reserved capacity and return the exact start
+/// timestamps assigned by the update. The caller's transaction holds the locks.
 pub async fn claim_due_task_runs_tx(
     tx: &DbTransaction,
     limit: usize,
@@ -954,15 +946,6 @@ pub async fn next_due_delay_secs<T>(
         .map(|(row, _)| row.delay))
 }
 
-pub async fn is_cancelling(pool: &PgPool, key: &str) -> DbResult<bool> {
-    ScheduledTasks::find()
-        .filter(Column::Key.eq(key))
-        .filter(Column::State.eq("Cancelling"))
-        .exists(&orm_db(pool))
-        .await
-        .map_err(orm_err)
-}
-
 fn run_is_cancelling_or_superseded(
     live: Option<(String, Option<DateTimeWithTimeZone>)>,
     run: &ClaimedTaskRun,
@@ -990,25 +973,6 @@ pub async fn is_run_cancelling_or_superseded(
         .await
         .map_err(orm_err)?;
     Ok(run_is_cancelling_or_superseded(live, run))
-}
-
-pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> DbResult<()> {
-    // Concurrent workers can finish their writes out of order. Each new run
-    // resets current_progress when claimed, so only advance the active run.
-    let progress = progress.clamp(0.0, 100.0);
-    ScheduledTasks::update_many()
-        .col_expr(Column::CurrentProgress, Expr::val(Some(progress)))
-        .filter(Column::Key.eq(key))
-        .filter(Column::State.is_in(["Running", "Cancelling"]))
-        .filter(
-            sea_orm::Condition::any()
-                .add(Column::CurrentProgress.is_null())
-                .add(Column::CurrentProgress.lt(progress)),
-        )
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(())
 }
 
 fn progress_for_run_update(
@@ -1548,20 +1512,28 @@ mod tests {
         // A busy process lock must not consume the only slot or wait on the manual claim.
         let busy = CLAIM_LOCKS.lock_owned(earlier_id.to_owned()).await;
         let probe = crate::begin_tx(&pool).await?;
-        let keys = claim_due_tasks_tx(&probe, 1).await?;
-        assert_eq!(keys, [middle_key]);
+        let runs = claim_due_task_runs_tx(&probe, 1).await?;
+        assert_eq!(
+            runs.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            [middle_key]
+        );
         let rolled_back = task_in_tx(&probe, middle_id)
             .await?
             .started_at
             .ok_or("missing scheduler start")?;
+        assert_eq!(runs[0].started_at, rolled_back);
         assert_eq!(rolled_back, future + Duration::microseconds(1));
         probe.rollback().await?;
         drop(busy);
 
         let tx1 = crate::begin_tx(&pool).await?;
-        assert!(claim_due_tasks_tx(&tx1, 0).await?.is_empty());
+        assert!(claim_due_task_runs_tx(&tx1, 0).await?.is_empty());
+        let claimed_tx1 = claim_due_task_runs_tx(&tx1, 2).await?;
         assert_eq!(
-            claim_due_tasks_tx(&tx1, 2).await?,
+            claimed_tx1
+                .iter()
+                .map(|r| r.key.as_str())
+                .collect::<Vec<_>>(),
             [earlier_key, middle_key]
         );
         assert_eq!(
@@ -1577,10 +1549,13 @@ mod tests {
         }
 
         let tx2 = crate::begin_tx(&pool).await?;
-        let keys = claim_due_tasks_tx(&tx2, 1).await?;
-        assert_eq!(keys, [later_key]);
-        let remaining = claim_due_tasks_tx(&tx2, 10).await?;
-        assert!(!remaining.iter().any(|key| key == future_key));
+        let runs = claim_due_task_runs_tx(&tx2, 1).await?;
+        assert_eq!(
+            runs.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            [later_key]
+        );
+        let remaining = claim_due_task_runs_tx(&tx2, 10).await?;
+        assert!(!remaining.iter().any(|run| run.key == future_key));
         assert_idle(&task_in_tx(&tx2, future_id).await?);
         tx2.rollback().await?;
         tx1.rollback().await?;
@@ -1737,7 +1712,10 @@ mod tests {
         let pool = crate::pool::migrated_test_pool(4).await?;
         let future = truncate_to_micros(Utc::now() + Duration::hours(1));
         let (id, key) = insert_task(&pool, test_schedule_hours(1), Some(future)).await?;
-        assert_started(&pool, id, key).await?;
+        let StartTaskRunResult::Started(run) = start_returning_run(&pool, id).await? else {
+            return Err("task did not start".into());
+        };
+        assert_eq!(run.key, key);
         assert!(matches!(
             start_returning_key(&pool, id).await?,
             StartTaskKeyResult::NotIdle
@@ -1746,7 +1724,7 @@ mod tests {
             start_returning_key(&pool, unique("missing")).await?,
             StartTaskKeyResult::NotFound
         ));
-        set_progress_by_key(&pool, key, 65.0).await?;
+        set_progress_for_run(&pool, &run, 65.0).await?;
         let progress_xmin = async || {
             ScheduledTasks::find_by_id(id)
                 .select_only()
@@ -1756,8 +1734,8 @@ mod tests {
                 .await
         };
         let first_write = progress_xmin().await?.ok_or("missing progress row")?;
-        set_progress_by_key(&pool, key, 64.0).await?;
-        set_progress_by_key(&pool, key, 65.0).await?;
+        set_progress_for_run(&pool, &run, 64.0).await?;
+        set_progress_for_run(&pool, &run, 65.0).await?;
         assert_eq!(progress_xmin().await?, Some(first_write));
         let running = task_row(&pool, id).await?;
         assert_eq!(running.current_progress, Some(65.0));
@@ -2068,18 +2046,36 @@ mod tests {
         let (running, running_key) = insert_task(&pool, triggers.clone(), None).await?;
         let (cancelling, cancelling_key) =
             insert_task(&pool, test_schedule_hours(24), None).await?;
-        assert_started(&pool, running, running_key).await?;
-        assert_started(&pool, cancelling, cancelling_key).await?;
+        let StartTaskRunResult::Started(running_run) = start_returning_run(&pool, running).await?
+        else {
+            return Err("running task did not start".into());
+        };
+        assert_eq!(running_run.key, running_key);
+        let StartTaskRunResult::Started(cancelling_run) =
+            start_returning_run(&pool, cancelling).await?
+        else {
+            return Err("cancelling task did not start".into());
+        };
+        assert_eq!(cancelling_run.key, cancelling_key);
         assert!(matches!(
             request_cancel(&pool, cancelling).await?,
             CancelTaskResult::CancelRequested(k) if k == cancelling_key
         ));
-        assert!(is_cancelling(&pool, cancelling_key).await?);
-        assert!(!is_cancelling(&pool, running_key).await?);
-        assert!(!is_cancelling(&pool, unique("missing")).await?);
+        assert!(is_run_cancelling_or_superseded(&pool, &cancelling_run).await?);
+        assert!(!is_run_cancelling_or_superseded(&pool, &running_run).await?);
+        assert!(
+            is_run_cancelling_or_superseded(
+                &pool,
+                &ClaimedTaskRun {
+                    key: unique("missing").into(),
+                    started_at: running_run.started_at,
+                },
+            )
+            .await?
+        );
 
         recover_interrupted_tasks_with(&pool, custom_next).await?;
-        assert!(!is_cancelling(&pool, cancelling_key).await?);
+        assert!(is_run_cancelling_or_superseded(&pool, &cancelling_run).await?);
         for id in [running, cancelling] {
             let row = task_row(&pool, id).await?;
             let result = assert_finished(&row, "Cancelled", custom_next)?;

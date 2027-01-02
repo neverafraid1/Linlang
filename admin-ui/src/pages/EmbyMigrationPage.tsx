@@ -964,12 +964,8 @@ export default function EmbyMigrationPage() {
                 ))}
               </div>
             )}
-            {failures.length > 0 ? (
+            {failures.length > 0 && (
               <MigrationFailureDetails key={activeJob.Id} failures={failures} truncated={truncated} />
-            ) : activeJob.Failed > 0 && (
-              <AlertBanner tone="info" className="mb-0 text-xs">
-                该历史任务共失败 {activeJob.Failed} 项，但创建于旧版本未记录逐条失败明细。
-              </AlertBanner>
             )}
           </div>
         </SectionCard>

@@ -52,35 +52,24 @@ const DUMP_LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Names are relative to the archive's data/ directory and to the recovery point.
 struct BackupDirectorySpec {
     name: &'static str,
-    // Older v1 archives omit some trees. Absence does not mean they were empty.
-    preserve_if_missing: bool,
     live_path: fn(&AppConfig) -> PathBuf,
 }
 
-const BACKUP_DIRECTORIES: [BackupDirectorySpec; 5] = [
+const BACKUP_DIRECTORIES: [BackupDirectorySpec; 4] = [
     BackupDirectorySpec {
         name: "config",
-        preserve_if_missing: false,
         live_path: |config| config.config_dir.clone(),
     },
     BackupDirectorySpec {
         name: "cache",
-        preserve_if_missing: false,
         live_path: |config| config.cache_dir.clone(),
     },
     BackupDirectorySpec {
-        name: "images",
-        preserve_if_missing: false,
-        live_path: |config| config.data_dir.join("images"),
-    },
-    BackupDirectorySpec {
         name: "subtitles",
-        preserve_if_missing: true,
         live_path: |config| config.data_dir.join("subtitles"),
     },
     BackupDirectorySpec {
         name: "fonts",
-        preserve_if_missing: true,
         live_path: |config| config.data_dir.join("fonts"),
     },
 ];
@@ -91,8 +80,6 @@ pub struct BackupContext {
     config: Arc<AppConfig>,
     jobs: crate::runtime::JobRuntime,
     caches: crate::runtime::CacheInvalidation,
-    session_cache: crate::runtime::SessionRegistry,
-    transcode_manager: Option<Arc<emby_media::transcode::TranscodeManager>>,
     pub status: Arc<StdMutex<BackupStatus>>,
     pub server_control_tx: Option<watch::Sender<ServerControl>>,
 }
@@ -103,22 +90,11 @@ impl ServiceFactory {
         status: Arc<StdMutex<BackupStatus>>,
         server_control_tx: Option<watch::Sender<ServerControl>>,
     ) -> BackupContext {
-        self.backups_with_transcode(status, server_control_tx, None)
-    }
-
-    pub fn backups_with_transcode(
-        &self,
-        status: Arc<StdMutex<BackupStatus>>,
-        server_control_tx: Option<watch::Sender<ServerControl>>,
-        transcode_manager: Option<Arc<emby_media::transcode::TranscodeManager>>,
-    ) -> BackupContext {
         BackupContext {
             db: self.db.clone(),
             config: self.config.clone(),
             jobs: self.jobs.clone(),
             caches: self.caches(),
-            session_cache: self.session_cache.clone(),
-            transcode_manager,
             status,
             server_control_tx,
         }
@@ -204,12 +180,10 @@ struct BackupManifest {
     format: String,
     version: u32,
     created_at: chrono::DateTime<Utc>,
-    // Earlier v1 archives have no root metadata. Record only directories
-    // referenced by the dump, so external sidecars impose no local mapping.
+    // Record only directories referenced by the dump so external sidecars
+    // impose no local mapping.
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_image_root: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    legacy_image_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     managed_subtitle_root: Option<PathBuf>,
 }
@@ -218,11 +192,6 @@ impl BackupManifest {
     fn check_image_roots(&self, config: &AppConfig) -> AppResult<()> {
         for (label, source, target) in [
             ("image", &self.cache_image_root, config.cache_dir.clone()),
-            (
-                "image",
-                &self.legacy_image_root,
-                config.data_dir.join("images"),
-            ),
             (
                 "subtitle",
                 &self.managed_subtitle_root,
@@ -545,7 +514,6 @@ async fn create_backup(state: &BackupContext) -> AppResult<()> {
 }
 
 fn manifest_bytes(config: &AppConfig, paths: &BackupImagePaths) -> AppResult<Vec<u8>> {
-    let legacy = config.data_dir.join("images");
     let subtitles = config.data_dir.join("subtitles");
     let references = |root: &Path| {
         paths
@@ -559,8 +527,11 @@ fn manifest_bytes(config: &AppConfig, paths: &BackupImagePaths) -> AppResult<Vec
         created_at: Utc::now(),
         cache_image_root: (!paths.chapters.is_empty() || references(&config.cache_dir))
             .then(|| config.cache_dir.clone()),
-        legacy_image_root: references(&legacy).then_some(legacy),
-        managed_subtitle_root: paths.has_managed_subtitles(&subtitles).then_some(subtitles),
+        managed_subtitle_root: paths
+            .managed_subtitles
+            .iter()
+            .any(|entry| entry.managed)
+            .then_some(subtitles),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         AppError::InternalError(format!("Cannot encode backup manifest: {error}"))
@@ -683,17 +654,8 @@ async fn begin_restore_or_cleanup(
     point: &RestorePoint,
     restart: &mut bool,
 ) -> AppResult<rollback::RestoreWindow> {
-    begin_restore_or_cleanup_with(state, point, restart, point.begin_restore(state)).await
-}
-
-async fn begin_restore_or_cleanup_with(
-    state: &BackupContext,
-    point: &RestorePoint,
-    restart: &mut bool,
-    begin: impl Future<Output = AppResult<rollback::RestoreWindow>>,
-) -> AppResult<rollback::RestoreWindow> {
     *restart = false;
-    match begin.await {
+    match point.begin_restore(state).await {
         Ok(window) => Ok(window),
         Err(error) => {
             // If directory sync failed after publication, retain the marker
@@ -715,17 +677,7 @@ async fn settle_restore_window(
     cleanup_unused: bool,
     result: AppResult<()>,
 ) -> AppResult<()> {
-    settle_restore_window_with(point, restart, cleanup_unused, result, window.finish(point)).await
-}
-
-async fn settle_restore_window_with(
-    point: &RestorePoint,
-    restart: &mut bool,
-    cleanup_unused: bool,
-    result: AppResult<()>,
-    finish: impl Future<Output = AppResult<()>>,
-) -> AppResult<()> {
-    finish.await?;
+    window.finish(point).await?;
     if cleanup_unused {
         cleanup_unused_restore_point(&point.root).await;
     }
@@ -749,43 +701,10 @@ async fn restore_verified_backup(
     result
 }
 
-const WS_RESTORE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
-
 async fn quiesce_for_restore(state: &BackupContext, restart: &mut bool) -> AppResult<()> {
-    let pre_drain = async {
-        let stop_ws = async {
-            let remaining = state
-                .session_cache
-                .shutdown_websockets(WS_RESTORE_DRAIN_TIMEOUT)
-                .await;
-            if remaining > 0 {
-                warn!(
-                    remaining,
-                    timeout_secs = WS_RESTORE_DRAIN_TIMEOUT.as_secs(),
-                    "Timed out waiting for active WebSocket connections to drain before restore"
-                );
-            }
-        };
-        let stop_transcodes = async {
-            if let Some(tm) = &state.transcode_manager {
-                let _ = tm.shutdown_all().await;
-            }
-        };
-        tokio::join!(stop_ws, stop_transcodes);
-    };
-    let post_drain = async {
-        if let Some(tm) = &state.transcode_manager {
-            let _ = tm.shutdown_all().await;
-        }
-    };
-    state
-        .jobs
-        .maintenance
-        .quiesce_with(pre_drain, post_drain)
-        .await
-        .inspect_err(|_| {
-            *restart = state.jobs.maintenance.restart_required();
-        })
+    state.jobs.maintenance.quiesce().await.inspect_err(|_| {
+        *restart = state.jobs.maintenance.restart_required();
+    })
 }
 
 async fn install_verified_backup(

@@ -128,8 +128,8 @@ export default function WebhooksPage() {
   const metadataSlot = useRequestSlot()
   const entriesSlot = useRequestSlot()
   const deliverySlot = useRequestSlot()
+  const clearSlot = useRequestSlot()
   const sampleSlot = useRequestSlot()
-  const mountedRef = useRef(true)
   const [deliveriesLoading, setDeliveriesLoading] = useState(false)
   const [clearingDeliveries, setClearingDeliveries] = useState(false)
 
@@ -202,12 +202,8 @@ export default function WebhooksPage() {
   }, [deliverySlot, entriesSlot])
 
   useEffect(() => {
-    mountedRef.current = true
     void loadMetadata()
     void loadList()
-    return () => {
-      mountedRef.current = false
-    }
   }, [loadList, loadMetadata])
 
   const userNameMap = useMemo(() => {
@@ -321,19 +317,20 @@ export default function WebhooksPage() {
 
   async function handleClearDeliveries() {
     if (clearingDeliveries) return
+    const clearReq = clearSlot.begin()
     deliverySlot.invalidate()
     setDeliveriesLoading(false)
     setClearingDeliveries(true)
     try {
       await api.clearWebhookDeliveries()
-      if (!mountedRef.current) return
+      if (!clearReq.isCurrent()) return
       deliverySlot.invalidate()
       setDeliveries([])
       toast.success('已清空投递记录')
     } catch (err) {
-      if (mountedRef.current) toast.exception(err, '清空记录失败')
+      if (clearReq.isCurrent()) toast.exception(err, '清空记录失败')
     } finally {
-      if (mountedRef.current) setClearingDeliveries(false)
+      if (clearReq.isCurrent()) setClearingDeliveries(false)
     }
   }
 

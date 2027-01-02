@@ -26,8 +26,9 @@ impl ImageFile<'_> {
             .image_roots(self.path, self.row, principal)
             .await?;
         *authorized = Some(roots.clone());
-        let dims =
-            with_header_roots(roots, state.read_image_dimensions(self.path.to_path_buf())).await?;
+        let dims = state
+            .read_image_dimensions(self.path.to_path_buf(), roots)
+            .await?;
         state.cache_image_dimensions(self.tag.to_owned(), dims);
         if let Some(row) = self.row
             && !matches!(principal, AccessPrincipal::AnonymousImage)

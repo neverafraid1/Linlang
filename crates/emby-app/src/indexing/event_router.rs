@@ -1298,6 +1298,11 @@ async fn execute_library_mutation_batch_locked(
     let mut pending_deletes: Vec<(PathBuf, u8)> = Vec::new();
     let mut remaining = VecDeque::from(mutations);
     let mut registrations = pending_renames.iter();
+    let delete_context = DeleteContext {
+        shutdown: Some(shutdown_rx),
+        jobs_shutdown: Some(jobs_shutdown_rx),
+        ..DeleteContext::ordinary(mount_protection)
+    };
 
     while let Some(mutation) = remaining.pop_front() {
         if is_cancelled() {
@@ -1326,10 +1331,8 @@ async fn execute_library_mutation_batch_locked(
                         state,
                         &library,
                         batch,
-                        mount_protection,
+                        delete_context,
                         effects,
-                        Some(shutdown_rx),
-                        Some(jobs_shutdown_rx),
                         Some(interrupted),
                     )
                     .await;
@@ -1381,10 +1384,8 @@ async fn execute_library_mutation_batch_locked(
                 state,
                 &library,
                 pending_deletes,
-                mount_protection,
+                delete_context,
                 effects,
-                Some(shutdown_rx),
-                Some(jobs_shutdown_rx),
                 Some(interrupted),
             )
             .await;
@@ -1398,6 +1399,42 @@ async fn execute_library_mutation_batch_locked(
     }
 
     protection_handles
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn route_single_fs_event_for_test(
+    state: &IndexingService,
+    event: emby_core::state::FsEvent,
+    pending_scans: Arc<tokio::sync::Mutex<PendingScanQueue>>,
+    scan_notify: Arc<tokio::sync::Notify>,
+    deleted_media_tx: mpsc::Sender<DeletedMediaEvent>,
+    mount_protection: SharedMountProtection,
+) -> VecDeque<PendingDeleteRetry> {
+    let target = event.library_id;
+    let queues = Arc::new(std::sync::Mutex::new(LibraryEventQueues::default()));
+    let _ = lock_unpoisoned(&queues).enqueue_fs(DebouncedFsEvent::from(event));
+    let delete_retries = DeleteRetryQueue::default();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_jobs_tx, jobs_shutdown_rx) = watch::channel(false);
+    let ctx = EventRouterContext {
+        state: state.clone(),
+        pending_scans,
+        scan_notify,
+        deleted_media_tx,
+        mount_protection,
+        rename_handoffs: Arc::new(std::sync::Mutex::new(RenameHandoffStore::default())),
+        shutdown_rx,
+        jobs_shutdown_rx,
+    };
+    match target {
+        Some(library_id) => {
+            let _ = run_library_event_worker(library_id, queues, delete_retries.clone(), ctx).await;
+        }
+        None => {
+            let _ = run_unresolved_event_worker(queues, delete_retries.clone(), ctx).await;
+        }
+    }
+    std::mem::take(&mut *lock_unpoisoned(&delete_retries.items))
 }
 
 #[cfg(test)]

@@ -17,16 +17,62 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 pub use emby_catalog::access::*;
 
+/// Capture only the original peer and forwarding chain. Preserve duplicate
+/// headers and non-UTF8 bytes so the checked resolver sees exactly the same
+/// evidence after an HTTP upgrade as it did at initial authentication.
+pub(crate) struct RequestNetworkEvidence {
+    pub(crate) headers: HeaderMap,
+    pub(crate) peer: Option<IpAddr>,
+}
+
+impl RequestNetworkEvidence {
+    pub(crate) fn capture(headers: &HeaderMap, peer: Option<IpAddr>) -> Self {
+        let mut forwarded = HeaderMap::new();
+        for name in ["x-forwarded-for", "forwarded", "x-real-ip", "x-client-ip"] {
+            for value in headers.get_all(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+        Self {
+            headers: forwarded,
+            peer,
+        }
+    }
+
+    pub(crate) fn client_ip(
+        &self,
+        network: &emby_app::runtime::ClientNetworkPolicy,
+    ) -> Option<IpAddr> {
+        resolve_client_network_with_networks(
+            &self.headers,
+            self.peer,
+            network.is_behind_proxy,
+            &network.local_networks,
+        )
+        .ip
+    }
+}
+
 /// Close the HTTP upgrade window for both session and live-log sockets.
 pub(crate) async fn is_ws_auth_still_active(
     accounts: &Accounts,
     auth: &AuthenticatedUser,
     device_id: &str,
+    evidence: Option<&RequestNetworkEvidence>,
 ) -> bool {
-    match accounts.socket_active(auth, device_id).await {
-        Ok(active) => active,
+    let resolver = evidence
+        .map(|ev| move |policy: &emby_app::runtime::ClientNetworkPolicy| ev.client_ip(policy));
+    let client_ip = resolver.as_ref().map(|f| {
+        f as &(dyn Fn(&emby_app::runtime::ClientNetworkPolicy) -> Option<IpAddr> + Send + Sync)
+    });
+    match accounts
+        .revalidate_active_auth_for_device(auth, device_id, client_ip)
+        .await
+    {
+        Ok(()) => true,
+        Err(emby_app::AppError::Unauthorized(_) | emby_app::AppError::Forbidden(_)) => false,
         Err(error) => {
-            tracing::warn!(%error,"WebSocket authorization check failed");
+            tracing::warn!(%error, "WebSocket authorization check failed");
             false
         }
     }

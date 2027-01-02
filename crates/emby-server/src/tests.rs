@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::*;
-use emby_app::indexing::planner::needs_metadata_or_artwork;
+use emby_app::indexing::planner::needs_metadata_or_artwork_with_plan;
 use emby_app::indexing::source::*;
 use emby_app::indexing::*;
 use emby_app::workers::*;
@@ -743,26 +743,27 @@ fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
             "ImageFetcherOrder": ["TheMovieDb"]
         }]
     });
+    let scrape_plan = emby_scraping::LibraryScrapePlan::from_library_options(&lib_opts).unwrap();
     // Full scan queues missing remote Primary artwork; incremental scan queues
     // when local season poster arrives.
-    assert!(needs_metadata_or_artwork(
+    assert!(needs_metadata_or_artwork_with_plan(
         &scraped_season,
         "Season",
-        &lib_opts,
+        &scrape_plan,
         &[],
         false
     ));
-    assert!(!needs_metadata_or_artwork(
+    assert!(!needs_metadata_or_artwork_with_plan(
         &scraped_season,
         "Season",
-        &lib_opts,
+        &scrape_plan,
         &[],
         true
     ));
-    assert!(needs_metadata_or_artwork(
+    assert!(needs_metadata_or_artwork_with_plan(
         &scraped_season,
         "Season",
-        &lib_opts,
+        &scrape_plan,
         &[std::path::PathBuf::from(
             "/media/tv/Show/Season 1/poster.jpg"
         )],
@@ -986,24 +987,24 @@ fn movie_missing_tvdb_id_is_requeued_when_tvdb_is_enabled() {
             "MetadataFetchers": ["TheMovieDb", "TheTvDb"]
         }]
     });
-    assert!(item_needs_tvdb_crosswalk(
+    let plan = LibraryScrapePlan::from_library_options(&options).unwrap();
+    assert!(plan.item_needs_tvdb_crosswalk(
         "Movie",
         &serde_json::json!({ "Tmdb": "396535", "Imdb": "tt5700672" }),
-        &options,
         true,
     ));
-    assert!(!item_needs_tvdb_crosswalk(
+    assert!(!plan.item_needs_tvdb_crosswalk(
         "Movie",
         &serde_json::json!({ "Tmdb": "396535", "Tvdb": "966" }),
-        &options,
         true,
     ));
-    assert!(!item_needs_tvdb_crosswalk(
+    let tmdb_only = LibraryScrapePlan::from_library_options(&serde_json::json!({
+        "TypeOptions": [{ "Type": "Movie", "MetadataFetchers": ["TheMovieDb"] }]
+    }))
+    .unwrap();
+    assert!(!tmdb_only.item_needs_tvdb_crosswalk(
         "Movie",
         &serde_json::json!({ "Tmdb": "396535" }),
-        &serde_json::json!({
-            "TypeOptions": [{ "Type": "Movie", "MetadataFetchers": ["TheMovieDb"] }]
-        }),
         true,
     ));
 }
@@ -1707,11 +1708,15 @@ impl SubtitleTestMovie {
             std::slice::from_ref(&path),
         )
         .await?;
-        let version_id =
-            items::get_by_path_in_library(&state.db, library_id, &path.to_string_lossy())
-                .await?
-                .unwrap()
-                .id;
+        let version_id = items::get_by_path_projected(
+            &state.db,
+            Some(library_id),
+            &path.to_string_lossy(),
+            Default::default(),
+        )
+        .await?
+        .unwrap()
+        .id;
         let dir = state
             .config
             .data_dir
@@ -1751,10 +1756,14 @@ impl SubtitleTestMovie {
         video: &Path,
         sibling: Option<&Path>,
     ) -> anyhow::Result<()> {
-        let row =
-            items::get_by_path_in_library(&state.db, self.library_id, &video.to_string_lossy())
-                .await?
-                .unwrap();
+        let row = items::get_by_path_projected(
+            &state.db,
+            Some(self.library_id),
+            &video.to_string_lossy(),
+            Default::default(),
+        )
+        .await?
+        .unwrap();
         assert_eq!(row.id, self.version_id);
         let streams = row.media_streams.as_array().unwrap();
         assert_eq!(
@@ -1848,11 +1857,14 @@ async fn check_source_rescans(
         .await
     };
     let load = async |path: &Path| -> anyhow::Result<_> {
-        Ok(
-            items::get_by_path_in_library(&state.db, library, &path.to_string_lossy())
-                .await?
-                .unwrap(),
+        Ok(items::get_by_path_projected(
+            &state.db,
+            Some(library),
+            &path.to_string_lossy(),
+            Default::default(),
         )
+        .await?
+        .unwrap())
     };
     scan().await?;
     let original = load(&local).await?;
@@ -1947,21 +1959,34 @@ async fn verify_local_replacements(
 }
 
 async fn watch_movie_rename(movie: &SubtitleTestMovie, to: &Path) -> anyhow::Result<FsEvent> {
-    use emby_scanner::watcher::{FsWatcherManager, run_debounce_loop};
+    use emby_scanner::watcher::{FsWatcherManager, RootWatchOutcome, run_debounce_loop_until};
+    use std::sync::atomic::AtomicBool;
 
     let (watcher_tx, watcher_rx) = mpsc::channel(32);
     let (tx, mut rx) = mpsc::channel(32);
     let mut watcher = FsWatcherManager::new(watcher_tx);
     let root = movie.path.parent().unwrap().to_owned();
-    watcher
-        .watch_library_async(movie.library_id, vec![root])
+    let outcome = watcher
+        .start_watch_root(
+            movie.library_id,
+            root.clone(),
+            std::slice::from_ref(&root),
+            Arc::new(AtomicBool::new(false)),
+        )
         .await;
-    let task = tokio::spawn(run_debounce_loop(
+    if let RootWatchOutcome::Watched(handle) = outcome {
+        watcher.install_watched_root(handle);
+    } else {
+        anyhow::bail!("Failed to register native watcher for {}", root.display());
+    }
+    let task = tokio::spawn(run_debounce_loop_until(
         mpsc::channel(1).1,
         watcher_rx,
         tx,
         Duration::from_millis(150),
+        Duration::from_secs(1),
         32,
+        std::future::pending(),
     ));
     tokio::fs::rename(&movie.path, to).await?;
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -1988,32 +2013,31 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     };
     assert_eq!(from, &movie.path);
 
-    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let pending = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
     let (del_tx, mut del_rx) = mpsc::channel(8);
-    let mut retries = std::collections::VecDeque::new();
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
     let scan_lock = state.indexing.library_scan_lock(movie.library_id);
     let scan = scan_lock.lock().await;
-    let notify = tokio::sync::Notify::new();
-    let mut next_warning = std::time::Instant::now();
+    let notify = Arc::new(tokio::sync::Notify::new());
     let indexer = state.indexer();
-    let mut migration = Box::pin(handle_renamed_fs_event(
+    let rename_event = emby_core::state::FsEvent {
+        library_id: Some(movie.library_id),
+        path: event.path.clone(),
+        kind: emby_core::state::FsEventKind::Renamed { from: from.clone() },
+    };
+    let mut migration = Box::pin(route_single_fs_event_for_test(
         &indexer,
-        movie.library_id,
-        from,
-        &event.path,
-        &pending,
-        &notify,
-        &del_tx,
-        &mut retries,
-        &protection,
-        &mut next_warning,
+        rename_event,
+        Arc::clone(&pending),
+        notify,
+        del_tx,
+        Arc::clone(&protection),
     ));
     assert!(futures_util::poll!(&mut migration).is_pending());
     drop(scan);
     // Tokio's FIFO mutex hands the released permit to the queued migration.
     assert!(scan_lock.try_lock().is_err());
-    migration.await;
+    let retries = migration.await;
     assert!(retries.is_empty() && del_rx.try_recv().is_err());
     movie.assert_preserved(&state, &to, None).await?;
     let request = take_scan_request(&pending).await.unwrap();
@@ -2031,9 +2055,13 @@ async fn native_rename_event_preserves_version_id_and_managed_subtitles() -> any
     )
     .await?;
     movie.assert_preserved(&state, &to, None).await?;
-    let old =
-        items::get_by_path_in_library(&state.db, movie.library_id, &movie.path.to_string_lossy())
-            .await?;
+    let old = items::get_by_path_projected(
+        &state.db,
+        Some(movie.library_id),
+        &movie.path.to_string_lossy(),
+        Default::default(),
+    )
+    .await?;
     assert!(old.is_none());
     libraries::delete(&state.db, movie.library_id).await?;
     Ok(())
@@ -2061,28 +2089,33 @@ async fn native_media_to_non_media_rename_uses_filtered_delete_protection() -> a
     for name in ["ignored.mp4", ".hidden.mkv", "sample.mkv"] {
         tokio::fs::write(root.join(name), b"tiny").await?;
     }
-    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let pending = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
     let (tx, mut rx) = mpsc::channel(2);
-    let mut retries = std::collections::VecDeque::new();
     for populated in [false, true] {
         if populated {
             tokio::fs::write(&keeper, b"video").await?;
         }
-        handle_renamed_fs_event(
+        let retries = route_single_fs_event_for_test(
             &state.indexer(),
-            id,
-            &from,
-            &to,
-            &pending,
-            &tokio::sync::Notify::new(),
-            &tx,
-            &mut retries,
-            &protection,
-            &mut std::time::Instant::now(),
+            emby_core::state::FsEvent {
+                library_id: Some(id),
+                path: to.clone(),
+                kind: emby_core::state::FsEventKind::Renamed { from: from.clone() },
+            },
+            Arc::clone(&pending),
+            Arc::new(tokio::sync::Notify::new()),
+            tx.clone(),
+            Arc::clone(&protection),
         )
         .await;
-        let row = items::get_by_path_in_library(&state.db, id, &from.to_string_lossy()).await?;
+        let row = items::get_by_path_projected(
+            &state.db,
+            Some(id),
+            &from.to_string_lossy(),
+            Default::default(),
+        )
+        .await?;
         assert_eq!(row.is_none(), populated);
         assert_eq!(rx.try_recv().is_ok(), populated);
         assert!(retries.is_empty());
@@ -2133,7 +2166,7 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
 
     state.budget.io_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
     let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
-    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let pending = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
     let changed = incremental.then(|| HashSet::from(roots));
     let indexer = state.indexer();
     let scan = run_library_scan(
@@ -2150,26 +2183,27 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
         assert!(state.indexing.library_scan_lock(id).try_lock().is_err());
         tokio::fs::rename(&movie.path, &to).await?;
         let (tx, mut rx) = mpsc::channel(2);
-        let notify = tokio::sync::Notify::new();
-        let mut retries = std::collections::VecDeque::new();
-        let mut warning = std::time::Instant::now();
+        let notify = Arc::new(tokio::sync::Notify::new());
         let indexer = state.indexer();
-        let mut migration = Box::pin(handle_renamed_fs_event(
+        let rename_event = emby_core::state::FsEvent {
+            library_id: Some(id),
+            path: to.clone(),
+            kind: emby_core::state::FsEventKind::Renamed {
+                from: movie.path.clone(),
+            },
+        };
+        let mut migration = Box::pin(route_single_fs_event_for_test(
             &indexer,
-            id,
-            &movie.path,
-            &to,
-            &pending,
-            &notify,
-            &tx,
-            &mut retries,
-            &protection,
-            &mut warning,
+            rename_event,
+            Arc::clone(&pending),
+            notify,
+            tx,
+            Arc::clone(&protection),
         ));
         assert!(futures_util::poll!(&mut migration).is_pending());
         assert!(protection.lock().unwrap().pending_renames.contains_key(&id));
         drop(pause);
-        migration.await;
+        let retries = migration.await;
         assert!(retries.is_empty() && rx.try_recv().is_err());
         Ok::<_, anyhow::Error>(())
     };
@@ -2179,10 +2213,21 @@ async fn move_during_scan(destination: &str, incremental: bool) -> anyhow::Resul
     .await??;
     assert!(protection.lock().unwrap().pending_renames.is_empty());
     movie.assert_preserved(&state, &to, None).await?;
-    let original =
-        items::get_by_path_in_library(&state.db, id, &movie.path.to_string_lossy()).await?;
+    let original = items::get_by_path_projected(
+        &state.db,
+        Some(id),
+        &movie.path.to_string_lossy(),
+        Default::default(),
+    )
+    .await?;
     assert!(original.is_none());
-    let stale = items::get_by_path_in_library(&state.db, id, &removed.to_string_lossy()).await?;
+    let stale = items::get_by_path_projected(
+        &state.db,
+        Some(id),
+        &removed.to_string_lossy(),
+        Default::default(),
+    )
+    .await?;
     assert_eq!(stale.is_some(), incremental);
     let request = take_scan_request(&pending).await.unwrap();
     let paths = request.incremental_paths.unwrap();
@@ -2233,18 +2278,21 @@ async fn empty_minority_mount_blocks_realtime_and_full_library_deletion() -> any
     let (tx, mut rx) = mpsc::channel(8);
     let mut retries = std::collections::VecDeque::new();
     for path in [&paths[90], &paths[0]] {
-        handle_deleted_fs_event(
-            &state.indexer(),
-            Some(id),
-            path,
-            &tokio::sync::Mutex::new(PendingScanQueue::new()),
-            &tokio::sync::Notify::new(),
-            &tx,
-            &mut retries,
-            0,
-            &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
-        )
-        .await;
+        retries.extend(
+            route_single_fs_event_for_test(
+                &state.indexer(),
+                emby_core::state::FsEvent {
+                    library_id: Some(id),
+                    path: path.clone(),
+                    kind: emby_core::state::FsEventKind::Deleted,
+                },
+                Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new())),
+                Arc::new(tokio::sync::Notify::new()),
+                tx.clone(),
+                Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+            )
+            .await,
+        );
     }
     let after_events = count_library_physical_versions(&state.db, id).await?;
     run_library_scan(&state.indexer(), Some(id), None, true, false, None, None).await?;
@@ -2265,15 +2313,17 @@ async fn small_empty_mount_requires_explicit_mass_delete_override() -> anyhow::R
     let id = seed_mount_test_library_and_movies(&state.db, &root, &json!({}), &paths).await?;
     tokio::fs::remove_dir_all(&subdir).await?;
     let (tx, mut rx) = mpsc::channel(8);
-    let mut retries = std::collections::VecDeque::new();
-    handle_deleted_directory_event(
+    let retries = route_single_fs_event_for_test(
         &state.indexer(),
-        id,
-        &subdir,
-        &tx,
-        &mut retries,
-        0,
-        &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        emby_core::state::FsEvent {
+            library_id: Some(id),
+            path: subdir.clone(),
+            kind: emby_core::state::FsEventKind::Deleted,
+        },
+        Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new())),
+        Arc::new(tokio::sync::Notify::new()),
+        tx,
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
     )
     .await;
     run_library_scan(&state.indexer(), Some(id), None, true, false, None, None).await?;
@@ -2526,25 +2576,28 @@ async fn realtime_tv_series_and_season_directory_delete_enforces_descendant_prot
     );
 
     tokio::fs::remove_dir_all(&series).await?;
-    let pending_scans = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let scan_notify = tokio::sync::Notify::new();
+    let pending_scans = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
+    let scan_notify = Arc::new(tokio::sync::Notify::new());
     let (del_tx, _del_rx) = mpsc::channel(128);
     let mut retries = std::collections::VecDeque::new();
     for path in [&series, &season] {
         // A trip on the series event must not mask a broken season check.
         let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
-        handle_deleted_fs_event(
-            &state.indexer(),
-            Some(library_id),
-            path,
-            &pending_scans,
-            &scan_notify,
-            &del_tx,
-            &mut retries,
-            0,
-            &mount_protection,
-        )
-        .await;
+        retries.extend(
+            route_single_fs_event_for_test(
+                &state.indexer(),
+                emby_core::state::FsEvent {
+                    library_id: Some(library_id),
+                    path: path.clone(),
+                    kind: emby_core::state::FsEventKind::Deleted,
+                },
+                Arc::clone(&pending_scans),
+                Arc::clone(&scan_notify),
+                del_tx.clone(),
+                mount_protection,
+            )
+            .await,
+        );
     }
     let after = items::get_scanner_items_by_paths(&state.db, library_id, &paths).await?;
     let saved_series =
@@ -2582,23 +2635,26 @@ async fn realtime_single_file_delete_burst_trips_circuit_breaker() -> anyhow::Re
     tokio::fs::remove_dir_all(burst).await?;
 
     let mount_protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
-    let pending_scans = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let scan_notify = tokio::sync::Notify::new();
+    let pending_scans = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
+    let scan_notify = Arc::new(tokio::sync::Notify::new());
     let (del_tx, _del_rx) = mpsc::channel(256);
     let mut retries = std::collections::VecDeque::new();
     for path in &paths[..40] {
-        handle_deleted_fs_event(
-            &state.indexer(),
-            Some(library_id),
-            path,
-            &pending_scans,
-            &scan_notify,
-            &del_tx,
-            &mut retries,
-            0,
-            &mount_protection,
-        )
-        .await;
+        retries.extend(
+            route_single_fs_event_for_test(
+                &state.indexer(),
+                emby_core::state::FsEvent {
+                    library_id: Some(library_id),
+                    path: path.clone(),
+                    kind: emby_core::state::FsEventKind::Deleted,
+                },
+                Arc::clone(&pending_scans),
+                Arc::clone(&scan_notify),
+                del_tx.clone(),
+                Arc::clone(&mount_protection),
+            )
+            .await,
+        );
     }
 
     let remaining = count_library_physical_versions(&state.db, library_id).await?;
@@ -2636,23 +2692,26 @@ async fn full_scan_respects_tripped_realtime_delete_breaker_below_min_items() ->
             .delete_breaker
             .is_tripped(library_id, std::time::Instant::now())
     };
-    let pending_scans = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let scan_notify = tokio::sync::Notify::new();
+    let pending_scans = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
+    let scan_notify = Arc::new(tokio::sync::Notify::new());
     let (del_tx, _del_rx) = mpsc::channel(16);
     let mut retries = std::collections::VecDeque::new();
     for (index, path) in paths[..15].iter().enumerate() {
-        handle_deleted_fs_event(
-            &state.indexer(),
-            Some(library_id),
-            path,
-            &pending_scans,
-            &scan_notify,
-            &del_tx,
-            &mut retries,
-            0,
-            &mount_protection,
-        )
-        .await;
+        retries.extend(
+            route_single_fs_event_for_test(
+                &state.indexer(),
+                emby_core::state::FsEvent {
+                    library_id: Some(library_id),
+                    path: path.clone(),
+                    kind: emby_core::state::FsEventKind::Deleted,
+                },
+                Arc::clone(&pending_scans),
+                Arc::clone(&scan_notify),
+                del_tx.clone(),
+                Arc::clone(&mount_protection),
+            )
+            .await,
+        );
         assert_eq!(is_tripped(), index >= 12, "delete event {}", index + 1);
     }
     assert!(retries.is_empty());
@@ -3128,24 +3187,55 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
 
     let session_id = format!("shutdown-sess-{suffix}");
     let token = format!("shutdown-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
+    let device_id = format!("dev-{suffix}");
+    emby_db::repo::api_keys::insert(
         &pool,
-        &session_id,
-        Some(user_id),
-        &format!("dev-{suffix}"),
-        Some("LinlangTest"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &serde_json::json!({}),
         &token,
+        "LinlangTest",
+        "1.0",
+        &device_id,
+        1,
+        "TestDevice",
+        "127.0.0.1",
     )
     .await
     .unwrap();
-    emby_db::repo::sessions::update_now_playing(&pool, &session_id, Some(item_id), Some(0))
+    let mut api_key = emby_db::repo::api_keys::get_by_key(&pool, &token)
         .await
+        .unwrap()
         .unwrap();
+    api_key.user_id = Some(user_id);
+    emby_db::repo::sessions::upsert_api_key_session(
+        &pool,
+        &session_id,
+        &api_key,
+        emby_db::repo::sessions::SessionDevice {
+            id: &device_id,
+            client: Some("LinlangTest"),
+            name: Some("TestDevice"),
+            version: Some("1.0"),
+            remote: Some("127.0.0.1"),
+        },
+    )
+    .await
+    .unwrap();
+    emby_db::repo::playstate::commit_report(
+        &pool,
+        emby_db::repo::playstate::ReportWrite {
+            session_id: &session_id,
+            item_id,
+            now_playing: emby_db::repo::playstate::NowPlaying::Start {
+                position: Some(0),
+                capabilities: None,
+            },
+            previous: None,
+            history: None,
+            activity: None,
+            tracks: None,
+        },
+    )
+    .await
+    .unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let activity_handle = start_activity_updater(activity_rx, pool.clone(), shutdown_rx.clone());
@@ -3285,17 +3375,19 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
         .await
         .unwrap();
     let (del_tx, mut del_rx) = mpsc::channel(256);
-    let mut retries = std::collections::VecDeque::new();
 
     // 1. 80/100 (80% > 20%) MUST be blocked -> all 100 items preserved!
-    handle_deleted_directory_event(
+    let _ = route_single_fs_event_for_test(
         &state.indexer(),
-        library_id,
-        &missing_subdir,
-        &del_tx,
-        &mut retries,
-        0,
-        &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        emby_core::state::FsEvent {
+            library_id: Some(library_id),
+            path: missing_subdir.clone(),
+            kind: emby_core::state::FsEventKind::Deleted,
+        },
+        Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new())),
+        Arc::new(tokio::sync::Notify::new()),
+        del_tx.clone(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
     )
     .await;
     let remaining_after_blocked =
@@ -3309,14 +3401,17 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
     assert!(del_rx.try_recv().is_err());
 
     // Use a fresh breaker for the independent 2/100 case. The 80/100 case tripped cooldown.
-    handle_deleted_directory_event(
+    let _ = route_single_fs_event_for_test(
         &state.indexer(),
-        library_id,
-        &small_missing_subdir,
-        &del_tx,
-        &mut retries,
-        0,
-        &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        emby_core::state::FsEvent {
+            library_id: Some(library_id),
+            path: small_missing_subdir.clone(),
+            kind: emby_core::state::FsEventKind::Deleted,
+        },
+        Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new())),
+        Arc::new(tokio::sync::Notify::new()),
+        del_tx,
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
     )
     .await;
     let remaining_after_small =
@@ -3685,9 +3780,14 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     .await?;
     let mut owners = Vec::new();
     for file in ["甲.1080p.mkv", "甲.2160p.mkv", "乙.mkv"] {
-        let movie = items::get_by_path(&pool, &media_root.join(file).to_string_lossy())
-            .await?
-            .context("missing loose movie")?;
+        let movie = items::get_by_path_projected(
+            &pool,
+            None,
+            &media_root.join(file).to_string_lossy(),
+            Default::default(),
+        )
+        .await?
+        .context("missing loose movie")?;
         owners.push((movie.entity_id, movie.presentation_id));
     }
     assert_eq!(owners[0], owners[1]);
@@ -3701,9 +3801,10 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
             .library_events()
             .set_deleted_webhook_subscribers(subscribed);
         let path = media_root.join(file);
-        let item = items::get_by_path(&pool, &path.to_string_lossy())
-            .await?
-            .context("indexed movie")?;
+        let item =
+            items::get_by_path_projected(&pool, None, &path.to_string_lossy(), Default::default())
+                .await?
+                .context("indexed movie")?;
         if subscribed {
             items::update_metadata(
                 &pool,
@@ -3717,17 +3818,17 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
         }
         std::fs::remove_file(&path)?;
         let (tx, mut rx) = mpsc::channel(1);
-        let mut retries = std::collections::VecDeque::new();
-        handle_deleted_fs_event(
+        let retries = route_single_fs_event_for_test(
             &state.indexer(),
-            subscribed.then_some(library_id),
-            &path,
-            &tokio::sync::Mutex::new(PendingScanQueue::new()),
-            &tokio::sync::Notify::new(),
-            &tx,
-            &mut retries,
-            0,
-            &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+            emby_core::state::FsEvent {
+                library_id: subscribed.then_some(library_id),
+                path: path.clone(),
+                kind: emby_core::state::FsEventKind::Deleted,
+            },
+            Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new())),
+            Arc::new(tokio::sync::Notify::new()),
+            tx,
+            Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
         )
         .await;
         assert!(retries.is_empty());
@@ -3823,7 +3924,7 @@ async fn stop_watcher_after_first_insert(
 ) -> anyhow::Result<Vec<(i64, String)>> {
     use emby_core::jobs::CancelReason;
     use std::time::Instant;
-    let inventory = || items::list_library_physical_paths_after(&state.db, id, None, 4);
+    let inventory = || items::list_scoped_physical_paths_after(&state.db, id, &[], None, 4);
     state.budget.io_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
     tx.send(FsEvent {
         library_id: Some(id),
@@ -3916,7 +4017,7 @@ async fn check_interrupted_scan(database_url: String, pool: emby_db::PgPool) -> 
             .await?;
     tokio::fs::create_dir_all(&a).await?;
     libraries::update(&pool, id, None, Some(&json!([a, b])), None).await?;
-    let inventory = || items::list_library_physical_paths_after(&pool, id, None, 4);
+    let inventory = || items::list_scoped_physical_paths_after(&pool, id, &[], None, 4);
     let old = inventory().await?;
     tokio::fs::remove_file(&previous).await?;
     tokio::fs::write(&first, b"first").await?;
@@ -3960,7 +4061,7 @@ async fn check_resumed_library(
 ) -> anyhow::Result<()> {
     use emby_core::jobs::CancelReason;
     let pool = &restarted.db;
-    let inventory = || items::list_library_physical_paths_after(pool, id, None, 4);
+    let inventory = || items::list_scoped_physical_paths_after(pool, id, &[], None, 4);
     let mut events = restarted.ws_broadcast_tx.subscribe();
     let (workers, handle) = start_fs_watcher(
         rx,
@@ -4064,10 +4165,15 @@ async fn check_watcher_sidecar_recovery(
     )
     .await
     .unwrap();
-    let item = emby_db::repo::items::get_by_path(&pool, &video.to_string_lossy())
-        .await
-        .unwrap()
-        .expect("movie indexed");
+    let item = emby_db::repo::items::get_by_path_projected(
+        &pool,
+        None,
+        &video.to_string_lossy(),
+        Default::default(),
+    )
+    .await
+    .unwrap()
+    .expect("movie indexed");
     assert_eq!(item.overview.as_deref(), Some("Original plot"));
     let primary_v1 = item.image_tags["Primary"].as_str().unwrap().to_string();
     let logo_v1 = item.image_tags["Logo"].as_str().unwrap().to_string();
@@ -4366,9 +4472,16 @@ async fn seed_delayed_scrape(
         media_path: item.path.clone(),
         ..Default::default()
     };
-    assert_eq!(tracking::enqueue_scrape_queue_items(pool, &[job]).await?, 1);
-    tracking::finish_scrape_attempt(pool, item.id, ScrapeResult::RetryableFailure("temporary"))
-        .await?;
+    assert_eq!(tracking::enqueue_scan_scrapes(pool, &[job]).await?.0, 1);
+    let queued = tracking::queue_row_snapshot(pool, item.id).await?;
+    tracking::settle_scrape_attempt(
+        pool,
+        item.id,
+        ScrapeResult::RetryableFailure("temporary"),
+        None,
+        &tracking::QueueSettlement::Queued(queued),
+    )
+    .await?;
     Ok(())
 }
 
@@ -4399,9 +4512,10 @@ async fn watcher_edits_during_scrape_backoff(
         .await
     };
     scan(&video).await?;
-    let item = items::get_by_path(pool, &video.to_string_lossy())
-        .await?
-        .unwrap();
+    let item =
+        items::get_by_path_projected(pool, None, &video.to_string_lossy(), Default::default())
+            .await?
+            .unwrap();
     seed_delayed_scrape(pool, &item).await?;
     let history = async || tracking::get_entity_scrape_states(pool, &[item.entity_id]).await;
     let before = history().await?;
@@ -4435,7 +4549,15 @@ async fn watcher_edits_during_scrape_backoff(
 
     // NoMatch has a deadline but no queued job. The poster event must not
     // re-read unrelated NFO fields, even though the movie still has no ID.
-    tracking::finish_scrape_attempt(pool, item.id, ScrapeResult::NoMatch).await?;
+    let queued = tracking::queue_row_snapshot(pool, item.id).await?;
+    tracking::settle_scrape_attempt(
+        pool,
+        item.id,
+        ScrapeResult::NoMatch,
+        None,
+        &tracking::QueueSettlement::Manual(queued),
+    )
+    .await?;
     std::fs::write(&nfo, "<movie><plot>Next plot</plot></movie>")?;
     scan(&poster).await?;
     let illustrated = items::get_by_id(pool, item.id).await?.unwrap();
@@ -4446,8 +4568,15 @@ async fn watcher_edits_during_scrape_backoff(
         (0, 0, 1)
     );
 
-    tracking::finish_scrape_attempt(pool, item.id, ScrapeResult::PermanentFailure("terminal"))
-        .await?;
+    let queued = tracking::queue_row_snapshot(pool, item.id).await?;
+    tracking::settle_scrape_attempt(
+        pool,
+        item.id,
+        ScrapeResult::PermanentFailure("terminal"),
+        None,
+        &tracking::QueueSettlement::Manual(queued),
+    )
+    .await?;
     scan(&nfo).await?;
     let corrected = items::get_by_id(pool, item.id).await?.unwrap();
     assert_eq!(corrected.overview.as_deref(), Some("Next plot"));
@@ -4623,7 +4752,7 @@ async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Res
     assert!(!error.is_retryable_db_error());
     let adapters = state.background_jobs();
     assert_eq!(
-        adapters.detect_markers_for_run(&run).await,
+        tasks::BackgroundTaskHooks::detect_markers(&adapters, &run).await,
         Err(error.to_string())
     );
     Ok(())

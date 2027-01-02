@@ -51,6 +51,63 @@ fn truncate_recent_entry(entry: &str) -> String {
     format!("{}...", &entry[..end])
 }
 
+fn canonical_prefetch_path(server_path: &str) -> Result<String, &'static str> {
+    if server_path.trim().is_empty() {
+        return Err("Path is required.");
+    }
+    if server_path.len() > MAX_DIRECT_PATH_BYTES {
+        return Err("Path exceeds maximum allowed length.");
+    }
+    let canon = PathFormat::canonical(server_path).ok_or("Invalid path.")?;
+    if canon.len() > MAX_DIRECT_PATH_BYTES {
+        return Err("Path exceeds maximum allowed length.");
+    }
+    Ok(canon)
+}
+
+/// Evict oldest per-session entries first so one abusive session cannot push out
+/// another session's state, then evict globally oldest entries down to capacity.
+fn evict_two_tier_lru<K, V, O>(
+    map: &mut HashMap<K, V>,
+    max_per_session: usize,
+    max_global: usize,
+    in_session: impl Fn(&K) -> bool,
+    order_key: impl Fn(&V) -> O,
+    mut on_evict: impl FnMut(V),
+) where
+    K: Clone + Eq + std::hash::Hash,
+    O: Ord,
+{
+    let mut session_count = map.keys().filter(|k| in_session(k)).count();
+    while session_count >= max_per_session {
+        let Some(victim) = map
+            .iter()
+            .filter(|(k, _)| in_session(k))
+            .min_by_key(|(_, v)| order_key(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(evicted) = map.remove(&victim) {
+            session_count -= 1;
+            on_evict(evicted);
+        }
+    }
+
+    while map.len() >= max_global {
+        let Some(victim) = map
+            .iter()
+            .min_by_key(|(_, v)| order_key(v))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(evicted) = map.remove(&victim) {
+            on_evict(evicted);
+        }
+    }
+}
+
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "avi", "wmv", "mov", "flv", "f4v", "ts", "m2ts", "mts", "mpg", "mpeg",
     "m2v", "vob", "divx", "xvid", "rm", "rmvb", "3gp", "3g2", "ogv", "webm", "asf", "iso", "img",
@@ -445,41 +502,14 @@ impl PrefetchState {
             return;
         }
 
-        // Enforce per-session LRU capacity first so one abusive session can
-        // never push out another session's active direct-playback opt-out.
-        loop {
-            let session_count = self
-                .direct
-                .keys()
-                .filter(|(sid, _)| sid == auth_session_id)
-                .count();
-            if session_count < max_per_session {
-                break;
-            }
-            let Some(victim) = self
-                .direct
-                .iter()
-                .filter(|((sid, _), _)| sid == auth_session_id)
-                .min_by_key(|(_, entry)| entry.last_used_seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.direct.remove(&victim);
-        }
-
-        // Enforce global LRU capacity across all sessions.
-        while self.direct.len() >= max_global {
-            let Some(victim) = self
-                .direct
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used_seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.direct.remove(&victim);
-        }
+        evict_two_tier_lru(
+            &mut self.direct,
+            max_per_session,
+            max_global,
+            |(sid, _)| sid == auth_session_id,
+            |entry| entry.last_used_seq,
+            |_| {},
+        );
 
         self.direct.insert(
             key,
@@ -559,11 +589,17 @@ impl PrefetchState {
 
         let mut released_candidates = Vec::new();
         if !self.instances.contains_key(key) {
-            self.evict_instances_for_insert(
-                &key.auth_session_id,
+            evict_two_tier_lru(
+                &mut self.instances,
                 max_per_session,
                 max_global,
-                &mut released_candidates,
+                |existing| existing.auth_session_id == key.auth_session_id,
+                |inst| (inst.last_seen, inst.last_used_seq),
+                |evicted| {
+                    if let Some(cloud_path) = evicted.cloud_path {
+                        released_candidates.push(cloud_path);
+                    }
+                },
             );
         }
 
@@ -585,58 +621,6 @@ impl PrefetchState {
             released_candidates.push(cloud_path);
         }
         self.collect_unreferenced(released_candidates)
-    }
-
-    fn evict_instances_for_insert(
-        &mut self,
-        auth_session_id: &str,
-        max_per_session: usize,
-        max_global: usize,
-        released_candidates: &mut Vec<String>,
-    ) {
-        // Enforce per-session LRU capacity first so one abusive session cannot
-        // push out another session's active playback instances.
-        loop {
-            let session_count = self
-                .instances
-                .keys()
-                .filter(|existing| existing.auth_session_id == auth_session_id)
-                .count();
-            if session_count < max_per_session {
-                break;
-            }
-            let Some(victim) = self
-                .instances
-                .iter()
-                .filter(|(existing, _)| existing.auth_session_id == auth_session_id)
-                .min_by_key(|(_, inst)| (inst.last_seen, inst.last_used_seq))
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(evicted) = self.instances.remove(&victim)
-                && let Some(cloud_path) = evicted.cloud_path
-            {
-                released_candidates.push(cloud_path);
-            }
-        }
-
-        // Enforce global LRU capacity across all sessions.
-        while self.instances.len() >= max_global {
-            let Some(victim) = self
-                .instances
-                .iter()
-                .min_by_key(|(_, inst)| (inst.last_seen, inst.last_used_seq))
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(evicted) = self.instances.remove(&victim)
-                && let Some(cloud_path) = evicted.cloud_path
-            {
-                released_candidates.push(cloud_path);
-            }
-        }
     }
 
     fn release_keys<'a>(
@@ -752,28 +736,14 @@ impl Default for PlaybackPrefetchService {
 
 impl PlaybackPrefetchService {
     pub fn new() -> Self {
-        Self::with_rpc_concurrency(MAX_CONCURRENT_PREFETCH_RPCS)
+        Self::with_activity_notify(Arc::new(tokio::sync::Notify::new()))
     }
 
     pub(crate) fn with_activity_notify(activity_notify: Arc<tokio::sync::Notify>) -> Self {
-        Self::with_rpc_concurrency_and_notify(MAX_CONCURRENT_PREFETCH_RPCS, activity_notify)
-    }
-
-    pub(crate) fn with_rpc_concurrency(max_concurrent_rpcs: usize) -> Self {
-        Self::with_rpc_concurrency_and_notify(
-            max_concurrent_rpcs,
-            Arc::new(tokio::sync::Notify::new()),
-        )
-    }
-
-    pub(crate) fn with_rpc_concurrency_and_notify(
-        max_concurrent_rpcs: usize,
-        activity_notify: Arc<tokio::sync::Notify>,
-    ) -> Self {
         Self {
             state: Mutex::default(),
             path_locks: Mutex::default(),
-            rpc_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_rpcs)),
+            rpc_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PREFETCH_RPCS)),
             activity_notify,
             #[cfg(test)]
             state_notify: tokio::sync::Notify::new(),
@@ -819,15 +789,12 @@ impl PlaybackPrefetchService {
     }
 
     pub(crate) fn touch_existing_instance(&self, key: &PlaybackInstanceKey, server_path: &str) {
-        if !key.is_valid() || server_path.is_empty() || server_path.len() > MAX_DIRECT_PATH_BYTES {
+        if !key.is_valid() {
             return;
         }
-        let Some(canon) = PathFormat::canonical(server_path) else {
+        let Ok(canon) = canonical_prefetch_path(server_path) else {
             return;
         };
-        if canon.len() > MAX_DIRECT_PATH_BYTES {
-            return;
-        }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.touch_existing_instance(key, &canon, Instant::now());
     }
@@ -872,18 +839,7 @@ impl PlaybackPrefetchService {
         server_path: &str,
         direct: bool,
     ) -> Result<Vec<String>, &'static str> {
-        if server_path.trim().is_empty() {
-            return Err("Path is required.");
-        }
-        if server_path.len() > MAX_DIRECT_PATH_BYTES {
-            return Err("Path exceeds maximum allowed length.");
-        }
-        let Some(canon) = PathFormat::canonical(server_path) else {
-            return Err("Invalid path.");
-        };
-        if canon.len() > MAX_DIRECT_PATH_BYTES {
-            return Err("Path exceeds maximum allowed length.");
-        }
+        let canon = canonical_prefetch_path(server_path)?;
 
         let (released, should_notify) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -916,6 +872,51 @@ impl PlaybackPrefetchService {
         Ok(released)
     }
 
+    fn prepare_playback_instance<R>(
+        &self,
+        cfg: &CloudDriveConfig,
+        key: PlaybackInstanceKey,
+        server_path: &str,
+        direct_skip_label: Option<&'static str>,
+        select: impl FnOnce(
+            &mut ActivePlaybackInstance,
+            PlaybackInstanceKey,
+            String,
+            Vec<String>,
+        ) -> Option<R>,
+    ) -> Option<R> {
+        if !cfg.enable_playback_prefetch || !key.is_valid() {
+            return None;
+        }
+        let canon = canonical_prefetch_path(server_path).ok()?;
+
+        let (outcome, should_notify) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if guard.is_direct(&key.auth_session_id, &canon, now) {
+                if let Some(label) = direct_skip_label {
+                    guard.direct_skips += 1;
+                    guard.record(format!("skip {label} (client-direct) {canon}"));
+                }
+                return None;
+            }
+            let prev_deadline = guard.next_stale_deadline();
+            let released_clouds = guard.touch_instance(&key, &canon, now);
+            let should_notify = guard
+                .next_stale_deadline()
+                .is_some_and(|next| prev_deadline.is_none_or(|prev| next < prev));
+            let outcome = guard
+                .instances
+                .get_mut(&key)
+                .and_then(|inst| select(inst, key, canon, released_clouds));
+            (outcome, should_notify)
+        };
+        if should_notify {
+            self.activity_notify.notify_waiters();
+        }
+        outcome
+    }
+
     /// Synchronously register a playback start before spawning any async RPC,
     /// guaranteeing deterministic ordering against a subsequent Stop.
     pub(crate) fn begin_start(
@@ -924,54 +925,23 @@ impl PlaybackPrefetchService {
         key: PlaybackInstanceKey,
         server_path: &str,
     ) -> Option<StartedPlaybackToken> {
-        if !cfg.enable_playback_prefetch
-            || server_path.is_empty()
-            || server_path.len() > MAX_DIRECT_PATH_BYTES
-            || !key.is_valid()
-        {
-            return None;
-        }
-        let canon = PathFormat::canonical(server_path)?;
-        if canon.len() > MAX_DIRECT_PATH_BYTES {
-            return None;
-        }
-
-        let (token, should_notify) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if guard.is_direct(&key.auth_session_id, &canon, now) {
-                guard.direct_skips += 1;
-                guard.record(format!("skip start (client-direct) {canon}"));
-                return None;
-            }
-            let prev_deadline = guard.next_stale_deadline();
-            let released_clouds = guard.touch_instance(&key, &canon, now);
-            let should_notify = guard
-                .next_stale_deadline()
-                .is_some_and(|next| prev_deadline.is_none_or(|prev| next < prev));
-            let instance = guard.instances.get_mut(&key)?;
-            if !instance.resolution.begin() {
-                drop(guard);
-                if should_notify {
-                    self.activity_notify.notify_waiters();
+        self.prepare_playback_instance(
+            cfg,
+            key,
+            server_path,
+            Some("start"),
+            |inst, key, canon_path, released_clouds| {
+                if !inst.resolution.begin() {
+                    return None;
                 }
-                return None;
-            }
-            let generation = instance.generation;
-            (
-                StartedPlaybackToken {
+                Some(StartedPlaybackToken {
                     key,
-                    canon_path: canon,
-                    generation,
+                    canon_path,
+                    generation: inst.generation,
                     released_clouds,
-                },
-                should_notify,
-            )
-        };
-        if should_notify {
-            self.activity_notify.notify_waiters();
-        }
-        Some(token)
+                })
+            },
+        )
     }
 
     // Playing and progress-only clients share the same resolve and attachment
@@ -1098,73 +1068,34 @@ impl PlaybackPrefetchService {
         position_ticks: i64,
         run_time_ticks: Option<i64>,
     ) -> Option<ProgressAction> {
-        if !cfg.enable_playback_prefetch
-            || server_path.is_empty()
-            || server_path.len() > MAX_DIRECT_PATH_BYTES
-            || !key.is_valid()
-        {
-            return None;
-        }
-        let canon = PathFormat::canonical(server_path)?;
-        if canon.len() > MAX_DIRECT_PATH_BYTES {
-            return None;
-        }
-
         let past_threshold = run_time_ticks.is_some_and(|rt| {
             rt > 0
                 && position_ticks > 0
                 && (position_ticks as f64) / (rt as f64) >= NEXT_FILE_THRESHOLD
         });
-
-        let (action, should_notify) = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if guard.is_direct(&key.auth_session_id, &canon, now) {
-                if past_threshold {
-                    guard.direct_skips += 1;
-                    guard.record(format!("skip next (client-direct) {canon}"));
+        self.prepare_playback_instance(
+            cfg,
+            key,
+            server_path,
+            past_threshold.then_some("next"),
+            |inst, key, canon_path, released_clouds| {
+                let resolve = inst.cloud_path.is_none();
+                if resolve && !inst.resolution.begin() {
+                    return None;
                 }
-                return None;
-            }
-
-            let prev_deadline = guard.next_stale_deadline();
-            let released_clouds = guard.touch_instance(&key, &canon, now);
-            let should_notify = guard
-                .next_stale_deadline()
-                .is_some_and(|next| prev_deadline.is_none_or(|prev| next < prev));
-            let inst = guard.instances.get_mut(&key)?;
-            let resolve = inst.cloud_path.is_none();
-            if resolve && !inst.resolution.begin() {
-                drop(guard);
-                if should_notify {
-                    self.activity_notify.notify_waiters();
-                }
-                return None;
-            }
-            let generation = inst.generation;
-            // Reserve the hint only after a successful lookup. Failed resolution
-            // must not spend a hint attempt or leave one permanently in flight.
-            let trigger_next_hint = past_threshold && (resolve || inst.next_hint.begin());
-            if !resolve && !trigger_next_hint {
-                (None, should_notify)
-            } else {
-                (
-                    Some(ProgressAction {
-                        key,
-                        canon_path: canon,
-                        generation,
-                        cached_cloud_path: inst.cloud_path.clone(),
-                        trigger_next_hint,
-                        released_clouds,
-                    }),
-                    should_notify,
-                )
-            }
-        };
-        if should_notify {
-            self.activity_notify.notify_waiters();
-        }
-        action
+                // Reserve the hint only after a successful lookup. Failed resolution
+                // must not spend a hint attempt or leave one permanently in flight.
+                let trigger_next_hint = past_threshold && (resolve || inst.next_hint.begin());
+                (resolve || trigger_next_hint).then(|| ProgressAction {
+                    key,
+                    canon_path,
+                    generation: inst.generation,
+                    cached_cloud_path: inst.cloud_path.clone(),
+                    trigger_next_hint,
+                    released_clouds,
+                })
+            },
+        )
     }
 
     pub(crate) async fn complete_progress(

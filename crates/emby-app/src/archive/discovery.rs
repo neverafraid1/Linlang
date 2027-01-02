@@ -10,7 +10,7 @@ use emby_clouddrive::{CloudFsChange, CloudFsChangeKind};
 use emby_db::repo::archive as db;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,7 +25,6 @@ pub(super) const WEBHOOK_MAX_VISITED_ENTRIES: usize = 2000;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DiscoverOptions {
-    pub recursive: bool,
     pub refresh_dirs: bool,
     pub max_visited_entries: Option<usize>,
 }
@@ -227,7 +226,6 @@ impl ArchiveService {
                         &watch.task,
                         &[],
                         DiscoverOptions {
-                            recursive: true,
                             refresh_dirs: true,
                             max_visited_entries: None,
                         },
@@ -284,7 +282,6 @@ impl ArchiveService {
                         &w.task,
                         &[rel.to_owned()],
                         DiscoverOptions {
-                            recursive: true,
                             refresh_dirs: false,
                             max_visited_entries: None,
                         },
@@ -304,12 +301,21 @@ impl ArchiveService {
         let store = self.storage();
         let db = &self.db;
         let task_id = task.id;
-        let count = walk_discover(task, &store, paths, options, |source| async move {
-            Ok(db::upsert_observed_job(db, task_id, source)
-                .await?
-                .is_some())
-        })
+        let inserted = walk_staging(
+            task,
+            &store,
+            paths,
+            options,
+            false,
+            None,
+            |_, stamp, _| async move {
+                Ok(db::upsert_observed_job(db, task_id, stamp.source)
+                    .await?
+                    .map(|_| ()))
+            },
+        )
         .await?;
+        let count = inserted.len() as u64;
         if count > 0 {
             self.runtime.observe_wake.notify_one();
             self.runtime.bump_progress();
@@ -332,6 +338,33 @@ impl ArchiveService {
         Ok(cache.get(&task_id).and_then(Option::as_ref))
     }
 
+    async fn observation_belongs_to_enabled_task(
+        &self,
+        cache: &mut HashMap<uuid::Uuid, Option<Task>>,
+        task_id: uuid::Uuid,
+        source_path: &str,
+        check: &db::VerifiedObservation,
+    ) -> AppResult<bool> {
+        let Some(task) = self.load_cached_task(cache, task_id).await? else {
+            return Ok(false);
+        };
+        if !task.enabled {
+            return Ok(false);
+        }
+        if task.relative(Path::new(source_path)).is_err() {
+            db::record_observation_failure(
+                &self.db,
+                check,
+                db::ObservationFailure::Missing,
+                "Source path outside task staging root",
+            )
+            .await?;
+            self.runtime.bump_progress();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     async fn filter_still_promotable(
         &self,
         candidates: Vec<(uuid::Uuid, String, db::VerifiedObservation)>,
@@ -339,32 +372,20 @@ impl ArchiveService {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let distinct_ids: HashSet<uuid::Uuid> =
-            candidates.iter().map(|(task_id, _, _)| *task_id).collect();
         let mut latest_tasks: HashMap<uuid::Uuid, Option<Task>> = HashMap::new();
-        for task_id in distinct_ids {
-            let _ = self.load_cached_task(&mut latest_tasks, task_id).await?;
-        }
         let mut ready = Vec::with_capacity(candidates.len());
         for (task_id, source_path, check) in candidates {
-            let Some(task) = latest_tasks.get(&task_id).and_then(Option::as_ref) else {
-                continue;
-            };
-            if !task.enabled {
-                continue;
-            }
-            if task.relative(Path::new(&source_path)).is_err() {
-                db::record_observation_failure(
-                    &self.db,
+            if self
+                .observation_belongs_to_enabled_task(
+                    &mut latest_tasks,
+                    task_id,
+                    &source_path,
                     &check,
-                    db::ObservationFailure::Missing,
-                    "Source path outside task staging root",
                 )
-                .await?;
-                self.runtime.bump_progress();
-                continue;
+                .await?
+            {
+                ready.push(check);
             }
-            ready.push(check);
         }
         Ok(ready)
     }
@@ -386,21 +407,15 @@ impl ArchiveService {
                     .ok_or_else(|| conflict("Missing stability deadline"))?,
             };
             let task_id = job.task_id.ok_or_else(|| conflict("Missing task"))?;
-            let Some(task) = self.load_cached_task(&mut task_cache, task_id).await? else {
-                continue;
-            };
-            if !task.enabled {
-                continue;
-            }
-            if task.relative(Path::new(&job.source_path)).is_err() {
-                db::record_observation_failure(
-                    &self.db,
+            if !self
+                .observation_belongs_to_enabled_task(
+                    &mut task_cache,
+                    task_id,
+                    &job.source_path,
                     &check,
-                    db::ObservationFailure::Missing,
-                    "Source path outside task staging root",
                 )
-                .await?;
-                self.runtime.bump_progress();
+                .await?
+            {
                 continue;
             }
             match storage.stat(Path::new(&job.source_path)).await {
@@ -502,7 +517,7 @@ async fn enqueue_directory_children(
     dir: &Path,
     options: DiscoverOptions,
     visited: usize,
-    pending: &mut VecDeque<PathBuf>,
+    pending: &mut VecDeque<(PathBuf, bool)>,
 ) -> AppResult<()> {
     let mut children = store.list(dir, options.refresh_dirs).await?;
     children.sort();
@@ -518,34 +533,52 @@ async fn enqueue_directory_children(
             children.truncate(budget);
         }
     }
-    pending.extend(children);
+    pending.extend(children.into_iter().map(|child| (child, false)));
     Ok(())
 }
 
-async fn walk_discover<F, Fut>(
+pub(super) async fn stat_staging_entry(
+    storage: &Storage,
+    path: &Path,
+    required: bool,
+) -> AppResult<Option<Stamp>> {
+    if required {
+        storage.require(path).await.map(Some)
+    } else {
+        storage.stat(path).await
+    }
+}
+
+pub(super) async fn walk_staging<T, F, Fut>(
     task: &Task,
     store: &Storage,
     paths: &[String],
     options: DiscoverOptions,
+    require_initial: bool,
+    limit: Option<usize>,
     mut on_candidate: F,
-) -> AppResult<u64>
+) -> AppResult<Vec<T>>
 where
-    F: FnMut(db::ObservedSource) -> Fut,
-    Fut: Future<Output = AppResult<bool>>,
+    F: FnMut(PathBuf, Stamp, FileEligibility) -> Fut,
+    Fut: Future<Output = AppResult<Option<T>>>,
 {
     let mut initial = paths_to_scan(task, store, paths).await?;
     if paths.is_empty() {
         initial.sort();
     }
-    let mut pending = VecDeque::from(initial);
-    let mut count = 0u64;
+    let require_first = require_initial && !paths.is_empty();
+    let mut pending: VecDeque<(PathBuf, bool)> = initial
+        .into_iter()
+        .map(|path| (path, require_first))
+        .collect();
+    let mut results = Vec::with_capacity(limit.unwrap_or(0));
     let mut visited = 0usize;
-    while let Some(p) = pending.pop_front() {
-        if let Some(limit) = options.max_visited_entries {
-            if visited >= limit {
+    while let Some((p, required)) = pending.pop_front() {
+        if let Some(max_visited) = options.max_visited_entries {
+            if visited >= max_visited {
                 warn!(
                     task = %task.id,
-                    limit,
+                    limit = max_visited,
                     remaining = pending.len() + 1,
                     "Archive discovery reached visited entry limit; truncating traversal"
                 );
@@ -553,13 +586,14 @@ where
             }
             visited += 1;
         }
-        let Some(s) = store.stat(&p).await? else {
+        let Some(s) = stat_staging_entry(store, &p, required).await? else {
             continue;
         };
-        match eligibility(task, &p, &s)? {
+        let kind = eligibility(task, &p, &s)?;
+        match kind {
             FileEligibility::InsideDiscPackage => continue,
             FileEligibility::Ignored if s.dir => {
-                if options.recursive && !storage::name(&p)?.eq_ignore_ascii_case("BDMV") {
+                if !storage::name(&p)?.eq_ignore_ascii_case("BDMV") {
                     enqueue_directory_children(task, store, &p, options, visited, &mut pending)
                         .await?;
                 }
@@ -570,11 +604,14 @@ where
             FileEligibility::Ignored if !emby_scanner::formats::is_video_file(&p) => continue,
             _ => {}
         }
-        if on_candidate(s.source).await? {
-            count += 1;
+        if let Some(item) = on_candidate(p, s, kind).await? {
+            results.push(item);
+            if limit.is_some_and(|max| results.len() >= max) {
+                break;
+            }
         }
     }
-    Ok(count)
+    Ok(results)
 }
 
 pub(super) fn eligibility(task: &Task, p: &Path, s: &Stamp) -> AppResult<FileEligibility> {
@@ -585,11 +622,8 @@ pub(super) fn eligibility(task: &Task, p: &Path, s: &Stamp) -> AppResult<FileEli
         &task.filter,
     ))
 }
-pub(super) async fn paths_to_scan(
-    task: &Task,
-    store: &Storage,
-    paths: &[String],
-) -> AppResult<Vec<PathBuf>> {
+
+async fn paths_to_scan(task: &Task, store: &Storage, paths: &[String]) -> AppResult<Vec<PathBuf>> {
     if paths.is_empty() {
         return store.list(task.source(), true).await;
     }
@@ -751,24 +785,21 @@ mod tests {
 
         // 1. Full poll recursion discovers nested TV episodes and Movie/BDMV as one unit,
         //    never unpacking BDMV/STREAM/*.m2ts.
-        let mut paths = Vec::new();
-        let count = walk_discover(
+        let mut paths = walk_staging(
             &task,
             &store,
             &[],
             DiscoverOptions {
-                recursive: true,
                 refresh_dirs: true,
                 max_visited_entries: None,
             },
-            |source| {
-                paths.push(source.source_path);
-                std::future::ready(Ok(true))
-            },
+            false,
+            None,
+            |_, stamp, _| std::future::ready(Ok(Some(stamp.source.source_path))),
         )
         .await?;
         paths.sort();
-        assert_eq!(count, 3);
+        assert_eq!(paths.len(), 3);
         assert_eq!(
             paths,
             vec![
@@ -779,66 +810,54 @@ mod tests {
         );
 
         // 2. Webhook directory trigger recursively expands nested show and movie directories.
-        let mut webhook_paths = Vec::new();
-        let webhook_count = walk_discover(
+        let mut webhook_paths = walk_staging(
             &task,
             &store,
             &["Show".into(), "Movie".into()],
             DiscoverOptions {
-                recursive: true,
                 refresh_dirs: false,
                 max_visited_entries: Some(WEBHOOK_MAX_VISITED_ENTRIES),
             },
-            |source| {
-                webhook_paths.push(source.source_path);
-                std::future::ready(Ok(true))
-            },
+            false,
+            None,
+            |_, stamp, _| std::future::ready(Ok(Some(stamp.source.source_path))),
         )
         .await?;
         webhook_paths.sort();
-        assert_eq!(webhook_count, 3);
         assert_eq!(webhook_paths, paths);
 
         // 3. DiscPolicy::Ignore still skips descending into BDMV.
         let ignore_task = test_task(&root, config::DiscPolicy::Ignore);
-        let mut ignore_found = Vec::new();
-        let ignore_count = walk_discover(
+        let ignore_found = walk_staging(
             &ignore_task,
             &store,
             &["Movie".into()],
             DiscoverOptions {
-                recursive: true,
                 refresh_dirs: true,
                 max_visited_entries: None,
             },
-            |source| {
-                ignore_found.push(source.source_path);
-                std::future::ready(Ok(true))
-            },
+            false,
+            None,
+            |_, stamp, _| std::future::ready(Ok(Some(stamp.source.source_path))),
         )
         .await?;
-        assert_eq!(ignore_count, 0);
         assert!(ignore_found.is_empty());
 
         // 4. Entry limit caps traversal cleanly on deep/wide directories.
-        let mut capped_found = Vec::new();
-        let capped_count = walk_discover(
+        let capped_found = walk_staging(
             &task,
             &store,
             &["Show".into()],
             DiscoverOptions {
-                recursive: true,
                 refresh_dirs: false,
                 max_visited_entries: Some(3),
             },
-            |source| {
-                capped_found.push(source.source_path);
-                std::future::ready(Ok(true))
-            },
+            false,
+            None,
+            |_, stamp, _| std::future::ready(Ok(Some(stamp.source.source_path))),
         )
         .await?;
         // Show (1) -> Season 01 (2) -> S01E01.mkv (3); S01E02.mkv is truncated by limit 3.
-        assert_eq!(capped_count, 1);
         assert_eq!(capped_found, vec![ep1.to_string_lossy().into_owned()]);
         Ok(())
     }

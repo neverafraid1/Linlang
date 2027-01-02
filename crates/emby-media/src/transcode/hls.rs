@@ -1,30 +1,6 @@
 use super::*;
 
 impl TranscodeManager {
-    /// Start an HLS transcode. Returns the playlist path and a process-outcome watch receiver.
-    pub async fn start_hls(
-        &self,
-        params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: String,
-        request_meta: HlsRequestMetadata,
-    ) -> MediaResult<HlsSessionHandle> {
-        self.start_hls_for(
-            params,
-            HlsStartTarget {
-                session_id,
-                auth_session_id: String::new(),
-                device_id,
-                item_id,
-                user_id,
-            },
-            request_meta,
-        )
-        .await
-    }
-
     /// Start an HLS transcode bound to an authenticated session ID.
     pub async fn start_hls_for(
         &self,
@@ -32,70 +8,14 @@ impl TranscodeManager {
         target: HlsStartTarget,
         request_meta: HlsRequestMetadata,
     ) -> MediaResult<HlsSessionHandle> {
-        self.start_hls_inner(params, target, request_meta, false, None)
+        self.start_hls_inner(params, target, request_meta, None)
             .await
     }
 
-    /// Start a single-attempt software fallback HLS transcode after a hardware
-    /// transcode exited unexpectedly before producing a playlist. Marks the
-    /// session so subsequent `main.m3u8` refreshes reuse this software session
-    /// instead of restarting the failing hardware encoder.
-    pub async fn start_hls_software_fallback(
-        &self,
-        mut params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: String,
-        request_meta: HlsRequestMetadata,
-    ) -> MediaResult<HlsSessionHandle> {
-        params.hw_accel = None;
-        params.hw_gpu_scale = None;
-        self.start_hls_inner(
-            params,
-            HlsStartTarget {
-                session_id,
-                auth_session_id: String::new(),
-                device_id,
-                item_id,
-                user_id,
-            },
-            request_meta,
-            true,
-            None,
-        )
-        .await
-    }
-
-    /// Verified single-attempt software fallback that checks under the session
-    /// lock that `expected` has not been superseded by a newer request or stop.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn start_hls_software_fallback_for(
-        &self,
-        params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: String,
-        request_meta: HlsRequestMetadata,
-        expected: HlsFallbackTarget,
-    ) -> MediaResult<HlsSessionHandle> {
-        self.start_hls_software_fallback_target(
-            params,
-            HlsStartTarget {
-                session_id,
-                auth_session_id: String::new(),
-                device_id,
-                item_id,
-                user_id,
-            },
-            request_meta,
-            expected,
-        )
-        .await
-    }
-
     /// Verified single-attempt software fallback bound to an authenticated session ID.
+    /// Checks under the session lock that `expected` has not been superseded by a newer
+    /// request or stop, and marks the session so subsequent `main.m3u8` refreshes reuse
+    /// this software session instead of restarting the failing hardware encoder.
     pub async fn start_hls_software_fallback_target(
         &self,
         mut params: TranscodeParams,
@@ -105,7 +25,7 @@ impl TranscodeManager {
     ) -> MediaResult<HlsSessionHandle> {
         params.hw_accel = None;
         params.hw_gpu_scale = None;
-        self.start_hls_inner(params, target, request_meta, true, Some(expected))
+        self.start_hls_inner(params, target, request_meta, Some(expected))
             .await
     }
 
@@ -114,21 +34,14 @@ impl TranscodeManager {
         params: TranscodeParams,
         target: HlsStartTarget,
         request_meta: HlsRequestMetadata,
-        fell_back_to_software: bool,
         expected_fallback: Option<HlsFallbackTarget>,
     ) -> MediaResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
         let _launch = self.try_begin_launch()?;
         let session_lock = self.session_locks.lock_for(target.session_id.clone());
         let _gate = session_lock.lock().await;
-        self.start_hls_locked(
-            params,
-            target,
-            request_meta,
-            fell_back_to_software,
-            expected_fallback,
-        )
-        .await
+        self.start_hls_locked(params, target, request_meta, expected_fallback)
+            .await
     }
 
     /// Cheap lock-free probe used before checking whether a `main.m3u8` refresh
@@ -195,7 +108,6 @@ impl TranscodeManager {
         params: TranscodeParams,
         target: HlsStartTarget,
         request_meta: HlsRequestMetadata,
-        fell_back_to_software: bool,
         expected_fallback: Option<HlsFallbackTarget>,
     ) -> MediaResult<HlsSessionHandle> {
         let HlsStartTarget {
@@ -210,6 +122,7 @@ impl TranscodeManager {
                 "Server is shutting down; new transcodes are not accepted".into(),
             ));
         }
+        let fell_back_to_software = expected_fallback.is_some();
         if let Some(expected) = expected_fallback
             && self.hls_fallback_superseded(&session_id, &expected)
         {

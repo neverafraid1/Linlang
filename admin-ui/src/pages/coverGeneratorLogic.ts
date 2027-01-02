@@ -1,54 +1,34 @@
-import type { CoverGeneratorApiAdapter, UpdateCoverGeneratorConfigRequest } from '../api'
+import {
+  api,
+  type CoverAspectRatioDto,
+  type CoverBatchGenerateRequest,
+  type CoverBatchGenerateResponse,
+  type CoverColorModeDto,
+  type CoverFontInfoDto,
+  type CoverFontScaleDto,
+  type CoverGeneratorConfigResponse,
+  type CoverImageFormatDto,
+  type CoverPreviewRequest,
+  type CoverSelectionModeDto,
+  type CoverTargetConfigPatchDto,
+  type CoverTargetKindDto,
+  type CoverTargetSummaryDto,
+  type CoverTemplateDto,
+  type UpdateCoverGeneratorConfigRequest,
+} from '../api.js'
 import { ApiError } from '../lib/httpError.js'
 import { invalidateCoverTargetCaches } from '../lib/viewCache.js'
-import type {
-  CoverAspectRatioDto,
-  CoverBatchGenerateRequest,
-  CoverBatchGenerateResponse,
-  CoverColorModeDto,
-  CoverFontInfoDto,
-  CoverFontScaleDto,
-  CoverGenerateResponse,
-  CoverGeneratorConfigResponse,
-  CoverImageFormatDto,
-  CoverPreviewRequest,
-  CoverSelectionModeDto,
-  CoverTargetConfigDto,
-  CoverTargetConfigPatchDto,
-  CoverTargetKindDto,
-  CoverTargetSummaryDto,
-  CoverTemplateDto,
-} from '../api/generated'
-
-export type {
-  CoverBatchGenerateResponse,
-  CoverGenerateResponse,
-  CoverGeneratorConfigResponse,
-  CoverTargetConfigDto,
-  CoverTargetSummaryDto,
-}
-
-export type CoverTemplate = CoverTemplateDto
-export type CoverAspectRatio = CoverAspectRatioDto
-export type CoverFontScale = CoverFontScaleDto
-export type CoverSelectionMode = CoverSelectionModeDto
-export type CoverColorMode = CoverColorModeDto
-export type CoverImageFormat = CoverImageFormatDto
-export type CoverTargetKind = CoverTargetKindDto
-export type CoverFontInfo = CoverFontInfoDto
-export type CoverPreviewPayload = CoverPreviewRequest
-export type CoverTargetConfigPatch = CoverTargetConfigPatchDto
 
 export interface CoverTemplateMeta {
-  id: CoverTemplate
+  id: CoverTemplateDto
   name: string
   description: string
-  recommendedAspectRatio: CoverAspectRatio
+  recommendedAspectRatio: CoverAspectRatioDto
   recommendedAspectLabel: string
 }
 
 export interface CoverSelectionModeMeta {
-  value: CoverSelectionMode
+  value: CoverSelectionModeDto
   label: string
   description: string
 }
@@ -59,38 +39,38 @@ export interface CoverColorPreset {
 }
 
 export interface CoverAspectRatioMeta {
-  value: CoverAspectRatio
+  value: CoverAspectRatioDto
   label: string
   shortLabel: string
   dimensions: string
 }
 
 export interface CoverImageFormatMeta {
-  value: CoverImageFormat
+  value: CoverImageFormatDto
   label: string
   description: string
 }
 
 export interface CoverFontScaleMeta {
-  value: CoverFontScale
+  value: CoverFontScaleDto
   label: string
   hint: string
 }
 
 export interface CoverDraft {
   targetKey: string
-  kind: CoverTargetKind
-  template: CoverTemplate
-  aspectRatio: CoverAspectRatio
+  kind: CoverTargetKindDto
+  template: CoverTemplateDto
+  aspectRatio: CoverAspectRatioDto
   title: string
   subtitle: string
   font: string
   englishFont: string
-  fontScale: CoverFontScale
-  selectionMode: CoverSelectionMode
-  colorMode: CoverColorMode
+  fontScale: CoverFontScaleDto
+  selectionMode: CoverSelectionModeDto
+  colorMode: CoverColorModeDto
   bgColor: string
-  outputFormat: CoverImageFormat
+  outputFormat: CoverImageFormatDto
   pinnedItemIds: string[]
   excludedItemIds: string[]
   excluded: boolean
@@ -225,11 +205,11 @@ export const COVER_IMAGE_FORMATS: readonly CoverImageFormatMeta[] = [
   },
 ] as const
 
-export function defaultAspectRatioForKind(kind: CoverTargetKind): CoverAspectRatio {
+export function defaultAspectRatioForKind(kind: CoverTargetKindDto): CoverAspectRatioDto {
   return kind === 'collection' ? 'portrait_2x3' : 'landscape_16x9'
 }
 
-export function getTemplateMeta(template: CoverTemplate): CoverTemplateMeta {
+export function getTemplateMeta(template: CoverTemplateDto): CoverTemplateMeta {
   return COVER_TEMPLATES.find(item => item.id === template) ?? COVER_TEMPLATES[0]
 }
 
@@ -336,8 +316,8 @@ function coverSubtitle(draft: CoverDraft) {
 export function buildPreviewPayload(
   draft: CoverDraft,
   seed?: number,
-): CoverPreviewPayload {
-  const payload: CoverPreviewPayload = {
+): CoverPreviewRequest {
+  const payload: CoverPreviewRequest = {
     TargetKey: draft.targetKey,
     Template: draft.template,
     AspectRatio: draft.aspectRatio,
@@ -379,7 +359,7 @@ export function buildTargetConfigPatch(
   draft: CoverDraft,
   target: CoverTargetSummaryDto,
   globalConfig: CoverGeneratorConfigResponse,
-): CoverTargetConfigPatch {
+): CoverTargetConfigPatchDto {
   const cfg = target.Config
   const fallbackAspect = target.DefaultAspectRatio || defaultAspectRatioForKind(target.Kind)
   const trimmedFont = draft.font.trim()
@@ -523,18 +503,18 @@ export function groupCoverTargets(targets: readonly CoverTargetSummaryDto[]): Gr
   return { physicalLibraries, virtualLibraries, collections }
 }
 
-export function getChineseFontOptions(fonts: readonly CoverFontInfo[]): CoverFontInfo[] {
+export function getChineseFontOptions(fonts: readonly CoverFontInfoDto[]): CoverFontInfoDto[] {
   const cjk = fonts.filter(font => !font.IsLatinOnly)
   return cjk.length > 0 ? cjk : [...fonts]
 }
 
-export function getEnglishFontOptions(fonts: readonly CoverFontInfo[]): CoverFontInfo[] {
+export function getEnglishFontOptions(fonts: readonly CoverFontInfoDto[]): CoverFontInfoDto[] {
   const latin = fonts.filter(font => font.IsLatinOnly)
   const others = fonts.filter(font => !font.IsLatinOnly)
   return [...latin, ...others]
 }
 
-export function formatFontOptionLabel(font: CoverFontInfo): string {
+export function formatFontOptionLabel(font: CoverFontInfoDto): string {
   const suffixes: string[] = []
   if (font.IsCustom) suffixes.push('自定义')
   if (!font.Available) suffixes.push('不可用')
@@ -617,8 +597,8 @@ export function resolveCoverPreviewDebounceMs(
 // Saving precedes enumeration of targets/fonts on the server. A lost reply
 // may therefore hide a committed patch. Verify it without repeating the POST.
 export async function saveCoverConfig(
-  adapter: Pick<CoverGeneratorApiAdapter, 'saveConfig' | 'getConfig'>,
   patch: UpdateCoverGeneratorConfigRequest,
+  adapter: Pick<typeof api.coverGenerator, 'saveConfig' | 'getConfig'> = api.coverGenerator,
 ): Promise<CoverGeneratorConfigResponse> {
   try {
     return await adapter.saveConfig(patch)

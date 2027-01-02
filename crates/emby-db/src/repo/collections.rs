@@ -516,18 +516,6 @@ fn source_collection_id(source_server_id: &str, source_item_id: &str) -> Select<
         .filter(Col::SourceItemId.eq(source_item_id))
 }
 
-pub async fn id_by_source_identity(
-    pool: &PgPool,
-    source_server_id: &str,
-    source_item_id: &str,
-) -> DbResult<Option<i64>> {
-    source_collection_id(source_server_id, source_item_id)
-        .into_tuple::<i64>()
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionUpsertOutcome {
     Created {
@@ -872,14 +860,6 @@ pub(super) async fn set_management(tx: &DatabaseTransaction, id: i64, mode: &str
         ));
     }
     Ok(())
-}
-
-/// Lock a global collection for adoption until the caller commits the binding.
-pub async fn lock_adoptable_global_collection_tx(
-    tx: &DbTransaction,
-    collection_id: i64,
-) -> DbResult<()> {
-    lock_adoptable_global_collection_orm(tx.conn(), collection_id).await
 }
 
 pub(crate) async fn lock_adoptable_global_collection_orm(
@@ -1266,20 +1246,6 @@ fn order_by_membership(query: &mut SelectStatement) {
         .order_by(ItemCol::ContentId, Order::Asc);
 }
 
-/// Resolve each key to the first eligible version, preserving the collection's member order.
-async fn member_versions(
-    pool: &PgPool,
-    mut query: SelectStatement,
-    entity: SelectStatement,
-) -> DbResult<Vec<MemberVersion>> {
-    query
-        .column(ItemCol::CollectionId)
-        .column(("resolved", EntCol::PrimaryVersionId));
-    join_first_member_entity(&mut query, entity);
-    order_by_membership(&mut query);
-    fetch_rows(&orm_db(pool), &query).await
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CoverOrder {
     Rating,
@@ -1290,32 +1256,6 @@ pub enum CoverOrder {
 
 pub const MAX_COVER_SCAN: usize = 512;
 pub const COVER_PAGE_SIZE: usize = 128;
-
-/// The legacy membership API keeps empty slots for small in-memory shuffles.
-/// Generation uses Seeded with a paged SQL order instead.
-pub async fn cover_entity_ids(
-    pool: &PgPool,
-    collection_id: i64,
-    excluded_versions: &[i64],
-    order: CoverOrder,
-    offset: usize,
-    limit: usize,
-) -> DbResult<Vec<Option<i64>>> {
-    scoped_cover_entity_ids(
-        pool,
-        collection_id,
-        excluded_versions,
-        order,
-        offset,
-        if order == CoverOrder::Membership {
-            MAX_COVER_SCAN
-        } else {
-            limit
-        },
-        &PublicCollectionSampleScope::default(),
-    )
-    .await
-}
 
 pub async fn scoped_cover_entity_ids(
     pool: &PgPool,
@@ -1409,17 +1349,6 @@ fn cover_page_query(
     query.join_lateral(JoinType::InnerJoin, artwork, "art", Expr::cust("TRUE"));
     order_by_membership(&mut query);
     query
-}
-
-/// Fetch ordered member `primary_version_id` lists for up to `max_collections`
-/// non-empty public global collections (`user_id IS NULL`) whose members satisfy
-/// `scope`, skipping empty or out-of-scope collections before applying `LIMIT`.
-pub async fn list_non_empty_public_collection_item_ids(
-    pool: &PgPool,
-    scope: &PublicCollectionSampleScope<'_>,
-    max_collections: usize,
-) -> DbResult<Vec<(i64, Vec<i64>)>> {
-    sample_public_members(pool, scope, max_collections, MAX_COVER_SCAN, None).await
 }
 
 pub async fn sample_boxset_versions(
@@ -1529,15 +1458,6 @@ fn public_member_sample(
         .order_by(("sample", ItemCol::AddedAt), Order::Asc)
         .order_by(("sample", ItemCol::ContentId), Order::Asc);
     query
-}
-
-pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> DbResult<Vec<i64>> {
-    let query = Query::select()
-        .from(CollectionItems)
-        .and_where(ItemCol::CollectionId.eq(collection_id))
-        .to_owned();
-    let rows = member_versions(pool, query, member_entity()).await?;
-    Ok(rows.into_iter().map(|row| row.primary_version_id).collect())
 }
 
 /// Creation already sets the parent timestamp. All keys have been resolved
@@ -1654,20 +1574,6 @@ pub(crate) async fn resolve_rule_keys(
             "Collection item {id} disappeared during evaluation"
         ))
     })
-}
-
-/// Only an explicit empty replacement may clear all members.
-pub async fn replace_items_ordered(
-    pool: &PgPool,
-    collection_id: i64,
-    item_ids: &[i64],
-) -> DbResult<usize> {
-    let (tx, keys) = begin_manual_edit(pool, collection_id, item_ids).await?;
-    let content_ids = replacement_keys(item_ids, &keys)
-        .map_err(|id| DbError::NotFound(format!("Item {id} not found")))?;
-    replace_locked_collection_items_orm(&tx, collection_id, &content_ids).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(content_ids.len())
 }
 
 async fn remove_locked_items(

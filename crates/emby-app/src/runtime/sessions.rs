@@ -69,45 +69,7 @@ struct WsRuntimeLimits {
     per_user: HashMap<Uuid, usize>,
 }
 
-// The HTTP handler admits the socket before spawning its upgrade task.
-// Transfer the classifier with that exact permit. Only the API knows how to
-// interpret the original forwarding headers, while the app owns live policy.
-type NetworkClassifier =
-    Arc<dyn Fn(&ClientNetworkPolicy) -> Option<std::net::IpAddr> + Send + Sync>;
-tokio::task_local! {
-    static WS_NETWORK: NetworkClassifier;
-}
-
-pub async fn with_ws_network<T>(
-    classify: impl Fn(&ClientNetworkPolicy) -> Option<std::net::IpAddr> + Send + Sync + 'static,
-    handler: impl Future<Output = T>,
-) -> T {
-    WS_NETWORK.scope(Arc::new(classify), handler).await
-}
-
-pub(crate) struct RegisteredUpgrade {
-    routing_key: String,
-    connection_id: u64,
-    classify: NetworkClassifier,
-}
-
-impl RegisteredUpgrade {
-    pub(crate) fn client_ip(&self, settings: &ClientNetworkPolicy) -> Option<std::net::IpAddr> {
-        (self.classify)(settings)
-    }
-
-    pub(crate) fn still_registered(&self, registry: &SessionRegistry) -> bool {
-        registry
-            .ws_connections
-            .get(&self.routing_key)
-            .is_some_and(|connection| connection.connection_id == self.connection_id)
-    }
-}
-
 struct WsRuntimeState {
-    // One outstanding post-registration check per upgrade task. Session IDs
-    // alone cannot distinguish two overlapping upgrades of the same session.
-    pending: DashMap<tokio::task::Id, RegisteredUpgrade>,
     limits: StdMutex<WsRuntimeLimits>,
     ws_shutdown: watch::Sender<bool>,
     active_ws_count: AtomicUsize,
@@ -117,7 +79,6 @@ struct WsRuntimeState {
 impl Default for WsRuntimeState {
     fn default() -> Self {
         Self {
-            pending: DashMap::new(),
             limits: StdMutex::new(WsRuntimeLimits {
                 shutting_down: false,
                 global: 0,
@@ -146,8 +107,6 @@ pub struct WsAdmissionPermit {
     user_id: Uuid,
     kind: WsConnectionKind,
     registration: Option<(String, u64)>,
-    classify: Option<NetworkClassifier>,
-    upgrade_task: Option<tokio::task::Id>,
 }
 
 impl WsAdmissionPermit {
@@ -199,19 +158,7 @@ impl WsAdmissionPermit {
         // Serialize the per-session count, eviction and insertion with shutdown.
         let (routing_key, connection_id, rx) = register(&self.registry);
         drop(limits);
-        self.registration = Some((routing_key.clone(), connection_id));
-        if let Some(classify) = self.classify.take() {
-            let task = tokio::task::try_id()?;
-            let dashmap::mapref::entry::Entry::Vacant(slot) = ws.pending.entry(task) else {
-                return None;
-            };
-            slot.insert(RegisteredUpgrade {
-                routing_key,
-                connection_id,
-                classify,
-            });
-            self.upgrade_task = Some(task);
-        }
+        self.registration = Some((routing_key, connection_id));
         Some(rx)
     }
 }
@@ -219,13 +166,6 @@ impl WsAdmissionPermit {
 impl Drop for WsAdmissionPermit {
     fn drop(&mut self) {
         if let Some((routing_key, connection_id)) = self.registration.take() {
-            if let Some(task) = self.upgrade_task.take() {
-                self.registry
-                    .token_loads
-                    .ws
-                    .pending
-                    .remove_if(&task, |_, pending| pending.connection_id == connection_id);
-            }
             self.registry
                 .unregister_ws_connection(&routing_key, connection_id);
         }
@@ -311,14 +251,6 @@ impl SessionRegistry {
             .await
     }
 
-    pub(crate) fn take_registered_upgrade(&self) -> Option<RegisteredUpgrade> {
-        self.token_loads
-            .ws
-            .pending
-            .remove(&tokio::task::try_id()?)
-            .map(|(_, upgrade)| upgrade)
-    }
-
     /// Admit a new WebSocket connection before HTTP 101 upgrade, enforcing
     /// shutdown state plus global, per-user, and log-stream concurrency caps.
     pub fn try_admit_ws_connection(
@@ -353,8 +285,6 @@ impl SessionRegistry {
             user_id,
             kind,
             registration: None,
-            classify: WS_NETWORK.try_with(Arc::clone).ok(),
-            upgrade_task: None,
         })
     }
 

@@ -1268,34 +1268,6 @@ pub async fn publish_imported_images_tx(
     Ok(())
 }
 
-/// Compare only the exact slot under the same lock as admin uploads. Distinct
-/// indices can intentionally share one blob (especially chapter thumbnails).
-pub async fn publish_imported_image_tx(
-    tx: &crate::DbTransaction,
-    expected: &super::scrape_tracking::ObservedScrapeIdentity,
-    previous: Option<&(String, String)>,
-    image: &StagedImage,
-) -> DbResult<()> {
-    let id = expected.entity_id;
-    let current = lock_owner_image_tx(tx, "Entity", id, image).await?;
-    if !accepts_scraped_images(tx.conn(), "Entity", id, None, Some(expected), None, None).await? {
-        return Err(DbError::Conflict(
-            "Image owner changed during import".into(),
-        ));
-    }
-    if (image.reused_blob || current.as_ref() != previous)
-        && current
-            .as_ref()
-            .is_some_and(|(path, tag)| path == &image.path && tag == &image.tag)
-    {
-        return Ok(());
-    }
-    if current.as_ref() != previous {
-        return Err(DbError::Conflict("Image changed during import".into()));
-    }
-    replace_locked_owner_image_tx(tx, "Entity", id, image).await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_scraped_image(
     pool: &PgPool,
@@ -1624,44 +1596,14 @@ pub struct ImageReplacement {
     pub accepted_types: HashSet<String>,
 }
 
-/// Replace only types with successful downloads and publish their tags atomically.
-/// Return None for a stale/locked owner, otherwise (catalog changed, old paths).
-pub async fn replace_entity_images(
-    pool: &PgPool,
-    observed: &crate::models::MediaItemRow,
-    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
-    images: &[StagedImage],
-) -> DbResult<Option<(bool, Vec<String>)>> {
-    Ok(
-        replace_images_inner(pool, observed, expected_identity, images, None)
-            .await?
-            .map(|result| (result.changed, result.removed_paths)),
-    )
-}
-
+/// Replace only types with successful downloads whose slots have not drifted
+/// since `before`, publishing their tags atomically.
 pub async fn replace_unchanged_entity_images(
     pool: &PgPool,
     observed: &crate::models::MediaItemRow,
     expected_identity: &super::scrape_tracking::ObservedScrapeIdentity,
     images: &[StagedImage],
     before: &ImageSlots,
-) -> DbResult<Option<ImageReplacement>> {
-    replace_images_inner(
-        pool,
-        observed,
-        Some(expected_identity),
-        images,
-        Some(before),
-    )
-    .await
-}
-
-async fn replace_images_inner(
-    pool: &PgPool,
-    observed: &crate::models::MediaItemRow,
-    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
-    images: &[StagedImage],
-    before: Option<&ImageSlots>,
 ) -> DbResult<Option<ImageReplacement>> {
     let entity_id = observed.entity_id;
     // Sequential upserts kept the last download for each slot.
@@ -1683,7 +1625,7 @@ async fn replace_images_inner(
         "Entity",
         entity_id,
         Some(&observed.provider_ids),
-        expected_identity,
+        Some(expected_identity),
         None,
         None,
     )
@@ -1698,17 +1640,15 @@ async fn replace_images_inner(
         .all(&tx)
         .await
         .map_err(orm_err)?;
-    if let Some(before) = before {
-        let current = ImageSlots::from_slots(existing.iter().map(|row| {
-            (
-                row.image_type.clone(),
-                row.image_index,
-                row.path.clone(),
-                row.tag.clone(),
-            )
-        }));
-        types.retain(|kind| before.unchanged(&current, kind));
-    }
+    let current = ImageSlots::from_slots(existing.iter().map(|row| {
+        (
+            row.image_type.clone(),
+            row.image_index,
+            row.path.clone(),
+            row.tag.clone(),
+        )
+    }));
+    types.retain(|kind| before.unchanged(&current, kind));
     let accepted_types: HashSet<_> = types.into_iter().collect();
     slots.retain(|(kind, _), _| accepted_types.contains(kind));
     let mut remove = Vec::new();

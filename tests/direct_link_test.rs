@@ -661,23 +661,28 @@ async fn prepare_clip_with_attachment(f: &Fixture) {
         "{}",
         String::from_utf8_lossy(&clip.stderr)
     );
-    items::update_media_info(
+    let observed = items::get_by_id(&f.pool, f.id).await.unwrap().unwrap();
+    items::persist_probed_media(
         &f.pool,
-        f.id,
-        &json!([]),
-        &json!([
-            {"Index":0,"Type":"Video","Codec":"h264"},
-            {"Index":1,"Type":"Audio","Codec":"pcm_s16le"},
-            {"Index":2,"Type":"Attachment","Title":"guide.txt","IsExternal":false,"Path":f.path}
-        ]),
-        Some("h264"),
-        Some("pcm_s16le"),
-        Some(128),
-        Some(96),
-        Some(12.0),
-        Some("mkv"),
-        Some(tokio::fs::metadata(&f.path).await.unwrap().len() as i64),
-        Some(10_000_000),
+        &observed,
+        &emby_core::media_info::ProbedMediaFields {
+            media_sources: json!([]),
+            media_streams: json!([
+                {"Index":0,"Type":"Video","Codec":"h264"},
+                {"Index":1,"Type":"Audio","Codec":"pcm_s16le"},
+                {"Index":2,"Type":"Attachment","Title":"guide.txt","IsExternal":false,"Path":f.path}
+            ]),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("pcm_s16le".into()),
+            width: Some(128),
+            height: Some(96),
+            frame_rate: Some(12.0),
+            container: Some("mkv".into()),
+            size: Some(tokio::fs::metadata(&f.path).await.unwrap().len() as i64),
+            bitrate: None,
+            run_time_ticks: Some(10_000_000),
+            has_av_stream: true,
+        },
     )
     .await
     .unwrap();

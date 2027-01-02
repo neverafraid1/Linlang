@@ -6,8 +6,8 @@ use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DerivePartialModel, EntityTrait, ExprTrait,
-    FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
-    SelectExt, Statement, TransactionTrait,
+    FromQueryResult, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, SelectExt,
+    Statement, TransactionTrait,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, LockType, Query, QueryStatementBuilder},
 };
@@ -604,10 +604,6 @@ fn queue_model_to_item_and_snapshot(
     Ok((item, snapshot))
 }
 
-fn queue_model_to_item(row: PendingVersion) -> DbResult<ScrapeQueueItem> {
-    Ok(queue_model_to_item_and_snapshot(row)?.0)
-}
-
 fn push_unique_strings(target: &mut Vec<String>, incoming: &[String]) {
     for value in incoming {
         if !target.contains(value) {
@@ -789,15 +785,6 @@ query_result! {
 }
 
 impl ScrapeTarget {
-    pub fn scrape_state(&self) -> EntityScrapeState {
-        EntityScrapeState {
-            status: self.scrape_status.clone(),
-            error: self.scrape_error.clone(),
-            attempted_at: self.scrape_attempted_at,
-            next_retry_at: self.scrape_next_retry_at,
-        }
-    }
-
     pub fn into_scrape_state(self) -> EntityScrapeState {
         EntityScrapeState {
             status: self.scrape_status,
@@ -873,12 +860,6 @@ pub async fn get_entity_scrape_states(
         );
     }
     Ok(states)
-}
-
-/// Only persist live versions eligible for automatic scraping. A rescan may
-/// supply newer paths but must retain any retry deadline and attempt count.
-pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]) -> DbResult<u64> {
-    Ok(enqueue_scan_scrapes(pool, items).await?.0)
 }
 
 fn entry_observed_moved(
@@ -1198,26 +1179,6 @@ const PARENT_SERIES_DEPENDENCY_SQL: &str = "\
         ) \
     )";
 
-pub async fn list_due_scrape_queue_items(
-    pool: &PgPool,
-    limit: i64,
-) -> DbResult<Vec<ScrapeQueueItem>> {
-    list_due_scrapes_excluding_libraries(pool, limit, &[]).await
-}
-
-pub async fn list_due_scrapes_excluding_libraries(
-    pool: &PgPool,
-    limit: i64,
-    busy: &[i64],
-) -> DbResult<Vec<ScrapeQueueItem>> {
-    let rows = ordered_due_scrapes(limit, busy, &[])
-        .into_model::<PendingVersion>()
-        .all(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    rows.into_iter().map(queue_model_to_item).collect()
-}
-
 /// Admission only needs the version, type and library. Decode paths and other
 /// mutable payload under the version guard, where an invalid document fails
 /// just that item instead of poisoning the entire page.
@@ -1300,15 +1261,6 @@ pub async fn due_scrape_queue_item_with_snapshot(
         .transpose()
 }
 
-pub async fn due_scrape_queue_item(
-    pool: &PgPool,
-    item_id: i64,
-) -> DbResult<Option<ScrapeQueueItem>> {
-    Ok(due_scrape_queue_item_with_snapshot(pool, item_id)
-        .await?
-        .map(|(item, _)| item))
-}
-
 /// Capture any pre-existing queue row snapshot for `item_id` (including
 /// deferred rows) before manual remote I/O begins.
 pub async fn queue_row_snapshot(pool: &PgPool, item_id: i64) -> DbResult<Option<QueueRowSnapshot>> {
@@ -1338,20 +1290,6 @@ pub(crate) async fn complete_scrape_queue_item_on<C: ConnectionTrait>(
         .await
         .map_err(orm_err)?;
     Ok(())
-}
-
-pub async fn complete_scrape_queue_item(pool: &PgPool, item_id: i64) -> DbResult<()> {
-    let db = orm_db(pool);
-    complete_scrape_queue_item_on(&db, item_id).await
-}
-
-pub async fn count_pending_scrape_queue(pool: &PgPool) -> DbResult<i64> {
-    let db = orm_db(pool);
-    let count = MetadataScrapeQueue::find()
-        .count(&db)
-        .await
-        .map_err(orm_err)?;
-    Ok(i64::try_from(count).unwrap_or(i64::MAX))
 }
 
 /// Returns seconds until the earliest queued scrape item becomes due according
@@ -1439,16 +1377,6 @@ struct ScrapeTargetLock {
     scrape_status: Option<String>,
     now: DateTime<Utc>,
     previous_minutes: Option<i64>,
-}
-
-/// Resolve the version again after identification or deduplication. Persist
-/// history and acknowledge the job together so a crash cannot split them.
-pub async fn finish_scrape_attempt(
-    pool: &PgPool,
-    item_id: i64,
-    result: ScrapeResult<'_>,
-) -> DbResult<()> {
-    finish_scrape_attempt_inner(pool, item_id, result).await
 }
 
 async fn entity_has_competing_queue_row(
@@ -1680,44 +1608,6 @@ async fn commit_history(
 ) -> DbResult<()> {
     record_scrape_outcome_on(&tx, entity_id, status, error, retry).await?;
     tx.commit().await.map_err(orm_err)
-}
-
-async fn finish_scrape_attempt_inner(
-    pool: &PgPool,
-    item_id: i64,
-    result: ScrapeResult<'_>,
-) -> DbResult<()> {
-    let Some((status, error)) = scrape_result_status(&result) else {
-        let queue = QueueSettlement::Manual(queue_row_snapshot(pool, item_id).await?);
-        settle_scrape_attempt(pool, item_id, result, None, &queue).await?;
-        return Ok(());
-    };
-    let db = orm_db(pool);
-    let tx = db.begin().await.map_err(orm_err)?;
-    // A joined SELECT FOR UPDATE can wait on the old owner and then return
-    // its stale version mapping. Use the same validated owner as item edits.
-    let entity_id = match super::items::lock_item_for_edit(&tx, item_id).await {
-        Ok(id) => id,
-        Err(DbError::NotFound(_)) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Some(target) = load_scrape_target_lock(&tx, entity_id).await? else {
-        return Ok(());
-    };
-    let attempts = MetadataScrapeQueue::find_by_id(item_id)
-        .lock_exclusive()
-        .select_only()
-        .column(QueueCol::Attempts)
-        .into_tuple::<i32>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
-    let retry = match attempts {
-        Some(count) => persist_queue_result(&tx, &target, &result, item_id, count).await?,
-        None => entity_retry(&target, &result, None),
-    };
-    commit_history(tx, target.entity_id, status, error, retry).await?;
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2035,7 +1925,7 @@ mod tests {
             library_id: 10,
             version_path: Some("/movies/Film.mkv".into()),
         };
-        let decoded = queue_model_to_item(row)?;
+        let (decoded, _) = queue_model_to_item_and_snapshot(row)?;
         assert_eq!(
             decoded.replace_local_image_paths,
             vec!["/movies/poster.jpg".to_string()]
@@ -2062,7 +1952,7 @@ mod tests {
             library_id: 10,
             version_path: None,
         };
-        assert!(queue_model_to_item(bad_row).is_err());
+        assert!(queue_model_to_item_and_snapshot(bad_row).is_err());
         Ok(())
     }
 

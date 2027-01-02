@@ -772,10 +772,14 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
     );
 
     // Verify collection contains BOTH Movie AND Series AND is favorited by admin!
-    let collection_id =
-        emby_db::repo::collections::id_by_source_identity(&pool, &source_server_id, "src-boxset-1")
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("BoxSet must be imported"))?;
+    let collection_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM collections WHERE source_server_id = $1 AND source_item_id = $2",
+    )
+    .bind(&source_server_id)
+    .bind("src-boxset-1")
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("BoxSet must be imported"))?;
     let col_item_keys: Vec<i64> = sqlx::query_scalar(
         "SELECT content_id FROM collection_items WHERE collection_id = $1 ORDER BY sort_order",
     )
@@ -836,7 +840,20 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
 
     // Verify personal video playlist preserved exact [Movie, Ep1, Movie] order + duplicates,
     // while Audio playlist was skipped!
-    let user_playlists = emby_db::repo::playlists::get_by_user(&pool, admin_id, None, &[]).await?;
+    let (user_playlists, _) = emby_db::repo::playlists::folder_page(
+        &pool,
+        &emby_db::repo::playlists::FolderScope {
+            user_id: admin_id,
+            requested: None,
+            excluded: &[],
+            authorized_versions: None,
+        },
+        None,
+        &emby_db::repo::SortSpec::parse(None, None),
+        0,
+        None,
+    )
+    .await?;
     assert_eq!(user_playlists.len(), 1);
     assert_eq!(user_playlists[0].name, "Weekend Watchlist");
     let pl_keys: Vec<i64> = sqlx::query_scalar(
@@ -1559,7 +1576,15 @@ async fn check_migration_targets(
     };
     for index in [0, 1] {
         image.image_index = index;
-        images::publish_imported_image_tx(&tx, &observed, None, &image).await?;
+        images::publish_imported_images_tx(
+            &tx,
+            &observed,
+            &[images::StagedImportedImage::Downloaded {
+                previous: None,
+                image: &image,
+            }],
+        )
+        .await?;
         assert_eq!(
             images::lock_owner_image_tx(&tx, "Entity", row.entity_id, &image).await?,
             Some((image.path.clone(), image.tag.clone()))
@@ -1567,7 +1592,15 @@ async fn check_migration_targets(
     }
     image.tag = "stale".into();
     assert!(matches!(
-        images::publish_imported_image_tx(&tx, &observed, None, &image).await,
+        images::publish_imported_images_tx(
+            &tx,
+            &observed,
+            &[images::StagedImportedImage::Downloaded {
+                previous: None,
+                image: &image,
+            }],
+        )
+        .await,
         Err(emby_db::DbError::Conflict(_))
     ));
     tx.rollback().await?;
@@ -1596,7 +1629,14 @@ async fn check_container_guards(
         .snapshot
         .ok_or_else(|| anyhow::anyhow!("missing snapshot"))?;
     assert_eq!(
-        collections::get_item_ids(pool, snapshot.id).await?,
+        emby_db::repo::items::query_ordered_version_ids(
+            pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(snapshot.id),
+                ..Default::default()
+            },
+        )
+        .await?,
         [version]
     );
     assert!(
@@ -1717,7 +1757,16 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
     check_container_guards(&pool, &source_server_id, m1).await?;
     // Simulate a winning insert which cannot be seen by a preflight SELECT.
     // Wait until the second importer actually reaches the unique index.
-    let winning_content = emby_db::repo::items::content_ids_for_versions(&pool, &[m1]).await?[&m1];
+    let winning_content = emby_db::repo::items::get_by_ids_projected(
+        &pool,
+        &[m1],
+        emby_db::repo::items::MediaItemFields::BASIC,
+    )
+    .await?
+    .into_iter()
+    .find(|r| r.id == m1)
+    .ok_or_else(|| anyhow::anyhow!("missing m1"))?
+    .content_id;
     let mut winner = pool.begin().await?;
     let (col, blocker): (i64, i32) = sqlx::query_as(
         "INSERT INTO collections(name, source_server_id, source_item_id)
@@ -1759,7 +1808,14 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         emby_db::repo::collections::CollectionUpsertOutcome::PreservedIncomplete { id: col }
     );
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col).await?,
+        emby_db::repo::items::query_ordered_version_ids(
+            &pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(col),
+                ..Default::default()
+            },
+        )
+        .await?,
         [m1]
     );
     assert_eq!(
@@ -1818,7 +1874,12 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         "winner"
     );
     assert_eq!(
-        emby_db::repo::playlists::get_items(&pool, pl).await?[0].content_id,
+        sqlx::query_scalar::<_, i64>(
+            "SELECT content_id FROM playlist_items WHERE playlist_id = $1 ORDER BY sort_order",
+        )
+        .bind(pl)
+        .fetch_all(&pool)
+        .await?[0],
         winning_content
     );
 
@@ -2815,10 +2876,10 @@ async fn test_emby_migration_history_same_second_reversed_order_media_backfill_f
             .fetch_one(&pool)
             .await?;
     sqlx::query(
-        "UPDATE media_entities SET extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{LinlangEmbyImport}', $1::jsonb) WHERE id = $2",
+        "UPDATE media_versions SET extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{LinlangEmbyImport}', $1::jsonb) WHERE id = $2",
     )
     .bind(json!({ "ServerId": srv_id, "ItemId": "src-hist-m1" }))
-    .bind(local_entity_id)
+    .bind(local_movie_ver)
     .execute(&pool)
     .await?;
 
@@ -3687,10 +3748,10 @@ async fn test_emby_migration_playlist_replace_history_backfill_conflict_collecti
             .fetch_one(&pool)
             .await?;
     sqlx::query(
-        "UPDATE media_entities SET extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{LinlangEmbyImport}', $1::jsonb) WHERE id = $2",
+        "UPDATE media_versions SET extra_data = jsonb_set(COALESCE(extra_data, '{}'::jsonb), '{LinlangEmbyImport}', $1::jsonb) WHERE id = $2",
     )
     .bind(json!({ "ServerId": srv_id, "ItemId": "src-late-m1" }))
-    .bind(late_entity_id)
+    .bind(late_ver)
     .execute(&pool)
     .await?;
 
@@ -4114,7 +4175,11 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
     let mut guest_policy = guest_row.policy.clone();
     guest_policy["IsDisabled"] = json!(false);
     emby_db::repo::users::update_policy(&pool, guest_row.id, &guest_policy).await?;
-    emby_db::repo::users::update_password(&pool, guest_row.id, "").await?;
+    {
+        let tx = emby_db::begin_tx(&pool).await?;
+        emby_db::repo::users::change_password_tx(&tx, guest_row.id, None, "", None).await?;
+        tx.commit().await?;
+    }
 
     let login = app
         .post("/Users/AuthenticateByName")
@@ -4177,9 +4242,14 @@ async fn test_emby_migration_guest_library_visibility_with_hyphenated_guid_and_c
     );
 
     // Verify collection was created with 1 member.
-    let col_id = emby_db::repo::collections::id_by_source_identity(&pool, &srv_id, "src-vis-col1")
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("collection must exist"))?;
+    let col_id: i64 = sqlx::query_scalar(
+        "SELECT id FROM collections WHERE source_server_id = $1 AND source_item_id = $2",
+    )
+    .bind(&srv_id)
+    .bind("src-vis-col1")
+    .fetch_optional(&pool)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("collection must exist"))?;
     let count_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM collection_items WHERE collection_id = $1")
             .bind(col_id)
@@ -4977,12 +5047,22 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
 
     // Multi-version movies share ONE canonical entity with proper mediasource_{id},
     // chapters stripped of Emby ImagePath, and people containing PublicId + PrimaryImageTag!
-    let v1080 = emby_db::repo::items::get_by_path(&pool, &m1080_s)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("1080p movie must be imported directly"))?;
-    let v4k = emby_db::repo::items::get_by_path(&pool, &m4k_s)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("4K movie must be imported directly"))?;
+    let v1080 = emby_db::repo::items::get_by_path_projected(
+        &pool,
+        None,
+        &m1080_s,
+        emby_db::repo::items::MediaItemFields::default(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("1080p movie must be imported directly"))?;
+    let v4k = emby_db::repo::items::get_by_path_projected(
+        &pool,
+        None,
+        &m4k_s,
+        emby_db::repo::items::MediaItemFields::default(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("4K movie must be imported directly"))?;
     assert_eq!(
         v1080.entity_id, v4k.entity_id,
         "multi-version movies sharing Tmdb ID must merge onto one canonical entity"
@@ -5029,9 +5109,14 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     );
 
     // STRM target parsed directly from .strm file!
-    let vstrm = emby_db::repo::items::get_by_path(&pool, &mstrm_s)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("strm movie must be imported directly"))?;
+    let vstrm = emby_db::repo::items::get_by_path_projected(
+        &pool,
+        None,
+        &mstrm_s,
+        emby_db::repo::items::MediaItemFields::default(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("strm movie must be imported directly"))?;
     assert_eq!(
         vstrm.strm_target.as_deref(),
         Some("https://cdn.example.test/strm-film.mkv")
@@ -5039,23 +5124,38 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
 
     // Ghost files & ghost series must NOT exist in DB!
     assert!(
-        emby_db::repo::items::get_by_path(&pool, &ghost_movie_s)
-            .await?
-            .is_none()
+        emby_db::repo::items::get_by_path_projected(
+            &pool,
+            None,
+            &ghost_movie_s,
+            emby_db::repo::items::MediaItemFields::default(),
+        )
+        .await?
+        .is_none()
     );
     assert!(
-        emby_db::repo::items::get_by_path(&pool, &ghost_ep_s)
-            .await?
-            .is_none()
+        emby_db::repo::items::get_by_path_projected(
+            &pool,
+            None,
+            &ghost_ep_s,
+            emby_db::repo::items::MediaItemFields::default(),
+        )
+        .await?
+        .is_none()
     );
     let ghost_series_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM media_entities WHERE name = 'Ghost Show' AND library_id = $1",
     )
     .bind(
-        emby_db::repo::items::get_by_path(&pool, &ep1_s)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
-            .library_id,
+        emby_db::repo::items::get_by_path_projected(
+            &pool,
+            None,
+            &ep1_s,
+            emby_db::repo::items::MediaItemFields::default(),
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?
+        .library_id,
     )
     .fetch_one(&pool)
     .await?;
@@ -5065,9 +5165,14 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     );
 
     // Hierarchy, stable content identity, chapters and live item counts.
-    let ep1_row = emby_db::repo::items::get_by_path(&pool, &ep1_s)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Episode 1 must be imported directly"))?;
+    let ep1_row = emby_db::repo::items::get_by_path_projected(
+        &pool,
+        None,
+        &ep1_s,
+        emby_db::repo::items::MediaItemFields::default(),
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Episode 1 must be imported directly"))?;
     assert!(ep1_row.series_id.is_some() && ep1_row.season_id.is_some());
     assert_eq!(ep1_row.intro_start_ticks, Some(1_000_000_000));
     let ep1_udk: i64 = sqlx::query_scalar("SELECT content_id FROM media_entities WHERE id = $1")
@@ -5848,10 +5953,15 @@ mod lazy_tv {
 
         async fn episode_at(&self, library_id: i64, n: i32) -> MediaItemRow {
             let path = self.root.path().join(format!("A/Season 01/E{n}.mkv"));
-            items::get_by_path_in_library(&self.pool, library_id, &path.to_string_lossy())
-                .await
-                .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
-                .unwrap_or_else(|| panic!("missing fixture record"))
+            items::get_by_path_projected(
+                &self.pool,
+                Some(library_id),
+                &path.to_string_lossy(),
+                items::MediaItemFields::default(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
+            .unwrap_or_else(|| panic!("missing fixture record"))
         }
 
         async fn key_and_xmin(&self, entity_id: i64) -> (i64, i64) {
@@ -6228,9 +6338,14 @@ mod lazy_tv {
             assert_eq!(f.hierarchy_counts().await, (4, 4));
             let library = f.library_id().await;
             let a = f.episode_at(library, 1).await;
-            let b = items::get_by_path_in_library(&f.pool, library, &path.to_string_lossy())
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
+            let b = items::get_by_path_projected(
+                &f.pool,
+                Some(library),
+                &path.to_string_lossy(),
+                items::MediaItemFields::default(),
+            )
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
             assert_ne!(a.series_id, b.series_id);
             assert_ne!(a.season_id, b.season_id);
             for (child, suffix) in [(&a, "A"), (&b, "B")] {
@@ -6336,12 +6451,13 @@ mod lazy_tv {
 
             // Repeat the lookup with both seasons present and no cache.
             let lookup = async |server_id: &str, source_id: Option<&str>| {
-                items::MigrationSeasonTarget::find_without_season_number(
+                items::MigrationSeasonTarget::find_for_import(
                     &f.pool,
                     series.library_id,
                     series.id,
                     server_id,
                     source_id,
+                    None,
                 )
                 .await
                 .unwrap_or_else(|err| panic!("fixture operation failed: {err:?}"))
@@ -6470,9 +6586,14 @@ mod lazy_tv {
             } else {
                 let path = f.root.path().join("A/Season 01/E2.mkv");
                 assert!(
-                    items::get_by_path_in_library(&f.pool, library_id, &path.to_string_lossy())
-                        .await?
-                        .is_none()
+                    items::get_by_path_projected(
+                        &f.pool,
+                        Some(library_id),
+                        &path.to_string_lossy(),
+                        items::MediaItemFields::default(),
+                    )
+                    .await?
+                    .is_none()
                 );
             }
         }
@@ -6497,9 +6618,21 @@ mod lazy_tv {
             locked_fields: Some(json!(["Title", 7])),
             ..Default::default()
         };
+        let observed_original =
+            emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&cleared)?;
         assert!(matches!(
             invalid
-                .apply_imported(&f.pool, original.id, None, None, false)
+                .apply_imported_checked(
+                    &f.pool,
+                    items::MigrationMetadata {
+                        observed: &observed_original,
+                        physical: None,
+                        number: None,
+                        media: None,
+                        chapters: None,
+                        credits: &[],
+                    },
+                )
                 .await,
             Err(emby_db::DbError::ValidationError(_))
         ));
@@ -6953,9 +7086,21 @@ mod lazy_tv {
             index_number_end: Some(4),
             ..Default::default()
         };
+        let observed_protected =
+            emby_db::repo::scrape_tracking::ObservedScrapeIdentity::from_row(&protected)?;
         assert!(matches!(
-            span.apply_imported(&f.pool, valid.id, None, None, false)
-                .await,
+            span.apply_imported_checked(
+                &f.pool,
+                items::MigrationMetadata {
+                    observed: &observed_protected,
+                    physical: None,
+                    number: None,
+                    media: None,
+                    chapters: None,
+                    credits: &[],
+                },
+            )
+            .await,
             Err(emby_db::DbError::Conflict(_))
         ));
         let mut conflicting = episode(2, "season-u", Some(7));
@@ -7200,13 +7345,14 @@ mod lazy_tv {
                 assert_eq!(existing.id, original.id);
                 assert_eq!(existing.season_id, original.season_id);
                 assert_eq!(existing.parent_index_number, original.parent_index_number);
-                let target = items::MigrationSeasonTarget::find_without_season_number(
+                let target = items::MigrationSeasonTarget::find_for_import(
                     &f.pool,
                     original.library_id,
                     original
                         .series_id
                         .ok_or_else(|| anyhow::anyhow!("missing series ID"))?,
                     &f.source.server_id,
+                    None,
                     None,
                 )
                 .await?
@@ -7384,7 +7530,7 @@ mod verified_playback {
 
         // Re-identification keeps the version addressable under an unrelated IMDb ID.
         let imdb = format!("tt{}", unique_tmdb());
-        items::apply_manual_identification(&pool, id, &json!({"Imdb":imdb}))
+        items::apply_manual_identification_with_transfer(&pool, id, &json!({"Imdb":imdb}))
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
         let checked = ResolvedMediaRef::local_checked(id, "Movie", providers);
@@ -7700,7 +7846,15 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
             items::delete_orphaned_synthetic_tv_containers(&pool, library, kind, None).await?;
         assert!(cleanup.version_ids.is_empty());
     }
-    let keys = items::content_ids_for_versions(&pool, &[series_id, season_id, episode_id]).await?;
+    let keys: std::collections::HashMap<i64, i64> = items::get_by_ids_projected(
+        &pool,
+        &[series_id, season_id, episode_id],
+        items::MediaItemFields::BASIC,
+    )
+    .await?
+    .into_iter()
+    .map(|r| (r.id, r.content_id))
+    .collect();
     assert_eq!(
         keys[&series_id],
         crate::common::content_for_alias(&pool, &format!("series:tmdb:{tmdb}")).await
@@ -7730,6 +7884,14 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     };
     // Queue the scanner first so the probe must merge a newly committed
     // sidecar whose initial index collides with the probed video stream.
+    let mut scan_row = items::get_scanner_items_by_paths(
+        &pool,
+        library,
+        std::slice::from_ref(episode.path.as_ref().unwrap()),
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| anyhow::anyhow!("missing scanner row"))?;
     let mut gate = pool.begin().await?;
     let gate_pid =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id = $1 FOR UPDATE")
@@ -7742,7 +7904,16 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     })];
     let scanner_pool = pool.clone();
     let scanner = tokio::spawn(async move {
-        items::sync_external_subtitles(&scanner_pool, episode_id, &subtitles).await
+        let write = scan_row
+            .apply_scan(
+                &scanner_pool,
+                items::ScanUpdate {
+                    subtitles: Some((&subtitles, std::path::Path::new("/data/subtitles"))),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok::<bool, emby_db::DbError>(write.is_some_and(|w| w.changed))
     });
     let (scanner_pid, query) = wait_for_blocked_query(&mut gate, gate_pid).await?;
     assert!(query.contains("FOR NO KEY UPDATE"), "{query}");
@@ -8183,8 +8354,24 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
         locked_fields: Some(json!([])),
         ..Default::default()
     };
+    let first_path = format!("/{suffix}/one.mkv");
+    let (physical_first, observed_first) =
+        items::migration_targets_by_paths(&pool, library, std::slice::from_ref(&first_path))
+            .await?
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     incoming
-        .apply_imported(&pool, first.version_id, None, None, false)
+        .apply_imported_checked(
+            &pool,
+            items::MigrationMetadata {
+                observed: &observed_first,
+                physical: Some(&physical_first),
+                number: None,
+                media: None,
+                chapters: None,
+                credits: &[],
+            },
+        )
         .await?;
     assert_eq!(migrated_identity(&pool, first.entity_id).await?, identity);
     let current = items::get_by_id(&pool, first.version_id)
@@ -8194,11 +8381,26 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
     assert_eq!(current.locked_fields, json!(["UniqueId"]));
 
     // A match to the second movie must not move the locked file to that owner.
+    let (physical_current, observed_current) =
+        items::migration_targets_by_paths(&pool, library, std::slice::from_ref(&first_path))
+            .await?
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
     incoming.provider_ids = Some(json!({"Imdb": format!("tt{suffix}")}));
     let preserved = incoming
-        .apply_imported(&pool, first.version_id, None, None, false)
+        .apply_imported_checked(
+            &pool,
+            items::MigrationMetadata {
+                observed: &observed_current,
+                physical: Some(&physical_current),
+                number: None,
+                media: None,
+                chapters: None,
+                credits: &[],
+            },
+        )
         .await?;
-    assert!(preserved.preserved_locked_target);
+    assert!(preserved.write.preserved_locked_target);
     let current = items::get_by_id(&pool, first.version_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("missing fixture record"))?;
@@ -8257,8 +8459,9 @@ async fn migration_attachment_keeps_reidentified_imdb_history_isolated() -> anyh
     // Manual replacement retains IMDb as a secondary provider but isolates
     // its old watch state. Neither kind of attachment may revive that state.
     let ids = json!({"Tmdb": tmdb, "Imdb": imdb});
-    let identified = items::apply_manual_identification(&pool, first.version_id, &ids).await?;
-    assert_eq!(identified.map(|v| v.0), Some(first.version_id));
+    let identified =
+        items::apply_manual_identification_with_transfer(&pool, first.version_id, &ids).await?;
+    assert_eq!(identified.map(|v| v.version_id), Some(first.version_id));
     let (providers, key, _) = migrated_identity(&pool, first.entity_id).await?;
     assert_eq!(providers, ids);
     assert_eq!(

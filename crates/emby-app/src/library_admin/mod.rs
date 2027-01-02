@@ -19,12 +19,6 @@ pub struct LibraryAdmin {
     pub(crate) server_id: String,
 }
 impl LibraryAdmin {
-    pub fn attach_transcode_manager(
-        &self,
-        tm: std::sync::Arc<emby_media::transcode::TranscodeManager>,
-    ) {
-        self.removals.attach_transcode_manager(tm);
-    }
     pub(crate) fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         emby_catalog::access::AccessService {
             db: &self.db,

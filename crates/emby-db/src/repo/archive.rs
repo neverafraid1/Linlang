@@ -729,20 +729,16 @@ fn has_enabled_queued_job_query() -> sea_orm::sea_query::SelectStatement {
         .take()
 }
 
-/// The subselect and UPDATE RETURNING run in one statement. Every claim,
+/// The subselect and UPDATE RETURNING run in one statement so every claim,
 /// including recovery after a rollback, receives a fresh random owner.
-pub async fn claim_next_queued_job(pool: &PgPool) -> DbResult<Option<ArchiveJobRow>> {
+/// Distinguishes a genuinely empty enabled queue (`Empty`) from a momentary row
+/// lock collision under `FOR UPDATE SKIP LOCKED` (`Contended`) without polling.
+pub async fn claim_next_queued_job(pool: &PgPool) -> DbResult<ClaimArchiveJobOutcome> {
     let rows = claim_update(Uuid::new_v4())
         .exec_with_returning(&orm_db(pool))
         .await?;
-    Ok(rows.into_iter().next().map(Into::into))
-}
-
-/// Distinguish a genuinely empty enabled queue (`Empty`) from a momentary row
-/// lock collision under `FOR UPDATE SKIP LOCKED` (`Contended`) without polling.
-pub async fn claim_next_queued_job_outcome(pool: &PgPool) -> DbResult<ClaimArchiveJobOutcome> {
-    if let Some(job) = claim_next_queued_job(pool).await? {
-        return Ok(ClaimArchiveJobOutcome::Claimed(Box::new(job)));
+    if let Some(job) = rows.into_iter().next() {
+        return Ok(ClaimArchiveJobOutcome::Claimed(Box::new(job.into())));
     }
     let has_queued = fetch_optional_value::<bool>(&orm_db(pool), &has_enabled_queued_job_query())
         .await?

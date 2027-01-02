@@ -14,12 +14,8 @@ pub(super) async fn write_archive(
     let file = file.into_std().await;
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         let manifest = manifest_bytes(&config, &paths)?;
-        let mut selected = artwork::managed_files(
-            &config.cache_dir,
-            &config.data_dir.join("images"),
-            &config.data_dir.join("subtitles"),
-            paths,
-        )?;
+        let mut selected =
+            artwork::managed_files(&config.cache_dir, &config.data_dir.join("subtitles"), paths)?;
         let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
         let mut archive = BackupArchive::new(ArchiveWriter { encoder, shutdown });
         archive.manifest(&manifest)?;
@@ -108,9 +104,7 @@ impl<W: std::io::Write> BackupArchive<W> {
         let target = Path::new("data").join(spec.name);
         match std::fs::symlink_metadata(root) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if !spec.preserve_if_missing {
-                    self.directory(&target)?;
-                }
+                self.directory(&target)?;
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
@@ -144,8 +138,8 @@ impl<W: std::io::Write> BackupArchive<W> {
         Ok(())
     }
 
-    // All referenced legacy images and subtitles must have been consumed by
-    // tree(). Only explicitly selected cache paths may remain.
+    // All referenced managed subtitles must have been consumed by tree().
+    // Only explicitly selected cache paths may remain.
     fn cache(&mut self, root: &Path, selected: BTreeSet<PathBuf>) -> AppResult<()> {
         let target = Path::new("data/cache");
         self.directory(target)?;

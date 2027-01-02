@@ -1,15 +1,14 @@
-/// <reference path="../../tests/node-test.d.ts" />
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { api, type ArchiveQualityProfileConfig } from '../api.js'
-import { ARCHIVE_EVENTS, buildNotificationPayload, emptyEditor, emptyTelegramEditor } from './webhookLogic.js'
+import { api, type ArchiveQualityProfileConfig } from '../src/api.js'
+import { ARCHIVE_EVENTS, buildNotificationPayload, emptyEditor, emptyTelegramEditor } from '../src/pages/webhookLogic.js'
 import {
   allowedResolveActions, archiveRoute, buildResolution, canReviewJob, decisionLabel, diffEvidence, dimensionLabels, evidenceText,
   formatDiagnostic, importAllowed, initialReviewTarget, jobStatuses, newTask, profilePreset, resolveSelectedReviewTarget,
   scoreDelta, singleBucket, taskRequest, validateTaskLimits,
-} from './archiveLogic.js'
-import { invalidFormMessage, revealInvalidFormControl, type DetailsLikeElement, type InvalidFormControlElement } from './archive/formValidation.js'
-import { filenamePreview } from './archive/previewLogic.js'
+} from '../src/pages/archiveLogic.js'
+import { invalidFormMessage, revealInvalidFormControl, type DetailsLikeElement, type InvalidFormControlElement } from '../src/pages/archive/formValidation.js'
+import { filenamePreview } from '../src/pages/archive/previewLogic.js'
 
 test('task score thresholds include equal endpoints and exclude non-finite values', () => {
   for (const [tie, margin] of [[0, 0], [0.5, 1], [100, 100]]) {

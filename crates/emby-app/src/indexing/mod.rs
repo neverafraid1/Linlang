@@ -14,11 +14,9 @@ mod scan;
 mod scan_queue;
 mod watch_registration;
 
-pub use deletion::{
-    DeletedMediaRemovalOutcome, PendingDeleteRetry, handle_deleted_directory_event,
-    handle_deleted_fs_event,
-};
-pub use rename::handle_renamed_fs_event;
+pub use deletion::PendingDeleteRetry;
+#[cfg(any(test, feature = "test-support"))]
+pub use event_router::route_single_fs_event_for_test;
 #[cfg(any(test, feature = "test-support"))]
 pub use scan::run_library_scan;
 pub use scan::{
@@ -30,8 +28,8 @@ pub use scan_queue::take_scan_request;
 pub use scan_queue::{
     MAX_INCREMENTAL_SCAN_PATHS, MAX_PENDING_INCREMENTAL_BATCHES_PER_LIBRARY,
     MAX_TOTAL_PENDING_INCREMENTAL_BATCHES, PendingScan, PendingScanQueue, ScanRequest,
-    ScheduledRefresh, queue_incremental_scan_request, queue_manual_directory_refresh_request,
-    queue_scan_request, queue_scan_request_with_path, take_next_runnable_scan_request,
+    ScheduledRefresh, queue_incremental_scan_request, queue_scan_request,
+    take_next_runnable_scan_request,
 };
 pub use watch_registration::{ScheduledLibraryRefresh, reconcile_library_watchers};
 
@@ -63,7 +61,6 @@ pub struct IndexingService {
     pub(crate) indexing: IndexingState,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
     pub(crate) ws_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
-    pub(crate) direct_link: Option<Arc<emby_playback::direct_link::DirectLinkService>>,
     streams: crate::streaming::StreamSlots,
     runtime_config: Arc<RuntimeConfigStore>,
     config: Arc<emby_core::config::AppConfig>,
@@ -74,23 +71,6 @@ pub struct IndexingService {
     scraping: emby_scraping::execution::ScrapeService,
     events: LibraryEvents,
 }
-impl IndexingService {
-    pub fn with_direct_link(
-        mut self,
-        direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
-    ) -> Self {
-        self.direct_link = Some(direct_link);
-        self
-    }
-
-    pub(crate) fn effective_direct_link(
-        &self,
-    ) -> Option<Arc<emby_playback::direct_link::DirectLinkService>> {
-        self.direct_link
-            .clone()
-            .or_else(|| self.streams.direct_link())
-    }
-}
 impl ServiceFactory {
     pub fn indexer(&self) -> IndexingService {
         IndexingService {
@@ -98,7 +78,6 @@ impl ServiceFactory {
             indexing: self.indexing.clone(),
             media_cache: self.media_cache.clone(),
             ws_broadcast_tx: self.ws_broadcast_tx.clone(),
-            direct_link: None,
             streams: self.session_cache.streams.clone(),
             runtime_config: self.runtime_config.clone(),
             config: self.config.clone(),

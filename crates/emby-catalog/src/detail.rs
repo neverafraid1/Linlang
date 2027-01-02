@@ -9,14 +9,11 @@ use emby_dto::{
         ChapterInfo, ExternalUrl, MediaSourceInfo, MediaStream, MediaUrl, NameLongIdPair,
     },
 };
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-use super::projection::{ItemProjection, project_item_dto_with_image_options};
-use super::user_data::user_data_for_content_id;
 use crate::MediaReadCache;
 use crate::item_dto::row_to_dto_with_server_id;
 use crate::tv_metadata::attach_tv_folder_metadata;
@@ -420,45 +417,6 @@ pub async fn item_detail_shared(
             .retry_cached(detail.entity_id, id, &detail.sibling_version_ids);
     }
     Ok(detail)
-}
-
-pub async fn build_item_detail_payload(
-    state: &DetailContext<'_>,
-    row: emby_db::models::MediaItemRow,
-) -> DbResult<Value> {
-    let mut dto = dto_with_playable_versions(state, row, Some(state.server_id)).await?;
-    attach_tv_folder_metadata(
-        state.db,
-        state.media_cache,
-        std::slice::from_mut(&mut dto),
-        state.policy,
-    )
-    .await?;
-    Ok(project_item_dto_with_image_options(
-        dto,
-        ItemProjection::Detail,
-        None,
-        None,
-        None,
-        None,
-    ))
-}
-
-pub async fn attach_user_data_to_detail_payload(
-    state: &DetailContext<'_>,
-    payload: &mut Value,
-    user_id: Uuid,
-    content_id: i64,
-    downloads_allowed: bool,
-) -> DbResult<()> {
-    let runtime_ticks = payload.get("RunTimeTicks").and_then(Value::as_i64);
-    let user_data = user_data_for_content_id(state.db, user_id, content_id, runtime_ticks).await?;
-    let object = payload
-        .as_object_mut()
-        .ok_or_else(|| DbError::InternalError("Cached item detail is not an object".into()))?;
-    object.insert("UserData".into(), user_data);
-    object.insert("CanDownload".into(), Value::Bool(downloads_allowed));
-    Ok(())
 }
 
 #[cfg(test)]

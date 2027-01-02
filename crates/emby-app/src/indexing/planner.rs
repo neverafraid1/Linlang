@@ -10,10 +10,7 @@ use emby_library::mount::ScanReadError;
 use emby_library::source::SourceResolverPort;
 use emby_scraping::{
     LibraryScrapePlan,
-    queue::{
-        MetadataPlan, MetadataWorkQueue, ProbePlan, QueuedMetadataItem,
-        item_needs_image_scrape_with_backdrops,
-    },
+    queue::{MetadataPlan, MetadataWorkQueue, ProbePlan, QueuedMetadataItem},
 };
 use std::path::{Path, PathBuf};
 use tracing::debug;
@@ -34,35 +31,6 @@ pub fn needs_metadata_or_artwork_with_plan(
                 &item.backdrop_image_tags,
                 local_images,
             ))
-}
-
-pub fn needs_metadata_or_artwork(
-    item: &HierarchyItem,
-    item_type: &str,
-    lib_opts: &serde_json::Value,
-    local_images: &[PathBuf],
-    is_incremental_scan: bool,
-) -> bool {
-    if let Ok(scrape_plan) = LibraryScrapePlan::from_library_options(lib_opts) {
-        needs_metadata_or_artwork_with_plan(
-            item,
-            item_type,
-            &scrape_plan,
-            local_images,
-            is_incremental_scan,
-        )
-    } else {
-        item.needs_scrape
-            || ((!is_incremental_scan || !local_images.is_empty())
-                && item_needs_image_scrape_with_backdrops(
-                    item_type,
-                    None,
-                    &item.image_tags,
-                    &item.backdrop_image_tags,
-                    lib_opts,
-                    local_images,
-                ))
-    }
 }
 
 type FolderLocalAssets = (Option<PathBuf>, Vec<PathBuf>);

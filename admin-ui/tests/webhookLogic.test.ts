@@ -257,10 +257,12 @@ test('Telegram rejects invalid or blank timing values and enforces the debounce 
     { label: '跨片折叠阈值', values: ['1', '51'], patch: bulkDigestThreshold => ({ bulkDigestThreshold }) },
   ]
   for (const { label, values, patch } of invalidFields) {
-    for (const raw of [...values, '', '-1', '30.0', ' 30', '30 ', '3e1', '+30', '３０']) {
+    for (const raw of [...values, '', '   ', '-1', '30.0', '3e1', 'abc', '３０']) {
       expectError({ ...telegramForm(), ...patch(raw) }, label)
     }
   }
+  const padded = validPayload({ ...telegramForm(), debounceSeconds: ' 30 ' })
+  assert.equal(padded.Options.DebounceSeconds, '30')
   validPayload({
     ...telegramForm(), debounceSeconds: '5', maxBatchSeconds: '15', editWindowMinutes: '60', bulkDigestThreshold: '50',
   })

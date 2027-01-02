@@ -86,7 +86,7 @@ async fn assert_proxy_credentials_round_trip(
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn admin_health_reports_failures_without_mutating_rules() {
-    use emby_db::repo::{collections, items, libraries, tasks};
+    use emby_db::repo::{items, libraries, tasks};
     use serde_json::{Value, json};
 
     const HEALTH: &str = "/Linlang/System/Health";
@@ -238,7 +238,18 @@ async fn admin_health_reports_failures_without_mutating_rules() {
         assert_eq!(box_set["Id"], bad.to_string());
         assert_eq!(rules().await, before);
         for id in [good, bad] {
-            assert_eq!(collections::get_item_ids(&pool, id).await.unwrap(), [movie]);
+            assert_eq!(
+                emby_db::repo::items::query_ordered_version_ids(
+                    &pool,
+                    &emby_db::repo::items::ItemQuery {
+                        collection_id: Some(id),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+                [movie]
+            );
         }
     }).await;
 }

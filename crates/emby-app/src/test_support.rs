@@ -3,7 +3,7 @@ use crate::{AppError, AppResult, encoder::EncoderService, runtime::ServiceFactor
 use emby_core::hls::{HlsRequestMetadata, PlaylistOutcome};
 use emby_media::{
     command::TranscodeParams,
-    transcode::{DirectTranscodeStream, TranscodeManager},
+    transcode::{DirectTranscodeStream, HlsStartTarget, StreamStartTarget, TranscodeManager},
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
@@ -61,12 +61,15 @@ impl ServiceFactory {
             catalog_epoch: self.media_cache.media_read_cache_epoch(),
         };
         let mut handle = tm
-            .start_hls(
+            .start_hls_for(
                 params,
-                session.into(),
-                "phone".into(),
-                version.to_string(),
-                user_id.to_string(),
+                HlsStartTarget {
+                    session_id: session.into(),
+                    auth_session_id: String::new(),
+                    device_id: "phone".into(),
+                    item_id: version.to_string(),
+                    user_id: user_id.to_string(),
+                },
                 meta,
             )
             .await?;
@@ -111,12 +114,15 @@ impl HardwareStreams {
     pub async fn progressive(&self, retry: bool) -> AppResult<DirectTranscodeStream> {
         Ok(self
             .0
-            .start_progressive(
+            .start_progressive_for(
                 Self::params(false),
-                format!("direct-{retry}"),
-                "dev".into(),
-                "1".into(),
-                None,
+                StreamStartTarget {
+                    session_id: format!("direct-{retry}"),
+                    auth_session_id: String::new(),
+                    device_id: "dev".into(),
+                    item_id: "1".into(),
+                    user_id: None,
+                },
                 retry,
             )
             .await?)
@@ -124,12 +130,15 @@ impl HardwareStreams {
     pub async fn playlist(&self, user: Uuid, retry: bool) -> AppResult<PlaylistOutcome> {
         Ok(self
             .0
-            .start_hls_playlist(
+            .start_hls_playlist_for(
                 Self::params(true),
-                format!("hls-{retry}"),
-                "dev".into(),
-                "1".into(),
-                user.to_string(),
+                HlsStartTarget {
+                    session_id: format!("hls-{retry}"),
+                    auth_session_id: String::new(),
+                    device_id: "dev".into(),
+                    item_id: "1".into(),
+                    user_id: user.to_string(),
+                },
                 HlsRequestMetadata {
                     requested_item_id: "1".into(),
                     ..Default::default()

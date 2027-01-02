@@ -143,9 +143,7 @@ pub(super) async fn image_info_dimensions(
                 .image_roots(&path, Some(row), principal)
                 .await
                 .ok()?;
-            let (width, height) = with_header_roots(roots, state.read_image_dimensions(path))
-                .await
-                .ok()?;
+            let (width, height) = state.read_image_dimensions(path, roots).await.ok()?;
             state.cache_image_dimensions(row.tag.clone(), (width, height));
             Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
         }

@@ -214,36 +214,6 @@ pub async fn virtual_scope_for_library(
     )
 }
 
-/// Resolve exact version IDs for consumers requiring materialized membership.
-pub async fn resolve_virtual_library_matched_scope(
-    pool: &emby_db::PgPool,
-    parent_id: Option<i64>,
-    access: &UserAccessContext,
-    viewer_user_id: Uuid,
-    requested_include_types: Option<Vec<String>>,
-    enable_pinyin_sort: bool,
-) -> emby_db::DbResult<ResolvedScope> {
-    let Some(pid) = parent_id else {
-        return Ok(ResolvedScope::Physical);
-    };
-    let Some(library) = emby_db::repo::libraries::get_by_id(pool, pid).await? else {
-        return Ok(ResolvedScope::Physical);
-    };
-    let Some(config) = library.virtual_library_config()? else {
-        return Ok(ResolvedScope::Physical);
-    };
-    matched_scope_for_library(
-        pool,
-        &library,
-        &config,
-        access,
-        viewer_user_id,
-        requested_include_types,
-        enable_pinyin_sort,
-    )
-    .await
-}
-
 pub async fn matched_scope_for_library(
     pool: &emby_db::PgPool,
     library: &LibraryRow,

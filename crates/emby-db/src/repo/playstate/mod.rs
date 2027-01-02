@@ -23,8 +23,7 @@ pub use local::{
 };
 pub use read::{
     count_resume_items_with_policy, get, get_by_content_id, get_by_content_ids,
-    get_for_user_and_ids, get_recently_played_item_ids_for_user, get_resume_item_page_with_policy,
-    get_with_runtime,
+    get_for_user_and_ids, get_resume_item_page_with_policy, get_with_runtime,
 };
 pub use remote::{RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate};
 pub use report::{HistoryWrite, NowPlaying, PlaybackActivity, ReportWrite, commit_report};

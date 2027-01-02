@@ -108,18 +108,28 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         (other, false)
     );
     assert_eq!(
-        collections::get_item_ids(&pool, other).await.unwrap(),
+        items::query_ordered_version_ids(
+            &pool,
+            &items::ItemQuery {
+                collection_id: Some(other),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         [v2, v3]
     );
     let appended = collections::get_by_id(&pool, other).await.unwrap().unwrap();
     assert!(appended.date_modified > appended.created_at);
+    crate::common::set_artwork(&pool, v2, &[("Primary", "v2-poster")]).await;
+    crate::common::set_artwork(&pool, v3, &[("Primary", "v3-poster")]).await;
     let scope = collections::PublicCollectionSampleScope {
         allowed_library_ids: Some(&[library]),
         blocked_tags: &["hidden".into()],
         ..Default::default()
     };
     assert_eq!(
-        collections::list_non_empty_public_collection_item_ids(&pool, &scope, 1)
+        collections::sample_boxset_versions(&pool, &scope, 1, 10, &[])
             .await
             .unwrap(),
         [(other, vec![v2])]
@@ -206,7 +216,15 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     .unwrap();
     assert_eq!(matched, 2);
     assert_eq!(
-        collections::get_item_ids(&pool, id).await.unwrap(),
+        items::query_ordered_version_ids(
+            &pool,
+            &items::ItemQuery {
+                collection_id: Some(id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         [v3, v2]
     );
     assert_eq!(
@@ -322,10 +340,16 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         (target, false)
     );
     assert!(
-        collections::get_item_ids(&pool, target)
-            .await
-            .unwrap()
-            .is_empty()
+        items::query_ordered_version_ids(
+            &pool,
+            &items::ItemQuery {
+                collection_id: Some(target),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     let localized = |position, tmdb: &str| lists::UpsertExternalListItem {
         overview: Some(format!("简介-{tmdb}")),
@@ -460,7 +484,16 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         Err(emby_db::DbError::Conflict(_))
     ));
     assert!(matches!(
-        collections::replace_items_ordered(&pool, target, &[]).await,
+        collections::update_manual_metadata(
+            &pool,
+            target,
+            Some("manual"),
+            None,
+            false,
+            None,
+            None,
+        )
+        .await,
         Err(emby_db::DbError::Conflict(_))
     ));
     // A candidate can disappear after matching, before publication. Never
@@ -481,7 +514,15 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         Err(emby_db::DbError::Conflict(_))
     ));
     assert_eq!(
-        collections::get_item_ids(&pool, target).await.unwrap(),
+        items::query_ordered_version_ids(
+            &pool,
+            &items::ItemQuery {
+                collection_id: Some(target),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         members
     );
     assert_eq!(
@@ -547,7 +588,15 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             .is_db_not_found()
     );
     assert_eq!(
-        collections::get_item_ids(&pool, target).await.unwrap(),
+        items::query_ordered_version_ids(
+            &pool,
+            &items::ItemQuery {
+                collection_id: Some(target),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         [v2, v3]
     );
     let update = lists::UpdateExternalList {
@@ -744,7 +793,17 @@ async fn check_smart_membership_refresh(
         smart_collections::refresh_members(pool, rule, &[second, i64::MAX]).await,
         Err(emby_db::DbError::Conflict(_))
     ));
-    assert_eq!(collections::get_item_ids(pool, id).await?, [first, second]);
+    let collection_members = async |col_id| {
+        items::query_ordered_version_ids(
+            pool,
+            &items::ItemQuery {
+                collection_id: Some(col_id),
+                ..Default::default()
+            },
+        )
+        .await
+    };
+    assert_eq!(collection_members(id).await?, [first, second]);
     let unchanged = smart_collections::get_by_collection_id(pool, id)
         .await?
         .unwrap();
@@ -777,12 +836,12 @@ async fn check_smart_membership_refresh(
     )
     .await;
     assert!(matches!(stale, Err(emby_db::DbError::Conflict(_))));
-    assert_eq!(collections::get_item_ids(pool, id).await?, [second, first]);
+    assert_eq!(collection_members(id).await?, [second, first]);
     let current = smart_collections::get_by_collection_id(pool, id)
         .await?
         .unwrap();
     assert!(smart_collections::refresh_members(pool, &current, &[]).await?);
-    assert!(collections::get_item_ids(pool, id).await?.is_empty());
+    assert!(collection_members(id).await?.is_empty());
     assert_eq!(
         smart_collections::get_by_collection_id(pool, id)
             .await?

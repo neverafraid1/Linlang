@@ -190,12 +190,10 @@ pub async fn resolve_external_list_for_library(
     library_id: i64,
     external_list_id: Option<i64>,
 ) -> emby_db::DbResult<Option<ExternalListRow>> {
-    // An explicit binding may have been deleted or moved since the library
-    // was read. Only legacy configurations without an ID use reverse lookup.
-    let list = match external_list_id {
-        Some(id) => emby_db::repo::external_lists::get_by_id(pool, id).await?,
-        None => emby_db::repo::external_lists::get_by_target_library_id(pool, library_id).await?,
+    let Some(id) = external_list_id else {
+        return Ok(None);
     };
+    let list = emby_db::repo::external_lists::get_by_id(pool, id).await?;
     Ok(list.filter(|row| bound_to_library(library_id, &row.output_mode, row.target_library_id)))
 }
 

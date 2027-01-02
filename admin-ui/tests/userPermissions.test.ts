@@ -40,7 +40,11 @@ test('creating a user submits password and selected groups once, without forward
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const requests: unknown[] = []
   try {
-    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => 'mock' } })
+    const auth = JSON.stringify({ token: 'mock', userId: 'admin', serverId: 'server', epoch: '1' })
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: (key: string) => (key === 'linlang-auth' ? auth : null) },
+    })
     globalThis.fetch = async (path, init) => {
       assert.equal(path, '/Linlang/Users')
       assert.equal(init?.method, 'POST')

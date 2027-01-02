@@ -1,9 +1,10 @@
-import { useLayoutEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useState, type ChangeEvent } from 'react'
 import { ImagePlus, Search, Trash2, Upload } from 'lucide-react'
 import { api, remoteImageUrl, type ImageEntry, type RemoteImage } from '../../api'
 import { itemImageUrl } from '../../lib/format'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 import { cn } from '../../lib/utils'
-import { invalidateViewCache } from '../../lib/viewCache'
+import { invalidateMediaMutationCaches } from '../../lib/viewCache'
 import { useFeedback } from '../Feedback'
 import SafeImage from '../SafeImage'
 import { Button } from '../ui/button'
@@ -32,65 +33,50 @@ export default function ItemImageManager({
   const [remoteImages, setRemoteImages] = useState<RemoteImage[]>([])
   const [imageType, setImageType] = useState('Primary')
   const [imgNonce, setImgNonce] = useState(() => Date.now())
-  const mounted = useRef(false)
-  const imageSeq = useRef(0)
-  const imageRead = useRef<AbortController | null>(null)
+  const imageSlot = useRequestSlot(itemId)
   const [imagePage, setImagePage] = useState(0)
 
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      imageSeq.current++
-      imageRead.current?.abort()
-    }
-  }, [itemId])
-
   async function refreshImages() {
-    if (!mounted.current || busy) return
-    const seq = ++imageSeq.current
-    const controller = new AbortController()
-    imageRead.current = controller
+    if (busy) return
+    const req = imageSlot.begin()
     setImageBusy(true)
     try {
-      const result = await api.getRemoteImages(itemId, imageType, controller.signal)
-      if (!mounted.current || seq !== imageSeq.current) return
+      const result = await api.getRemoteImages(itemId, imageType, req.signal)
+      if (!req.isCurrent()) return
       setImagePage(0)
       setRemoteImages(result.Images || [])
       if (!result.Images?.length) toast.info('未找到远程图片')
     } catch (err) {
-      if (mounted.current && seq === imageSeq.current) toast.exception(err, '读取远程图片失败')
+      if (req.isCurrent()) toast.exception(err, '读取远程图片失败')
     } finally {
-      if (mounted.current && seq === imageSeq.current) setImageBusy(false)
+      if (req.isCurrent()) setImageBusy(false)
     }
   }
 
   async function changeImage(action: () => Promise<void>, success: string) {
-    if (!mounted.current || busy) return
-    const seq = ++imageSeq.current
+    if (busy) return
+    const req = imageSlot.begin()
     let committed = false
     setImageBusy(true)
     try {
       await action()
       committed = true
-      invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
-      if (!mounted.current || seq !== imageSeq.current) return
+      invalidateMediaMutationCaches()
+      if (!req.isCurrent()) return
       setImgNonce(Date.now())
       onSaved()
-      const controller = new AbortController()
-      imageRead.current = controller
-      const refreshed = await api.getItemImages(itemId, controller.signal)
-      if (!mounted.current || seq !== imageSeq.current) return
+      const refreshed = await api.getItemImages(itemId, req.signal)
+      if (!req.isCurrent()) return
       setImages(refreshed)
       toast.success(success)
     } catch (err) {
-      if (!mounted.current || seq !== imageSeq.current) return
+      if (!req.isCurrent()) return
       if (committed) {
         setImages([])
         toast.error(success + '，但图片列表刷新失败，请重新打开编辑器')
       } else toast.exception(err, '更新图片失败')
     } finally {
-      if (mounted.current && seq === imageSeq.current) setImageBusy(false)
+      if (req.isCurrent()) setImageBusy(false)
     }
   }
 
@@ -119,7 +105,7 @@ export default function ItemImageManager({
             value={imageType}
             onValueChange={nextType => {
               if (busy) return
-              imageSeq.current++
+              imageSlot.invalidate()
               setImageType(nextType)
               setRemoteImages([])
             }}

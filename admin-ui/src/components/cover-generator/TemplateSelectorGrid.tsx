@@ -1,7 +1,8 @@
+import type { CoverTemplateDto } from '../../api'
 import { cn } from '../../lib/utils'
-import { COVER_TEMPLATES, type CoverTemplate } from '../../pages/coverGeneratorLogic'
+import { COVER_TEMPLATES } from '../../pages/coverGeneratorLogic'
 
-function TemplateSchematic({ template, active }: { template: CoverTemplate; active: boolean }) {
+function TemplateSchematic({ template, active }: { template: CoverTemplateDto; active: boolean }) {
   const accentFill = active ? 'bg-accent/35 border-accent/60' : 'bg-ink/10 border-line-strong'
   const cardFill = active ? 'bg-accent/20 border-accent/45' : 'bg-subtle border-line-strong'
   const titleBar = active ? 'bg-accent/70' : 'bg-ink/35'
@@ -83,8 +84,8 @@ export default function TemplateSelectorGrid({
   disabled,
   compact = false,
 }: {
-  value: CoverTemplate
-  onChange: (next: CoverTemplate) => void
+  value: CoverTemplateDto
+  onChange: (next: CoverTemplateDto) => void
   disabled?: boolean
   compact?: boolean
 }) {

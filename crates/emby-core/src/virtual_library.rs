@@ -376,15 +376,6 @@ impl VirtualLibraryConfig {
         }
     }
 
-    pub fn is_dynamic_per_user_or_time(&self) -> bool {
-        matches!(
-            self.mode,
-            VirtualLibraryMode::TasteRecommend | VirtualLibraryMode::ExternalList
-        ) || self.watched_filter != VirtualWatchedFilter::Any
-            || self.random_pick_every != VirtualRandomPickEvery::None
-            || self.added_within_days.is_some()
-    }
-
     /// Older versions omitted optional fields. Every stored field must round
     /// trip unchanged, including IDs, filters, and limits.
     pub fn from_persisted(raw: &Value) -> serde_json::Result<Self> {
@@ -759,46 +750,22 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_flag_and_collection_type_validation_work() {
+    fn collection_type_validation_and_random_seed_bucket_work() {
         assert!(VirtualLibraryConfig::is_valid_collection_type("movies"));
         assert!(VirtualLibraryConfig::is_valid_collection_type("tvshows"));
         assert!(VirtualLibraryConfig::is_valid_collection_type("mixed"));
         assert!(!VirtualLibraryConfig::is_valid_collection_type("music"));
         assert!(!VirtualLibraryConfig::is_valid_collection_type("boxsets"));
 
+        let now = Utc::now();
         let base = VirtualLibraryConfig::default();
-        assert!(!base.is_dynamic_per_user_or_time());
+        assert_eq!(base.random_seed_bucket(7, now), None);
 
-        let taste = VirtualLibraryConfig {
-            mode: VirtualLibraryMode::TasteRecommend,
-            ..base.clone()
-        };
-        assert!(taste.is_dynamic_per_user_or_time());
-
-        let watched = VirtualLibraryConfig {
-            watched_filter: VirtualWatchedFilter::Favorite,
-            ..base.clone()
-        };
-        assert!(watched.is_dynamic_per_user_or_time());
-
-        let random = VirtualLibraryConfig {
+        let daily = VirtualLibraryConfig {
             random_pick_every: VirtualRandomPickEvery::Day,
-            ..base.clone()
-        };
-        assert!(random.is_dynamic_per_user_or_time());
-
-        let recent = VirtualLibraryConfig {
-            added_within_days: Some(7),
-            ..base.clone()
-        };
-        assert!(recent.is_dynamic_per_user_or_time());
-
-        let external = VirtualLibraryConfig {
-            mode: VirtualLibraryMode::ExternalList,
-            external_list_id: Some(99),
             ..base
         };
-        assert!(external.is_dynamic_per_user_or_time());
+        assert!(daily.random_seed_bucket(7, now).is_some());
     }
 
     #[test]

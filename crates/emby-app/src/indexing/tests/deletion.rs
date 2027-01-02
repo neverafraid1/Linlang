@@ -424,7 +424,15 @@ async fn directory_and_file_deletes_defer_without_charging_a_pending_rename() ->
     );
     assert!(effects.needs_reconciliation);
     effects.needs_reconciliation = false;
-    delete_single_path_locked(&state, &library, &from, 0, ordinary, &mut effects, None).await;
+    delete_file_batch_locked(
+        &state,
+        &library,
+        vec![(from.clone(), 0)],
+        ordinary,
+        &mut effects,
+        None,
+    )
+    .await;
     assert!(effects.needs_reconciliation);
     assert!(effects.deleted_events.is_empty() && effects.failed_retries.is_empty());
     let fallback = DeleteContext {

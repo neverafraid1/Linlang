@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ChevronDown,
   ChevronUp,
@@ -17,14 +17,14 @@ import {
   api,
   type Library,
   type UpsertVirtualLibraryRequest,
-  type VirtualHdrFilter,
-  type VirtualLibrary,
+  type VirtualHdrFilterDto,
+  type VirtualLibraryDto,
   type VirtualLibraryPreviewResponse,
-  type VirtualLibraryTemplate,
-  type VirtualOutputMode,
-  type VirtualRandomPickEvery,
-  type VirtualResolutionFilter,
-  type VirtualWatchedFilter,
+  type VirtualLibraryTemplateDto,
+  type VirtualOutputModeDto,
+  type VirtualRandomPickEveryDto,
+  type VirtualResolutionFilterDto,
+  type VirtualWatchedFilterDto,
 } from '../../api'
 import { useFeedback } from '../../components/Feedback'
 import SafeImage from '../../components/SafeImage'
@@ -34,12 +34,12 @@ import { Field, Input } from '../../components/ui/input'
 import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { Select } from '../../components/ui/select'
 import { itemImageUrl } from '../../lib/format'
+import { useCachedList } from '../../lib/useCachedList'
 import { cn } from '../../lib/utils'
 import {
   applyVirtualOutputModeConstraints,
   buildVirtualLibraryConfig,
   createVirtualLibraryDraft,
-  FALLBACK_VIRTUAL_LIBRARY_TEMPLATES,
   formatVirtualLibrarySummary,
   normalizeVirtualCollectionType,
   SMART_COLLECTION_TASTE_DISABLED_HINT,
@@ -83,9 +83,9 @@ export default function SmartRuleModal({
   onClose,
   onSaved,
 }: {
-  rule?: VirtualLibrary
+  rule?: VirtualLibraryDto
   adoptTarget?: ExternalListAdoptTarget
-  initialOutputMode?: VirtualOutputMode
+  initialOutputMode?: VirtualOutputModeDto
   physicalLibraries: Library[]
   onClose: () => void
   onSaved: () => void
@@ -104,7 +104,11 @@ export default function SmartRuleModal({
       },
     ),
   )
-  const [templates, setTemplates] = useState<VirtualLibraryTemplate[]>(FALLBACK_VIRTUAL_LIBRARY_TEMPLATES)
+  const { items: templates } = useCachedList(
+    'static:virtual-library-templates',
+    { fetchPage: api.getVirtualLibraryTemplates },
+    { silentRefresh: true },
+  )
   const [showTemplates, setShowTemplates] = useState(!isEditing)
   const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null)
   const appliedTemplateNameRef = useRef<string | null>(null)
@@ -118,22 +122,6 @@ export default function SmartRuleModal({
   const previewRequest = useRef<Promise<VirtualLibraryPreviewResponse> | null>(null)
 
   const isSmartCollection = draft.outputMode === 'collection'
-
-  useEffect(() => {
-    let active = true
-    api.getVirtualLibraryTemplates()
-      .then(result => {
-        if (active && result.Items?.length) {
-          setTemplates(result.Items)
-        }
-      })
-      .catch(() => {
-        // Keep local fallback templates when template endpoint is unavailable.
-      })
-    return () => {
-      active = false
-    }
-  }, [])
 
   function invalidatePreview() {
     previewRequest.current = null
@@ -152,14 +140,14 @@ export default function SmartRuleModal({
     setDraft(current => applyVirtualOutputModeConstraints({ ...current, ...patch }))
   }
 
-  function handleSelectOutputMode(nextOutputMode: VirtualOutputMode) {
+  function handleSelectOutputMode(nextOutputMode: VirtualOutputModeDto) {
     if (outputModeLocked) return
     setError('')
     invalidatePreview()
     setDraft(current => applyVirtualOutputModeConstraints(current, nextOutputMode))
   }
 
-  function applyTemplate(template: VirtualLibraryTemplate) {
+  function applyTemplate(template: VirtualLibraryTemplateDto) {
     if (isSmartCollection && template.Config.Mode === 'taste_recommend') {
       return
     }
@@ -318,62 +306,64 @@ export default function SmartRuleModal({
             />
 
             {/* 一键预设模板 */}
-            <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
-                  <WandSparkles className="h-4 w-4 text-accent" />
-                  <span>套用预设模板</span>
-                  <span className="text-xs font-normal text-ink-faint">点击一键填充规则，可继续微调</span>
+            {templates.length > 0 && (
+              <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[13px] font-semibold text-ink">
+                    <WandSparkles className="h-4 w-4 text-accent" />
+                    <span>套用预设模板</span>
+                    <span className="text-xs font-normal text-ink-faint">点击一键填充规则，可继续微调</span>
+                  </div>
+                  {isEditing && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowTemplates(open => !open)}
+                    >
+                      {showTemplates ? '收起' : '展开'}
+                      {showTemplates ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                    </Button>
+                  )}
                 </div>
-                {isEditing && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => setShowTemplates(open => !open)}
-                  >
-                    {showTemplates ? '收起' : '展开'}
-                    {showTemplates ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                  </Button>
+
+                {showTemplates && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {templates.map(template => {
+                      const selected = activeTemplateId === template.Id
+                      const tasteDisabled = isSmartCollection && template.Config.Mode === 'taste_recommend'
+                      return (
+                        <button
+                          key={template.Id}
+                          type="button"
+                          disabled={saving || tasteDisabled}
+                          title={tasteDisabled ? SMART_COLLECTION_TASTE_DISABLED_HINT : undefined}
+                          onClick={() => applyTemplate(template)}
+                          className={cn(
+                            'rounded-lg border p-3 text-left transition-colors',
+                            selected
+                              ? 'border-accent bg-accent-soft/80 text-ink'
+                              : 'border-line bg-surface hover:border-line-strong hover:bg-subtle/60',
+                            tasteDisabled && 'opacity-50 cursor-not-allowed hover:border-line hover:bg-surface',
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[13px] font-semibold text-ink truncate">{template.Name}</span>
+                            {template.Config.Mode === 'taste_recommend' && (
+                              <Badge tone={tasteDisabled ? 'neutral' : 'accent'} className="shrink-0">
+                                {tasteDisabled ? '仅虚拟库' : '个性'}
+                              </Badge>
+                            )}
+                          </div>
+                          <p className="mt-1 text-[11.5px] leading-snug text-ink-muted line-clamp-2">
+                            {template.Description}
+                          </p>
+                        </button>
+                      )
+                    })}
+                  </div>
                 )}
               </div>
-
-              {showTemplates && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                  {templates.map(template => {
-                    const selected = activeTemplateId === template.Id
-                    const tasteDisabled = isSmartCollection && template.Config.Mode === 'taste_recommend'
-                    return (
-                      <button
-                        key={template.Id}
-                        type="button"
-                        disabled={saving || tasteDisabled}
-                        title={tasteDisabled ? SMART_COLLECTION_TASTE_DISABLED_HINT : undefined}
-                        onClick={() => applyTemplate(template)}
-                        className={cn(
-                          'rounded-lg border p-3 text-left transition-colors',
-                          selected
-                            ? 'border-accent bg-accent-soft/80 text-ink'
-                            : 'border-line bg-surface hover:border-line-strong hover:bg-subtle/60',
-                          tasteDisabled && 'opacity-50 cursor-not-allowed hover:border-line hover:bg-surface',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[13px] font-semibold text-ink truncate">{template.Name}</span>
-                          {template.Config.Mode === 'taste_recommend' && (
-                            <Badge tone={tasteDisabled ? 'neutral' : 'accent'} className="shrink-0">
-                              {tasteDisabled ? '仅虚拟库' : '个性'}
-                            </Badge>
-                          )}
-                        </div>
-                        <p className="mt-1 text-[11.5px] leading-snug text-ink-muted line-clamp-2">
-                          {template.Description}
-                        </p>
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
+            )}
 
             {/* 基础信息与筛选模式 */}
             <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-4">
@@ -493,7 +483,7 @@ export default function SmartRuleModal({
                   <Select
                     aria-label="画质规格"
                     value={draft.resolution}
-                    onValueChange={value => updateDraft({ resolution: value as VirtualResolutionFilter })}
+                    onValueChange={value => updateDraft({ resolution: value as VirtualResolutionFilterDto })}
                     options={VIRTUAL_RESOLUTION_OPTIONS}
                     disabled={saving}
                   />
@@ -503,7 +493,7 @@ export default function SmartRuleModal({
                   <Select
                     aria-label="动态范围"
                     value={draft.hdrMode}
-                    onValueChange={value => updateDraft({ hdrMode: value as VirtualHdrFilter })}
+                    onValueChange={value => updateDraft({ hdrMode: value as VirtualHdrFilterDto })}
                     options={VIRTUAL_HDR_OPTIONS}
                     disabled={saving}
                   />
@@ -530,7 +520,7 @@ export default function SmartRuleModal({
                   <Select
                     aria-label="观看状态"
                     value={isSmartCollection ? 'any' : draft.watchedFilter}
-                    onValueChange={value => updateDraft({ watchedFilter: value as VirtualWatchedFilter })}
+                    onValueChange={value => updateDraft({ watchedFilter: value as VirtualWatchedFilterDto })}
                     options={watchedOptions}
                     disabled={saving || isSmartCollection}
                   />
@@ -570,7 +560,7 @@ export default function SmartRuleModal({
                       <Select
                         aria-label="定期随机抽样"
                         value={draft.randomPickEvery}
-                        onValueChange={value => updateDraft({ randomPickEvery: value as VirtualRandomPickEvery })}
+                        onValueChange={value => updateDraft({ randomPickEvery: value as VirtualRandomPickEveryDto })}
                         options={VIRTUAL_RANDOM_PICK_OPTIONS}
                         disabled={saving}
                       />

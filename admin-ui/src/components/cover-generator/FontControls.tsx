@@ -1,13 +1,12 @@
 import { useMemo, useRef, type ChangeEvent } from 'react'
 import { LoaderCircle, Trash2, Type, Upload } from 'lucide-react'
+import type { CoverFontInfoDto, CoverFontScaleDto } from '../../api'
 import { cn } from '../../lib/utils'
 import {
   COVER_FONT_SCALES,
   formatFontOptionLabel,
   getChineseFontOptions,
   getEnglishFontOptions,
-  type CoverFontInfo,
-  type CoverFontScale,
 } from '../../pages/coverGeneratorLogic'
 import { Button } from '../ui/button'
 import { Field } from '../ui/input'
@@ -29,15 +28,15 @@ export default function FontControls({
   deletingFontId,
   uploadError,
 }: {
-  fonts: CoverFontInfo[]
+  fonts: CoverFontInfoDto[]
   chineseFont: string
   englishFont: string
-  fontScale: CoverFontScale
+  fontScale: CoverFontScaleDto
   onChineseFontChange: (next: string) => void
   onEnglishFontChange: (next: string) => void
-  onFontScaleChange: (next: CoverFontScale) => void
+  onFontScaleChange: (next: CoverFontScaleDto) => void
   onUploadFont: (file: File) => void
-  onDeleteFont: (font: CoverFontInfo) => void
+  onDeleteFont: (font: CoverFontInfoDto) => void
   disabled?: boolean
   uploading?: boolean
   deletingFontId?: string | null

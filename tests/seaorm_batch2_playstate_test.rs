@@ -32,7 +32,12 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
     }
     // The first content ID in numeric order must update a row. Only the second
     // insert would otherwise trigger the FK check on the locked user.
-    let keys = items::content_ids_for_versions(&pool, &versions).await?;
+    let keys: std::collections::HashMap<i64, i64> =
+        items::get_by_ids_projected(&pool, &versions, items::MediaItemFields::BASIC)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row.content_id))
+            .collect();
     versions.sort_by(|a, b| keys[a].cmp(&keys[b]));
     assert_ne!(keys[&versions[0]], keys[&versions[1]]);
     playstate::mark_unplayed(&pool, user, versions[0]).await?;
@@ -233,22 +238,24 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
 }
 
 async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64) {
-    let session = Uuid::new_v4().to_string();
-    sessions::upsert_with_access_token(
-        pool,
-        &session,
-        Some(user),
-        &session,
-        None,
-        None,
-        None,
-        None,
-        None,
-        &json!({}),
-        &session,
-    )
-    .await
-    .unwrap();
+    let device = Uuid::new_v4().to_string();
+    let session = {
+        let tx = emby_db::begin_tx(pool).await.unwrap();
+        let user_row = users::lock_for_login(&tx, user).await.unwrap().unwrap();
+        let issued = sessions::login_tx(
+            &tx,
+            &user_row,
+            sessions::SessionDevice {
+                id: &device,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        issued.row.id
+    };
     let now: DateTime<Utc> = EMBY_TIME.parse().unwrap();
     let heartbeat = |position, delay| {
         (
@@ -261,9 +268,23 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
             now + Duration::seconds(delay),
         )
     };
-    sessions::update_now_playing(pool, &session, Some(movie), None)
-        .await
-        .unwrap();
+    playstate::commit_report(
+        pool,
+        playstate::ReportWrite {
+            session_id: &session,
+            item_id: movie,
+            now_playing: playstate::NowPlaying::Start {
+                position: None,
+                capabilities: None,
+            },
+            previous: None,
+            history: None,
+            activity: None,
+            tracks: None,
+        },
+    )
+    .await
+    .unwrap();
     let mut missing_user = heartbeat(900, 1);
     missing_user.1 = Uuid::new_v4();
     let mut missing_version = heartbeat(800, 2);
@@ -324,9 +345,27 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
     );
     // Even a switch to a copy with the same data key invalidates the old item ID.
     for current in [Some(copy), None] {
-        sessions::update_now_playing(pool, &session, current, None)
-            .await
-            .unwrap();
+        let now_playing = match current {
+            Some(_) => playstate::NowPlaying::Start {
+                position: None,
+                capabilities: None,
+            },
+            None => playstate::NowPlaying::Stop { capabilities: None },
+        };
+        playstate::commit_report(
+            pool,
+            playstate::ReportWrite {
+                session_id: &session,
+                item_id: copy,
+                now_playing,
+                previous: None,
+                history: None,
+                activity: None,
+                tracks: None,
+            },
+        )
+        .await
+        .unwrap();
         assert!(
             playstate::record_playback_progress_batch(pool, &[heartbeat(300, 1)])
                 .await

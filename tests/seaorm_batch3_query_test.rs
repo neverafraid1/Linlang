@@ -70,7 +70,12 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
     items::merge_versions_into_primary(&pool, a, &[b]).await?;
     let entities = items::entity_ids_for_versions(&pool, &[a, b]).await?;
     assert_eq!(entities[&a], entities[&b]);
-    let keys = items::content_ids_for_versions(&pool, &[a, b]).await?;
+    let keys: std::collections::HashMap<i64, i64> =
+        items::get_by_ids_projected(&pool, &[a, b], items::MediaItemFields::BASIC)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row.content_id))
+            .collect();
     assert_eq!(keys[&a], keys[&b]);
     let mut other = empty_media_insert("Fresh".into(), "Movie", library);
     other.path = Some(format!("/media/{library}/fresh.mkv"));

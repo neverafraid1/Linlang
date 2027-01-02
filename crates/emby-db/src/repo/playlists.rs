@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
-    FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect,
-    Select, SelectExt, Statement, TransactionTrait,
+    FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Select,
+    SelectExt, Statement, TransactionTrait,
     sea_query::{Alias, Expr, LockType, OnConflict, Query},
 };
 use sqlx::PgPool;
@@ -19,7 +19,7 @@ use crate::{
         playlist_items::{Column as ItemCol, Entity as PlaylistItems},
         playlists::{self, Column as Col, Entity as Playlists},
     },
-    models::{PlaylistItemRow, PlaylistRow},
+    models::PlaylistRow,
     orm::{alias_col_eq_any, col_eq_any, col_in_scope, fetch_all, orm_db, orm_err},
     repo::{
         locks::lock_id_exists,
@@ -188,28 +188,6 @@ pub async fn folder_page(
         rows.into_iter().map(Into::into).collect(),
         i32::try_from(total).unwrap_or(i32::MAX),
     ))
-}
-
-pub async fn get_by_user(
-    pool: &PgPool,
-    user_id: Uuid,
-    requested: Option<&[i64]>,
-    excluded: &[String],
-) -> DbResult<Vec<PlaylistFolder>> {
-    if requested.is_some_and(<[i64]>::is_empty) {
-        return Ok(Vec::new());
-    }
-    folder_select(&FolderScope {
-        user_id,
-        requested,
-        excluded,
-        authorized_versions: None,
-    })
-    .into_partial_model::<PlaylistFolderQueryRow>()
-    .all(&orm_db(pool))
-    .await
-    .map(|rows| rows.into_iter().map(Into::into).collect())
-    .map_err(orm_err)
 }
 
 fn new_playlist(name: &str, user_id: Uuid, media_type: Option<&str>) -> playlists::ActiveModel {
@@ -602,46 +580,6 @@ fn version_content_ids(version_ids: Vec<i64>) -> sea_orm::sea_query::SelectState
         .take()
 }
 
-struct PlaylistItemQueryRow(PlaylistItemRow);
-
-impl FromQueryResult for PlaylistItemQueryRow {
-    fn from_query_result(row: &QueryResult, prefix: &str) -> Result<Self, sea_orm::DbErr> {
-        Ok(Self(PlaylistItemRow {
-            playlist_id: row.try_get(prefix, "playlist_id")?,
-            entry_id: row.try_get(prefix, "entry_id")?,
-            content_id: row.try_get(prefix, "content_id")?,
-            item_id: row.try_get(prefix, "item_id")?,
-            sort_order: row.try_get(prefix, "sort_order")?,
-        }))
-    }
-}
-
-pub async fn get_items(pool: &PgPool, playlist_id: i64) -> DbResult<Vec<PlaylistItemRow>> {
-    // arch-guard: allow-raw-sql(LEFT JOIN LATERAL selects the earliest live version per entry and retains offline slots)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"SELECT entry.playlist_id,
-                  entry.entry_id,
-                  entry.content_id,
-                  resolved.primary_version_id AS item_id,
-                  entry.sort_order
-           FROM playlist_items entry
-           LEFT JOIN LATERAL (
-               SELECT entity.primary_version_id
-                 FROM media_entities entity
-                WHERE entity.content_id = entry.content_id
-                  AND entity.primary_version_id IS NOT NULL
-                ORDER BY entity.date_created ASC, entity.id ASC
-                LIMIT 1
-           ) resolved ON TRUE
-           WHERE entry.playlist_id = $1
-           ORDER BY entry.sort_order, entry.entry_id"#,
-        [playlist_id.into()],
-    );
-    let rows = fetch_all::<PlaylistItemQueryRow>(&orm_db(pool), stmt).await?;
-    Ok(rows.into_iter().map(|row| row.0).collect())
-}
-
 /// Return one visible playlist page with the total after library, parental-rating,
 /// and tag visibility policies have been applied. Building DTOs for every
 /// playlist entry before pagination is prohibitively expensive for large user
@@ -817,19 +755,6 @@ pub async fn remove_entries(pool: &PgPool, playlist_id: i64, entry_ids: &[i64]) 
     Ok(usize::try_from(removed.rows_affected).unwrap_or(usize::MAX))
 }
 
-pub async fn reorder_entries(
-    pool: &PgPool,
-    playlist_id: i64,
-    ordered_entry_ids: &[i64],
-) -> DbResult<()> {
-    if ordered_entry_ids.is_empty() {
-        return Ok(());
-    }
-    let tx = begin_entry_edit(pool, playlist_id).await?;
-    reorder_entries_on(&tx, playlist_id, ordered_entry_ids).await?;
-    tx.commit().await.map_err(orm_err)
-}
-
 pub async fn move_visible_entry(
     pool: &PgPool,
     playlist_id: i64,
@@ -966,13 +891,12 @@ mod entry_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
         assert!(
-            get_by_user(&pool, Uuid::new_v4(), Some(&[]), &[])
+            get_visible_items_page_with_policy(&pool, 1, &[], VisibilityPolicy::default(), 0, 10)
                 .await?
                 .is_empty()
         );
         assert_eq!(add_items(&pool, 1, &[]).await?, 0);
-        remove_entries(&pool, 1, &[]).await?;
-        reorder_entries(&pool, 1, &[]).await?;
+        assert_eq!(remove_entries(&pool, 1, &[]).await?, 0);
         assert!(!move_visible_entry(&pool, 1, 2, 0, &[], VisibilityPolicy::default()).await?);
         Ok(())
     }

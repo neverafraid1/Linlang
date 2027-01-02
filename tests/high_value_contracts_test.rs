@@ -297,10 +297,15 @@ async fn shared_tv_folders_drop_only_detached_root_references(
     let refresh = format!("/Library/Refresh?LibraryId={library}");
     let scan = async |event| scan_refresh_event(&catalog.app, library, event).await;
     let by_path = async |path: &Path| {
-        items::get_by_path_in_library(pool, library, path.to_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
+        items::get_by_path_projected(
+            pool,
+            Some(library),
+            path.to_str().unwrap(),
+            items::MediaItemFields::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     };
     let by_id = async |id| items::get_by_id(pool, id).await.unwrap().unwrap();
     let image = async |owner, kind: &str| {

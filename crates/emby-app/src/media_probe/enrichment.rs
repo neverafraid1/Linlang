@@ -20,7 +20,6 @@ pub struct PlaybackProbes {
     jobs: JobRuntime,
     cloud: Option<Arc<emby_clouddrive::CloudDriveService>>,
     streams: crate::streaming::StreamSlots,
-    direct_link: Option<Arc<emby_playback::direct_link::DirectLinkService>>,
 }
 impl crate::runtime::ServiceFactory {
     pub(crate) fn playback_probes(&self) -> PlaybackProbes {
@@ -34,24 +33,10 @@ impl crate::runtime::ServiceFactory {
             jobs: self.jobs.clone(),
             cloud: self.indexing.cloud.clone(),
             streams: self.session_cache.streams.clone(),
-            direct_link: None,
         }
     }
 }
 impl PlaybackProbes {
-    pub fn with_direct_link(
-        mut self,
-        direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
-    ) -> Self {
-        self.direct_link = Some(direct_link);
-        self
-    }
-
-    fn effective_direct_link(&self) -> Option<Arc<emby_playback::direct_link::DirectLinkService>> {
-        self.direct_link
-            .clone()
-            .or_else(|| self.streams.direct_link())
-    }
     /// Enrich playback sources in their original order. A selected source
     /// limits the probe, but each sibling detail contains the full source list.
     pub async fn hydrate(
@@ -404,7 +389,7 @@ async fn probe_media_info_on_demand(
             library_id: current.library_id,
             is_local_strm,
             cloud: state.cloud.as_deref(),
-            direct_link: state.effective_direct_link().as_deref(),
+            direct_link: state.streams.direct_link().as_deref(),
         },
     )
     .await?

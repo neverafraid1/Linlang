@@ -162,15 +162,6 @@ pub fn nfo_path_for_media_item(media_path: &Path, item_type: &str) -> std::path:
     }
 }
 
-/// Only replace fields supplied by this refresh. Unmanaged subtrees retain
-/// their original XML, including comments, attributes, CDATA and whitespace.
-pub fn patch_nfo_xml(data: &NfoWriteData, existing_xml: Option<&str>) -> String {
-    let generated = build_nfo_xml(data);
-    existing_xml
-        .and_then(|xml| patch::apply(xml, &generated))
-        .unwrap_or(generated)
-}
-
 /// Build the NFO XML string.
 fn build_nfo_xml(data: &NfoWriteData) -> String {
     let root = match data.item_type.trim().to_ascii_lowercase().as_str() {
@@ -344,7 +335,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let xml = patch_nfo_xml(&data, Some(existing));
+        let xml = resolve_nfo_write_xml(&data, Some(existing)).unwrap();
         for part in [
             r#"<!--before--><movie custom="keep">"#,
             "<plot>Protected</plot>",
@@ -369,7 +360,7 @@ mod tests {
         assert_eq!(result.actors.len(), 2);
         assert_eq!(result.actors[0].role.as_deref(), Some("New"));
         assert_eq!(result.actors[0].provider_ids["Imdb"], "nm8");
-        assert_eq!(xml, patch_nfo_xml(&data, Some(&xml)));
+        assert_eq!(Some(xml.clone()), resolve_nfo_write_xml(&data, Some(&xml)));
         Ok(())
     }
 
@@ -380,35 +371,45 @@ mod tests {
             ..Default::default()
         };
         let locked = "<movie><lockdata>1</lockdata><title>Old</title></movie>";
-        assert_eq!(patch_nfo_xml(&data, Some(locked)), locked);
-        let xml = patch_nfo_xml(
+        assert_eq!(
+            resolve_nfo_write_xml(&data, Some(locked)).as_deref(),
+            Some(locked)
+        );
+        let xml = resolve_nfo_write_xml(
             &data,
             Some("<movie><title/><plot>Keep</plot><extra/></movie>"),
-        );
+        )
+        .unwrap();
         assert_eq!(
             xml,
             "<movie><title>New</title><plot>Keep</plot><extra/></movie>"
         );
-        let empty = patch_nfo_xml(&data, Some("<movie id='1'/>"));
+        let empty = resolve_nfo_write_xml(&data, Some("<movie id='1'/>")).unwrap();
         assert!(empty.starts_with("<movie id='1'>"));
         assert!(empty.ends_with("<title>New</title></movie>"));
     }
 
     #[test]
-    fn invalid_or_absent_xml_is_fully_generated() {
+    fn invalid_xml_is_rejected_and_absent_or_blank_xml_is_generated() {
         let data = NfoWriteData {
             title: Some("Fresh".into()),
             ..Default::default()
         };
-        for existing in [
-            None,
-            Some("not XML"),
-            Some("<movie>"),
-            Some("<movie></wrong>"),
-            Some("<movie/><movie/>"),
-            Some("<movie><title>truncated"),
+        let expected = build_nfo_xml(&data);
+        for blank in [None, Some(""), Some("   \n\t "), Some("\u{FEFF}  ")] {
+            assert_eq!(
+                resolve_nfo_write_xml(&data, blank).as_deref(),
+                Some(expected.as_str())
+            );
+        }
+        for invalid in [
+            "not XML",
+            "<movie>",
+            "<movie></wrong>",
+            "<movie/><movie/>",
+            "<movie><title>truncated",
         ] {
-            assert_eq!(patch_nfo_xml(&data, existing), build_nfo_xml(&data));
+            assert_eq!(resolve_nfo_write_xml(&data, Some(invalid)), None);
         }
     }
 
@@ -576,7 +577,7 @@ mod tests {
   <bangumiid>100001</bangumiid>
   <actor><name>種﨑敦美</name><role>旧角色</role><bangumiid>7575</bangumiid></actor>
 </tvshow>"#;
-        let patched = patch_nfo_xml(&data, Some(existing));
+        let patched = resolve_nfo_write_xml(&data, Some(existing)).unwrap();
         let parsed_patched = crate::nfo::parse_str(&patched)?;
         assert_eq!(parsed_patched.provider_ids["Bangumi"], "400602");
         assert_eq!(parsed_patched.actors[0].role.as_deref(), Some("フリーレン"));
@@ -584,7 +585,7 @@ mod tests {
 
         // Locked ProviderIds preserves existing <bangumiid>
         let locked = "<tvshow><lockedfields>ProviderIds</lockedfields><bangumiid>100001</bangumiid></tvshow>";
-        let patched_locked = patch_nfo_xml(&data, Some(locked));
+        let patched_locked = resolve_nfo_write_xml(&data, Some(locked)).unwrap();
         assert!(patched_locked.contains("<bangumiid>100001</bangumiid>"));
         assert!(!patched_locked.contains("<bangumiid>400602</bangumiid>"));
         Ok(())
@@ -607,7 +608,7 @@ mod tests {
             tmdb_id: Some("27205".into()),
             ..Default::default()
         };
-        let patched = patch_nfo_xml(&data, Some(bom_existing));
+        let patched = resolve_nfo_write_xml(&data, Some(bom_existing)).unwrap();
         assert!(!patched.starts_with('\u{FEFF}'));
         assert!(patched.contains("<lockedfields>Overview</lockedfields>"));
         assert!(patched.contains(
@@ -626,7 +627,10 @@ mod tests {
 
         // Locked BOM NFO returns exact original content untouched
         let locked_bom = "\u{FEFF}<movie><lockdata>true</lockdata><title>Keep</title></movie>";
-        assert_eq!(patch_nfo_xml(&data, Some(locked_bom)), locked_bom);
+        assert_eq!(
+            resolve_nfo_write_xml(&data, Some(locked_bom)).as_deref(),
+            Some(locked_bom)
+        );
         Ok(())
     }
 
@@ -685,7 +689,7 @@ mod tests {
             ..Default::default()
         };
 
-        let patched = patch_nfo_xml(&movie_b, Some(movie_a));
+        let patched = resolve_nfo_write_xml(&movie_b, Some(movie_a)).unwrap();
         assert!(patched.contains(r#"<uniqueid type="custom">keep-custom-id</uniqueid>"#));
         assert!(
             patched.contains(r#"<actor custom="caine">"#)
@@ -805,7 +809,7 @@ mod tests {
             writers: vec!["Jonathan Nolan".into()],
             ..Default::default()
         };
-        let patched = patch_nfo_xml(&data, Some(existing));
+        let patched = resolve_nfo_write_xml(&data, Some(existing)).unwrap();
         assert!(patched.contains("<outline>User custom short outline</outline>"));
         assert!(patched.contains(r#"<custom_keep attr="x">stay</custom_keep>"#));
         assert!(patched.contains("<credits>Jonathan Nolan</credits>"));

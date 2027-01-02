@@ -636,10 +636,8 @@ async fn enclosing_delete_is_deferred_before_a_later_rename_in_the_same_batch() 
         &ctx.state,
         &library,
         vec![(parent.clone(), 0), (source.clone(), 0)],
-        &ctx.mount_protection,
+        DeleteContext::ordinary(&ctx.mount_protection),
         &mut effects,
-        None,
-        None,
         None,
     )
     .await;

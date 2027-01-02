@@ -387,6 +387,27 @@ pub fn source_bitrate_facts(
     }
 }
 
+fn capped_encoded_bitrates_kbps(budget: &BitrateBudget) -> Option<(Option<u32>, Option<u32>)> {
+    budget
+        .cap_enforced
+        .then(|| (budget.encoded_video_kbps(), budget.encoded_audio_kbps()))
+}
+
+/// Write capped video/audio bitrates (in bps) from an enforced `BitrateBudget`
+/// back onto `StreamQuery`, returning whether a cap was enforced.
+pub fn write_capped_query_bitrates(budget: &BitrateBudget, q: &mut StreamQuery) -> bool {
+    let Some((video_kbps, audio_kbps)) = capped_encoded_bitrates_kbps(budget) else {
+        return false;
+    };
+    if let Some(video_kbps) = video_kbps {
+        q.video_bit_rate = Some(video_kbps.saturating_mul(1_000));
+    }
+    if let Some(audio_kbps) = audio_kbps {
+        q.audio_bit_rate = Some(audio_kbps.saturating_mul(1_000));
+    }
+    true
+}
+
 /// Apply the unified `BitrateBudget` planner directly to a `StreamQuery` for
 /// manifest generation (`master.m3u8`) and implicit play session hashing.
 pub fn plan_stream_query_bitrates(
@@ -421,14 +442,7 @@ pub fn plan_stream_query_bitrates(
         q.audio_bit_rate.map(u64::from),
         remote_cap_bps,
     )?;
-    if budget.cap_enforced {
-        if let Some(video_kbps) = budget.encoded_video_kbps() {
-            q.video_bit_rate = Some(video_kbps.saturating_mul(1_000));
-        }
-        if let Some(audio_kbps) = budget.encoded_audio_kbps() {
-            q.audio_bit_rate = Some(audio_kbps.saturating_mul(1_000));
-        }
-    }
+    write_capped_query_bitrates(&budget, q);
     Ok((plan, budget))
 }
 
@@ -456,12 +470,12 @@ pub fn apply_remote_bitrate_budget(
     if remote_cap_bps.is_some_and(|cap| cap > 0) {
         params.enforce_video_bitrate_ceiling = true;
     }
-    if budget.cap_enforced {
-        if let Some(video_kbps) = budget.encoded_video_kbps() {
+    if let Some((video_kbps, audio_kbps)) = capped_encoded_bitrates_kbps(&budget) {
+        if let Some(video_kbps) = video_kbps {
             params.video_bitrate = Some(video_kbps);
             params.enforce_video_bitrate_ceiling = true;
         }
-        if let Some(audio_kbps) = budget.encoded_audio_kbps() {
+        if let Some(audio_kbps) = audio_kbps {
             params.audio_bitrate = Some(audio_kbps);
         }
     }

@@ -1191,7 +1191,6 @@ dependencies = [
  "dotenvy",
  "fast2s",
  "futures-util",
- "libc",
  "pinyin",
  "regex",
  "serde",

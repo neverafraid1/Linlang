@@ -575,9 +575,10 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
     );
     state
         .media_cache
-        .cache_item_detail_response_locally_for_user_if_current(
+        .cache_item_detail_response_locally_for_user_if_current_scoped(
             user_key.clone(),
             bytes::Bytes::from_static(b"{\"stale\":true}"),
+            None,
             ttl,
             stale_user_epoch,
         );
@@ -591,9 +592,10 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
     let fresh_user_epoch = state.media_cache.user_media_read_cache_epoch(user_a);
     state
         .media_cache
-        .cache_item_detail_response_locally_for_user_if_current(
+        .cache_item_detail_response_locally_for_user_if_current_scoped(
             user_key.clone(),
             bytes::Bytes::from_static(b"{\"fresh\":true}"),
+            None,
             ttl,
             fresh_user_epoch,
         );

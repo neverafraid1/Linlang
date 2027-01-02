@@ -287,13 +287,6 @@ fn originals_only_restore_rejects_different_cache_root_before_maintenance() {
         assert!(err.to_string().contains("managed image root"), "{err}");
         assert!(!state.db.is_closed());
         assert!(!restart);
-        // Earlier v1 archives lack root metadata. Check the restored references
-        // in the rollback window, without rejecting ordinary media-side files.
-        assert!(
-            artwork::verify(&state.config, &data, paths())
-                .await
-                .is_err()
-        );
         let external = BackupImagePaths {
             originals: vec!["/media/films/images/poster.jpg".into()],
             chapters: vec![],
@@ -511,7 +504,7 @@ fn download_and_restore_reject_unlisted_symlinks_and_directories() {
     std::fs::create_dir_all(backups.join("dir.tar.gz")).unwrap();
     std::os::unix::fs::symlink(&foreign, backups.join("link.tar.gz")).unwrap();
     let archive = backups.join("file.tar.gz");
-    write_archive_with_file(&archive, "data/images/file.png");
+    write_archive_with_file(&archive, "data/cache/file.png");
     test_runtime().block_on(async {
         let mut context = crate::runtime::tests::test_state().backups(Default::default(), None);
         context.config = Arc::new(test_config(root));
@@ -534,7 +527,7 @@ fn download_and_restore_reject_unlisted_symlinks_and_directories() {
         let staging = root.join("extracted");
         extract_archive(file, &staging).await.unwrap();
         assert_eq!(
-            tokio::fs::read(staging.join("data/images/file.png"))
+            tokio::fs::read(staging.join("data/cache/file.png"))
                 .await
                 .unwrap(),
             b"image"
@@ -711,7 +704,6 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
     let target = test_config(&dir.path().join("target"));
     write_fixture(&source.config_dir.join("server-id"), b"new server");
     write_fixture(&source.cache_dir.join("poster.jpg"), b"poster");
-    write_fixture(&source.data_dir.join("images/avatar.jpg"), b"avatar");
     write_fixture(&source.data_dir.join("subtitles/42/sub.srt"), b"archived");
     let live = target.data_dir.join("subtitles/42/sub.srt");
     write_fixture(&live, b"previous");
@@ -763,46 +755,6 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
             .block_on(artwork::verify(&target, &sub_data, sub_paths()))
             .is_err()
     );
-    // Legacy untagged external subtitle under `<data_dir>/subtitles/<id>/...` is
-    // inventoried and fails closed on mismatched roots, while ordinary sibling
-    // sidecars are ignored and do not require `managed_subtitle_root`.
-    let legacy_untagged = || BackupImagePaths {
-        originals: vec![],
-        chapters: vec![],
-        managed_subtitles: vec![
-            emby_db::repo::images::BackupSubtitleStream {
-                version_id: 42,
-                managed: false,
-                path: Some(sub_path.display().to_string()),
-            },
-            emby_db::repo::images::BackupSubtitleStream {
-                version_id: 42,
-                managed: false,
-                path: Some("/media/movies/Film.en.srt".into()),
-            },
-        ],
-    };
-    assert!(legacy_untagged().has_managed_subtitles(&source.data_dir.join("subtitles")));
-    assert!(
-        !BackupImagePaths {
-            originals: vec![],
-            chapters: vec![],
-            managed_subtitles: vec![emby_db::repo::images::BackupSubtitleStream {
-                version_id: 42,
-                managed: false,
-                path: Some("/media/movies/Film.en.srt".into()),
-            }],
-        }
-        .has_managed_subtitles(&source.data_dir.join("subtitles"))
-    );
-    runtime
-        .block_on(artwork::verify(&source, &sub_data, legacy_untagged()))
-        .unwrap();
-    assert!(
-        runtime
-            .block_on(artwork::verify(&target, &sub_data, legacy_untagged()))
-            .is_err()
-    );
     // Explicitly managed stream with missing/null/non-string Path fails closed.
     let corrupt_managed = BackupImagePaths {
         originals: vec![],
@@ -828,7 +780,6 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
     assert!(!target.data_dir.join("subtitles/42/old.srt").exists());
     assert!(target.config_dir.join("server-id").exists());
     assert!(target.cache_dir.join("poster.jpg").exists());
-    assert!(target.data_dir.join("images/avatar.jpg").exists());
 
     assert_eq!(
         std::fs::read(fonts.join("new.ttf")).unwrap(),
@@ -848,7 +799,6 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
     assert!(!fonts.join("new.ttf").exists());
     assert!(!target.config_dir.exists());
     assert!(!target.cache_dir.exists());
-    assert!(!target.data_dir.join("images").exists());
 }
 
 fn write_fixture(path: &Path, bytes: &[u8]) {
@@ -917,89 +867,6 @@ fn fresh_install_restores_subtitles_and_rollback_removes_new_directory() {
     assert_eq!(std::fs::read(live.join("42/sub.srt")).unwrap(), b"archived");
     runtime.block_on(point.rollback_directories()).unwrap();
     assert!(!live.exists());
-}
-
-#[test]
-fn legacy_v1_omitted_trees_restore_and_roll_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let archive = dir.path().join("legacy.tar.gz");
-    // No directory headers, just the original manifest, dump and one file.
-    write_archive_with_file(&archive, "data/config/server-id");
-    let staging = dir.path().join("extracted");
-    let target = test_config(&dir.path().join("live"));
-    let stale = target.data_dir.join("images/stale.jpg");
-    let subtitle = target.data_dir.join("subtitles/42/sub.srt");
-    write_fixture(&stale, b"old");
-    write_fixture(&subtitle, b"keep");
-    let font = target.data_dir.join("fonts/original.ttf");
-    write_fixture(&font, b"keep font");
-
-    let runtime = test_runtime();
-    runtime.block_on(inspect_archive(&archive)).unwrap();
-    let file = runtime.block_on(open_archive_file(&archive)).unwrap();
-    runtime.block_on(extract_archive(file, &staging)).unwrap();
-    runtime
-        .block_on(validate_and_sync_staging(&staging))
-        .unwrap();
-    let data = staging.join("data");
-    for name in ["images", "cache", "subtitles", "fonts"] {
-        assert!(!data.join(name).exists());
-    }
-    let mut point = runtime.block_on(RestorePoint::create(dir.path())).unwrap();
-    runtime
-        .block_on(point.replace_directories(&target, &data))
-        .unwrap();
-    assert_eq!(
-        std::fs::read(target.config_dir.join("server-id")).unwrap(),
-        b"image"
-    );
-    assert!(target.cache_dir.is_dir());
-    assert!(target.data_dir.join("images").is_dir());
-    assert!(!stale.exists());
-    assert_eq!(std::fs::read(&font).unwrap(), b"keep font");
-    assert_eq!(std::fs::read(&subtitle).unwrap(), b"keep");
-    runtime.block_on(point.rollback_directories()).unwrap();
-    assert_eq!(std::fs::read(&stale).unwrap(), b"old");
-    assert_eq!(std::fs::read(&subtitle).unwrap(), b"keep");
-    assert!(!target.config_dir.exists());
-    assert!(!target.cache_dir.exists());
-}
-
-#[test]
-fn omitted_subtitles_preserve_live_subtitles_and_explicit_empty_dirs_clear_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = test_config(&dir.path().join("source"));
-    let target = test_config(&dir.path().join("target"));
-    write_fixture(&source.config_dir.join("server-id"), b"legacy");
-    let live = target.data_dir.join("subtitles/42/sub.srt");
-    write_fixture(&live, b"keep");
-    let old = target.cache_dir.join("old");
-    write_fixture(&old, b"old");
-
-    let runtime = test_runtime();
-    let data = runtime.block_on(round_trip_archive(
-        dir.path(),
-        &source,
-        BackupImagePaths::default(),
-    ));
-    assert!(!data.join("subtitles").exists());
-    assert!(data.join("cache").is_dir());
-    assert!(data.join("images").is_dir());
-    let mut point = runtime.block_on(RestorePoint::create(dir.path())).unwrap();
-    runtime
-        .block_on(point.replace_directories(&target, &data))
-        .unwrap();
-    assert_eq!(
-        std::fs::read(target.config_dir.join("server-id")).unwrap(),
-        b"legacy"
-    );
-    assert!(!old.exists());
-    assert!(target.cache_dir.is_dir());
-    assert!(!point.root.join("subtitles").exists());
-    assert_eq!(std::fs::read(&live).unwrap(), b"keep");
-    runtime.block_on(point.rollback_directories()).unwrap();
-    assert!(old.exists());
-    assert_eq!(std::fs::read(&live).unwrap(), b"keep");
 }
 
 #[test]
@@ -2106,12 +1973,15 @@ async fn restore_directory_sync_failure_is_visible_and_keeps_recovery_material()
     let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
     state.config = Arc::new(test_config(root.path()));
     let dir = ensure_backup_directory(&state).await?;
-    let point = RestorePoint::create(&dir).await?;
-    assert!(point.begin_with(&state, fail).await.is_err());
+    let mut point = RestorePoint::create(&dir).await?;
+    point.durability = RestoreDurability::with_sync_hook(fail);
+    assert!(point.begin_restore(&state).await.is_err());
     assert!(check_interrupted_restore(&state.config).await.is_err());
     tokio::fs::remove_file(dir.join(".restore-in-progress")).await?;
+    point.durability = RestoreDurability::default();
     let window = point.begin_restore(&state).await?;
-    assert!(window.finish_with(fail).await.is_err());
+    point.durability = RestoreDurability::with_sync_hook(fail);
+    assert!(window.finish(&point).await.is_err());
     assert!(check_interrupted_restore(&state.config).await.is_err());
     assert_eq!(
         tokio::fs::read(dir.join(".restore-in-progress")).await?,
@@ -2295,17 +2165,13 @@ async fn published_marker_or_post_mutation_restore_retains_recovery_point()
     let dir = ensure_backup_directory(&state).await?;
 
     // 1. If `begin_restore` fails after publishing `.restore-in-progress`, keep `point.root`.
-    let published_point = RestorePoint::create(&dir).await?;
+    let mut published_point = RestorePoint::create(&dir).await?;
+    published_point.durability = RestoreDurability::with_sync_hook(fail_sync);
     let mut restart = true;
     assert!(
-        begin_restore_or_cleanup_with(
-            &state,
-            &published_point,
-            &mut restart,
-            published_point.begin_with(&state, fail_sync),
-        )
-        .await
-        .is_err()
+        begin_restore_or_cleanup(&state, &published_point, &mut restart)
+            .await
+            .is_err()
     );
     assert!(!restart);
     assert!(check_interrupted_restore(&state.config).await.is_err());
@@ -2313,16 +2179,17 @@ async fn published_marker_or_post_mutation_restore_retains_recovery_point()
     tokio::fs::remove_file(dir.join(".restore-in-progress")).await?;
 
     // 2. If `window.finish` fails on `BeforeMutation`, marker stays and `point.root` is kept.
-    let finish_fail_point = RestorePoint::create(&dir).await?;
+    let mut finish_fail_point = RestorePoint::create(&dir).await?;
     let window = begin_restore_or_cleanup(&state, &finish_fail_point, &mut restart).await?;
+    finish_fail_point.durability = RestoreDurability::with_sync_hook(fail_sync);
     restart = false;
     assert!(
-        settle_restore_window_with(
+        settle_restore_window(
+            window,
             &finish_fail_point,
             &mut restart,
             true,
             Err(AppError::ServiceUnavailable("busy".into())),
-            window.finish_with(fail_sync),
         )
         .await
         .is_err()

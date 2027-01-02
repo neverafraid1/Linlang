@@ -1,5 +1,5 @@
-//! Keep the v1 archive layout. Only the database owns the list of required
-//! cache files. Original media-side artwork stays at its external location.
+//! Only the database owns the list of required cache files and managed
+//! subtitles. Original media-side artwork stays at its external location.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, io::Read};
@@ -10,11 +10,10 @@ pub(super) async fn verify(
     paths: BackupImagePaths,
 ) -> AppResult<()> {
     let cache = config.cache_dir.clone();
-    let legacy = config.data_dir.join("images");
     let subtitles = config.data_dir.join("subtitles");
     let data = data.to_owned();
     tokio::task::spawn_blocking(move || {
-        let selected = managed_files(&cache, &legacy, &subtitles, paths)?;
+        let selected = managed_files(&cache, &subtitles, paths)?;
         for relative in selected {
             let file = open_regular(&data, &relative)?;
             // runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
@@ -36,7 +35,6 @@ pub(super) async fn verify(
 
 pub(super) fn managed_files(
     cache: &Path,
-    legacy: &Path,
     subtitles: &Path,
     paths: BackupImagePaths,
 ) -> AppResult<BTreeSet<PathBuf>> {
@@ -56,16 +54,6 @@ pub(super) fn managed_files(
                 )));
             }
             files.insert(Path::new("cache").join(relative));
-        } else if let Ok(relative) = path.strip_prefix(legacy) {
-            files.insert(Path::new("images").join(checked_path(relative)?));
-        } else if is_managed_blob(path) {
-            // Old v1 manifests did not record the cache root. A recognizable
-            // blob outside it cannot be treated as an external media sidecar.
-            return Err(AppError::ValidationError(format!(
-                "Managed image {} is outside the configured cache root {}",
-                path.display(),
-                cache.display()
-            )));
         }
     }
     for (id, path) in paths.chapters {
@@ -80,71 +68,29 @@ pub(super) fn managed_files(
         files.insert(Path::new("cache").join(checked_path(relative)?));
     }
     for entry in paths.managed_subtitles {
+        if !entry.managed {
+            continue;
+        }
         let id = entry.version_id;
         let expected_dir = PathBuf::from(id.to_string());
-        if entry.managed {
-            let raw_path = entry.path.as_deref().ok_or_else(|| {
+        let raw_path = entry.path.as_deref().ok_or_else(|| {
+            AppError::ValidationError(format!(
+                "Managed subtitle stream for version {id} is missing a valid path"
+            ))
+        })?;
+        let relative = Path::new(raw_path)
+            .strip_prefix(subtitles)
+            .ok()
+            .filter(|p| p.parent() == Some(expected_dir.as_path()))
+            .ok_or_else(|| {
                 AppError::ValidationError(format!(
-                    "Managed subtitle stream for version {id} is missing a valid path"
+                    "Managed subtitle path for version {id} is outside the configured subtitle root {}",
+                    subtitles.display()
                 ))
             })?;
-            let relative = Path::new(raw_path)
-                .strip_prefix(subtitles)
-                .ok()
-                .filter(|p| p.parent() == Some(expected_dir.as_path()))
-                .ok_or_else(|| {
-                    AppError::ValidationError(format!(
-                        "Managed subtitle path for version {id} is outside the configured subtitle root {}",
-                        subtitles.display()
-                    ))
-                })?;
-            files.insert(Path::new("subtitles").join(checked_path(relative)?));
-            continue;
-        }
-        let Some(raw_path) = entry.path.as_deref() else {
-            continue;
-        };
-        let path = Path::new(raw_path);
-        if let Ok(relative) = path.strip_prefix(subtitles) {
-            let relative = checked_path(relative)?;
-            if relative.parent() != Some(expected_dir.as_path()) {
-                return Err(AppError::ValidationError(format!(
-                    "Managed subtitle path for version {id} is outside its version directory in {}",
-                    subtitles.display()
-                )));
-            }
-            files.insert(Path::new("subtitles").join(relative));
-        } else if is_legacy_managed_subtitle_path(path, id) {
-            // Legacy untagged managed subtitles stored under another data_dir
-            // cannot be silently treated as external media sidecars.
-            return Err(AppError::ValidationError(format!(
-                "Managed subtitle {} for version {id} is outside the configured subtitle root {}",
-                path.display(),
-                subtitles.display()
-            )));
-        }
+        files.insert(Path::new("subtitles").join(checked_path(relative)?));
     }
     Ok(files)
-}
-
-fn is_legacy_managed_subtitle_path(path: &Path, version_id: i64) -> bool {
-    let expected_parent = Path::new("subtitles").join(version_id.to_string());
-    path.file_name().is_some()
-        && path
-            .parent()
-            .is_some_and(|dir| dir.ends_with(&expected_parent))
-}
-
-fn is_managed_blob(path: &Path) -> bool {
-    let Some(hash) = path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    hash.len() == 64
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && path.extension().is_some_and(|ext| !ext.is_empty())
-        && path
-            .parent()
-            .is_some_and(|dir| dir.ends_with(Path::new("images/blobs").join(&hash[..2])))
 }
 
 fn checked_path(path: &Path) -> AppResult<&Path> {

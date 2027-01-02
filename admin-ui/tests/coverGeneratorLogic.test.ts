@@ -1,5 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import type {
+  CoverFontInfoDto,
+  CoverGeneratorConfigResponse,
+  CoverTargetConfigDto,
+  CoverTargetSummaryDto,
+} from '../src/api.js'
 import {
   buildPreviewPayload,
   saveCoverConfig,
@@ -27,10 +33,6 @@ import {
   TYPING_PREVIEW_DEBOUNCE_MS,
   validateFontFile,
   validateHexColor,
-  type CoverFontInfo,
-  type CoverGeneratorConfigResponse,
-  type CoverTargetConfigDto,
-  type CoverTargetSummaryDto,
 } from '../src/pages/coverGeneratorLogic.js'
 
 function makeTargetConfig(overrides: Partial<CoverTargetConfigDto> = {}): CoverTargetConfigDto {
@@ -597,7 +599,7 @@ test('groupCoverTargets, font option helpers, and batch result summary format cl
   assert.deepEqual(grouped.virtualLibraries.map(item => item.TargetKey), ['library:2'])
   assert.deepEqual(grouped.collections.map(item => item.TargetKey), ['collection:3'])
 
-  const fonts: CoverFontInfo[] = makeGlobalConfig().Fonts
+  const fonts: CoverFontInfoDto[] = makeGlobalConfig().Fonts
   assert.deepEqual(
     getChineseFontOptions(fonts).map(font => font.Id),
     ['smiley_sans', 'lxgw_wenkai', 'source_han_serif', 'custom_brand'],
@@ -727,9 +729,9 @@ test('a lost cover save reply is reconciled against the actual patch before cont
     getConfig: async () => config,
   }
   const key = config.Targets[0].TargetKey
-  assert.equal(await saveCoverConfig(adapter, { Targets: { [key]: { Subtitle: null } } }), config)
+  assert.equal(await saveCoverConfig({ Targets: { [key]: { Subtitle: null } } }, adapter), config)
   assert.equal(attempts, 1)
-  await assert.rejects(saveCoverConfig(adapter, { Targets: { [key]: { Subtitle: 'different' } } }), /不一致/)
+  await assert.rejects(saveCoverConfig({ Targets: { [key]: { Subtitle: 'different' } } }, adapter), /不一致/)
   assert.equal(attempts, 2)
 })
 

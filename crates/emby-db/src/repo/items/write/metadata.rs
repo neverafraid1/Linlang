@@ -72,21 +72,6 @@ impl MediaItemUpdate {
         update_metadata_with_status(&orm_db(pool), id, self, MetadataSource::Background).await
     }
 
-    /// A title lookup must supply a trusted replacement before we may reset
-    /// the old presentation. Both changes commit together.
-    pub async fn bind_scraped(
-        &self,
-        pool: &PgPool,
-        id: i64,
-        force_title_search: bool,
-    ) -> DbResult<MigrationWrite> {
-        if !force_title_search {
-            return self.apply_unlocked(pool, id).await;
-        }
-        validate_title_search_provider_ids(self.provider_ids.as_ref())?;
-        update_metadata_with_status(&orm_db(pool), id, self, MetadataSource::TitleSearch).await
-    }
-
     /// Bind a scraped identity only while the version's entity ID, normalized
     /// provider IDs, hierarchy coordinates, parent bindings, and lock state
     /// still match `observed`. Returns `Ok(None)` without mutating anything on
@@ -142,68 +127,9 @@ impl MediaItemUpdate {
             expected_target_entity_id,
             incoming_provider_ids,
             expected_episode_coords,
-            Some(observed),
+            observed,
         )
         .await
-    }
-
-    /// Store the imported file facts with their metadata, after resolving
-    /// ownership. Only physical versions can carry technical media fields.
-    pub async fn apply_imported(
-        &self,
-        pool: &PgPool,
-        id: i64,
-        media: Option<&ProbedMediaFields>,
-        chapters: Option<&JsonValue>,
-        hierarchy: bool,
-    ) -> DbResult<MigrationWrite> {
-        // Compatibility callers only supply a version. Capture its identity
-        // now and use the same locked writer as the page-based importer.
-        use super::super::{MediaItemFields, MigrationTargetRow, get_by_id_projected};
-        let row = get_by_id_projected(
-            pool,
-            id,
-            MediaItemFields {
-                images: false,
-                provider_ids: true,
-                locked_fields: true,
-                ..MediaItemFields::BASIC
-            },
-        )
-        .await?
-        .ok_or_else(|| DbError::Conflict("Import target disappeared".into()))?;
-        let observed = ObservedScrapeIdentity::from_row(&row)?;
-        let physical = if hierarchy {
-            None
-        } else {
-            Some(MigrationTargetRow {
-                id,
-                entity_id: row.entity_id,
-                library_id: row.library_id,
-                path: row
-                    .path
-                    .ok_or_else(|| DbError::Conflict("Missing physical path".into()))?,
-                physical: !row.is_folder,
-                item_type: row.r#type,
-                parent_id: row.parent_id,
-                series_id: row.series_id,
-                season_id: row.season_id,
-            })
-        };
-        Ok(self
-            .apply_imported_checked(
-                pool,
-                MigrationMetadata {
-                    observed: &observed,
-                    physical: physical.as_ref(),
-                    media,
-                    chapters,
-                    number: None,
-                    credits: &[],
-                },
-            )
-            .await?
-            .write)
     }
 
     pub async fn apply_imported_checked(
@@ -344,23 +270,6 @@ impl MediaItemUpdate {
             extra.retain(|key, _| key == "LinlangEmbyImport" || !locked(key));
         }
         self.locked_fields = merged_lock_fields(local, incoming);
-    }
-
-    /// The final scrape patch was computed from this entity's field locks.
-    /// Discard it if a concurrent edit changed the entity or its lock set.
-    pub async fn apply_scraped(
-        &self,
-        pool: &PgPool,
-        observed: &crate::models::MediaItemRow,
-    ) -> DbResult<MigrationWrite> {
-        let entity_id = observed.entity_id;
-        let version_id = observed.id;
-        let snapshot = ObservedScrapeIdentity::from_row(observed)?;
-        Ok(self
-            .apply_scraped_if_unchanged(pool, &snapshot)
-            .await?
-            .map(|outcome| outcome.write)
-            .unwrap_or_else(|| MigrationWrite::preserved(version_id, entity_id)))
     }
 
     /// Apply the final scrape patch only while the version's entity,
@@ -512,7 +421,7 @@ async fn write_version_fields(
     if let Some(media) = imported.and_then(|input| input.media)
         && !protect_media
     {
-        streams::set_media_info(tx, id, &mut update, media, None).await?;
+        streams::set_imported_media_info(tx, id, &mut update, media).await?;
     } else if let Some(ticks) = runtime
         && !protect_media
     {
@@ -1146,23 +1055,7 @@ pub struct ManualIdentificationOutcome {
 /// verifies the source has neither item nor field locks, resets it (+ unlocked Series
 /// descendants & `remote_episode_catalog` when identifying a Series), binds or
 /// redirects onto the newly chosen `provider_ids`, and synchronizes
-/// `user_data_key` without leaking old source state.
-///
-/// Returns `Ok(None)` if the source entity is locked (no changes committed);
-/// otherwise returns `Ok(Some((canonical_version_id, unlocked_descendant_ids)))`.
-pub async fn apply_manual_identification(
-    pool: &PgPool,
-    id: i64,
-    provider_ids: &JsonValue,
-) -> DbResult<Option<(i64, Vec<i64>)>> {
-    Ok(
-        apply_manual_identification_with_transfer(pool, id, provider_ids)
-            .await?
-            .map(|outcome| (outcome.version_id, outcome.unlocked_descendant_ids)),
-    )
-}
-
-/// Return the queue movement committed in the same transaction as the redirect.
+/// `user_data_key` and transferred scrape queue state without leaking old source state.
 pub async fn apply_manual_identification_with_transfer(
     pool: &PgPool,
     id: i64,
@@ -1242,18 +1135,6 @@ pub async fn apply_manual_identification_with_transfer(
     Err(DbError::InternalError(
         "Canonical entity target changed repeatedly while applying manual identification".into(),
     ))
-}
-
-/// Explicitly forget the presentation's identity. A title lookup uses
-/// `bind_scraped` instead so its reset and binding commit together.
-pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> DbResult<bool> {
-    let reset = MediaItemUpdate {
-        provider_ids: Some(serde_json::json!({})),
-        ..Default::default()
-    };
-    let result =
-        update_metadata_with_status(&orm_db(pool), id, &reset, MetadataSource::TitleSearch).await?;
-    Ok(!result.preserved_locked_target)
 }
 
 #[cfg(test)]

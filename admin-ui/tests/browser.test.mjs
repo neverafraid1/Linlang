@@ -33,8 +33,12 @@ async function openPage(t, path, respond, socket = () => {}, virtualTime = false
   page.on('pageerror', error => errors.push(error.message))
   await page.addInitScript(() => {
     if (location.pathname === '/web/') return
-    localStorage.setItem('userId', 'admin')
-    localStorage.setItem('token', 'browser-test')
+    localStorage.setItem('linlang-auth', JSON.stringify({
+      token: 'browser-test',
+      userId: 'admin',
+      serverId: 'server',
+      epoch: '1',
+    }))
   })
   await page.routeWebSocket('**/*', socket)
   await page.route('**/*', async route => {
@@ -415,7 +419,7 @@ test('key 301 is accessible and a permission failure clears all key actions with
   await page.getByRole('dialog').getByRole('button', { name: '撤销', exact: true }).click()
   await page.getByText('权限已变化，请重新验证后再访问密钥').waitFor()
   assert.equal(await page.getByTitle('复制').count(), 0)
-  assert.equal(await page.evaluate(() => localStorage.getItem('token')), 'browser-test')
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('linlang-auth')).token), 'browser-test')
   assert.equal(path, '/Auth/Keys/301')
 })
 
@@ -450,12 +454,16 @@ test('changing the account in another tab discards the old editor and identity',
   await other.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<p>second tab</p>' }))
   await other.goto(origin + '/other')
   await other.evaluate(() => {
-    localStorage.setItem('token', 'replacement')
-    localStorage.setItem('userId', 'second')
+    localStorage.setItem('linlang-auth', JSON.stringify({
+      token: 'replacement',
+      userId: 'second',
+      serverId: 'server',
+      epoch: '2',
+    }))
   })
   await page.getByText('fresh document').waitFor()
   assert.equal(await page.getByText('private-app').count(), 0)
-  assert.equal(await other.evaluate(() => localStorage.getItem('token')), 'replacement')
+  assert.equal(await other.evaluate(() => JSON.parse(localStorage.getItem('linlang-auth')).token), 'replacement')
   await other.close()
 })
 

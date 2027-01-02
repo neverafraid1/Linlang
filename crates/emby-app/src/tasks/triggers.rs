@@ -89,39 +89,13 @@ pub(super) fn runtime_budget(
     occurrence: ScheduledOccurrence,
 ) -> Result<Option<std::time::Duration>, String> {
     validate_triggers(triggers)?;
-    let entries = triggers.as_array().ok_or("Missing task triggers")?;
-    let trigger = if let Some(index) = occurrence.trigger_index {
-        Some(entries.get(index).ok_or("Missing occurrence trigger")?)
-    } else {
-        // Legacy timestamps have no stored origin. Prefer an exact UTC
-        // calendar match, then the shortest interval, then startup alone.
-        let before = occurrence
-            .due_at
-            .checked_sub_signed(Duration::microseconds(1))
-            .ok_or("Invalid scheduled occurrence")?;
-        let mut calendar = None;
-        for trigger in entries {
-            if matches!(
-                trigger["Type"].as_str(),
-                Some("DailyTrigger" | "WeeklyTrigger")
-            ) && next_trigger(trigger, before)?
-                .is_some_and(|at| at.timestamp_micros() == occurrence.due_at.timestamp_micros())
-            {
-                calendar = Some(trigger);
-                break;
-            }
-        }
-        calendar
-            .or_else(|| {
-                entries
-                    .iter()
-                    .filter(|t| t["Type"] == "IntervalTrigger")
-                    .min_by_key(|t| t["IntervalTicks"].as_i64())
-            })
-            .or_else(|| entries.first())
+    let Some(index) = occurrence.trigger_index else {
+        return Ok(None);
     };
-    Ok(trigger
-        .and_then(|t| t["MaxRuntimeTicks"].as_u64())
+    let entries = triggers.as_array().ok_or("Missing task triggers")?;
+    let trigger = entries.get(index).ok_or("Missing occurrence trigger")?;
+    Ok(trigger["MaxRuntimeTicks"]
+        .as_u64()
         .map(|ticks| std::time::Duration::from_nanos(ticks * 100)))
 }
 
@@ -302,6 +276,17 @@ mod tests {
                 Some(std::time::Duration::from_nanos(nanos))
             );
         }
+        assert_eq!(
+            runtime_budget(
+                &schedule,
+                ScheduledOccurrence {
+                    due_at: DateTime::UNIX_EPOCH,
+                    trigger_index: None,
+                },
+            )
+            .map_err(anyhow::Error::msg)?,
+            None
+        );
         Ok(())
     }
 

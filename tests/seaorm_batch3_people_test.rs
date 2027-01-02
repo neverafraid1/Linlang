@@ -304,18 +304,20 @@ async fn check_superseded_person_refresh(
     assert_eq!(row.name, claimed.name);
     assert_eq!(row.provider_ids, claimed.provider_ids);
     // A completed import also invalidates the outstanding remote response.
-    people::complete_metadata_refresh(
+    people::import_profile(
         pool,
-        &first.identity_key,
-        "Imported",
-        Some("current"),
-        &json!({}),
-        &empty,
-        None,
-        &empty,
-        None,
-        None,
-        None,
+        &row,
+        PersonMetadataRefresh {
+            name: "Imported",
+            overview: Some("current"),
+            provider_ids: &json!({}),
+            external_urls: &empty,
+            premiere_date: None,
+            production_locations: &empty,
+            image_url: None,
+            image_path: None,
+            primary_image_tag: None,
+        },
     )
     .await?;
     people::complete_claimed_metadata_refresh(pool, &retry[0], late()).await?;
@@ -596,7 +598,25 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         tag_blocking_mode_inclusive: true,
         ..policy
     };
-    let included = people::list_in_libraries(&pool, None, inclusive).await?;
+    let all_libraries: Vec<i64> = sqlx::query_scalar("SELECT id FROM libraries ORDER BY id")
+        .fetch_all(&pool)
+        .await?;
+    let (included, _) = people::people_page(
+        &pool,
+        &all_libraries,
+        inclusive,
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        0,
+        100,
+        false,
+        None,
+    )
+    .await?;
     assert_eq!(keys(&included), ["alice-1", "beta", "li"]);
     assert!(
         people::get_by_id_in_libraries(&pool, fast[0].id, &[a], unrestricted)
@@ -616,7 +636,20 @@ async fn check_reads(pool: PgPool) -> Result<()> {
             .is_none()
     );
     let ids = rows.iter().map(|r| r.id).collect::<Vec<_>>();
-    let visible_ids = people::get_by_ids_in_libraries(&pool, &ids, libraries, policy).await?;
+    let mut visible_ids = people::filtered_people_page(
+        &pool,
+        libraries,
+        policy,
+        &emby_db::repo::items::ItemQuery {
+            ids: Some(ids.clone()),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .await?
+    .items;
+    visible_ids.sort_by_key(|p| p.id);
     for id in &ids {
         assert_eq!(
             people::has_visible_credit(&pool, *id, libraries, policy).await?,

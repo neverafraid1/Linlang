@@ -12,7 +12,4 @@ pub mod scraper;
 pub mod search;
 pub mod settings;
 
-pub use catch_up::LibraryCatchUpContext;
-pub use execution::SingleScrapeDisposition;
 pub use queue::LibraryScrapePlan;
-pub use scraper::json_has_locked_field;

@@ -251,7 +251,14 @@ fn missing_production_year_is_not_projected_as_zero() {
         name: Some("No date".into()),
         ..Default::default()
     };
-    let projected = project_item_dto(item, ItemProjection::Browse, Some("ProductionYear"), None);
+    let projected = project_item_dto_with_image_options(
+        item,
+        ItemProjection::Browse,
+        Some("ProductionYear"),
+        None,
+        None,
+        None,
+    );
     assert!(projected.get("ProductionYear").is_none());
 }
 

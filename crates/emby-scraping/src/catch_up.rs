@@ -99,71 +99,15 @@ struct CatchUpWorkItem {
     context: Arc<LibraryCatchUpContext>,
 }
 
-#[derive(Clone)]
-enum CatchUpTaskScope {
-    Key(Arc<str>),
-    Run(Arc<tasks::ClaimedTaskRun>),
-}
-
-impl CatchUpTaskScope {
-    fn log_key(&self) -> &str {
-        match self {
-            Self::Key(key) => key,
-            Self::Run(run) => &run.key,
-        }
-    }
-
-    async fn is_cancelling(&self, pool: &emby_db::PgPool) -> emby_db::DbResult<bool> {
-        match self {
-            Self::Key(key) => tasks::is_cancelling(pool, key).await,
-            Self::Run(run) => tasks::is_run_cancelling_or_superseded(pool, run).await,
-        }
-    }
-
-    async fn set_progress(&self, pool: &emby_db::PgPool, progress: f32) -> emby_db::DbResult<()> {
-        match self {
-            Self::Key(key) => tasks::set_progress_by_key(pool, key, progress).await,
-            Self::Run(run) => tasks::set_progress_for_run(pool, run, progress).await,
-        }
-    }
-}
-
-/// Run the built-in `RefreshRecentEpisodes` task across enabled TV libraries.
-pub async fn refresh_recent_episodes(
-    service: &ScrapeService,
-    task_key: &str,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    refresh_recent_episodes_scoped(
-        service,
-        CatchUpTaskScope::Key(Arc::from(task_key)),
-        cancel_rx,
-    )
-    .await
-}
-
 /// Run `RefreshRecentEpisodes` scoped to a specific [`tasks::ClaimedTaskRun`] so
 /// a superseded task generation cannot clobber a newer run's progress or state.
-pub async fn refresh_recent_episodes_for_run(
+pub async fn refresh_recent_episodes(
     service: &ScrapeService,
-    run: &tasks::ClaimedTaskRun,
+    task_run: &emby_db::repo::tasks::ClaimedTaskRun,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    refresh_recent_episodes_scoped(
-        service,
-        CatchUpTaskScope::Run(Arc::new(run.clone())),
-        cancel_rx,
-    )
-    .await
-}
-
-async fn refresh_recent_episodes_scoped(
-    service: &ScrapeService,
-    task_scope: CatchUpTaskScope,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    if task_scope.is_cancelling(&service.db).await? {
-        return Ok(());
+) -> anyhow::Result<usize> {
+    if tasks::is_run_cancelling_or_superseded(&service.db, task_run).await? {
+        return Ok(0);
     }
 
     let rt = service.hooks.settings().await;
@@ -178,7 +122,7 @@ async fn refresh_recent_episodes_scoped(
 
     for lib in all_libraries {
         if *cancel_rx.borrow() {
-            return Ok(());
+            return Ok(0);
         }
         if lib.is_virtual() || !lib.r#type.eq_ignore_ascii_case("tvshows") {
             continue;
@@ -228,7 +172,7 @@ async fn refresh_recent_episodes_scoped(
     }
 
     if *cancel_rx.borrow() {
-        return Ok(());
+        return Ok(0);
     }
     let total = work.len();
     if total == 0 {
@@ -236,8 +180,8 @@ async fn refresh_recent_episodes_scoped(
             inspected,
             lookback_days, "Catch-up episode refresh found no incomplete recent episodes"
         );
-        task_scope.set_progress(&service.db, 100.0).await?;
-        return Ok(());
+        tasks::set_progress_for_run(&service.db, task_run, 100.0).await?;
+        return Ok(0);
     }
 
     info!(
@@ -250,7 +194,7 @@ async fn refresh_recent_episodes_scoped(
 
     refresh_queued_episodes(
         service,
-        task_scope,
+        task_run,
         work,
         inspected,
         concurrency,
@@ -318,15 +262,15 @@ async fn collect_library_catch_up_work(
 
 async fn refresh_queued_episodes(
     service: &ScrapeService,
-    task_scope: CatchUpTaskScope,
+    task_run: &tasks::ClaimedTaskRun,
     work: Vec<CatchUpWorkItem>,
     inspected: usize,
     concurrency: usize,
     proxy_url: Option<String>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<usize> {
     if *cancel_rx.borrow() {
-        return Ok(());
+        return Ok(0);
     }
     let total = work.len();
     let completed = Arc::new(AtomicUsize::new(0));
@@ -351,7 +295,6 @@ async fn refresh_queued_episodes(
             let skipped_locked = Arc::clone(&skipped_locked);
             let failed = Arc::clone(&failed);
             let progress_throttle = &progress_throttle;
-            let task_scope = task_scope.clone();
             async move {
                 if *cancel_rx.borrow() {
                     return;
@@ -404,9 +347,9 @@ async fn refresh_queued_episodes(
                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                 let pct = (((done as f64 / total as f64) * 100.0).min(100.0)) as f32;
                 if progress_throttle.should_report(pct, done == total)
-                    && let Err(error) = task_scope.set_progress(&pool, pct).await
+                    && let Err(error) = tasks::set_progress_for_run(&pool, task_run, pct).await
                 {
-                    warn!(task_key = %task_scope.log_key(), %error, "Failed to update catch-up task progress");
+                    warn!(task_key = %task_run.key, %error, "Failed to update catch-up task progress");
                 }
             }
         })
@@ -431,13 +374,13 @@ async fn refresh_queued_episodes(
         "Catch-up episode metadata refresh complete"
     );
     if *cancel_rx.borrow() {
-        return Ok(());
+        return Ok(updated_count);
     }
     if failed_count > 0 && updated_count == 0 && no_match_count == 0 {
         bail!("Catch-up episode refresh failed for all {failed_count} attempted episodes");
     }
-    task_scope.set_progress(&service.db, 100.0).await?;
-    Ok(())
+    tasks::set_progress_for_run(&service.db, task_run, 100.0).await?;
+    Ok(updated_count)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use reqwest::{Client, header};
 use thiserror::Error;
 
@@ -325,11 +325,6 @@ impl FiniteResponse {
     }
 }
 
-/// Parse an HTTP/1-style trailer block (`grpc-status:0\r\ngrpc-message:...`).
-pub fn check_trailer_block(block: &str) -> Result<Option<GrpcStatus>, GrpcWebError> {
-    trailer_status(block, false)
-}
-
 fn trailer_status_bytes(
     raw: &[u8],
     saw_data_frame: bool,
@@ -420,12 +415,6 @@ pub struct FrameDecoder {
     saw_data_frame: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum DecodedFrame {
-    Data(Bytes),
-    Trailer(String),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorrowedFrame<'a> {
     Data(&'a [u8]),
@@ -491,15 +480,6 @@ impl FrameDecoder {
         let result = consume(frame);
         self.buf.advance(5 + length);
         result.map(Some)
-    }
-
-    pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>, GrpcWebError> {
-        self.consume_next_frame(|frame| match frame {
-            BorrowedFrame::Data(slice) => Ok(DecodedFrame::Data(Bytes::copy_from_slice(slice))),
-            BorrowedFrame::Trailer { raw, .. } => Ok(DecodedFrame::Trailer(
-                String::from_utf8_lossy(raw).into_owned(),
-            )),
-        })
     }
 
     pub fn has_trailing_bytes(&self) -> bool {
@@ -1105,7 +1085,7 @@ mod tests {
         // 3. Malformed frame flags remain permanent Framing error.
         let mut dec = FrameDecoder::new(1024);
         dec.push(&[0x42, 0, 0, 0, 0]);
-        let err3 = dec.next_frame().unwrap_err();
+        let err3 = dec.consume_next_frame(|_| Ok(())).unwrap_err();
         assert!(matches!(err3, GrpcWebError::Framing(_)) && !err3.is_transient());
     }
 
@@ -1204,15 +1184,29 @@ mod tests {
         let mut frames = Vec::new();
         for chunk in wire.chunks(2) {
             dec.push(chunk);
-            while let Some(frame) = dec.next_frame().unwrap() {
-                frames.push(frame);
-            }
+            while dec
+                .consume_next_frame(|frame| {
+                    match frame {
+                        BorrowedFrame::Data(bytes) => frames.push((false, bytes.to_vec())),
+                        BorrowedFrame::Trailer {
+                            raw,
+                            saw_data_frame,
+                        } => {
+                            assert!(saw_data_frame);
+                            frames.push((true, raw.to_vec()));
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .is_some()
+            {}
         }
         assert_eq!(
             frames,
             vec![
-                DecodedFrame::Data(Bytes::from_static(b"hello")),
-                DecodedFrame::Trailer("grpc-status:0\r\n".to_string()),
+                (false, b"hello".to_vec()),
+                (true, b"grpc-status:0\r\n".to_vec()),
             ]
         );
         assert!(!dec.has_trailing_bytes());
@@ -1224,7 +1218,7 @@ mod tests {
         bad_header[1..5].copy_from_slice(&(65u32).to_be_bytes());
         oversized.push(&bad_header);
         assert!(matches!(
-            oversized.next_frame(),
+            oversized.consume_next_frame(|_| Ok(())),
             Err(GrpcWebError::Framing(_))
         ));
 
@@ -1310,7 +1304,10 @@ mod tests {
             let mut dec = FrameDecoder::new(1024);
             dec.push(&raw);
             assert!(
-                matches!(dec.next_frame(), Err(GrpcWebError::Framing(_))),
+                matches!(
+                    dec.consume_next_frame(|_| Ok(())),
+                    Err(GrpcWebError::Framing(_))
+                ),
                 "invalid gRPC-Web flags 0x{:02x} must fail framing validation",
                 raw[0]
             );

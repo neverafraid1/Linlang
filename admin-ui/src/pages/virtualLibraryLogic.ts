@@ -1,13 +1,12 @@
 import { mediaId } from '../lib/urls.js'
 import type {
-  VirtualHdrFilter,
-  VirtualLibraryConfig,
-  VirtualLibraryMode,
-  VirtualLibraryTemplate,
-  VirtualOutputMode,
-  VirtualRandomPickEvery,
-  VirtualResolutionFilter,
-  VirtualWatchedFilter,
+  VirtualHdrFilterDto,
+  VirtualLibraryConfigDto,
+  VirtualLibraryModeDto,
+  VirtualOutputModeDto,
+  VirtualRandomPickEveryDto,
+  VirtualResolutionFilterDto,
+  VirtualWatchedFilterDto,
 } from '../api'
 
 export type VirtualCollectionType = 'movies' | 'tvshows' | 'mixed'
@@ -18,7 +17,7 @@ export const SMART_COLLECTION_TASTE_DISABLED_HINT =
 export const SMART_COLLECTION_WATCHED_DISABLED_HINT =
   '智能合集面向所有用户共享成员，不支持单用户已看/未看过滤'
 
-export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfig = {
+export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfigDto = {
   Mode: 'rules',
   SourceLibraryIds: [],
   Genres: [],
@@ -48,99 +47,20 @@ export const DEFAULT_VIRTUAL_LIBRARY_CONFIG: VirtualLibraryConfig = {
   ExternalListId: null,
 }
 
-export const FALLBACK_VIRTUAL_LIBRARY_TEMPLATES: VirtualLibraryTemplate[] = [
-  {
-    Id: 'taste_recommend',
-    Name: '猜你喜欢',
-    Description: '根据你近 90 天的观看与收藏偏好动态推荐未看影片与剧集',
-    CollectionType: 'mixed',
-    Config: {
-      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      Mode: 'taste_recommend',
-      WatchedFilter: 'unplayed',
-      TasteSeedDays: 90,
-      RandomPickEvery: 'day',
-      MaxItems: 20,
-      DefaultSortBy: 'CommunityRating',
-      DefaultSortOrder: 'Descending',
-    },
-  },
-  {
-    Id: 'short_high_rated_movies',
-    Name: '两小时内的高分电影',
-    Description: '75–120 分钟、8.0 分以上的未看精选电影，每日随机推荐 20 部',
-    CollectionType: 'movies',
-    Config: {
-      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      MinCommunityRating: 8.0,
-      MinRuntimeMinutes: 75,
-      MaxRuntimeMinutes: 120,
-      WatchedFilter: 'unplayed',
-      RandomPickEvery: 'day',
-      MaxItems: 20,
-      DefaultSortBy: 'CommunityRating',
-      DefaultSortOrder: 'Descending',
-    },
-  },
-  {
-    Id: 'recent_high_rated_series',
-    Name: '近年高分剧集',
-    Description: '2024 年及以后、8.0 分以上的未看高分剧集，每日随机推荐 20 部',
-    CollectionType: 'tvshows',
-    Config: {
-      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      MinYear: 2024,
-      MinCommunityRating: 8.0,
-      WatchedFilter: 'unplayed',
-      RandomPickEvery: 'day',
-      MaxItems: 20,
-      DefaultSortBy: 'CommunityRating',
-      DefaultSortOrder: 'Descending',
-    },
-  },
-  {
-    Id: 'uhd_dolby_vision',
-    Name: '4K 杜比视界',
-    Description: '聚合全库 4K 分辨率且带杜比视界视频轨的电影与剧集',
-    CollectionType: 'mixed',
-    Config: {
-      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      Resolution: '4k',
-      HdrMode: 'dolby_vision',
-      DefaultSortBy: 'DateCreated',
-      DefaultSortOrder: 'Descending',
-    },
-  },
-  {
-    Id: 'recent_unwatched',
-    Name: '最近入库未看',
-    Description: '近 30 天新入库且尚未观看的影片与剧集',
-    CollectionType: 'mixed',
-    Config: {
-      ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
-      AddedWithinDays: 30,
-      WatchedFilter: 'unplayed',
-      DefaultSortBy: 'DateCreated',
-      DefaultSortOrder: 'Descending',
-      MaxItems: 50,
-    },
-  },
-]
-
-export const VIRTUAL_RESOLUTION_OPTIONS: Array<{ value: VirtualResolutionFilter; label: string }> = [
+export const VIRTUAL_RESOLUTION_OPTIONS: Array<{ value: VirtualResolutionFilterDto; label: string }> = [
   { value: 'any', label: '不限' },
   { value: '4k', label: '4K' },
   { value: 'hd', label: 'HD' },
 ]
 
-export const VIRTUAL_HDR_OPTIONS: Array<{ value: VirtualHdrFilter; label: string }> = [
+export const VIRTUAL_HDR_OPTIONS: Array<{ value: VirtualHdrFilterDto; label: string }> = [
   { value: 'any', label: '不限' },
   { value: 'hdr', label: '任意 HDR' },
   { value: 'dolby_vision', label: '杜比视界' },
   { value: 'hdr10', label: 'HDR10' },
 ]
 
-export const VIRTUAL_WATCHED_OPTIONS: Array<{ value: VirtualWatchedFilter; label: string }> = [
+export const VIRTUAL_WATCHED_OPTIONS: Array<{ value: VirtualWatchedFilterDto; label: string }> = [
   { value: 'any', label: '全部' },
   { value: 'unplayed', label: '仅未看' },
   { value: 'played', label: '仅已看' },
@@ -161,15 +81,15 @@ export const VIRTUAL_SORT_ORDER_OPTIONS: Array<{ value: string; label: string }>
   { value: 'Ascending', label: '升序' },
 ]
 
-export const VIRTUAL_RANDOM_PICK_OPTIONS: Array<{ value: VirtualRandomPickEvery; label: string }> = [
+export const VIRTUAL_RANDOM_PICK_OPTIONS: Array<{ value: VirtualRandomPickEveryDto; label: string }> = [
   { value: 'none', label: '关闭' },
   { value: 'day', label: '每日固定随机' },
   { value: 'week', label: '每周固定随机' },
 ]
 
 export function normalizeVirtualLibraryConfig(
-  config?: Partial<VirtualLibraryConfig> | null,
-): VirtualLibraryConfig {
+  config?: Partial<VirtualLibraryConfigDto> | null,
+): VirtualLibraryConfigDto {
   return {
     ...DEFAULT_VIRTUAL_LIBRARY_CONFIG,
     ...(config ?? {}),
@@ -194,28 +114,14 @@ export function normalizeVirtualCollectionType(collectionType?: string | null): 
   return 'mixed'
 }
 
-export function normalizeVirtualOutputMode(outputMode?: string | null): VirtualOutputMode {
+export function normalizeVirtualOutputMode(outputMode?: string | null): VirtualOutputModeDto {
   return outputMode === 'collection' ? 'collection' : 'virtual_library'
 }
 
-export function virtualOutputModeLabel(outputMode?: VirtualOutputMode | string | null): string {
+export function virtualOutputModeLabel(outputMode?: VirtualOutputModeDto | string | null): string {
   return normalizeVirtualOutputMode(outputMode) === 'collection'
     ? '智能合集 (BoxSet)'
     : '虚拟媒体库'
-}
-
-export function parseCsvTokens(raw: string): string[] {
-  const seen = new Set<string>()
-  const result: string[] = []
-  for (const part of raw.split(/[,，、\r\n]+/)) {
-    const token = part.trim()
-    if (!token) continue
-    const key = token.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push(token)
-  }
-  return result
 }
 
 export function parseIdTokensStrict(raw: string) {
@@ -227,10 +133,6 @@ export function parseIdTokensStrict(raw: string) {
     else invalid.push(token)
   }
   return { ids: [...ids], invalid }
-}
-
-export function parseIdTokens(raw: string): string[] {
-  return parseIdTokensStrict(raw).ids
 }
 
 export function validatePinnedIds(raw: string) {
@@ -342,7 +244,7 @@ function formatRating(value: number): string {
 }
 
 export function formatVirtualLibrarySummary(
-  config: VirtualLibraryConfig | null | undefined,
+  config: VirtualLibraryConfigDto | null | undefined,
   libraryNameById: Record<string, string>,
 ): string[] {
   if (!config) return []
@@ -480,10 +382,10 @@ export interface VirtualLibraryFormDraft {
   name: string
   overview: string
   collectionType: VirtualCollectionType
-  outputMode: VirtualOutputMode
-  mode: VirtualLibraryMode
+  outputMode: VirtualOutputModeDto
+  mode: VirtualLibraryModeDto
   sourceLibraryIds: string[]
-  filters: Pick<VirtualLibraryConfig, StringFilter>
+  filters: Pick<VirtualLibraryConfigDto, StringFilter>
   externalIdsText: string
   minYear: string
   maxYear: string
@@ -491,14 +393,14 @@ export interface VirtualLibraryFormDraft {
   maxCommunityRating: string
   minRuntimeMinutes: string
   maxRuntimeMinutes: string
-  resolution: VirtualResolutionFilter
-  hdrMode: VirtualHdrFilter
+  resolution: VirtualResolutionFilterDto
+  hdrMode: VirtualHdrFilterDto
   addedWithinDays: string
-  watchedFilter: VirtualWatchedFilter
+  watchedFilter: VirtualWatchedFilterDto
   tasteSeedDays: string
   defaultSortBy: string
   defaultSortOrder: string
-  randomPickEvery: VirtualRandomPickEvery
+  randomPickEvery: VirtualRandomPickEveryDto
   maxItems: string
   pinnedItemIdsText: string
 }
@@ -509,7 +411,7 @@ function optionalNumberToText(value: number | null | undefined): string {
 
 export function applyVirtualOutputModeConstraints(
   draft: VirtualLibraryFormDraft,
-  nextOutputMode?: VirtualOutputMode,
+  nextOutputMode?: VirtualOutputModeDto,
 ): VirtualLibraryFormDraft {
   const outputMode = nextOutputMode ?? draft.outputMode
   if (outputMode === 'collection') {
@@ -530,8 +432,8 @@ export function createVirtualLibraryDraft(initial?: {
   Name?: string
   Overview?: string | null
   CollectionType?: string
-  OutputMode?: VirtualOutputMode | string | null
-  Config?: Partial<VirtualLibraryConfig> | null
+  OutputMode?: VirtualOutputModeDto | string | null
+  Config?: Partial<VirtualLibraryConfigDto> | null
 }): VirtualLibraryFormDraft {
   const config = normalizeVirtualLibraryConfig(initial?.Config)
   const outputMode = normalizeVirtualOutputMode(initial?.OutputMode)
@@ -599,7 +501,7 @@ export function parseItemLimit(raw: string) {
 
 export function buildVirtualLibraryConfig(
   rawDraft: VirtualLibraryFormDraft,
-): { config?: VirtualLibraryConfig; error?: string } {
+): { config?: VirtualLibraryConfigDto; error?: string } {
   const draft = applyVirtualOutputModeConstraints(rawDraft)
   const year = parseRange(draft.minYear, draft.maxYear, RULE_RANGES.year, '起始年份', '结束年份', '起始年份不能大于结束年份')
   if ('error' in year) return { error: year.error }

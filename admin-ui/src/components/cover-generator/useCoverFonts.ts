@@ -1,32 +1,30 @@
 import { invalidateCoverTargetCaches } from '../../lib/viewCache'
-import type { CoverGeneratorApiAdapter } from '../../api'
-import { useRef, useState, type RefObject, type Dispatch, type SetStateAction } from 'react'
+import { api, type CoverFontInfoDto, type CoverGeneratorConfigResponse } from '../../api'
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { RequestSlot } from '../../lib/requestSlot'
-import { validateFontFile, type CoverFontInfo, type CoverGeneratorConfigResponse } from '../../pages/coverGeneratorLogic'
+import { useRequestSlot } from '../../lib/useRequestSlot'
+import { validateFontFile } from '../../pages/coverGeneratorLogic'
 import { useFeedback } from '../Feedback'
 
 interface FontActions {
   disabled: boolean
-  apiAdapter: CoverGeneratorApiAdapter
   configSlot: RequestSlot
   onBeforeMutate?: () => void
-  mountedRef: RefObject<boolean>
   setConfig: Dispatch<SetStateAction<CoverGeneratorConfigResponse | null>>
-  onUploaded: (font: CoverFontInfo) => void
+  onUploaded: (font: CoverFontInfoDto) => void
   onDeleted: (id: string, config: CoverGeneratorConfigResponse) => void
 }
 
 export function useCoverFonts({
   disabled,
-  apiAdapter,
   configSlot,
   onBeforeMutate,
-  mountedRef,
   setConfig,
   onUploaded,
   onDeleted,
 }: FontActions) {
   const { toast, confirm } = useFeedback()
+  const fontSlot = useRequestSlot()
   const [uploadingFont, setUploadingFont] = useState(false)
   const [deletingFontId, setDeletingFontId] = useState<string | null>(null)
   const disabledRef = useRef(disabled)
@@ -40,14 +38,15 @@ export function useCoverFonts({
       setFontError(validation.error)
       return
     }
+    const req = fontSlot.begin()
     onBeforeMutate?.()
     configSlot.invalidate()
     setFontError('')
     setUploadingFont(true)
     try {
-      const uploaded = await apiAdapter.uploadFont(file)
+      const uploaded = await api.coverGenerator.uploadFont(file)
       invalidateCoverTargetCaches()
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       setConfig(current =>
         current
           ? {
@@ -59,17 +58,18 @@ export function useCoverFonts({
       onUploaded(uploaded)
       toast.success(`已上传自定义字体「${uploaded.Name}」`)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       setFontError(err instanceof Error ? err.message : '字体上传失败')
     } finally {
-      if (mountedRef.current) {
+      if (req.isCurrent()) {
         setUploadingFont(false)
       }
     }
   }
 
-  async function handleDeleteFont(font: CoverFontInfo) {
+  async function handleDeleteFont(font: CoverFontInfoDto) {
     if (disabled || uploadingFont || deletingFontId !== null) return
+    const req = fontSlot.begin()
     setDeletingFontId(font.Id)
     let deleted = false
     let refreshReq: ReturnType<RequestSlot['begin']> | null = null
@@ -80,29 +80,29 @@ export function useCoverFonts({
         confirmLabel: '删除字体',
         danger: true,
       })
-      if (!ok || !mountedRef.current || disabledRef.current) return
+      if (!ok || !req.isCurrent() || disabledRef.current) return
       onBeforeMutate?.()
       configSlot.invalidate()
       setFontError('')
-      await apiAdapter.deleteFont(font.Id)
+      await api.coverGenerator.deleteFont(font.Id)
       deleted = true
       invalidateCoverTargetCaches()
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       refreshReq = configSlot.begin()
-      const refreshed = await apiAdapter.getConfig(refreshReq.signal)
-      if (!mountedRef.current || !refreshReq.isCurrent()) return
+      const refreshed = await api.coverGenerator.getConfig(refreshReq.signal)
+      if (!req.isCurrent() || !refreshReq.isCurrent()) return
       setConfig(refreshed)
       onDeleted(font.Id, refreshed)
       toast.success(`已删除自定义字体「${font.Name}」`)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!req.isCurrent()) return
       if (deleted) {
         if (refreshReq && !refreshReq.isCurrent()) return
         setConfig(null)
         toast.error('字体已删除，但配置刷新失败，请重新加载')
       } else setFontError(err instanceof Error ? err.message : '删除字体失败')
     } finally {
-      if (mountedRef.current) {
+      if (req.isCurrent()) {
         setDeletingFontId(null)
       }
     }

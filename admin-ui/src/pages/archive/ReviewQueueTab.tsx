@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { Search } from 'lucide-react'
 import { api, type ArchiveJob, type ArchiveResolveAction, type RemoteSearchResult } from '../../api'
 import { Button } from '../../components/ui/button'
@@ -6,6 +6,7 @@ import { Field, Input } from '../../components/ui/input'
 import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { useFeedback } from '../../components/Feedback'
 import { formatBytes, formatDateTime } from '../../lib/format'
+import { useRequestSlot } from '../../lib/useRequestSlot'
 import {
   allowedResolveActions, buildResolution, decisionLabel, initialReviewTarget, resolveSelectedReviewTarget,
   type IdentityDraft,
@@ -33,18 +34,15 @@ function IdentityEditor({ job, draft, update }: {
   const [term, setTerm] = useState(job.CandidateMatches?.[0]?.title ?? '')
   const [results, setResults] = useState<RemoteSearchResult[]>()
   const [busy, setBusy] = useState(false)
-  const active = useRef<AbortController | null>(null)
+  const searchSlot = useRequestSlot(`${draft.media}\0${term}\0${provider}`)
   const { toast } = useFeedback()
   useEffect(() => {
     setResults(undefined)
     setBusy(false)
-    return () => active.current?.abort()
   }, [draft.media, term, provider])
   const kind = draft.media === 'Episode' ? 'Series' : 'Movie'
   async function search() {
-    const controller = new AbortController()
-    active.current = controller
-    const { signal } = controller
+    const req = searchSlot.begin()
     setBusy(true)
     setResults(undefined)
     try {
@@ -52,13 +50,13 @@ function IdentityEditor({ job, draft, update }: {
         ? (await api.getItems({
           UserId: api.getCurrentUserId(), Recursive: true, SearchTerm: term.trim(),
           IncludeItemTypes: kind, Fields: 'ProviderIds', Limit: 15,
-        }, signal)).Items.map(item => ({ Name: item.Name, ProductionYear: item.ProductionYear, ProviderIds: item.ProviderIds ?? {} }))
-        : await api.searchRemote(kind, term.trim(), undefined, undefined, provider, signal)
-      if (!signal.aborted) setResults(matches)
+        }, req.signal)).Items.map(item => ({ Name: item.Name, ProductionYear: item.ProductionYear, ProviderIds: item.ProviderIds ?? {} }))
+        : await api.searchRemote(kind, term.trim(), undefined, undefined, provider, req.signal)
+      if (req.isCurrent()) setResults(matches)
     } catch (error) {
-      if (!signal.aborted) toast.exception(error, '搜索失败')
+      if (req.isCurrent()) toast.exception(error, '搜索失败')
     } finally {
-      if (!signal.aborted) setBusy(false)
+      if (req.isCurrent()) setBusy(false)
     }
   }
   const candidates = job.CandidateMatches?.map(m => ({ Name: m.title, ProductionYear: m.year, ProviderIds: m.provider_ids })) ?? []

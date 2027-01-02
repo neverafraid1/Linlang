@@ -5,15 +5,7 @@ import { itemIsLocked } from '../../components/item-detail/metadataForm'
 import { Button } from '../../components/ui/button'
 import { Badge, Card, EmptyState, LoadingState } from '../../components/ui/primitives'
 import { cn } from '../../lib/utils'
-import { scrapeBadge } from '../metadataIssues'
-import type { MetadataIssues } from './useMetadataIssues'
-
-const VIDEO_TYPE_LABELS: Record<string, string> = {
-  Movie: '电影',
-  Series: '剧集',
-  Season: '季',
-  Episode: '单集',
-}
+import { scrapeBadge, VIDEO_TYPE_LABELS } from '../metadataIssues'
 
 function ScrapeStatus({ item }: { item: MetadataIssueItem }) {
   const badge = scrapeBadge(item)
@@ -32,7 +24,15 @@ function ScrapeStatus({ item }: { item: MetadataIssueItem }) {
   )
 }
 
-type MetadataIssueTableProps = MetadataIssues['table'] & {
+interface MetadataIssueTableProps {
+  items: MetadataIssueItem[]
+  selected: ReadonlySet<string>
+  selectedCount: number
+  toggle: (id: string) => void
+  toggleAll: (checked: boolean) => void
+  rowsCurrent: boolean
+  loading: boolean
+  hasLoaded: boolean
   onEdit: (id: string) => void
   onIdentify: (item: MetadataIssueItem) => void
 }

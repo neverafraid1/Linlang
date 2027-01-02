@@ -5,12 +5,11 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
 use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 use tokio::sync::OnceCell;
-use tracing::warn;
 
 /// Default real-time byte cap (512 MiB) for on-demand rendered image disk
 /// variants when `RENDERED_IMAGE_DISK_CACHE_MB` is unset.
@@ -46,23 +45,6 @@ pub fn effective_rendered_image_disk_cache_budget(configured: Option<NonZeroU64>
     configured.unwrap_or(DEFAULT_RENDERED_IMAGE_DISK_CACHE_NONZERO)
 }
 
-/// Resolve the runtime disk-cache write budget from `RENDERED_IMAGE_DISK_CACHE_MB`.
-/// Missing env var defaults to 512 MiB; malformed values fail closed (0 bytes).
-pub fn runtime_rendered_image_disk_cache_budget() -> u64 {
-    match rendered_image_disk_cache_bytes(
-        std::env::var_os("RENDERED_IMAGE_DISK_CACHE_MB").as_deref(),
-    ) {
-        Ok(configured) => effective_rendered_image_disk_cache_budget(configured).get(),
-        Err(error) => {
-            warn!(
-                %error,
-                "Invalid RENDERED_IMAGE_DISK_CACHE_MB; disabling rendered image disk cache writes"
-            );
-            0
-        }
-    }
-}
-
 static RENDERED_IMAGE_MUTATIONS: LazyLock<KeyedAsyncLocks<PathBuf>> =
     LazyLock::new(KeyedAsyncLocks::default);
 
@@ -73,9 +55,6 @@ struct ReconcileWindow {
     /// Latest committed byte length per rendered cache filename recorded while
     /// this enumeration pass was in flight.
     committed_files: HashMap<OsString, u64>,
-    /// Signed net byte delta for pathless reservations or direct `record_evicted`
-    /// calls made while this enumeration pass was in flight.
-    untracked_delta: i128,
 }
 
 #[derive(Default)]
@@ -120,43 +99,37 @@ pub struct RenderedDiskCacheBudget {
     state: StdMutex<RenderedDiskBudgetState>,
 }
 
-pub struct RenderedDiskReservation {
+struct RenderedDiskReservation {
     budget: Arc<RenderedDiskCacheBudget>,
     bytes: u64,
-    file_name: Option<OsString>,
+    file_name: OsString,
     active_write_registered: bool,
     committed: bool,
 }
 
 impl RenderedDiskReservation {
     fn begin_persist(&mut self, previous_len: u64) {
-        let Some(ref name) = self.file_name else {
-            return;
-        };
         let mut state = lock_unpoisoned(&self.budget.state);
-        state.active_writes.insert(name.clone(), previous_len);
+        state
+            .active_writes
+            .insert(self.file_name.clone(), previous_len);
         self.active_write_registered = true;
     }
 
-    pub fn commit(mut self, replaced_bytes: u64) {
+    fn commit(mut self, replaced_bytes: u64) {
         let mut state = lock_unpoisoned(&self.budget.state);
         state.reserved_bytes = state.reserved_bytes.saturating_sub(self.bytes);
         state.committed_bytes = state
             .committed_bytes
             .saturating_sub(replaced_bytes)
             .saturating_add(self.bytes);
-        if self.active_write_registered
-            && let Some(ref name) = self.file_name
-        {
-            state.active_writes.remove(name);
+        if self.active_write_registered {
+            state.active_writes.remove(&self.file_name);
         }
-        let delta = i128::from(self.bytes) - i128::from(replaced_bytes);
         for (_, window) in &mut state.reconcile_windows {
-            if let Some(ref name) = self.file_name {
-                window.committed_files.insert(name.clone(), self.bytes);
-            } else {
-                window.untracked_delta += delta;
-            }
+            window
+                .committed_files
+                .insert(self.file_name.clone(), self.bytes);
         }
         self.committed = true;
     }
@@ -167,10 +140,8 @@ impl Drop for RenderedDiskReservation {
         if !self.committed {
             let mut state = lock_unpoisoned(&self.budget.state);
             state.reserved_bytes = state.reserved_bytes.saturating_sub(self.bytes);
-            if self.active_write_registered
-                && let Some(ref name) = self.file_name
-            {
-                state.active_writes.remove(name);
+            if self.active_write_registered {
+                state.active_writes.remove(&self.file_name);
             }
         }
     }
@@ -185,10 +156,6 @@ impl RenderedDiskCacheBudget {
         }
     }
 
-    pub fn from_env() -> Self {
-        Self::new(runtime_rendered_image_disk_cache_budget())
-    }
-
     pub fn budget_bytes(&self) -> u64 {
         self.budget_bytes
     }
@@ -201,22 +168,10 @@ impl RenderedDiskCacheBudget {
         lock_unpoisoned(&self.state).reserved_bytes
     }
 
-    pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<RenderedDiskReservation> {
-        self.try_reserve_inner(bytes, None)
-    }
-
     fn try_reserve_for_file(
         self: &Arc<Self>,
         file_name: OsString,
         bytes: u64,
-    ) -> Option<RenderedDiskReservation> {
-        self.try_reserve_inner(bytes, Some(file_name))
-    }
-
-    fn try_reserve_inner(
-        self: &Arc<Self>,
-        bytes: u64,
-        file_name: Option<OsString>,
     ) -> Option<RenderedDiskReservation> {
         if bytes == 0 || bytes > self.budget_bytes {
             return None;
@@ -237,38 +192,6 @@ impl RenderedDiskCacheBudget {
             active_write_registered: false,
             committed: false,
         })
-    }
-
-    pub fn record_evicted(&self, reclaimed_bytes: u64) {
-        let mut state = lock_unpoisoned(&self.state);
-        state.committed_bytes = state.committed_bytes.saturating_sub(reclaimed_bytes);
-        for (_, window) in &mut state.reconcile_windows {
-            window.untracked_delta -= i128::from(reclaimed_bytes);
-        }
-    }
-
-    pub fn reconcile_committed_bytes(&self, disk_bytes: u64) {
-        let mut state = lock_unpoisoned(&self.state);
-        state.committed_bytes = disk_bytes;
-    }
-
-    fn begin_external_removal(&self, file_name: &OsStr, removed_bytes: u64) {
-        let mut state = lock_unpoisoned(&self.state);
-        state
-            .active_writes
-            .entry(file_name.to_owned())
-            .or_insert(removed_bytes);
-    }
-
-    fn finish_external_removal(&self, file_name: &OsStr, removed_bytes: u64, removed: bool) {
-        let mut state = lock_unpoisoned(&self.state);
-        state.active_writes.remove(file_name);
-        if removed {
-            state.committed_bytes = state.committed_bytes.saturating_sub(removed_bytes);
-            for (_, window) in &mut state.reconcile_windows {
-                window.committed_files.insert(file_name.to_owned(), 0);
-            }
-        }
     }
 
     fn begin_reconcile(self: &Arc<Self>) -> RenderedDiskReconcileGuard {
@@ -316,15 +239,10 @@ impl RenderedDiskCacheBudget {
             let observed_len = observed.get(name).copied().unwrap_or(0);
             total += i128::from(previous_len) - i128::from(observed_len);
         }
-        total += window.untracked_delta;
         state.committed_bytes = total.clamp(0, i128::from(u64::MAX)) as u64;
     }
 
     async fn ensure_seeded(self: &Arc<Self>, rendered_dir: &Path) -> io::Result<()> {
-        // Register before scanning so any concurrent retention pruner that
-        // removes files while or right after this budget seeds always delivers
-        // removal notifications to it (closing P2-02 late-registration drift).
-        register_rendered_disk_budget(rendered_dir, self);
         let dir = rendered_dir.to_path_buf();
         self.initialized
             .get_or_try_init(|| async move {
@@ -339,118 +257,6 @@ impl RenderedDiskCacheBudget {
             })
             .await?;
         Ok(())
-    }
-}
-
-#[derive(Default)]
-struct RegisteredDirBudgets {
-    budgets: Vec<Weak<RenderedDiskCacheBudget>>,
-    in_flight_removals: HashMap<OsString, u64>,
-}
-
-type RenderedDiskBudgetRegistry = HashMap<PathBuf, RegisteredDirBudgets>;
-
-static RENDERED_DISK_BUDGETS: LazyLock<StdMutex<RenderedDiskBudgetRegistry>> =
-    LazyLock::new(StdMutex::default);
-
-fn register_rendered_disk_budget(rendered_dir: &Path, budget: &Arc<RenderedDiskCacheBudget>) {
-    let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
-    let entry = registry.entry(rendered_dir.to_path_buf()).or_default();
-    let candidate = Arc::downgrade(budget);
-    entry.budgets.retain(|existing| existing.strong_count() > 0);
-    if !entry
-        .budgets
-        .iter()
-        .any(|existing| existing.ptr_eq(&candidate))
-    {
-        entry.budgets.push(candidate);
-    }
-    if !entry.in_flight_removals.is_empty() {
-        let mut state = lock_unpoisoned(&budget.state);
-        for (name, &len) in &entry.in_flight_removals {
-            state.active_writes.entry(name.clone()).or_insert(len);
-        }
-    }
-    if registry.len() > 64 {
-        registry.retain(|_, dir_state| {
-            dir_state
-                .budgets
-                .retain(|existing| existing.strong_count() > 0);
-            !dir_state.budgets.is_empty() || !dir_state.in_flight_removals.is_empty()
-        });
-    }
-}
-
-fn begin_reconcile_rendered_disk_budgets(rendered_dir: &Path) -> Vec<RenderedDiskReconcileGuard> {
-    let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
-    let Some(entry) = registry.get_mut(rendered_dir) else {
-        return Vec::new();
-    };
-    let mut guards = Vec::with_capacity(entry.budgets.len());
-    entry.budgets.retain(|weak| {
-        let Some(budget) = weak.upgrade() else {
-            return false;
-        };
-        guards.push(budget.begin_reconcile());
-        true
-    });
-    if entry.budgets.is_empty() && entry.in_flight_removals.is_empty() {
-        registry.remove(rendered_dir);
-    }
-    guards
-}
-
-struct InFlightRenderedRemoval {
-    rendered_dir: PathBuf,
-    file_name: OsString,
-    removed_bytes: u64,
-    removed: bool,
-}
-
-impl InFlightRenderedRemoval {
-    fn begin(rendered_dir: &Path, file_name: &OsStr, removed_bytes: u64) -> Self {
-        let dir = rendered_dir.to_path_buf();
-        let name = file_name.to_owned();
-        let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
-        let entry = registry.entry(dir.clone()).or_default();
-        entry.in_flight_removals.insert(name.clone(), removed_bytes);
-        entry.budgets.retain(|weak| {
-            let Some(budget) = weak.upgrade() else {
-                return false;
-            };
-            budget.begin_external_removal(&name, removed_bytes);
-            true
-        });
-        Self {
-            rendered_dir: dir,
-            file_name: name,
-            removed_bytes,
-            removed: false,
-        }
-    }
-
-    fn mark_removed(&mut self) {
-        self.removed = true;
-    }
-}
-
-impl Drop for InFlightRenderedRemoval {
-    fn drop(&mut self) {
-        let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
-        let Some(entry) = registry.get_mut(&self.rendered_dir) else {
-            return;
-        };
-        entry.in_flight_removals.remove(&self.file_name);
-        entry.budgets.retain(|weak| {
-            let Some(budget) = weak.upgrade() else {
-                return false;
-            };
-            budget.finish_external_removal(&self.file_name, self.removed_bytes, self.removed);
-            true
-        });
-        if entry.budgets.is_empty() && entry.in_flight_removals.is_empty() {
-            registry.remove(&self.rendered_dir);
-        }
     }
 }
 
@@ -529,18 +335,6 @@ fn write_rendered_image_with_hook_blocking(
     Ok(previous_len)
 }
 
-/// The blocking task owns the same path guard as pruning and the temporary
-/// file until the OS has finished, even if the render request disappears.
-pub async fn persist_rendered_image(path: PathBuf, bytes: bytes::Bytes) -> io::Result<()> {
-    let guard = RENDERED_IMAGE_MUTATIONS.lock_owned(path.clone()).await;
-    tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        write_rendered_image_with_hook_blocking(&path, &bytes, |_| {}).map(|_| ())
-    })
-    .await
-    .map_err(io::Error::other)?
-}
-
 /// Persist a rendered variant while enforcing real-time byte budget admission.
 /// Returns `Ok(true)` when persisted, `Ok(false)` when skipped due to budget,
 /// and releases its byte reservation automatically on any write failure.
@@ -590,19 +384,11 @@ fn remove_rendered_variant(path: &Path, modified: SystemTime, len: u64) -> io::R
     if !metadata.is_file() || metadata.modified()? != modified || metadata.len() != len {
         return Ok(false);
     }
-    let mut removal_guard = path
-        .parent()
-        .zip(path.file_name())
-        .map(|(dir, name)| InFlightRenderedRemoval::begin(dir, name, len));
-    let removed = match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    if removed && let Some(guard) = removal_guard.as_mut() {
-        guard.mark_removed();
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    Ok(removed)
 }
 
 struct RenderedScanOutcome {
@@ -669,7 +455,7 @@ fn scan_and_prune_expired_rendered_variants(
 fn prune_rendered_image_cache_with_hooks(
     cache_dir: &Path,
     retention_days: u64,
-    budget: Option<NonZeroU64>,
+    budget: Option<&Arc<RenderedDiskCacheBudget>>,
     before_scan_hook: impl FnOnce(),
     after_scan_hook: impl FnOnce(),
 ) -> io::Result<usize> {
@@ -678,10 +464,12 @@ fn prune_rendered_image_cache_with_hooks(
         return Ok(0);
     };
     check_rendered_directory(cache_dir, false)?;
-    let reconcile_guards = begin_reconcile_rendered_disk_budgets(cache_dir);
+    let reconcile_guard = budget.map(RenderedDiskCacheBudget::begin_reconcile);
+    let byte_limit = budget.map(|b| u128::from(b.budget_bytes()));
     before_scan_hook();
-    let mut scan = scan_and_prune_expired_rendered_variants(cache_dir, cutoff, budget.is_some())?;
-    if let Some(limit) = budget.map(|value| u128::from(value.get()))
+    let mut scan =
+        scan_and_prune_expired_rendered_variants(cache_dir, cutoff, byte_limit.is_some())?;
+    if let Some(limit) = byte_limit
         && scan.bytes > limit
     {
         scan.retained.sort_unstable();
@@ -699,7 +487,7 @@ fn prune_rendered_image_cache_with_hooks(
         }
     }
     after_scan_hook();
-    for guard in reconcile_guards {
+    if let Some(guard) = reconcile_guard {
         guard.finish(&scan.observed);
     }
     Ok(scan.removed)
@@ -709,7 +497,7 @@ fn prune_rendered_image_cache_with_hooks(
 pub(crate) fn prune_rendered_image_cache(
     cache_dir: &Path,
     retention_days: u64,
-    budget: Option<NonZeroU64>,
+    budget: Option<&Arc<RenderedDiskCacheBudget>>,
 ) -> io::Result<usize> {
     prune_rendered_image_cache_with_hooks(cache_dir, retention_days, budget, || {}, || {})
 }
@@ -784,14 +572,23 @@ mod tests {
         assert_eq!(budget.committed_bytes(), 9);
 
         // Dropping an uncommitted reservation (e.g. write failure) releases its bytes.
-        let pending = budget.try_reserve(1).unwrap();
+        let pending = budget
+            .try_reserve_for_file(OsString::from("pending.jpg"), 1)
+            .unwrap();
         assert_eq!(budget.reserved_bytes(), 1);
-        assert!(budget.try_reserve(1).is_none());
+        assert!(
+            budget
+                .try_reserve_for_file(OsString::from("extra.jpg"), 1)
+                .is_none()
+        );
         drop(pending);
         assert_eq!(budget.reserved_bytes(), 0);
 
         // Pruning reconciles the live budget tracker so new writes are admitted again.
-        assert_eq!(prune_rendered_image_cache(&directory, 30, None).unwrap(), 1);
+        assert_eq!(
+            prune_rendered_image_cache(&directory, 30, Some(&budget)).unwrap(),
+            1
+        );
         assert_eq!(budget.committed_bytes(), 5);
         assert!(
             persist_rendered_image_with_budget(
@@ -843,11 +640,12 @@ mod tests {
         let (scan_done_tx, scan_done_rx) = oneshot::channel();
         let (publish_tx, publish_rx) = oneshot::channel();
         let prune_dir = directory.clone();
+        let prune_budget = Arc::clone(&budget);
         let prune_task = tokio::task::spawn_blocking(move || {
             prune_rendered_image_cache_with_hooks(
                 &prune_dir,
                 30,
-                None,
+                Some(&prune_budget),
                 || {},
                 move || {
                     scan_done_tx.send(()).unwrap();
@@ -904,11 +702,12 @@ mod tests {
         let (window_open_tx, window_open_rx) = oneshot::channel();
         let (scan_start_tx, scan_start_rx) = oneshot::channel();
         let prune_dir2 = dir2.clone();
+        let prune_budget2 = Arc::clone(&budget2);
         let prune_task2 = tokio::task::spawn_blocking(move || {
             prune_rendered_image_cache_with_hooks(
                 &prune_dir2,
                 30,
-                None,
+                Some(&prune_budget2),
                 move || {
                     window_open_tx.send(()).unwrap();
                     scan_start_rx.blocking_recv().unwrap();
@@ -966,15 +765,17 @@ mod tests {
             .unwrap();
         assert_eq!(replaced, 0);
         // Prune runs while `in_flight.jpg` is already on disk but uncommitted.
-        assert_eq!(prune_rendered_image_cache(&dir3, 30, None).unwrap(), 0);
+        assert_eq!(
+            prune_rendered_image_cache(&dir3, 30, Some(&budget3)).unwrap(),
+            0
+        );
         assert_eq!(budget3.committed_bytes(), 4);
         assert_eq!(budget3.reserved_bytes(), 5);
         res.commit(replaced);
         assert_eq!(budget3.committed_bytes(), 9);
         assert_eq!(budget3.reserved_bytes(), 0);
 
-        // 4. Budget seeded DURING an active prune pass (after prune captured
-        //    its initial reconcile_guards, before evictions execute) must still
+        // 4. Shared budget seeded DURING an active prune pass must still
         //    observe subsequent evictions accurately without over- or under-counting.
         let root4 = tempfile::tempdir().unwrap();
         let dir4 = root4.path().join("images/rendered");
@@ -987,14 +788,16 @@ mod tests {
         set_file_mtime(&oldest, now - Duration::from_secs(5 * 86_400));
         set_file_mtime(&newest, now - Duration::from_secs(86_400));
 
+        let late_budget = Arc::new(RenderedDiskCacheBudget::new(5));
         let (before_scan_tx, before_scan_rx) = oneshot::channel();
         let (resume_scan_tx, resume_scan_rx) = oneshot::channel();
         let prune_dir4 = dir4.clone();
+        let prune_budget4 = Arc::clone(&late_budget);
         let prune_task4 = tokio::task::spawn_blocking(move || {
             prune_rendered_image_cache_with_hooks(
                 &prune_dir4,
                 30,
-                NonZeroU64::new(5),
+                Some(&prune_budget4),
                 move || {
                     before_scan_tx.send(()).unwrap();
                     resume_scan_rx.blocking_recv().unwrap();
@@ -1004,7 +807,6 @@ mod tests {
         });
 
         before_scan_rx.await.unwrap();
-        let late_budget = Arc::new(RenderedDiskCacheBudget::new(10));
         late_budget.ensure_seeded(&dir4).await.unwrap();
         assert_eq!(late_budget.committed_bytes(), 10);
 
@@ -1015,7 +817,7 @@ mod tests {
         assert_eq!(
             late_budget.committed_bytes(),
             4,
-            "late-registered budget must account for evictions performed by an already-started prune pass"
+            "shared budget seeded mid-prune must account for evictions performed by the prune pass"
         );
     }
 
@@ -1036,15 +838,18 @@ mod tests {
             std::fs::write(&path, b"abc").unwrap();
             set_file_mtime(&path, now - Duration::from_secs(days * 86_400));
         }
-        let prune = |limit| prune_rendered_image_cache(&directory, 30, limit).unwrap();
+        let prune = |limit: Option<u64>| {
+            let budget = limit.map(|bytes| Arc::new(RenderedDiskCacheBudget::new(bytes)));
+            prune_rendered_image_cache(&directory, 30, budget.as_ref()).unwrap()
+        };
         assert_eq!(prune(None), 1);
         assert!(!directory.join("expired.jpg").exists());
-        assert_eq!(prune(NonZeroU64::new(6)), 1);
+        assert_eq!(prune(Some(6)), 1);
         assert!(!directory.join("oldest.webp").exists());
         assert!(directory.join("middle.png").exists());
         assert!(directory.join("newest.jpg").exists());
         assert!(directory.join(".render.tmp").exists());
-        assert_eq!(prune(NonZeroU64::new(6)), 0);
+        assert_eq!(prune(Some(6)), 0);
     }
 
     #[tokio::test]
@@ -1056,6 +861,7 @@ mod tests {
         let other = directory.join("other.jpg");
         let newest = directory.join("newest.jpg");
         let now = SystemTime::now();
+        let budget = Arc::new(RenderedDiskCacheBudget::new(6));
         for days in [5, 31] {
             for (path, age) in [(&oldest, days), (&other, 2), (&newest, 1)] {
                 std::fs::write(path, b"abc").unwrap();
@@ -1063,7 +869,7 @@ mod tests {
             }
             let _owner = RENDERED_IMAGE_MUTATIONS.lock_owned(oldest.clone()).await;
             assert_eq!(
-                prune_rendered_image_cache(&directory, 30, NonZeroU64::new(6)).unwrap(),
+                prune_rendered_image_cache(&directory, 30, Some(&budget)).unwrap(),
                 1
             );
             assert!(oldest.exists());
@@ -1077,17 +883,33 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("images/rendered");
         let path = directory.join("variant.jpg");
-        persist_rendered_image(path.clone(), bytes::Bytes::from_static(b"old"))
+        let budget = Arc::new(RenderedDiskCacheBudget::new(100));
+        assert!(
+            persist_rendered_image_with_budget(
+                path.clone(),
+                bytes::Bytes::from_static(b"old"),
+                &budget,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         set_file_mtime(&path, SystemTime::UNIX_EPOCH);
         let owner = RENDERED_IMAGE_MUTATIONS.lock_owned(path.clone()).await;
-        assert_eq!(prune_rendered_image_cache(&directory, 30, None).unwrap(), 0);
+        assert_eq!(
+            prune_rendered_image_cache(&directory, 30, Some(&budget)).unwrap(),
+            0
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         drop(owner);
-        persist_rendered_image(path.clone(), bytes::Bytes::from_static(b"new"))
+        assert!(
+            persist_rendered_image_with_budget(
+                path.clone(),
+                bytes::Bytes::from_static(b"new"),
+                &budget,
+            )
             .await
-            .unwrap();
+            .unwrap()
+        );
         assert!(!remove_rendered_variant(&path, SystemTime::UNIX_EPOCH, 3).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
@@ -1106,7 +928,8 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let link = directory.join("link.jpg");
         symlink(&source, &link).unwrap();
-        let prune = || prune_rendered_image_cache(&directory, 30, NonZeroU64::new(1));
+        let budget = Arc::new(RenderedDiskCacheBudget::new(1));
+        let prune = || prune_rendered_image_cache(&directory, 30, Some(&budget));
         assert_eq!(prune().unwrap(), 0);
         assert!(link.is_symlink());
         std::fs::remove_file(link).unwrap();

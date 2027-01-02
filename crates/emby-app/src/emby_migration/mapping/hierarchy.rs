@@ -301,24 +301,14 @@ fn synthetic_folder_defaults(library_id: i64) -> items::MediaItemInsert {
 async fn match_direct_series(
     state: &MigrationService,
     library_id: i64,
-    source_server_id: &str,
     source_series_id: Option<&str>,
     insert_path: &mut Option<String>,
     context: &LibraryImportContext,
 ) -> AppResult<Option<i64>> {
-    if let Some(id) = source_series_id {
-        if let Some(&target) = context.source_series_targets.get(id) {
-            return Ok(Some(target));
-        }
-        let candidates =
-            items::entity_versions_by_emby_import(&state.db, source_server_id, &[id.to_owned()])
-                .await?;
-        if let Some(existing) = candidates.get(id).and_then(|list| {
-            list.iter()
-                .find(|c| c.library_id == library_id && c.media_type == "Series")
-        }) {
-            return Ok(Some(existing.version_id));
-        }
+    if let Some(id) = source_series_id
+        && let Some(&target) = context.source_series_targets.get(id)
+    {
+        return Ok(Some(target));
     }
     let Some(path) = insert_path.as_deref() else {
         return Ok(None);
@@ -478,7 +468,6 @@ async fn ensure_direct_episode_hierarchy(
     let matched_series = match_direct_series(
         state,
         library_id,
-        source_server_id,
         source_series_id,
         &mut series_folder_path,
         context,

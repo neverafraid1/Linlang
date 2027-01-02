@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, Copy, KeyRound, Plus } from 'lucide-react'
 import { api, captureSession, type ApiKey } from '../api'
 import { copyText } from '../clipboard'
-import CreateNameDialog from '../components/CreateNameDialog'
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
 import { AlertBanner, Card, EmptyState, LoadingState, PageHeader } from '../components/ui/primitives'
@@ -10,13 +9,12 @@ import { formatDateTime } from '../lib/format'
 import { collectAllPages } from '../lib/pagination'
 
 export default function ApiKeysPage() {
-  const { confirm, toast } = useFeedback()
+  const { confirm, prompt, toast } = useFeedback()
   const [keys, setKeys] = useState<ApiKey[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const sequence = useRef(0)
   const mounted = useRef(false)
-  const [showCreate, setShowCreate] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const copyTimerRef = useRef<number | undefined>(undefined)
 
@@ -32,7 +30,6 @@ export default function ApiKeysPage() {
     clearCopyTimer()
     setKeys([])
     setCopiedKey(null)
-    setShowCreate(false)
   }
 
   async function load() {
@@ -120,13 +117,32 @@ export default function ApiKeysPage() {
     }
   }
 
+  async function handleCreate() {
+    const sameSession = captureSession()
+    const name = await prompt({
+      title: '新建 API 密钥',
+      label: '应用名称',
+      placeholder: '例如：Infuse、MoviePilot',
+      confirmLabel: '创建',
+    })
+    if (!name || !mounted.current || !sameSession()) return
+    try {
+      await api.createApiKey(name)
+      if (!mounted.current || !sameSession()) return
+      toast.success('API 密钥已创建')
+      if (!document.hidden) void load()
+    } catch (err) {
+      if (mounted.current && sameSession()) toast.exception(err, '创建失败')
+    }
+  }
+
   return (
     <div>
       <PageHeader
         title="API 密钥"
         count={keys.length}
         actions={
-          <Button variant="primary" disabled={!!error || loading} onClick={() => setShowCreate(true)}>
+          <Button variant="primary" disabled={!!error || loading} onClick={() => void handleCreate()}>
             <Plus className="h-4 w-4" />
             新建密钥
           </Button>
@@ -143,7 +159,7 @@ export default function ApiKeysPage() {
             icon={<KeyRound className="h-5 w-5" />}
             title="暂无 API 密钥"
             action={
-              <Button variant="primary" size="sm" onClick={() => setShowCreate(true)}>
+              <Button variant="primary" size="sm" onClick={() => void handleCreate()}>
                 <Plus className="h-3.5 w-3.5" />
                 新建密钥
               </Button>
@@ -191,17 +207,6 @@ export default function ApiKeysPage() {
           </div>
         </Card>
       )}
-
-      <CreateNameDialog
-        open={showCreate}
-        onClose={() => setShowCreate(false)}
-        title="新建 API 密钥"
-        label="应用名称"
-        placeholder="例如：Infuse、MoviePilot"
-        successMessage="API 密钥已创建"
-        create={api.createApiKey}
-        onCreated={load}
-      />
     </div>
   )
 }

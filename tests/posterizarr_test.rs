@@ -18,7 +18,7 @@ use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
 };
-use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource, scrape_item_full};
+use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio::{
@@ -543,26 +543,26 @@ async fn scrape(f: &Fixture, state: &ServiceFactory, id: i64) -> Result<ScrapeOu
         provider: &fanart,
         priority: 2,
     });
-    let outcome = scrape_item_full(
-        &state.db,
-        &state.config.cache_dir,
-        &emby_app::artwork::ArtworkStore,
-        emby_scraping::scraper::ScrapeRequest {
-            item_id: id,
-            name: "Example",
-            year: None,
-            item_type: "Movie",
-            sources: &sources,
-            media_path: None,
-            nfo_path: None,
-            image_paths: &[],
-            language: "en",
-            proxy_url: None,
-            options: &opts,
-        },
-    )
-    .await?;
-    state.scraping().emit_for_outcome(id, &outcome, false).await;
+    let scraping = state.scraping();
+    let outcome = scraping
+        .manual(
+            emby_scraping::scraper::ScrapeRequest {
+                item_id: id,
+                name: "Example",
+                year: None,
+                item_type: "Movie",
+                sources: &sources,
+                media_path: None,
+                nfo_path: None,
+                image_paths: &[],
+                language: "en",
+                proxy_url: None,
+                options: &opts,
+            },
+            None,
+        )
+        .await?;
+    scraping.emit_for_outcome(id, &outcome, false).await;
     Ok(outcome)
 }
 
@@ -719,26 +719,26 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
             },
         );
         assert!(
-            scrape_item_full(
-                &state.db,
-                &state.config.cache_dir,
-                &emby_app::artwork::ArtworkStore,
-                emby_scraping::scraper::ScrapeRequest {
-                    item_id: hit,
-                    name: "Title",
-                    year: None,
-                    item_type: "Movie",
-                    sources: &sources,
-                    media_path: None,
-                    nfo_path: None,
-                    image_paths: &[],
-                    language: "en",
-                    proxy_url: None,
-                    options: &opts,
-                },
-            )
-            .await
-            .is_err()
+            state
+                .scraping()
+                .manual(
+                    emby_scraping::scraper::ScrapeRequest {
+                        item_id: hit,
+                        name: "Title",
+                        year: None,
+                        item_type: "Movie",
+                        sources: &sources,
+                        media_path: None,
+                        nfo_path: None,
+                        image_paths: &[],
+                        language: "en",
+                        proxy_url: None,
+                        options: &opts,
+                    },
+                    None,
+                )
+                .await
+                .is_err()
         );
         assert!(f.events.try_recv().is_err());
 

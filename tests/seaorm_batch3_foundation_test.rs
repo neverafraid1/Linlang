@@ -41,6 +41,18 @@ fn counts(stats: search_index::SearchIndexBackfillStats) -> (u64, u64, u64) {
     )
 }
 
+async fn run_backfill(
+    pool: &PgPool,
+    force_all: bool,
+) -> emby_db::DbResult<search_index::SearchIndexBackfillStats> {
+    let mut stats = search_index::SearchIndexBackfillStats::default();
+    let status =
+        search_index::backfill_search_indexes_cancellable(pool, force_all, &mut stats, || false)
+            .await?;
+    assert_eq!(status, search_index::BackfillStatus::Complete);
+    Ok(stats)
+}
+
 async fn check_foundation(pool: PgPool) -> Result<()> {
     emby_db::pool::run_migrations(&pool).await?;
     let user = users::insert(&pool, "owner", "", &json!({}), &json!({})).await?;
@@ -91,7 +103,7 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
     sqlx::query("UPDATE collections SET search_text = '', pinyin_sort_name = ''")
         .execute(&pool)
         .await?;
-    let first = search_index::backfill_search_indexes(&pool, false).await?;
+    let first = run_backfill(&pool, false).await?;
     assert_eq!(counts(first), (1, 1, 1));
     let projection: String = sqlx::query_scalar(
         r#"SELECT split_part(replace(statement, '"', ''), ' FROM ', 1)
@@ -141,7 +153,7 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
     sqlx::query("UPDATE people SET search_text = ''")
         .execute(&pool)
         .await?;
-    let second = search_index::backfill_search_indexes(&pool, false).await?;
+    let second = run_backfill(&pool, false).await?;
     assert_eq!(counts(second), (0, 0, 0));
     // Non-string ParsedName must still match the JSONB source guard without
     // contributing text to the index. Parent labels also stay out of search.
@@ -150,7 +162,7 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
         .bind(&item.extra_data)
         .execute(&pool)
         .await?;
-    let forced = search_index::backfill_search_indexes(&pool, true).await?;
+    let forced = run_backfill(&pool, true).await?;
     assert_eq!(counts(forced), (1, 1, 0));
     assert_eq!(
         movie_keys().await?,
@@ -240,9 +252,9 @@ async fn check_keyset_boundary(pool: &PgPool, library: i64) -> Result<()> {
     .bind(library)
     .execute(pool)
     .await?;
-    let updated = search_index::backfill_search_indexes(pool, true).await?;
+    let updated = run_backfill(pool, true).await?;
     assert_eq!(counts(updated), (500, 500, 500));
-    let current = search_index::backfill_search_indexes(pool, true).await?;
+    let current = run_backfill(pool, true).await?;
     assert_eq!(counts(current), (0, 0, 0));
     Ok(())
 }

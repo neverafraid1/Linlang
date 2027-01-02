@@ -1,5 +1,15 @@
-import { closeSocket } from './closeSocket.js'
 import { retryDelay, transient } from './httpError.js'
+
+function closeSocket(ws: WebSocket) {
+  if (ws.readyState === WebSocket.CONNECTING) {
+    ws.onopen = () => ws.close()
+    ws.onmessage = null
+    ws.onerror = null
+    ws.onclose = null
+  } else {
+    ws.close()
+  }
+}
 
 export type SocketStatus = 'connecting' | 'live' | 'waiting' | 'paused' | 'hidden'
 

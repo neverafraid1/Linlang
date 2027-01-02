@@ -888,7 +888,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
 async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_and_subtitles()
 -> anyhow::Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use emby_app::indexing::{PendingScanQueue, handle_renamed_fs_event, take_scan_request};
+    use emby_app::indexing::{PendingScanQueue, queue_incremental_scan_request, take_scan_request};
     use emby_db::repo::images;
 
     let app = TestApp::spawn().await;
@@ -982,9 +982,10 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
 
     // 1. In-place file rename preserves version ID & user_item_data
     tokio::fs::rename(&old, &renamed).await?;
-    let file_rename = items::migrate_renamed_file_path(&pool, library_id, old_path, new_file_path)
-        .await
-        .unwrap();
+    let file_rename =
+        items::migrate_renamed_file_path_in_roots(&pool, library_id, old_path, new_file_path)
+            .await
+            .unwrap();
     assert_eq!(file_rename.migrated_count, 1);
     assert!(!file_rename.conflicted);
     let after_file = items::get_by_id(&pool, version_id).await.unwrap().unwrap();
@@ -1000,22 +1001,17 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     // this handler. The new paths must be usable even before the rescan.
     tokio::fs::rename(&from, &to).await?;
     let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
-    let (tx, mut deleted) = tokio::sync::mpsc::channel(1);
-    let mut retries = std::collections::VecDeque::new();
-    handle_renamed_fs_event(
-        &app.state.indexer(),
+    let dir_rename = items::migrate_renamed_directory_paths_in_roots(
+        &pool,
         library_id,
-        &from,
-        &to,
-        &pending,
-        &tokio::sync::Notify::new(),
-        &tx,
-        &mut retries,
-        &Default::default(),
-        &mut std::time::Instant::now(),
+        from.to_str().unwrap(),
+        to.to_str().unwrap(),
     )
-    .await;
-    assert!(retries.is_empty() && deleted.try_recv().is_err());
+    .await?;
+    assert_eq!(dir_rename.migrated_count, 1);
+    assert!(!dir_rename.conflicted);
+    app.state.media_cache.invalidate_media_read_cache().await;
+    queue_incremental_scan_request(&pending, library_id, to.clone()).await;
     let scan = take_scan_request(&pending).await.unwrap();
     assert_eq!(scan.library_id, Some(library_id));
     assert!(scan.incremental_paths.unwrap().contains(&to));
@@ -1053,20 +1049,33 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     // 3. External subtitle sync updates external streams while preserving embedded video stream
     let moved_sub = to.join(movie_name).with_extension("zh.srt");
     tokio::fs::rename(to.join("old.srt"), &moved_sub).await?;
-    let changed = items::sync_external_subtitles(
+    let managed_sub_dir = app.state.config.data_dir.join("subtitles");
+    let mut scanned_rows = items::get_scanner_items_by_paths(
         &pool,
-        version_id,
-        &[json!({
-            "Index": 0,
-            "Type": "Subtitle",
-            "Codec": "srt",
-            "IsExternal": true,
-            "Path": moved_sub
-        })],
+        library_id,
+        &[to.join(movie_name).to_string_lossy().into_owned()],
     )
-    .await
-    .unwrap();
-    assert!(changed);
+    .await?;
+    let write = scanned_rows[0]
+        .apply_scan(
+            &pool,
+            items::ScanUpdate {
+                subtitles: Some((
+                    &[json!({
+                        "Index": 0,
+                        "Type": "Subtitle",
+                        "Codec": "srt",
+                        "IsExternal": true,
+                        "Path": moved_sub
+                    })],
+                    &managed_sub_dir,
+                )),
+                ..Default::default()
+            },
+        )
+        .await?
+        .unwrap();
+    assert!(write.changed);
     let after_sub = items::get_by_id(&pool, version_id).await.unwrap().unwrap();
     let streams = after_sub.media_streams.as_array().unwrap();
     assert_eq!(streams.len(), 2);
@@ -1209,9 +1218,13 @@ async fn test_list_library_paths_under_prefix_escapes_wildcards_and_boundary() {
         .unwrap();
     }
 
-    let found = items::list_library_paths_under_prefix(&pool, library_id, "/media/100%_Show", 10)
-        .await
-        .unwrap();
+    let found: Vec<String> =
+        items::list_scoped_physical_paths_after(&pool, library_id, &["/media/100%_Show"], None, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
     assert_eq!(found, vec!["/media/100%_Show/S01/E01.mkv".to_string()]);
 
     let _ = emby_db::repo::libraries::delete(&pool, library_id).await;

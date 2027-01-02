@@ -12,9 +12,10 @@ import {
 } from 'lucide-react'
 import {
   buildCloudDriveUpdate, CLOUD_DRIVE_PREFETCH_MAX_MB, CLOUD_DRIVE_PREFETCH_MIN_MB, cloudDriveConflict,
-  cloudDriveNeedsSync, cloudDriveOrigin, createCloudDriveForm, editCloudDriveForm, refreshCloudDriveForm,
+  cloudDriveNeedsSync, createCloudDriveForm, editCloudDriveForm, refreshCloudDriveForm,
   syncCloudDriveForm, validateCloudDrivePrefetch, withTokenDraft, type CloudDriveDraft, type CloudDriveForm,
 } from './cloudDriveLogic'
+import { parseOutboundOrigin } from '../lib/outbound'
 import {
   api,
   type CloudDriveConfigView,
@@ -316,7 +317,7 @@ export default function CloudDrivePage() {
   const originChanged =
     Boolean(config.CloudDriveUrl) &&
     draft.CloudDriveUrl !== undefined &&
-    cloudDriveOrigin(effectiveUrl) !== cloudDriveOrigin(config.CloudDriveUrl)
+    parseOutboundOrigin(effectiveUrl) !== parseOutboundOrigin(config.CloudDriveUrl)
 
   const monitorBadge = !monitor?.Enabled
     ? { tone: 'neutral' as const, label: '已关闭' }
@@ -403,7 +404,7 @@ export default function CloudDrivePage() {
                       <Input
                         type="password"
                         autoComplete="off"
-                        disabled={!cloudDriveOrigin(effectiveUrl)}
+                        disabled={!parseOutboundOrigin(effectiveUrl)}
                         value={draft.ApiToken ?? ''}
                         onChange={e => {
                           const value = e.target.value
@@ -449,7 +450,7 @@ export default function CloudDrivePage() {
                         <Input
                           type="password"
                           autoComplete="off"
-                          disabled={!cloudDriveOrigin(effectiveUrl)}
+                          disabled={!parseOutboundOrigin(effectiveUrl)}
                           value={draft.Password ?? ''}
                           onChange={e => {
                             const value = e.target.value

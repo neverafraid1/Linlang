@@ -47,14 +47,6 @@ pub enum SingleScrapeDisposition {
 }
 
 impl SingleScrapeDisposition {
-    pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready { .. })
-    }
-
-    pub fn is_deferred(&self) -> bool {
-        matches!(self, Self::DeferredToRetryQueue)
-    }
-
     pub fn catalog_changed(&self) -> bool {
         matches!(self, Self::Ready { changed: true, .. })
     }
@@ -326,9 +318,10 @@ impl ScrapeService {
         mode: ScrapeMode,
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<ScrapeOutcome>, ScrapeError> {
-        self.execute(request, mode, cancel, None, None)
-            .await
-            .map(|res| res.into_outcome())
+        Ok(self
+            .execute(request, mode, cancel, None, None)
+            .await?
+            .into_outcome())
     }
 
     pub(crate) async fn run_queued_for_resume(
@@ -375,19 +368,7 @@ impl ScrapeService {
     ) -> Result<SingleScrapeDisposition, ScrapeError> {
         let item_id = request.item_id;
         let item_name = request.name;
-        let Some(_guard) = until_cancelled_any(
-            cancel,
-            &self.shutdown,
-            VERSION_LOCKS.lock_for(item_id).lock_owned(),
-        )
-        .await
-        else {
-            return Ok(SingleScrapeDisposition::SkippedOrCancelled);
-        };
-        let step = self
-            .execute_with_version_guard(request, mode, cancel, _guard, None)
-            .await;
-        match step {
+        match self.execute(request, mode, cancel, None, None).await {
             Ok(ExecutionStep::CancelledOrSkipped) | Err(ExecFailure::Cancelled) => {
                 Ok(SingleScrapeDisposition::SkippedOrCancelled)
             }
@@ -452,8 +433,8 @@ impl ScrapeService {
         cancel: Option<&watch::Receiver<bool>>,
         existing_guard: Option<OwnedMutexGuard<()>>,
         manual_queue: Option<scrape_tracking::QueueSettlement>,
-    ) -> Result<ExecutionStep, ScrapeError> {
-        let guard = match existing_guard {
+    ) -> Result<ExecutionStep, ExecFailure> {
+        let _guard = match existing_guard {
             Some(guard) => guard,
             None => {
                 let lock = VERSION_LOCKS.lock_for(request.item_id);
@@ -465,22 +446,6 @@ impl ScrapeService {
                 guard
             }
         };
-        self.execute_with_version_guard(request, mode, cancel, guard, manual_queue)
-            .await
-            .map_err(|failure| match failure {
-                ExecFailure::Cancelled => ScrapeError::Cancelled,
-                ExecFailure::Failed { error, .. } => error,
-            })
-    }
-
-    async fn execute_with_version_guard(
-        &self,
-        request: ScrapeRequest<'_>,
-        mode: ScrapeMode,
-        cancel: Option<&watch::Receiver<bool>>,
-        _guard: OwnedMutexGuard<()>,
-        manual_queue: Option<scrape_tracking::QueueSettlement>,
-    ) -> Result<ExecutionStep, ExecFailure> {
         let Some(_permit) = until_cancelled_any(cancel, &self.shutdown, self.gate.acquire()).await
         else {
             return Ok(ExecutionStep::CancelledOrSkipped);
@@ -639,6 +604,15 @@ impl ExecFailure {
         Self::Failed {
             error: error.into(),
             surviving_version_id,
+        }
+    }
+}
+
+impl From<ExecFailure> for ScrapeError {
+    fn from(failure: ExecFailure) -> Self {
+        match failure {
+            ExecFailure::Cancelled => Self::Cancelled,
+            ExecFailure::Failed { error, .. } => error,
         }
     }
 }
@@ -858,12 +832,9 @@ mod tests {
             changed: true,
             outcome: Some(ScrapeOutcome::ReusedExisting),
         };
-        assert!(ready.is_ready());
-        assert!(!ready.is_deferred());
         assert!(ready.catalog_changed());
         assert_eq!(ready.outcome(), Some(&ScrapeOutcome::ReusedExisting));
-        assert!(SingleScrapeDisposition::DeferredToRetryQueue.is_deferred());
         assert!(!SingleScrapeDisposition::DeferredToRetryQueue.catalog_changed());
-        assert!(!SingleScrapeDisposition::SkippedOrCancelled.is_ready());
+        assert_eq!(SingleScrapeDisposition::SkippedOrCancelled.outcome(), None);
     }
 }

@@ -344,9 +344,20 @@ pub struct ServiceFactory {
 
     /// 运行时可修改配置（通过 API 写入，热更新无需重启）
     pub runtime_config: Arc<RuntimeConfigStore>,
+
+    /// Shared real-time disk cache byte budget for rendered image variants.
+    pub rendered_disk_budget: Arc<crate::workers::RenderedDiskCacheBudget>,
 }
 
 impl ServiceFactory {
+    pub fn with_rendered_disk_budget(
+        mut self,
+        budget: Arc<crate::workers::RenderedDiskCacheBudget>,
+    ) -> Self {
+        self.rendered_disk_budget = budget;
+        self
+    }
+
     pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         emby_catalog::access::AccessService {
             db: &self.db,
@@ -451,6 +462,9 @@ impl ServiceFactory {
             ws_admin_broadcast_tx: Arc::new(ws_admin_broadcast_tx),
             log_broadcast_tx: Arc::new(log_broadcast_tx),
             runtime_config,
+            rendered_disk_budget: Arc::new(crate::workers::RenderedDiskCacheBudget::new(
+                crate::workers::DEFAULT_RENDERED_IMAGE_DISK_CACHE_BYTES,
+            )),
         };
         (state, activity_rx, playback_progress_rx)
     }

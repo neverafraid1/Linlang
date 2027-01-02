@@ -1,5 +1,5 @@
 import { Layers, MoreHorizontal, RefreshCw, SlidersHorizontal, Sparkles, Trash2, WandSparkles } from 'lucide-react'
-import { type VirtualLibrary } from '../../api'
+import { type VirtualLibraryDto } from '../../api'
 import SafeImage from '../../components/SafeImage'
 import { Button } from '../../components/ui/button'
 import {
@@ -20,7 +20,7 @@ import { invalidateAllCurationCaches } from '../../lib/viewCache'
 export default function SmartRuleList({
   data: { items, error, loading, hasLoaded, load }, pendingIds, physicalNameById,
   onEdit, onSync, onDelete, onDesignCover,
-}: CurationPanelProps<VirtualLibrary, SmartRuleModalState>) {
+}: CurationPanelProps<VirtualLibraryDto, SmartRuleModalState>) {
   const manualCovers = useManualCovers(() => {
     invalidateAllCurationCaches()
     void load()

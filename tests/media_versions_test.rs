@@ -395,12 +395,17 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
     assert_eq!(collapsed.total_count, 1);
     assert_eq!(collapsed.items.len(), 1);
 
-    let first_presentation = items::get_by_presentation_ids(&pool, &[first.presentation_id])
+    let (all_versions, _) = items::playback_versions(&pool, first.clone())
         .await
-        .expect("Cannot load first presentation");
-    let third_presentation = items::get_by_presentation_ids(&pool, &[third.presentation_id])
-        .await
-        .expect("Cannot load third presentation");
+        .expect("Cannot load entity playback versions");
+    let first_presentation: Vec<_> = all_versions
+        .iter()
+        .filter(|row| row.presentation_id == first.presentation_id)
+        .collect();
+    let third_presentation: Vec<_> = all_versions
+        .iter()
+        .filter(|row| row.presentation_id == third.presentation_id)
+        .collect();
     assert_eq!(first_presentation.len(), 2);
     assert_eq!(third_presentation.len(), 1);
 
@@ -725,7 +730,9 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
             &format!("/media/{suffix}/{name}.mkv"),
         )
     };
-    let first = items::insert(&pool, &episode("first")).await?;
+    let mut first_ep = episode("first");
+    first_ep.extra_data = json!({});
+    let first = items::insert(&pool, &first_ep).await?;
     let mut alternate = episode("alternate");
     alternate.run_time_ticks = Some(900_000);
     let second = items::insert(&pool, &alternate).await?;
@@ -756,20 +763,34 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
 
     // Both edits need shared FK locks on the series and season, and exclusive
     // locks on the episode siblings. Only the second edit changes identity.
-    let edit = async |id, index| {
-        items::update_tv_episode_structure(
-            &pool,
-            id,
-            season,
-            series,
-            season,
-            Some(index),
-            Some(1),
-            &json!({"SeriesName": "Renamed series"}),
-        )
-        .await
+    let edit = async |path: String, index| -> emby_db::DbResult<items::EpisodeStructureUpdate> {
+        let mut scanned = items::get_scanner_items_by_paths(&pool, library, &[path])
+            .await?
+            .pop()
+            .unwrap();
+        Ok(scanned
+            .apply_scan(
+                &pool,
+                items::ScanUpdate {
+                    episode: Some(items::ScannedEpisode {
+                        series_id: series,
+                        season_id: season,
+                        index_number: Some(index),
+                        index_number_end: None,
+                        parent_index_number: Some(1),
+                        managed_extra_patch: json!({"SeriesName": "Renamed series"}),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .unwrap()
+            .episode)
     };
-    let (labels, split) = tokio::try_join!(edit(first, 1), edit(second, 2))?;
+    let (labels, split) = tokio::try_join!(
+        edit(format!("/media/{suffix}/first.mkv"), 1),
+        edit(format!("/media/{suffix}/alternate.mkv"), 2),
+    )?;
     assert_eq!(labels, items::EpisodeStructureUpdate::LabelsOnly);
     assert_eq!(split, items::EpisodeStructureUpdate::IdentityReset);
 
@@ -793,7 +814,7 @@ async fn seaorm_version_locks_mixed_mode_and_presentation_split_preserve_primary
             .bind(original.0)
             .fetch_one(&mut *barrier)
             .await?;
-    let (edited, moved) = tokio::join!(edit(first, 3), async {
+    let (edited, moved) = tokio::join!(edit(format!("/media/{suffix}/first.mkv"), 3), async {
         let (_, query) = crate::common::wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(
             query.contains("media_entities") && query.contains("FOR UPDATE"),
@@ -1413,19 +1434,19 @@ async fn concurrent_insert_metadata_delete_reset_and_count_refresh_do_not_deadlo
                 .unwrap_or_else(|e| panic!("round {round} {label} failed: {e}"));
         }
 
-        // Also stress concurrent reset_provider_identity_for_version on remaining live versions.
+        // Also stress concurrent metadata resets on remaining live versions.
         let b_reset = Arc::new(tokio::sync::Barrier::new(2));
         let pr1 = pool.clone();
         let br1 = Arc::clone(&b_reset);
         let tr1 = tokio::spawn(async move {
             br1.wait().await;
-            items::reset_provider_identity_for_version(&pr1, a1).await
+            items::reset_metadata_fields_for_versions(&pr1, &[a1]).await
         });
         let pr2 = pool.clone();
         let br2 = Arc::clone(&b_reset);
         let tr2 = tokio::spawn(async move {
             br2.wait().await;
-            items::reset_provider_identity_for_version(&pr2, b1).await
+            items::reset_metadata_fields_for_versions(&pr2, &[b1]).await
         });
         let (rr1, rr2) = tokio::join!(tr1, tr2);
         rr1.expect("reset a1 panicked").expect("reset a1 failed");
@@ -1503,7 +1524,7 @@ async fn manual_version_merge_validates_inside_transaction_and_reclaims_orphan_e
 #[ignore = "requires PostgreSQL"]
 async fn redirect_replans_when_a_target_version_joins_the_source() -> anyhow::Result<()> {
     use crate::common::{insert_test_library, wait_for_blocked_query};
-    use items::AttachCanonicalOutcome::Attached;
+    use emby_db::repo::scrape_tracking::{ObservedScrapeIdentity, ScrapeAttachOutcome};
 
     let pool = test_pool_with_size(3).await;
     let suffix = Uuid::new_v4().to_string();
@@ -1523,14 +1544,23 @@ async fn redirect_replans_when_a_target_version_joins_the_source() -> anyhow::Re
         items::insert_with_status(&pool, &movie("target", "b")).await?;
     items::update_metadata(&pool, target, &tmdb_update("target", &suffix)).await?;
     let providers = json!({"Tmdb": suffix});
+    let source_row = items::get_by_id(&pool, source).await?.unwrap();
+    let observed_source = ObservedScrapeIdentity::from_row(&source_row)?;
     let mut barrier = pool.begin().await?;
     let pid =
         sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id=$1 FOR UPDATE")
             .bind(source_entity)
             .fetch_one(&mut *barrier)
             .await?;
-    let attach =
-        || items::attach_version_to_existing_entity(&pool, source, target_entity, &providers, None);
+    let attach = || {
+        items::MediaItemUpdate::attach_version_if_unchanged(
+            &pool,
+            &observed_source,
+            target_entity,
+            &providers,
+            None,
+        )
+    };
     let (outcome, movement) = tokio::join!(attach(), async {
         let (_, query) = wait_for_blocked_query(&mut barrier, pid).await?;
         assert!(
@@ -1554,7 +1584,10 @@ async fn redirect_replans_when_a_target_version_joins_the_source() -> anyhow::Re
         anyhow::Ok(())
     });
     movement?;
-    assert_eq!(outcome?, Attached(source));
+    assert!(matches!(
+        outcome?,
+        Some(ScrapeAttachOutcome::Attached { version_id, .. }) if version_id == source
+    ));
     let members: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM media_versions WHERE entity_id=$1 ORDER BY id")
             .bind(target_entity)
@@ -1755,14 +1788,21 @@ async fn playback_info_only_probes_the_requested_version_in_a_shared_directory()
     let (versions, _) = items::playback_versions(pool, row).await?;
     assert_eq!(versions.len(), 4);
     let cache = &app.state.media_cache;
-    let key = |id| format!("item-detail:shared:{id}");
+    let key = |id| format!("item-detail:{user}:{id}:default");
+    let epoch = cache.user_media_read_cache_epoch(user);
     for id in [first, second, third, fourth] {
-        cache.cache_item_detail_locally(
+        cache.cache_item_detail_response_locally_for_user_if_current_scoped(
             key(id),
-            json!({"stale": true}),
+            axum::body::Bytes::from_static(b"{\"stale\":true}"),
+            None,
             std::time::Duration::from_secs(120),
+            epoch,
         );
-        assert!(cache.cached_item_detail_locally(&key(id)).is_some());
+        assert!(
+            cache
+                .cached_item_detail_response_locally(&key(id))
+                .is_some()
+        );
     }
     let probes = app.state.browse().probes;
     let mut barrier = pool.begin().await?;
@@ -1786,7 +1826,11 @@ async fn playback_info_only_probes_the_requested_version_in_a_shared_directory()
     );
     assert_eq!(codec(fourth).await?.as_deref(), Some("hevc"));
     for id in [first, second, third, fourth] {
-        assert!(cache.cached_item_detail_locally(&key(id)).is_none());
+        assert!(
+            cache
+                .cached_item_detail_response_locally(&key(id))
+                .is_none()
+        );
     }
     emby_db::repo::libraries::delete(pool, library).await?;
     emby_db::repo::users::delete(pool, user).await?;
@@ -1977,7 +2021,10 @@ async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<
     assert_eq!(with_fields["UserData"]["IsFavorite"], false);
     assert_eq!(detail_load_counts(pool, &sql).await?, after);
 
-    cache.invalidate_media_versions(&[ready_id]).await;
+    let ready_entity = items::entity_id_for_version(pool, ready_id).await?.unwrap();
+    cache
+        .invalidate_media_entities_and_versions(&[ready_entity], &[ready_id])
+        .await;
     assert!(cache.cached_shared_detail(ready_id).is_none());
     let refreshed = detail(viewer, &token, ready_id).await?;
     assert_eq!(refreshed["UserData"]["IsFavorite"], true);

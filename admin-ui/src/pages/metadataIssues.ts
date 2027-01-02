@@ -1,5 +1,17 @@
 import type { MetadataIssueFilter, MetadataIssueItem } from '../api'
 
+export const VIDEO_TYPE_LABELS: Record<string, string> = {
+  Movie: '电影',
+  Series: '剧集',
+  Season: '季',
+  Episode: '单集',
+}
+
+export const VIDEO_TYPE_OPTIONS = [
+  { value: '', label: '全部类型' },
+  ...Object.entries(VIDEO_TYPE_LABELS).map(([value, label]) => ({ value, label })),
+]
+
 export const issueFilters: { value: MetadataIssueFilter; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'needs_confirmation', label: '待确认' },

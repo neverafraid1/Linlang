@@ -55,8 +55,6 @@ pub enum ScanEvent {
 /// Result of a directory scan.
 #[derive(Debug, Default)]
 pub struct ScanResult {
-    #[cfg(test)]
-    pub items: Vec<DiscoveredItem>,
     pub total_files_scanned: usize,
     /// A disappearing entry may be harmless for discovery, but does not
     /// prove absence for a destructive incremental reconciliation.
@@ -164,35 +162,6 @@ impl ScanTarget {
     pub fn is_recursive(&self) -> bool {
         matches!(self, Self::RecursiveDir(_))
     }
-}
-
-/// Recursively scan a directory for media files.
-#[cfg(test)]
-pub async fn scan_directory(
-    root: &Path,
-    semaphore: Arc<Semaphore>,
-    options: &ScanOptions,
-) -> ScannerResult<ScanResult> {
-    let (sender, mut receiver) = mpsc::channel(1);
-    let scan = async move {
-        scan_targets_stream_with_options_cancelable(
-            &[ScanTarget::RecursiveDir(root.to_path_buf())],
-            semaphore,
-            options,
-            &sender,
-            None,
-        )
-        .await
-    };
-    let collect = async {
-        let mut items = Vec::new();
-        while let Some(item) = receiver.recv().await {
-            items.push(item);
-        }
-        items
-    };
-    let (result, items) = tokio::join!(scan, collect);
-    Ok(ScanResult { items, ..result? })
 }
 
 #[derive(Clone, Copy)]
@@ -1648,6 +1617,32 @@ mod tests {
         Ok(())
     }
 
+    async fn collect_recursive_items(
+        root: &Path,
+        semaphore: Arc<Semaphore>,
+        options: &ScanOptions,
+    ) -> (ScanResult, Vec<DiscoveredItem>) {
+        let (sender, mut receiver) = mpsc::channel(16);
+        let targets = [ScanTarget::RecursiveDir(root.to_path_buf())];
+        let scan = async {
+            let res = scan_targets_stream_with_options_cancelable(
+                &targets, semaphore, options, &sender, None,
+            )
+            .await;
+            drop(sender);
+            res
+        };
+        let collect = async {
+            let mut items = Vec::new();
+            while let Some(item) = receiver.recv().await {
+                items.push(item);
+            }
+            items
+        };
+        let (result, items) = tokio::join!(scan, collect);
+        (result.unwrap(), items)
+    }
+
     #[tokio::test]
     async fn directory_movie_nfo_is_shared_by_multiple_versions() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1657,14 +1652,13 @@ mod tests {
         std::fs::write(root.join("Train.to.Busan.2016.1080p.mkv"), "").unwrap();
         std::fs::write(root.join("Train.to.Busan.2016.2160p.mkv"), "").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
 
-        assert_eq!(result.items.len(), 2);
+        assert_eq!(items.len(), 2);
         assert!(
-            result
-                .items
+            items
                 .iter()
                 .all(|item| item.nfo_path.as_deref() == Some(movie_nfo.as_path()))
         );
@@ -1678,11 +1672,11 @@ mod tests {
         std::fs::write(root.join("First.Movie.2020.1080p.mkv"), "").unwrap();
         std::fs::write(root.join("Second.Movie.2021.2160p.mkv"), "").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(2)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(2)), &ScanOptions::default())
+                .await;
 
-        assert!(result.items.iter().all(|item| item.nfo_path.is_none()));
+        assert!(items.iter().all(|item| item.nfo_path.is_none()));
     }
 
     #[tokio::test]
@@ -1713,7 +1707,6 @@ mod tests {
 
         discovered.sort();
         assert_eq!(discovered.len(), 2);
-        assert!(result.items.is_empty());
         assert_eq!(result.errors, Vec::<String>::new());
     }
 
@@ -1754,7 +1747,7 @@ mod tests {
         std::fs::write(&poster, "image").unwrap();
         std::fs::write(&fanart, "image").unwrap();
 
-        let result = scan_directory(
+        let (_result, items) = collect_recursive_items(
             root,
             Arc::new(Semaphore::new(2)),
             &ScanOptions {
@@ -1762,14 +1755,13 @@ mod tests {
                 ..Default::default()
             },
         )
-        .await
-        .unwrap();
+        .await;
 
-        assert_eq!(result.items.len(), 1);
-        assert_eq!(result.items[0].media_path, root.join("Movie.mkv"));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_path, root.join("Movie.mkv"));
         let mut expected_images = vec![fanart, poster];
         expected_images.sort_unstable();
-        assert_eq!(result.items[0].image_paths, expected_images);
+        assert_eq!(items[0].image_paths, expected_images);
     }
 
     #[tokio::test]
@@ -1783,12 +1775,11 @@ mod tests {
         std::fs::write(root.join("Iron.Man.3.1080p.mkv"), "").unwrap();
         std::fs::write(root.join("Iron.Man.3.2160p.mkv"), "").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
         let item_by_name = |name: &str| {
-            result
-                .items
+            items
                 .iter()
                 .find(|item| item.media_path.file_name().is_some_and(|file| file == name))
                 .unwrap()
@@ -1812,11 +1803,11 @@ mod tests {
         std::fs::write(root.join("Example.S01E01.mkv"), "").unwrap();
         std::fs::write(root.join("Example.S01E02.mkv"), "").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
 
-        assert!(result.items.iter().all(|item| item.nfo_path.is_none()));
+        assert!(items.iter().all(|item| item.nfo_path.is_none()));
     }
 
     #[tokio::test]
@@ -1834,11 +1825,10 @@ mod tests {
         std::fs::write(root.join("Feature.m2ts"), "standalone transport stream").unwrap();
         std::fs::write(ordinary_stream.join("clip.strm"), "ordinary stream").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
-        let paths = result
-            .items
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
+        let paths = items
             .iter()
             .map(|item| item.media_path.strip_prefix(root).unwrap().to_path_buf())
             .collect::<Vec<_>>();
@@ -1865,11 +1855,9 @@ mod tests {
             sample_ignore_size: 1024,
             ..Default::default()
         };
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &opts)
-            .await
-            .unwrap();
-        let names = result
-            .items
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &opts).await;
+        let names = items
             .iter()
             .map(|item| {
                 item.media_path
@@ -1899,12 +1887,12 @@ mod tests {
         )
         .unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(2)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(2)), &ScanOptions::default())
+                .await;
 
-        assert_eq!(result.items.len(), 1);
-        assert_eq!(result.items[0].media_path, bdmv_stream.join("00800.strm"));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].media_path, bdmv_stream.join("00800.strm"));
     }
 
     #[tokio::test]
@@ -1927,11 +1915,10 @@ mod tests {
         std::fs::write(mv_dir.join("Dune (2021) - 4K.mkv"), vec![0u8; 4096]).unwrap();
         std::fs::write(mv_dir.join("poster.jpg"), vec![0xff, 0xd8, 0xff, 0xe0]).unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
-        let ep = result
-            .items
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
+        let ep = items
             .iter()
             .find(|i| i.media_path.ends_with("Show.S01E01.mkv"))
             .unwrap();
@@ -1940,8 +1927,7 @@ mod tests {
             "Single-episode TV folder must NEVER attach tvshow.nfo or season.nfo to an episode"
         );
 
-        let mv_items: Vec<_> = result
-            .items
+        let mv_items: Vec<_> = items
             .iter()
             .filter(|i| i.media_path.parent() == Some(mv_dir.as_path()))
             .collect();
@@ -2004,18 +1990,17 @@ mod tests {
         )
         .unwrap();
 
-        let result = scan_directory(
+        let (result, items) = collect_recursive_items(
             &library_root,
             Arc::new(Semaphore::new(4)),
             &ScanOptions::default(),
         )
-        .await
-        .unwrap();
+        .await;
 
         assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
-        assert_eq!(result.items.len(), 1);
+        assert_eq!(items.len(), 1);
         assert_eq!(
-            result.items[0].media_path,
+            items[0].media_path,
             linked_subdir.join("Interstellar (2014).mkv")
         );
     }
@@ -2088,13 +2073,12 @@ mod tests {
         std::fs::write(flat_show_dir.join("MiniSeries.S01E01.mkv"), b"video").unwrap();
         std::fs::write(flat_show_dir.join("poster.jpg"), b"show-2x3-poster").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
-        assert_eq!(result.items.len(), 2);
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
+        assert_eq!(items.len(), 2);
 
-        let s01e01 = result
-            .items
+        let s01e01 = items
             .iter()
             .find(|item| item.media_path.ends_with("Severance.S01E01.mkv"))
             .unwrap();
@@ -2104,8 +2088,7 @@ mod tests {
             "Episode must keep its own -thumb sidecar but never inherit Season poster.jpg/fanart.jpg"
         );
 
-        let flat_ep = result
-            .items
+        let flat_ep = items
             .iter()
             .find(|item| item.media_path.ends_with("MiniSeries.S01E01.mkv"))
             .unwrap();
@@ -2139,11 +2122,11 @@ mod tests {
         std::fs::create_dir_all(&cursor).unwrap();
         std::fs::write(cursor.join("TooDeep.mkv"), b"video").unwrap();
 
-        let result = scan_directory(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (result, items) =
+            collect_recursive_items(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        let discovered: Vec<PathBuf> = result.items.into_iter().map(|i| i.media_path).collect();
+        let discovered: Vec<PathBuf> = items.into_iter().map(|i| i.media_path).collect();
         assert!(
             discovered.contains(&root.join("branch_a/linked/SharedMovie.mkv"))
                 && discovered.contains(&root.join("branch_b/linked/SharedMovie.mkv")),
@@ -2185,25 +2168,22 @@ mod tests {
         std::fs::write(s01_dir.join("01 - Pilot.mkv"), b"video").unwrap();
         std::fs::write(s01_dir.join("poster.jpg"), b"season-poster").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
-        let s21 = result
-            .items
+        let (_result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
+        let s21 = items
             .iter()
             .find(|i| i.media_path.parent() == Some(s21_dir.as_path()))
             .unwrap();
         assert_eq!(s21.image_paths, vec![s21_poster]);
 
-        let explicit = result
-            .items
+        let explicit = items
             .iter()
             .find(|i| i.media_path.parent() == Some(explicit_movie_dir.as_path()))
             .unwrap();
         assert_eq!(explicit.image_paths, vec![explicit_poster]);
 
-        let ep = result
-            .items
+        let ep = items
             .iter()
             .find(|i| i.media_path.parent() == Some(s01_dir.as_path()))
             .unwrap();
@@ -2252,9 +2232,9 @@ mod tests {
         std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o000)).unwrap();
         let perm_denied_active = std::fs::metadata(&perm_link).is_err();
 
-        let result = scan_directory(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (result, items) =
+            collect_recursive_items(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
 
         // Restore permissions so `temp_dir` cleans up cleanly on drop.
         let _ = std::fs::set_permissions(&locked_parent, std::fs::Permissions::from_mode(0o755));
@@ -2266,10 +2246,7 @@ mod tests {
             result.errors
         );
         assert!(
-            result
-                .items
-                .iter()
-                .any(|item| item.media_path == readable_movie),
+            items.iter().any(|item| item.media_path == readable_movie),
             "readable sibling movie in the same directory must still be discovered"
         );
     }
@@ -2313,12 +2290,12 @@ mod tests {
         std::fs::write(multi.join("00002.m2ts"), b"b").unwrap();
         std::fs::write(root.join("Movie.mkv"), b"video").unwrap();
 
-        let result = scan_directory(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (result, items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
         assert!(!result.incomplete);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert_eq!(result.items.len(), 1);
+        assert_eq!(items.len(), 1);
         assert!(result.excluded_prefixes.contains(&multi));
         assert!(result.excluded_prefixes.contains(&empty));
     }
@@ -2340,12 +2317,12 @@ mod tests {
         std::os::unix::fs::symlink(&root, &cycle).unwrap();
         std::os::unix::fs::symlink(temp_dir.path().join("missing"), &dangling).unwrap();
 
-        let result = scan_directory(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
-            .await
-            .unwrap();
+        let (result, items) =
+            collect_recursive_items(&root, Arc::new(Semaphore::new(4)), &ScanOptions::default())
+                .await;
         assert!(!result.incomplete);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert_eq!(result.items.len(), 1);
+        assert_eq!(items.len(), 1);
         assert!(
             result
                 .excluded_prefixes
@@ -2694,13 +2671,12 @@ mod tests {
             ignore_hidden: true,
             ..Default::default()
         };
-        let scan_res = scan_directory(root, Arc::new(Semaphore::new(2)), &hidden_opts)
-            .await
-            .unwrap();
+        let (scan_res, scan_items) =
+            collect_recursive_items(root, Arc::new(Semaphore::new(2)), &hidden_opts).await;
         assert!(!scan_res.incomplete);
         assert!(scan_res.errors.is_empty(), "{:?}", scan_res.errors);
-        assert_eq!(scan_res.items.len(), 1);
-        assert_eq!(scan_res.items[0].media_path, keep_movie);
+        assert_eq!(scan_items.len(), 1);
+        assert_eq!(scan_items[0].media_path, keep_movie);
         Ok(())
     }
 }

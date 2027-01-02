@@ -109,7 +109,10 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         full.entity_id
     );
     assert_eq!(
-        items::existing_version_ids(&pool, &[first, -1]).await?,
+        items::version_paths_by_ids(&pool, &[first, -1])
+            .await?
+            .into_keys()
+            .collect::<Vec<_>>(),
         [first]
     );
     let (versions, requested) = items::playback_versions(&pool, full.clone()).await?;
@@ -119,8 +122,8 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     assert!(items::path_in_library_exists(&pool, library, &path).await?);
     assert!(!items::path_in_library_exists(&pool, library, "/absent").await?);
     assert_eq!(
-        items::get_by_presentation_ids(&pool, &[full.presentation_id]).await?[0].id,
-        first
+        items::get_by_ids(&pool, &[first]).await?[0].presentation_id,
+        full.presentation_id
     );
     assert_eq!(
         items::get_by_entity_media_source_id(
@@ -134,16 +137,27 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         .id,
         first
     );
-    assert_eq!(items::get_by_path(&pool, &path).await?.unwrap().id, first);
     assert_eq!(
-        items::get_by_path_in_library(&pool, library, &path)
+        items::get_by_path_projected(&pool, None, &path, items::MediaItemFields::default())
             .await?
             .unwrap()
             .id,
         first
     );
+    assert_eq!(
+        items::get_by_path_projected(
+            &pool,
+            Some(library),
+            &path,
+            items::MediaItemFields::default()
+        )
+        .await?
+        .unwrap()
+        .id,
+        first
+    );
     assert!(
-        items::get_by_path_in_library(&pool, -1, &path)
+        items::get_by_path_projected(&pool, Some(-1), &path, items::MediaItemFields::default())
             .await?
             .is_none()
     );
@@ -166,22 +180,37 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         items::cover_candidates(&pool, &[first]).await?[0].entity_id,
         full.entity_id
     );
-    assert!(items::content_ids_for_versions(&pool, &[first]).await?[&first] > 0);
+    let content_ids =
+        async |ids: &[i64]| -> emby_db::DbResult<std::collections::HashMap<i64, i64>> {
+            Ok(
+                items::get_by_ids_projected(&pool, ids, items::MediaItemFields::BASIC)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.id, row.content_id))
+                    .collect(),
+            )
+        };
+    assert!(content_ids(&[first]).await?[&first] > 0);
 
     let shared = insert_test_library(&pool, "Other mount", "movies").await;
     let mut copy = empty_media_insert("Shared file".into(), "Movie", shared);
     copy.path = Some(path.clone());
     let other = items::insert(&pool, &copy).await?;
     assert!(matches!(
-        items::get_by_path(&pool, &path).await,
+        items::get_by_path_projected(&pool, None, &path, items::MediaItemFields::default()).await,
         Err(emby_db::DbError::Conflict(_))
     ));
     for (owner, version) in [(library, first), (shared, other)] {
         assert_eq!(
-            items::get_by_path_in_library(&pool, owner, &path)
-                .await?
-                .unwrap()
-                .id,
+            items::get_by_path_projected(
+                &pool,
+                Some(owner),
+                &path,
+                items::MediaItemFields::default()
+            )
+            .await?
+            .unwrap()
+            .id,
             version
         );
     }
@@ -209,7 +238,7 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         )
         .await?;
         let physical =
-            items::list_library_physical_paths_after(&pool, library, after_id, 1).await?;
+            items::list_scoped_physical_paths_after(&pool, library, &[], after_id, 1).await?;
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, expected);
         assert_eq!(physical, [(expected, page[0].path.clone().unwrap())]);
@@ -250,7 +279,11 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         2
     );
     assert_eq!(
-        items::list_library_paths_under_prefix(&pool, library, &dir, 1).await?,
+        items::list_scoped_physical_paths_after(&pool, library, &[dir.as_str()], None, 1)
+            .await?
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>(),
         [path]
     );
     let similar = items::get_similar_items_with_policy(
@@ -278,7 +311,7 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
             "UPDATE media_entities SET content_id = $1
                      WHERE id = (SELECT entity_id FROM media_versions WHERE id = $2)",
         )
-        .bind(items::content_ids_for_versions(&pool, &[source]).await?[&source])
+        .bind(content_ids(&[source]).await?[&source])
         .bind(copy_id)
         .execute(&pool)
         .await?;
@@ -428,14 +461,15 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     assert_eq!(targets[&series].item_ids, episodes);
     assert_eq!(targets[&season].item_ids, episodes);
     assert_eq!(targets[&first].item_ids, [first]);
-    assert_eq!(
-        items::get_episode_ids_by_series(&pool, &[series]).await?[&series],
-        episodes
-    );
-    assert_eq!(
-        items::get_episode_ids_by_seasons(&pool, &[season]).await?[&season],
-        episodes
-    );
+    let policy_targets = items::playlist_targets_with_policy(
+        &pool,
+        &[series, season],
+        &[library],
+        VisibilityPolicy::default(),
+    )
+    .await?;
+    assert_eq!(policy_targets[&series].item_ids, episodes);
+    assert_eq!(policy_targets[&season].item_ids, episodes);
     for (folder, kind) in [(series, "Series"), (season, "Season")] {
         let episode = items::first_episode(&pool, folder, kind).await?.unwrap();
         assert_eq!(episode.id, targets[&folder].item_ids[0]);
@@ -459,15 +493,23 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     let mut versions = vec![series, season];
     versions.extend_from_slice(&episodes);
     versions.sort_unstable();
-    let keys = items::content_ids_for_versions(&pool, &versions).await?;
+    let keys = content_ids(&versions).await?;
     assert_eq!(
         tree,
         versions
-            .into_iter()
-            .map(|id| (id, keys[&id]))
+            .iter()
+            .map(|&id| (id, keys[&id]))
             .collect::<Vec<_>>()
     );
-    assert_eq!(items::get_item_tree_paths(&pool, series).await?.len(), 4);
+    assert_eq!(
+        items::version_paths_by_ids(&pool, &versions)
+            .await?
+            .into_values()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4
+    );
     assert_eq!(
         items::get_recursive_refresh_version_ids(&pool, series, "Series").await?[0].0,
         series
@@ -518,7 +560,11 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     .bind(series)
     .execute(&pool)
     .await?;
-    assert!(items::is_version_locked(&pool, series).await?);
+    assert!(
+        items::get_by_id_projected(&pool, series, items::MediaItemFields::BASIC)
+            .await?
+            .is_some_and(|row| row.is_locked())
+    );
     let locked = items::locked_hierarchy_targets(&pool, &[series, season]).await?;
     assert_eq!(locked.len(), 1);
     assert_eq!(locked[&series], matches[&key][0].entity_id);
@@ -552,7 +598,8 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     ] {
         assert!(!sql.contains(column), "{column} should not be projected");
     }
-    let chain = items::get_ancestors(&pool, series).await?;
+    let chain =
+        items::get_ancestors_projected(&pool, series, items::MediaItemFields::default()).await?;
     assert_eq!(chain.iter().map(|row| row.id).collect::<Vec<_>>(), [season]);
     Ok(())
 }
@@ -959,17 +1006,29 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
     let before = items::get_by_id(&pool, ep).await?.unwrap();
     sqlx::query("UPDATE media_entities SET browse_parent_id=(SELECT entity_id FROM media_versions WHERE id=$1) WHERE primary_version_id=$2")
         .bind(a.season).bind(ep).execute(&pool).await?;
-    let outcome = items::update_tv_episode_structure(
-        &pool,
-        ep,
-        b.season,
-        b.series,
-        b.season,
-        Some(1),
-        Some(1),
-        &json!({}),
-    )
-    .await?;
+    let mut scanned_ep =
+        items::get_scanner_items_by_paths(&pool, library, &[before.path.clone().unwrap()])
+            .await?
+            .pop()
+            .unwrap();
+    let outcome = scanned_ep
+        .apply_scan(
+            &pool,
+            items::ScanUpdate {
+                episode: Some(items::ScannedEpisode {
+                    series_id: b.series,
+                    season_id: b.season,
+                    index_number: Some(1),
+                    index_number_end: None,
+                    parent_index_number: Some(1),
+                    managed_extra_patch: json!({}),
+                }),
+                ..Default::default()
+            },
+        )
+        .await?
+        .unwrap()
+        .episode;
     assert_eq!(outcome, items::EpisodeStructureUpdate::Unchanged);
     let after = items::get_by_id(&pool, ep).await?.unwrap();
     assert_eq!(after.provider_ids, before.provider_ids);

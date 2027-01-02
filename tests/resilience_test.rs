@@ -8,6 +8,34 @@ use serde_json::json;
 
 use crate::common::{TestApp, test_pool};
 
+async fn issue_test_session(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    device_id: &str,
+) -> (String, String) {
+    let tx = emby_db::begin_tx(pool).await.unwrap();
+    let user = emby_db::repo::users::lock_for_login(&tx, user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let issued = emby_db::repo::sessions::login_tx(
+        &tx,
+        &user,
+        emby_db::repo::sessions::SessionDevice {
+            id: device_id,
+            name: Some("TestDevice"),
+            client: Some("LinlangTest"),
+            version: Some("1.0"),
+            remote: Some("127.0.0.1"),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tx.commit().await.unwrap();
+    (issued.row.id, issued.token)
+}
+
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn segmented_subtitle_playlist_serves_its_urls_and_rejects_missing_segments() {
@@ -216,23 +244,7 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
     )
     .await
     .unwrap();
-    let session_id = format!("strm-sess-{suffix}");
-    let token = format!("strm-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &session_id,
-        Some(user_id),
-        &format!("dev-{suffix}"),
-        Some("LinlangTest"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let (_session_id, token) = issue_test_session(&pool, user_id, &format!("dev-{suffix}")).await;
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,
@@ -583,22 +595,8 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
     )
     .await
     .unwrap();
-    let token = format!("emby410-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &format!("emby410-sess-{suffix}"),
-        Some(user_id),
-        &format!("emby410-dev-{suffix}"),
-        Some("Emby410Test"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let (_session_id, token) =
+        issue_test_session(&pool, user_id, &format!("emby410-dev-{suffix}")).await;
 
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
@@ -1030,22 +1028,8 @@ async fn parameter_matrix_parent_id_taxonomy_filters_and_episode_windowing() {
     )
     .await
     .unwrap();
-    let token = format!("matrix-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &format!("matrix-sess-{suffix}"),
-        Some(user_id),
-        &format!("matrix-dev-{suffix}"),
-        Some("MatrixTest"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let (_session_id, token) =
+        issue_test_session(&pool, user_id, &format!("matrix-dev-{suffix}")).await;
 
     let mv_lib = emby_db::repo::libraries::insert(
         &pool,
@@ -1625,22 +1609,8 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
     )
     .await
     .unwrap();
-    let token = format!("sort-sem-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &format!("sort-sem-sess-{suffix}"),
-        Some(user_id),
-        &format!("sort-sem-dev-{suffix}"),
-        Some("SortSemTest"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let (_session_id, token) =
+        issue_test_session(&pool, user_id, &format!("sort-sem-dev-{suffix}")).await;
 
     let mv_lib = emby_db::repo::libraries::insert(
         &pool,
@@ -2466,22 +2436,8 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     )
     .await
     .unwrap();
-    let token = format!("rich-data-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &format!("rich-data-sess-{suffix}"),
-        Some(user_id),
-        &format!("rich-data-dev-{suffix}"),
-        Some("RichDataTest"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let (_session_id, token) =
+        issue_test_session(&pool, user_id, &format!("rich-data-dev-{suffix}")).await;
 
     let mv_lib = emby_db::repo::libraries::insert(
         &pool,
@@ -2584,18 +2540,26 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
         .await
         .unwrap();
     let person_pub = people_rows[0].id.to_string();
-    emby_db::repo::people::complete_metadata_refresh(
+    let claimed_person =
+        emby_db::repo::people::claim_metadata_refreshes(&pool, std::slice::from_ref(&person_key))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+    emby_db::repo::people::complete_claimed_metadata_refresh(
         &pool,
-        &person_key,
-        &person_name,
-        Some("Rich actor biography"),
-        &json!({ "Tmdb": "777001" }),
-        &json!([]),
-        Some(chrono::Utc.with_ymd_and_hms(1985, 7, 20, 0, 0, 0).unwrap()),
-        &json!(["Tokyo, Japan"]),
-        None,
-        None,
-        None,
+        &claimed_person,
+        emby_db::repo::people::PersonMetadataRefresh {
+            name: &person_name,
+            overview: Some("Rich actor biography"),
+            provider_ids: &json!({ "Tmdb": "777001" }),
+            external_urls: &json!([]),
+            premiere_date: Some(chrono::Utc.with_ymd_and_hms(1985, 7, 20, 0, 0, 0).unwrap()),
+            production_locations: &json!(["Tokyo, Japan"]),
+            image_url: None,
+            image_path: None,
+            primary_image_tag: None,
+        },
     )
     .await
     .unwrap();
@@ -3014,22 +2978,8 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     )
     .await
     .unwrap();
-    let token = format!("refactor-tok-{suffix}");
-    emby_db::repo::sessions::upsert_with_access_token(
-        &pool,
-        &format!("refactor-sess-{suffix}"),
-        Some(user_id),
-        &format!("refactor-dev-{suffix}"),
-        Some("RefactorTest"),
-        Some("TestDevice"),
-        Some("1.0"),
-        Some("127.0.0.1"),
-        None,
-        &json!({}),
-        &token,
-    )
-    .await
-    .unwrap();
+    let (_session_id, token) =
+        issue_test_session(&pool, user_id, &format!("refactor-dev-{suffix}")).await;
 
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
@@ -3117,22 +3067,28 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     let movie_pub = movie_id;
 
     // 1. ServiceFactory local cache invalidation (eliminates ServiceFactory/HTTP services split-brain)
-    app_state.media_cache.cache_item_detail_locally(
-        "split-brain-key".into(),
-        json!({"stale": true}),
-        std::time::Duration::from_secs(60),
-    );
+    let split_key = format!("item-detail:{user_id}:{movie_id}:split-brain-key");
+    let epoch = app_state.media_cache.user_media_read_cache_epoch(user_id);
+    app_state
+        .media_cache
+        .cache_item_detail_response_locally_for_user_if_current_scoped(
+            split_key.clone(),
+            axum::body::Bytes::from_static(b"{\"stale\":true}"),
+            None,
+            std::time::Duration::from_secs(60),
+            epoch,
+        );
     assert!(
         app_state
             .media_cache
-            .cached_item_detail_locally("split-brain-key")
+            .cached_item_detail_response_locally(&split_key)
             .is_some()
     );
     app_state.media_cache.invalidate_media_read_cache().await;
     assert!(
         app_state
             .media_cache
-            .cached_item_detail_locally("split-brain-key")
+            .cached_item_detail_response_locally(&split_key)
             .is_none()
     );
 
@@ -3147,11 +3103,17 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
         .await
         .unwrap();
     assert_eq!(before["LockData"], json!(false));
-    assert!(
-        !emby_db::repo::items::is_version_locked(&pool, movie_id)
-            .await
-            .unwrap()
-    );
+    let is_locked = async || {
+        emby_db::repo::items::get_by_id_projected(
+            &pool,
+            movie_id,
+            emby_db::repo::items::MediaItemFields::BASIC,
+        )
+        .await
+        .unwrap()
+        .is_some_and(|row| row.is_locked())
+    };
+    assert!(!is_locked().await);
 
     let lock_resp = client
         .post(format!("{base_url}/Items/{movie_pub}"))
@@ -3161,11 +3123,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
         .await
         .unwrap();
     assert_eq!(lock_resp.status(), 204);
-    assert!(
-        emby_db::repo::items::is_version_locked(&pool, movie_id)
-            .await
-            .unwrap()
-    );
+    assert!(is_locked().await);
 
     let after_lock: serde_json::Value = client
         .get(format!("{base_url}/Users/{user_id}/Items/{movie_pub}"))
@@ -3186,11 +3144,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
         .await
         .unwrap();
     assert_eq!(unlock_resp.status(), 204);
-    assert!(
-        !emby_db::repo::items::is_version_locked(&pool, movie_id)
-            .await
-            .unwrap()
-    );
+    assert!(!is_locked().await);
 
     // 3. MaxConcurrentTranscodes live hot-reload without server restart
     let reload_resp = client

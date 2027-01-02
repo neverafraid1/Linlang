@@ -49,7 +49,7 @@ use crate::{
         remote_episode_catalog::{Column as CatalogCol, Entity as Catalog},
     },
     models::EntityScrapeState,
-    orm::{col_eq_any, fetch_optional_value, fetch_rows, fetch_values, orm_db, orm_err},
+    orm::{col_eq_any, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
         VisibilityPolicy, images,
         scrape_tracking::{
@@ -1416,62 +1416,24 @@ pub(super) struct CanonicalVersion {
     pub(super) transferred_queue: TransferredScrapeQueue,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachCanonicalOutcome {
-    /// Successfully bound `version_id` onto `expected_target_entity_id`; returns
-    /// the surviving addressable version ID.
-    Attached(i64),
-    /// The expected target entity was deleted, reset, or rejected by stronger
-    /// provider conflict rules; transaction was rolled back cleanly with zero
-    /// mutations so caller should proceed with a normal scrape.
-    TargetChanged,
-}
-
-/// Conditionally bind `version_id` onto `expected_target_entity_id` using the
-/// incoming file's own `incoming_provider_ids` so all stronger-provider conflict
-/// checks in [`canonical_entity_for_version_with_options`] remain enforced.
+/// Conditionally bind `observed_source.version_id` onto `expected_target_entity_id`
+/// using the incoming file's own `incoming_provider_ids` so all stronger-provider
+/// conflict checks in [`canonical_entity_for_version_with_options`] remain enforced.
 ///
-/// After acquiring entity locks (and BEFORE moving any presentation), verifies
-/// that `expected_target_entity_id` still exists, still owns at least one
-/// matching incoming provider identity, has zero provider conflicts, and (when
+/// Verifies both the pre-remote-I/O [`ObservedScrapeIdentity`] and that
+/// `expected_target_entity_id` still exists, still owns at least one matching
+/// incoming provider identity, has zero provider conflicts, and (when
 /// `expected_episode_coords` is provided) both target and source still hold the
-/// expected Episode coordinates. Rolls back cleanly and returns
-/// [`AttachCanonicalOutcome::TargetChanged`] on any mismatch.
-pub async fn attach_version_to_existing_entity(
-    pool: &PgPool,
-    version_id: i64,
-    expected_target_entity_id: i64,
-    incoming_provider_ids: &JsonValue,
-    expected_episode_coords: Option<EpisodeCoords>,
-) -> DbResult<AttachCanonicalOutcome> {
-    let outcome = attach_version_to_existing_entity_checked(
-        pool,
-        version_id,
-        expected_target_entity_id,
-        incoming_provider_ids,
-        expected_episode_coords,
-        None,
-    )
-    .await?;
-    Ok(match outcome {
-        Some(ScrapeAttachOutcome::Attached { version_id, .. }) => {
-            AttachCanonicalOutcome::Attached(version_id)
-        }
-        None | Some(ScrapeAttachOutcome::TargetChanged) => AttachCanonicalOutcome::TargetChanged,
-    })
-}
-
-/// Same as [`attach_version_to_existing_entity`], additionally verifying an
-/// optional pre-remote-I/O [`ObservedScrapeIdentity`]. Returns `Ok(None)`
-/// without mutating anything when the observed source went stale concurrently,
-/// and returns the authoritative post-attach snapshot when attached.
+/// expected Episode coordinates. Returns `Ok(None)` without mutating anything
+/// when the observed source went stale concurrently, and returns the
+/// authoritative post-attach snapshot when attached.
 pub(super) async fn attach_version_to_existing_entity_checked(
     pool: &PgPool,
     version_id: i64,
     expected_target_entity_id: i64,
     incoming_provider_ids: &JsonValue,
     expected_episode_coords: Option<EpisodeCoords>,
-    observed_source: Option<&ObservedScrapeIdentity>,
+    observed_source: &ObservedScrapeIdentity,
 ) -> DbResult<Option<ScrapeAttachOutcome>> {
     let is_multi_episode = expected_episode_coords.is_some_and(|c| c.span.is_multi_episode());
     let incoming_identities =
@@ -1499,7 +1461,7 @@ pub(super) async fn attach_version_to_existing_entity_checked(
             locks: MetadataLocks::RespectItem,
             reset: IdentityReset::None,
             episode_index_update: (None, None, false),
-            observed_source,
+            observed_source: Some(observed_source),
             physical: None,
             season_versions: &[],
         },
@@ -1571,36 +1533,6 @@ pub async fn visible_version_identity(
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)
-}
-
-/// Return the one client-visible synthetic version for a canonical TV
-/// hierarchy entity. Metadata persistence uses this after identity resolution
-/// so remote episode catalogues and child propagation do not follow an alias.
-pub async fn canonical_hierarchy_version_id(
-    pool: &PgPool,
-    version_id: i64,
-) -> DbResult<Option<i64>> {
-    let query = Query::select()
-        .column(("canonical", VerCol::Id))
-        .from(MediaVersions)
-        .inner_join(
-            MediaEntities,
-            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .join_as(
-            JoinType::InnerJoin,
-            MediaVersions,
-            "canonical",
-            Expr::col(("canonical", VerCol::EntityId)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .and_where(VerCol::Id.eq(version_id))
-        .and_where(Expr::col((MediaVersions, VerCol::IsSynthetic)).eq(Expr::Constant(true.into())))
-        .and_where(Expr::col(("canonical", VerCol::IsSynthetic)).eq(Expr::Constant(true.into())))
-        .and_where(EntCol::Type.is_in(["Series", "Season"]))
-        .order_by(("canonical", VerCol::Id), Order::Asc)
-        .limit(1)
-        .take();
-    fetch_optional_value(&orm_db(pool), &query).await
 }
 
 /// When two synthetic series or season entities resolve to one provider

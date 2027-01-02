@@ -82,40 +82,6 @@ async fn await_first_non_empty_chunk(
 }
 
 impl TranscodeManager {
-    /// Start a direct stream transcode and return a byte stream.
-    /// The stream is backed by FFmpeg's stdout.
-    pub async fn start_stream(
-        &self,
-        params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: Option<Uuid>,
-    ) -> MediaResult<DirectTranscodeStream> {
-        self.start_stream_for(
-            params,
-            StreamStartTarget {
-                session_id,
-                auth_session_id: String::new(),
-                device_id,
-                item_id,
-                user_id,
-            },
-        )
-        .await
-    }
-
-    /// Start a direct stream transcode bound to an authenticated session ID.
-    pub async fn start_stream_for(
-        &self,
-        params: TranscodeParams,
-        target: StreamStartTarget,
-    ) -> MediaResult<DirectTranscodeStream> {
-        self.start_stream_tracked(params, target, ProgressiveFallbackMode::None, None)
-            .await
-            .map(|(stream, _, _)| stream)
-    }
-
     async fn start_stream_tracked(
         &self,
         params: TranscodeParams,
@@ -285,29 +251,6 @@ impl TranscodeManager {
     /// fallback). Retries once in software only when hardware acceleration
     /// fails with an allowlisted hardware error before the first byte and the
     /// session's fallback reservation was neither stopped nor superseded.
-    pub async fn start_progressive(
-        &self,
-        params: TranscodeParams,
-        session_id: String,
-        device_id: String,
-        item_id: String,
-        user_id: Option<Uuid>,
-        allow_hw_fallback: bool,
-    ) -> MediaResult<DirectTranscodeStream> {
-        self.start_progressive_for(
-            params,
-            StreamStartTarget {
-                session_id,
-                auth_session_id: String::new(),
-                device_id,
-                item_id,
-                user_id,
-            },
-            allow_hw_fallback,
-        )
-        .await
-    }
-
     pub async fn start_progressive_for(
         &self,
         params: TranscodeParams,

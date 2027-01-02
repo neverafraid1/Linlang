@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  commitNumericDraft,
   parseLiveIntegerDraft,
   validateNumericDraft,
   validateNumericFields,
@@ -24,13 +23,12 @@ test('parseLiveIntegerDraft allows empty or partial edits without snapping back 
 
 test('blur never turns an invalid draft into a boundary or fallback policy', () => {
   for (const raw of ['', ' ', 'abc', '1.5', '-', '1e2', '-1', '200', '999999999999999999999']) {
-    assert.equal(commitNumericDraft(raw, 0, 100, 0), null)
     const result = validateNumericDraft(raw, 0, 100)
     assert.ok(result.error)
     assert.equal(result.value, null)
   }
   assert.deepEqual(validateNumericDraft('100', 0, 100), { value: 100, error: null })
-  assert.equal(commitNumericDraft('0', 0, 3650, 7), 0)
+  assert.deepEqual(validateNumericDraft('0', 0, 3650), { value: 0, error: null })
 })
 
 test('validateNumericDraft formats optional field label prefixes on error', () => {

@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useState, type ChangeEvent } from 'react'
 import { Download, Search, Upload } from 'lucide-react'
 import { api, type BaseItem, type RemoteSubtitle } from '../../api'
-import { invalidateViewCache } from '../../lib/viewCache'
+import { useRequestSlot } from '../../lib/useRequestSlot'
+import { invalidateMediaMutationCaches } from '../../lib/viewCache'
 import { useFeedback } from '../Feedback'
 import { Button, DeleteIconButton } from '../ui/button'
 import { AlertBanner } from '../ui/primitives'
@@ -19,24 +20,13 @@ interface SubtitleManagerProps {
 // Keep the request owner outside TabsContent so switching tabs preserves results.
 export default function SubtitleManager({ item, isAdmin, initialItemComplete, notifyRefresh }: SubtitleManagerProps) {
   const { confirm } = useFeedback()
-  const subtitleRead = useRef<AbortController | null>(null)
-  const subtitleSeqRef = useRef(0)
+  const subtitleSlot = useRequestSlot(item.Id)
   const [subtitleLanguage, setSubtitleLanguage] = useState('chi')
   const [subtitleResults, setSubtitleResults] = useState<RemoteSubtitle[]>([])
   const [subtitleBusy, setSubtitleBusy] = useState(false)
   const [subtitleMessage, setSubtitleMessage] = useState('')
   const [subtitleError, setSubtitleError] = useState('')
-  const mounted = useRef(true)
   const subtitleStreams = item.MediaStreams?.filter(s => s.Type === 'Subtitle') || []
-
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-      subtitleSeqRef.current++
-      subtitleRead.current?.abort()
-    }
-  }, [item.Id])
 
   useEffect(() => {
     setSubtitleMessage('')
@@ -44,48 +34,42 @@ export default function SubtitleManager({ item, isAdmin, initialItemComplete, no
     setSubtitleResults([])
   }, [item.Id, initialItemComplete])
 
-  function subtitleCurrent(seq: number) {
-    return mounted.current && seq === subtitleSeqRef.current
-  }
-
   async function handleSubtitleSearch() {
-    if (!mounted.current || subtitleBusy) return
-    const seq = ++subtitleSeqRef.current
-    const controller = new AbortController()
-    subtitleRead.current = controller
+    if (subtitleBusy) return
+    const req = subtitleSlot.begin()
     setSubtitleBusy(true)
     setSubtitleError('')
     setSubtitleMessage('')
     setSubtitleResults([])
     try {
-      const results = await api.searchRemoteSubtitles(item.Id, subtitleLanguage, controller.signal)
-      if (!subtitleCurrent(seq)) return
+      const results = await api.searchRemoteSubtitles(item.Id, subtitleLanguage, req.signal)
+      if (!req.isCurrent()) return
       setSubtitleResults(results)
       if (results.length === 0) setSubtitleMessage('没有找到匹配的字幕')
     } catch (error) {
-      if (subtitleCurrent(seq)) setSubtitleError(error instanceof Error ? error.message : '字幕搜索失败')
+      if (req.isCurrent()) setSubtitleError(error instanceof Error ? error.message : '字幕搜索失败')
     } finally {
-      if (subtitleCurrent(seq)) setSubtitleBusy(false)
+      if (req.isCurrent()) setSubtitleBusy(false)
     }
   }
 
   async function runSubtitleMutation(mutate: () => Promise<void>, message: string, fallback: string) {
-    if (!mounted.current || subtitleBusy) return
-    const seq = ++subtitleSeqRef.current
+    if (subtitleBusy) return
+    const req = subtitleSlot.begin()
     setSubtitleBusy(true)
     setSubtitleError('')
     setSubtitleMessage('')
     try {
       await mutate()
-      invalidateViewCache(['page:home', 'page:media:', 'page:metadata:', 'page:collections'])
-      if (!subtitleCurrent(seq)) return
+      invalidateMediaMutationCaches()
+      if (!req.isCurrent()) return
       setSubtitleMessage(message)
       setSubtitleResults([])
       notifyRefresh()
     } catch (error) {
-      if (subtitleCurrent(seq)) setSubtitleError(error instanceof Error ? error.message : fallback)
+      if (req.isCurrent()) setSubtitleError(error instanceof Error ? error.message : fallback)
     } finally {
-      if (subtitleCurrent(seq)) setSubtitleBusy(false)
+      if (req.isCurrent()) setSubtitleBusy(false)
     }
   }
 
@@ -110,9 +94,9 @@ export default function SubtitleManager({ item, isAdmin, initialItemComplete, no
 
   async function handleSubtitleDelete(index?: number) {
     if (index === undefined || subtitleBusy) return
-    const seq = ++subtitleSeqRef.current
+    const req = subtitleSlot.begin()
     const ok = await confirm({ title: '删除外部字幕', confirmLabel: '删除', danger: true })
-    if (!ok || !subtitleCurrent(seq)) return
+    if (!ok || !req.isCurrent()) return
     await runSubtitleMutation(() => api.deleteSubtitle(item.Id, index), '字幕已删除', '字幕删除失败')
   }
 
@@ -125,7 +109,7 @@ export default function SubtitleManager({ item, isAdmin, initialItemComplete, no
             disabled={subtitleBusy}
             onValueChange={language => {
               if (subtitleBusy) return
-              subtitleSeqRef.current++
+              subtitleSlot.invalidate()
               setSubtitleLanguage(language)
               setSubtitleResults([])
               setSubtitleMessage('')

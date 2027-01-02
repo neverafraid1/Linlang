@@ -1,6 +1,64 @@
 use super::*;
 use uuid::Uuid;
 
+async fn reconcile_library_watch(
+    manager: &mut FsWatcherManager,
+    library_id: i64,
+    paths: Vec<PathBuf>,
+) -> WatchRegistrationReport {
+    let mut unique_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !unique_paths.contains(&path) {
+            unique_paths.push(path);
+        }
+    }
+    // Phase 1: prepare roots and spawn owned `'static` futures without holding `&mut manager` across `.await`.
+    manager.retain_library_roots(library_id, &unique_paths);
+    if unique_paths.is_empty() {
+        return WatchRegistrationReport::default();
+    }
+    let mut report = WatchRegistrationReport::default();
+    let mut pending = Vec::new();
+    for path in &unique_paths {
+        if manager.is_root_watched(library_id, path) {
+            report.watched_roots.push(path.clone());
+        } else {
+            let fut = manager.start_watch_root(
+                library_id,
+                path.clone(),
+                &unique_paths,
+                Arc::new(AtomicBool::new(false)),
+            );
+            pending.push((path.clone(), fut));
+        }
+    }
+    // Phase 2: await owned `'static` futures while `manager` is not borrowed.
+    let mut outcomes = Vec::with_capacity(pending.len());
+    for (path, fut) in pending {
+        outcomes.push((path, fut.await));
+    }
+    // Phase 3: apply results back onto `manager`.
+    for (path, outcome) in outcomes {
+        match outcome {
+            RootWatchOutcome::Watched(handle) => {
+                report.watched_roots.push(handle.path().to_path_buf());
+                manager.install_watched_root(handle);
+            }
+            RootWatchOutcome::Failed(failure) => {
+                report.failed_roots.push(failure);
+            }
+            RootWatchOutcome::Cancelled | RootWatchOutcome::AlreadyInFlight => {
+                report.failed_roots.push(FailedWatchRoot {
+                    path,
+                    kind: WatchFailureKind::Transient,
+                    reason: "Watcher registration already in flight or cancelled".into(),
+                });
+            }
+        }
+    }
+    report
+}
+
 #[tokio::test]
 async fn raw_queue_overflow_schedules_one_full_refresh() {
     let (tx, mut rx) = mpsc::channel(1);
@@ -46,17 +104,13 @@ async fn watch_library_skips_missing_paths_and_manages_existing_native_watcher()
     let library_id = 10_i64;
 
     let missing = std::env::temp_dir().join(format!("linlang-watcher-missing-{}", Uuid::new_v4()));
-    manager
-        .watch_library_async(library_id, vec![missing.clone()])
-        .await;
+    reconcile_library_watch(&mut manager, library_id, vec![missing.clone()]).await;
     assert!(!manager.watchers.contains_key(&library_id));
 
     let existing =
         std::env::temp_dir().join(format!("linlang-watcher-existing-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&existing).await.unwrap();
-    manager
-        .watch_library_async(library_id, vec![missing, existing.clone()])
-        .await;
+    reconcile_library_watch(&mut manager, library_id, vec![missing, existing.clone()]).await;
     assert!(manager.watchers.contains_key(&library_id));
 
     manager.unwatch_library(library_id);
@@ -76,9 +130,12 @@ async fn watch_library_reports_partial_failures_classifies_errors_and_keeps_heal
     let mut manager = FsWatcherManager::new(event_tx);
     let library_id = 42_i64;
 
-    let report = manager
-        .watch_library_async(library_id, vec![healthy.clone(), missing.clone()])
-        .await;
+    let report = reconcile_library_watch(
+        &mut manager,
+        library_id,
+        vec![healthy.clone(), missing.clone()],
+    )
+    .await;
     assert_eq!(report.watched_roots, vec![healthy.clone()]);
     assert_eq!(report.failed_roots.len(), 1);
     assert_eq!(report.failed_roots[0].path, missing);
@@ -89,9 +146,12 @@ async fn watch_library_reports_partial_failures_classifies_errors_and_keeps_heal
     // Reconciling again keeps `healthy` alive without tearing it down, and picks up
     // `missing` once the mount appears.
     tokio::fs::create_dir_all(&missing).await.unwrap();
-    let second = manager
-        .watch_library_async(library_id, vec![healthy.clone(), missing.clone()])
-        .await;
+    let second = reconcile_library_watch(
+        &mut manager,
+        library_id,
+        vec![healthy.clone(), missing.clone()],
+    )
+    .await;
     assert!(second.failed_roots.is_empty());
     assert_eq!(second.watched_roots, vec![healthy.clone(), missing.clone()]);
     assert_eq!(manager.watched_roots(library_id), vec![healthy, missing]);
@@ -227,7 +287,7 @@ async fn regular_file_root_is_not_retryable() -> std::io::Result<()> {
     tokio::fs::write(&path, b"video").await?;
     let (tx, _rx) = mpsc::channel(1);
     let mut manager = FsWatcherManager::new(tx);
-    let report = manager.watch_library_async(10, vec![path]).await;
+    let report = reconcile_library_watch(&mut manager, 10, vec![path]).await;
     assert_eq!(report.failed_roots.len(), 1);
     assert_eq!(report.failed_roots[0].kind, WatchFailureKind::Degraded);
     Ok(())
@@ -240,7 +300,7 @@ async fn runtime_loss_invalidates_only_its_registration_and_wakes_manager() -> s
     let (tx, _rx) = mpsc::channel(4);
     let mut manager = FsWatcherManager::new(tx);
     let wake = manager.invalidation_notifier();
-    let report = manager.watch_library_async(1, vec![path.clone()]).await;
+    let report = reconcile_library_watch(&mut manager, 1, vec![path.clone()]).await;
     assert!(report.failed_roots.is_empty());
     let status = Arc::clone(&manager.watchers[&1][&path].status);
     let lost = notify::Error::new(notify::ErrorKind::WatchNotFound);
@@ -249,7 +309,7 @@ async fn runtime_loss_invalidates_only_its_registration_and_wakes_manager() -> s
     assert!(!manager.is_root_watched(1, &path));
     assert_eq!(manager.take_invalidated_roots(), vec![(1, path.clone())]);
     assert!(manager.take_invalidated_roots().is_empty());
-    let report = manager.watch_library_async(1, vec![path.clone()]).await;
+    let report = reconcile_library_watch(&mut manager, 1, vec![path.clone()]).await;
     assert!(report.failed_roots.is_empty());
     status.invalidate();
     assert!(manager.is_root_watched(1, &path));
@@ -271,9 +331,8 @@ async fn silent_directory_replacement_invalidates_only_changed_inode() -> std::i
     tokio::fs::create_dir(&sibling).await?;
     let (tx, _rx) = mpsc::channel(4);
     let mut manager = FsWatcherManager::new(tx);
-    let report = manager
-        .watch_library_async(7, vec![root.clone(), sibling.clone()])
-        .await;
+    let report =
+        reconcile_library_watch(&mut manager, 7, vec![root.clone(), sibling.clone()]).await;
     assert!(report.failed_roots.is_empty());
     let timeout = Duration::from_secs(5);
     let original = manager.watchers[&7][&root].identity;

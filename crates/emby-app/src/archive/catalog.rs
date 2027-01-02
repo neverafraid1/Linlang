@@ -245,25 +245,7 @@ impl ArchiveService {
         plan: &mut Plan,
         complete_job: bool,
     ) -> AppResult<()> {
-        let revision = job
-            .committed_content_revision
-            .ok_or_else(|| conflict("No committed revision"))?;
-        if job.status != "disposing_old" {
-            return Err(conflict("Invalid publication state"));
-        }
-        if let Some(version_id) = plan.version_id {
-            if plan.summary.is_none()
-                || Some(version_id) != job.target_version_id
-                || plan
-                    .expected_content_revision
-                    .and_then(|v| v.checked_add(1))
-                    != Some(revision)
-            {
-                return Err(conflict("Invalid wash publication checkpoint"));
-            }
-        } else if plan.summary.is_some() || plan.expected_content_revision.is_some() {
-            return Err(conflict("Invalid arrival publication checkpoint"));
-        }
+        let revision = plan.verify_committed_checkpoint(job)?;
         match plan.published_revision {
             Some(previous) if previous == revision => {
                 if complete_job {
@@ -276,6 +258,7 @@ impl ArchiveService {
                         },
                     )
                     .await?;
+                    self.index.media_cache.invalidate_media_read_cache().await;
                 }
                 return Ok(());
             }

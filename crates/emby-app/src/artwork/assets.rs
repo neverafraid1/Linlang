@@ -945,17 +945,6 @@ impl Artwork {
     }
 }
 
-// The API header limiter accepts a path and supplies a permit. Scope roots
-// to that one future, then move them into the worker with the permit.
-tokio::task_local! { static HEADER_ROOTS: Vec<PathBuf>; }
-
-pub async fn with_header_roots<T>(
-    roots: Vec<PathBuf>,
-    probe: impl std::future::Future<Output = T>,
-) -> T {
-    HEADER_ROOTS.scope(roots, probe).await
-}
-
 pub use emby_metadata::images::open_artwork;
 
 /// Read image dimensions on a blocking worker while moving the admission permit
@@ -963,11 +952,9 @@ pub use emby_metadata::images::open_artwork;
 /// permit before the blocking reader actually exits.
 pub async fn read_dimensions(
     path: PathBuf,
+    roots: Vec<PathBuf>,
     permit: impl Send + 'static,
 ) -> Result<(u32, u32), image::ImageError> {
-    let roots = HEADER_ROOTS
-        .try_with(Clone::clone)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
     read_dimensions_with_reader(permit, move || {
         let (file, _) = open_artwork(&path, &roots)?;
         emby_metadata::images::read_open_image_dimensions(file)

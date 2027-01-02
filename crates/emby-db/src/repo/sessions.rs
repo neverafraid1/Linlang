@@ -7,7 +7,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
     ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
     TransactionTrait,
-    sea_query::{Expr, LockType, OnConflict, Query},
+    sea_query::{Expr, OnConflict, Query},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -23,7 +23,6 @@ use crate::{
     },
     models::SessionRow,
     orm::{col_eq_any, orm_db, orm_err},
-    repo::locks::lock_id_exists,
 };
 
 fn model_to_row(m: Model) -> SessionRow {
@@ -191,22 +190,6 @@ pub async fn get_latest_active_by_device(
     Ok(row.map(model_to_row))
 }
 
-pub async fn get_active_by_user_and_device(
-    pool: &PgPool,
-    user_id: Uuid,
-    device_id: &str,
-) -> DbResult<Option<SessionRow>> {
-    let row = Sessions::find()
-        .filter(Column::UserId.eq(user_id))
-        .filter(Column::DeviceId.eq(device_id))
-        .filter(session_is_active_expr())
-        .order_by_desc(Column::LastActivityDate)
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(row.map(model_to_row))
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct SessionDevice<'a> {
     pub id: &'a str,
@@ -308,13 +291,6 @@ enum SessionAction<'a> {
         allowed_devices: Option<&'a [String]>,
     },
     DeleteDevice(&'a str),
-}
-
-async fn lock_user(tx: &DatabaseTransaction, id: Uuid) -> DbResult<()> {
-    if !lock_id_exists(tx, users::Entity, users::Column::Id, id, LockType::Update).await? {
-        return Err(DbError::NotFound(format!("User {id} not found")));
-    }
-    Ok(())
 }
 
 async fn lock_sessions(
@@ -469,47 +445,6 @@ pub async fn login_tx(
     }))
 }
 
-/// Atomically upsert a session row and issue its access token in one transaction.
-#[allow(clippy::too_many_arguments)]
-pub async fn upsert_with_access_token(
-    pool: &PgPool,
-    session_id: &str,
-    user_id: Option<Uuid>,
-    device_id: &str,
-    device_name: Option<&str>,
-    client_name: Option<&str>,
-    client_version: Option<&str>,
-    app_version: Option<&str>,
-    remote_end_point: Option<&str>,
-    capabilities: &JsonValue,
-    token: &str,
-) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    if let Some(id) = user_id {
-        lock_user(&tx, id).await?;
-    }
-    session_upsert(
-        session_id,
-        None,
-        user_id,
-        SessionDevice {
-            id: device_id,
-            name: device_name,
-            client: client_name,
-            version: client_version,
-            remote: remote_end_point,
-        },
-        app_version,
-        capabilities,
-    )
-    .exec_without_returning(&tx)
-    .await
-    .map_err(orm_err)?;
-    write_access_token(&tx, session_id, token).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(())
-}
-
 async fn write_access_token(
     tx: &DatabaseTransaction,
     session_id: &str,
@@ -634,32 +569,6 @@ pub async fn clear_idle_playback_activity(pool: &PgPool, session_id: &str) -> Db
         .await
         .map_err(orm_err)?;
     Ok(result.rows_affected > 0)
-}
-
-pub async fn update_now_playing(
-    pool: &PgPool,
-    session_id: &str,
-    item_id: Option<i64>,
-    position_ticks: Option<i64>,
-) -> DbResult<()> {
-    let capabilities = if item_id.is_some() {
-        Expr::cust_with_values(
-            set_playback_activity_sql("sessions.capabilities", "$1::bigint"),
-            [Utc::now().timestamp_millis()],
-        )
-    } else {
-        Expr::cust(strip_playback_activity_sql())
-    };
-    Sessions::update_many()
-        .col_expr(Column::Capabilities, capabilities)
-        .col_expr(Column::NowPlayingItemId, Expr::val(item_id))
-        .col_expr(Column::NowPlayingPositionTicks, Expr::val(position_ticks))
-        .col_expr(Column::LastActivityDate, Expr::current_timestamp())
-        .filter(Column::Id.eq(session_id))
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(())
 }
 
 /// Applies the newest reported position for each active playback session.

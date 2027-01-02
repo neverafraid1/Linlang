@@ -802,7 +802,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="versions_get_by_path_cross_library",
         source_file="crates/emby-db/src/repo/items/lookup.rs",
-        sql_anchor="pub async fn get_by_path(",
+        sql_anchor="pub async fn get_by_path_projected(",
         sql="""
             SELECT version.id, version.entity_id
             FROM media_versions version
@@ -813,7 +813,7 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="versions_get_by_path_in_library",
         source_file="crates/emby-db/src/repo/items/lookup.rs",
-        sql_anchor="pub async fn get_by_path_in_library(",
+        sql_anchor="pub async fn get_by_path_projected(",
         sql="""
             SELECT version.id, version.entity_id
             FROM media_versions version

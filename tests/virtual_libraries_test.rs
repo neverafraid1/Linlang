@@ -1982,10 +1982,15 @@ async fn smart_collection_rating_roundtrips_and_refreshes_after_scan() {
 
         let movie = async |name: &str| {
             let path = root.join(format!("{name}.mkv"));
-            emby_db::repo::items::get_by_path_in_library(&pool, library, path.to_str().unwrap())
-                .await
-                .unwrap()
-                .unwrap()
+            emby_db::repo::items::get_by_path_projected(
+                &pool,
+                Some(library),
+                path.to_str().unwrap(),
+                emby_db::repo::items::MediaItemFields::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
         };
         let boundary = movie("Boundary").await;
         assert_eq!(boundary.community_rating, Some(9.9));
@@ -2003,7 +2008,15 @@ async fn smart_collection_rating_roundtrips_and_refreshes_after_scan() {
                 .unwrap();
             assert_eq!(rule["Config"]["MaxCommunityRating"], 9.9);
             assert_eq!(rule["MatchedCount"], 1);
-            let ids = emby_db::repo::collections::get_item_ids(&pool, id).await.unwrap();
+            let ids = emby_db::repo::items::query_ordered_version_ids(
+                &pool,
+                &emby_db::repo::items::ItemQuery {
+                    collection_id: Some(id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(ids, [boundary.id]);
         }
         let stored: String = sqlx::query_scalar(
@@ -2202,9 +2215,15 @@ async fn check_smart_rule_crud(app: TestApp, pool: sqlx::PgPool) {
         .await
         .unwrap()
         .unwrap();
-    let member_ids = emby_db::repo::collections::get_item_ids(&pool, col_id)
-        .await
-        .unwrap();
+    let member_ids = emby_db::repo::items::query_ordered_version_ids(
+        &pool,
+        &emby_db::repo::items::ItemQuery {
+            collection_id: Some(col_id),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let broken = json!({"Mode":"rules","SourceLibraryIds":"bad"});
     emby_db::repo::smart_collections::upsert(
         &pool,
@@ -2232,9 +2251,15 @@ async fn check_smart_rule_crud(app: TestApp, pool: sqlx::PgPool) {
         .unwrap();
     assert_eq!(rejected.status(), 500);
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap(),
+        emby_db::repo::items::query_ordered_version_ids(
+            &pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(col_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         member_ids
     );
     let unchanged = emby_db::repo::smart_collections::get_by_collection_id(&pool, col_id)
@@ -2282,9 +2307,15 @@ async fn check_smart_rule_crud(app: TestApp, pool: sqlx::PgPool) {
             .any(|lib| lib.name == replacement)
     );
     assert_eq!(
-        emby_db::repo::collections::get_item_ids(&pool, col_id)
-            .await
-            .unwrap(),
+        emby_db::repo::items::query_ordered_version_ids(
+            &pool,
+            &emby_db::repo::items::ItemQuery {
+                collection_id: Some(col_id),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
         member_ids
     );
     assert_eq!(unchanged.config, broken);
@@ -2494,21 +2525,18 @@ async fn ordinary_delete_waits_for_adoption_and_preserves_rule_and_images() {
     .unwrap();
 
     let adoption = emby_db::begin_tx(&pool).await.unwrap();
-    collections::lock_adoptable_global_collection_tx(&adoption, id)
+    emby_db::repo::smart_collections::upsert_tx(&adoption, id, "mixed", &json!({}), 0, None)
         .await
         .unwrap();
     let blocker = adoption.backend_pid().await.unwrap();
     let request = app.delete_auth(&format!("/Items/{id}"), &token);
     let delete = tokio::spawn(request.send());
-    // Wait for the actual lock conflict before publishing the rule.
+    // Wait for the actual lock conflict before committing the rule adoption.
     let mut observer = pool.acquire().await.unwrap();
     crate::common::wait_for_blocked_query(&mut observer, blocker)
         .await
         .unwrap();
     drop(observer);
-    emby_db::repo::smart_collections::upsert_tx(&adoption, id, "mixed", &json!({}), 0, None)
-        .await
-        .unwrap();
     adoption.commit().await.unwrap();
 
     assert_eq!(delete.await.unwrap().unwrap().status(), 409);

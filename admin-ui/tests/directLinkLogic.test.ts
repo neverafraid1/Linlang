@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { api, ApiError, formatVersionBadge, type DirectLinkConfigView } from '../src/api.js'
-import { commitNumericDraft, parseLiveIntegerDraft } from '../src/lib/numericInput.js'
+import { parseLiveIntegerDraft } from '../src/lib/numericInput.js'
 import {
   buildDirectLinkTest,
   buildDirectLinkUpdate,
@@ -43,12 +43,10 @@ test('direct-link numeric string drafts validate timeout and cache TTLs fail-clo
   const max = DIRECT_LINK_TIMEOUT_MAX_MS
   for (const value of [min, max]) {
     assert.equal(parseLiveIntegerDraft(String(value), min, max), value)
-    assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), value)
     assert.equal(buildDirectLinkUpdate(saved, { TimeoutMs: String(value) }).TimeoutMs, value)
   }
   for (const raw of ['', ' ', 'abc', '1.5', '499', '15001']) {
     assert.equal(parseLiveIntegerDraft(raw, min, max), null)
-    assert.equal(commitNumericDraft(raw, min, max, saved.TimeoutMs), null)
     assert.throws(() => buildDirectLinkUpdate(saved, { TimeoutMs: raw }), /超时/)
   }
   for (const value of [DIRECT_LINK_CACHE_TTL_MIN_SECONDS, DIRECT_LINK_CACHE_TTL_MAX_SECONDS]) {
@@ -108,8 +106,10 @@ test('a stale credential-only save exposes HTTP 409 and refresh preserves the dr
   const latest = { ...saved, ResolverUrl: 'https://other.example/new' }
   const draft = { AuthToken: 'replacement' }
   try {
+    const auth = JSON.stringify({ token: 'test', userId: 'admin', serverId: 'server', epoch: '1' })
     Object.defineProperty(globalThis, 'localStorage', {
-      configurable: true, value: { getItem: () => 'test' },
+      configurable: true,
+      value: { getItem: (key: string) => (key === 'linlang-auth' ? auth : null) },
     })
     globalThis.fetch = async (_, init) => {
       if (init?.method === 'GET') return new Response(JSON.stringify(latest))

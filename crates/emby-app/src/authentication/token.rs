@@ -228,17 +228,6 @@ impl Accounts {
         Ok(session)
     }
 
-    pub async fn authenticate_token(
-        &self,
-        token: &str,
-        device_id: impl FnOnce() -> Option<String>,
-        device: impl FnOnce(bool, &[crate::runtime::ParsedNetwork]) -> RequestDeviceInfo,
-    ) -> Result<SessionCache, TokenError> {
-        self.authenticate_token_with_epoch(token, device_id, device)
-            .await
-            .map(|(session, _)| session)
-    }
-
     pub async fn authenticate_token_with_epoch(
         &self,
         token: &str,
@@ -265,7 +254,10 @@ impl Accounts {
         let mut lazy_device_fn = Some(device);
         let mut resolved_base_device: Option<(RequestDeviceInfo, String)> = None;
 
-        for _ in 0..3 {
+        // If revocations continuously advance the epoch across three back-to-back
+        // checks, verify liveness one final time on attempt 3 without caching.
+        for attempt in 0..4 {
+            let final_attempt = attempt == 3;
             let epoch = self.session_cache.auth_cache_epoch();
             let credential = self.load_credential(token).await?;
             let user = self.resolve_credential_owner(&credential).await?;
@@ -286,47 +278,33 @@ impl Accounts {
             merge_request_device_defaults(&mut request_device, &credential);
             self.validate_device_access(&credential, user.as_ref(), &request_device.device_id)
                 .await?;
-            if self.session_cache.auth_cache_epoch() != epoch {
+            if !final_attempt && self.session_cache.auth_cache_epoch() != epoch {
                 continue;
             }
             let Some(mut session) = self
-                .establish_session(token, credential, user, &request_device, epoch)
+                .establish_session_verified(
+                    token,
+                    credential,
+                    user,
+                    &request_device,
+                    epoch,
+                    !final_attempt,
+                )
                 .await?
             else {
+                if final_attempt {
+                    return Err(TokenError::Invalid);
+                }
                 continue;
             };
-            self.publish_authenticated_session(token, raw_req_device_id, &session, epoch)
-                .await;
+            if !final_attempt {
+                self.publish_authenticated_session(token, raw_req_device_id, &session, epoch)
+                    .await;
+            }
             session.client_name = session.client_name.or(request_device.client_name);
             return Ok((session, epoch));
         }
-        // If revocations continuously advance the epoch across three back-to-back
-        // checks, verify liveness one final time without writing stale cache entries.
-        let epoch = self.session_cache.auth_cache_epoch();
-        let credential = self.load_credential(token).await?;
-        let user = self.resolve_credential_owner(&credential).await?;
-        let (mut request_device, _) = match resolved_base_device {
-            Some(pair) => pair,
-            None => {
-                let Some(device_fn) = lazy_device_fn.take() else {
-                    return Err(TokenError::Invalid);
-                };
-                let network = self.network_settings().await?;
-                let base = device_fn(network.is_behind_proxy, &network.local_networks);
-                base.check_remote_ip(&network)?;
-                let raw_id = base.device_id.clone();
-                (base, raw_id)
-            }
-        };
-        merge_request_device_defaults(&mut request_device, &credential);
-        self.validate_device_access(&credential, user.as_ref(), &request_device.device_id)
-            .await?;
-        let mut session = self
-            .establish_session_verified(token, credential, user, &request_device, epoch, false)
-            .await?
-            .ok_or(TokenError::Invalid)?;
-        session.client_name = session.client_name.or(request_device.client_name);
-        Ok((session, epoch))
+        Err(TokenError::Invalid)
     }
 
     async fn load_credential(&self, token: &str) -> Result<ResolvedCredential, TokenError> {
@@ -376,18 +354,6 @@ impl Accounts {
             return Err(TokenError::Invalid);
         }
         Ok(())
-    }
-
-    async fn establish_session(
-        &self,
-        token: &str,
-        credential: ResolvedCredential,
-        user: Option<UserAccessProfile>,
-        device: &RequestDeviceInfo,
-        epoch: u64,
-    ) -> Result<Option<SessionCache>, TokenError> {
-        self.establish_session_verified(token, credential, user, device, epoch, true)
-            .await
     }
 
     async fn establish_session_verified(
@@ -656,52 +622,99 @@ impl Accounts {
     }
 }
 
+pub type ClientIpResolver<'a> =
+    &'a (dyn Fn(&crate::runtime::ClientNetworkPolicy) -> Option<IpAddr> + Send + Sync);
+
 impl Accounts {
     /// Revalidate an already-authenticated request identity when `auth_cache_epoch`
     /// has advanced after middleware authentication (for example right after
     /// registering an active `StreamPermit` or transcode handle).
     pub async fn revalidate_active_auth(&self, auth: &AuthenticatedUser) -> AppResult<()> {
+        self.revalidate_active_auth_for_device(auth, &auth.device_id, None)
+            .await
+    }
+
+    /// Unified post-admission credential and client-network policy revalidator
+    /// shared by HTTP streaming/downloads and WebSocket upgrade handshakes.
+    pub async fn revalidate_active_auth_for_device(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        client_ip: Option<ClientIpResolver<'_>>,
+    ) -> AppResult<()> {
         let invalid_token = || AppError::Unauthorized("Access token is invalid or expired.".into());
+        let remote_denied = || AppError::Forbidden("Remote access is disabled.".into());
         if auth.token.is_empty() {
             return Err(invalid_token());
         }
-        if device_is_disabled(self, &auth.device_id).await? {
+        if device_is_disabled(self, device_id).await?
+            || (device_id != auth.device_id && device_is_disabled(self, &auth.device_id).await?)
+        {
             return Err(AppError::Forbidden("This device has been disabled.".into()));
         }
-        if let Some(cached) = self.cached_revalidation_session(auth).await {
-            if cached {
-                return Ok(());
+        let live_is_lan = if let Some(resolve_ip) = client_ip {
+            let network = self.network_settings().await?;
+            let ip = resolve_ip(&network);
+            if !network.permits_ip(ip) {
+                return Err(remote_denied());
             }
-            return Err(invalid_token());
+            let is_lan = network.is_local_ip(ip);
+            if !is_lan
+                && (!self.remote_access_enabled().await?
+                    || !self.user_remote_access_enabled(auth.user_id).await?)
+            {
+                return Err(remote_denied());
+            }
+            Some(is_lan)
+        } else {
+            None
+        };
+        if let Some(cached) = self
+            .cached_revalidation_session(auth, device_id, live_is_lan)
+            .await
+        {
+            return if cached { Ok(()) } else { Err(invalid_token()) };
         }
-        self.revalidate_active_auth_from_db(auth).await
+        self.revalidate_active_auth_from_db(auth, device_id, live_is_lan)
+            .await
     }
 
-    async fn cached_revalidation_session(&self, auth: &AuthenticatedUser) -> Option<bool> {
+    async fn cached_revalidation_session(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        live_is_lan: Option<bool>,
+    ) -> Option<bool> {
         let cached = if auth.is_api_key {
             self.session_cache
-                .cached_api_key_session(&auth.token, &auth.device_id)
+                .cached_api_key_session(&auth.token, device_id)
                 .await
         } else {
             self.session_cache.cached_session(&auth.token).await
-        }?;
-        let rt = self.runtime_config.read().await;
-        if matches!(rt.enable_remote_access, Some(Err(_)))
-            || !rt.client_network.as_ref()?.permits_ip(None)
-        {
-            return None;
+        };
+        let cached = cached.filter(|entry| entry.device_id == device_id)?;
+        if live_is_lan.is_none() {
+            let rt = self.runtime_config.read().await;
+            if matches!(rt.enable_remote_access, Some(Err(_)))
+                || !rt.client_network.as_ref()?.permits_ip(None)
+            {
+                return None;
+            }
         }
-        drop(rt);
         Some(
-            cached.device_id == auth.device_id
-                && cached.user_id == auth.user_id
+            cached.user_id == auth.user_id
                 && cached.is_admin == auth.is_admin
                 && cached.is_api_key == auth.is_api_key
                 && (auth.is_api_key || cached.session_id == auth.session_id),
         )
     }
 
-    async fn revalidate_active_auth_from_db(&self, auth: &AuthenticatedUser) -> AppResult<()> {
+    async fn revalidate_active_auth_from_db(
+        &self,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+        live_is_lan: Option<bool>,
+    ) -> AppResult<()> {
         let invalid_token = || AppError::Unauthorized("Access token is invalid or expired.".into());
         let remote_ip = if auth.is_api_key {
             self.revalidate_api_key_from_db(auth).await?
@@ -742,13 +755,26 @@ impl Accounts {
             }
             if super::is_admin(&profile.policy) != auth.is_admin
                 || !user_policy_allows_device(&profile.policy, &auth.device_id)
+                || (device_id != auth.device_id
+                    && !user_policy_allows_device(&profile.policy, device_id))
             {
                 return Err(invalid_token());
             }
             emby_catalog::user_policy::enable_remote_access(&profile.policy)?
         };
-        self.revalidate_remote_ip_policy(remote_ip, user_remote_ok)
-            .await
+        match live_is_lan {
+            Some(true) => Ok(()),
+            Some(false) => {
+                if !self.remote_access_enabled().await? || !user_remote_ok {
+                    return Err(AppError::Forbidden("Remote access is disabled.".into()));
+                }
+                Ok(())
+            }
+            None => {
+                self.revalidate_remote_ip_policy(remote_ip, user_remote_ok)
+                    .await
+            }
+        }
     }
 
     async fn revalidate_api_key_from_db(
@@ -808,190 +834,6 @@ impl Accounts {
         }
         Ok(())
     }
-
-    /// Revalidate the identity after registering the revocation receiver.
-    pub async fn socket_active(
-        &self,
-        auth: &AuthenticatedUser,
-        device_id: &str,
-    ) -> AppResult<bool> {
-        if let Some(upgrade) = self.session_cache.take_registered_upgrade() {
-            let settings = self.network_settings().await?;
-            let ip = upgrade.client_ip(&settings);
-            if !settings.permits_ip(ip) {
-                return Ok(false);
-            }
-            let active = self
-                .socket_active_inner(auth, device_id, Some(settings.is_local_ip(ip)))
-                .await?;
-            return Ok(active && upgrade.still_registered(&self.session_cache));
-        }
-        // Standalone identity checks have no HTTP upgrade or original peer.
-        self.socket_active_inner(auth, device_id, None).await
-    }
-
-    /// Revalidate the identity with explicit LAN/WAN classification for the
-    /// WebSocket connection, enforcing server-wide and per-user `EnableRemoteAccess`.
-    pub async fn socket_active_for_network(
-        &self,
-        auth: &AuthenticatedUser,
-        device_id: &str,
-        is_lan: bool,
-    ) -> AppResult<bool> {
-        // A caller with only a WAN classification cannot prove an IP match.
-        if !is_lan && !self.network_settings().await?.permits_ip(None) {
-            return Ok(false);
-        }
-        self.socket_active_inner(auth, device_id, Some(is_lan))
-            .await
-    }
-
-    async fn socket_remote_access_allowed(
-        &self,
-        known_is_lan: Option<bool>,
-        user_remote_ok: bool,
-        session_remote_ip: Option<IpAddr>,
-    ) -> AppResult<bool> {
-        if known_is_lan == Some(true) {
-            return Ok(true);
-        }
-        if known_is_lan.is_none() {
-            let network = self.network_settings().await?;
-            if !network.permits_ip(session_remote_ip) {
-                return Ok(false);
-            }
-            if network.is_local_ip(session_remote_ip) {
-                return Ok(true);
-            }
-        }
-        Ok(self.remote_access_enabled().await? && user_remote_ok)
-    }
-
-    async fn socket_active_inner(
-        &self,
-        auth: &AuthenticatedUser,
-        device_id: &str,
-        known_is_lan: Option<bool>,
-    ) -> AppResult<bool> {
-        if auth.token.is_empty()
-            || device_is_disabled(self, device_id).await?
-            || (device_id != auth.device_id && device_is_disabled(self, &auth.device_id).await?)
-        {
-            return Ok(false);
-        }
-        if known_is_lan == Some(false)
-            && (!self.remote_access_enabled().await?
-                || !self.user_remote_access_enabled(auth.user_id).await?)
-        {
-            return Ok(false);
-        }
-        if let Some(active) = self
-            .socket_active_from_cache(auth, device_id, known_is_lan)
-            .await
-        {
-            return Ok(active);
-        }
-        self.socket_active_from_db(auth, device_id, known_is_lan)
-            .await
-    }
-
-    async fn socket_active_from_cache(
-        &self,
-        auth: &AuthenticatedUser,
-        device_id: &str,
-        known_is_lan: Option<bool>,
-    ) -> Option<bool> {
-        let cached = if auth.is_api_key {
-            self.session_cache
-                .cached_api_key_session(&auth.token, device_id)
-                .await
-        } else {
-            self.session_cache.cached_session(&auth.token).await
-        };
-        let cached = cached.filter(|entry| entry.device_id == device_id)?;
-        if known_is_lan.is_none() {
-            let rt = self.runtime_config.read().await;
-            if matches!(rt.enable_remote_access, Some(Err(_))) {
-                return Some(false);
-            }
-            if !rt.client_network.as_ref()?.permits_ip(None) {
-                // Only the persisted session contains endpoint evidence.
-                return None;
-            }
-        }
-        Some(
-            cached.user_id == auth.user_id
-                && cached.is_admin == auth.is_admin
-                && cached.is_api_key == auth.is_api_key
-                && (auth.is_api_key || cached.session_id == auth.session_id),
-        )
-    }
-
-    async fn socket_active_from_db(
-        &self,
-        auth: &AuthenticatedUser,
-        device_id: &str,
-        known_is_lan: Option<bool>,
-    ) -> AppResult<bool> {
-        let user_id = auth.user_id;
-        let Some((allowed_device, session_remote_ip)) =
-            self.load_socket_session_from_db(auth, device_id).await?
-        else {
-            return Ok(false);
-        };
-        if user_id.is_nil() {
-            if !(auth.is_api_key && auth.is_admin) {
-                return Ok(false);
-            }
-            return self
-                .socket_remote_access_allowed(known_is_lan, true, session_remote_ip)
-                .await;
-        }
-        let Some(policy) = emby_db::repo::users::get_policy(&self.db, user_id).await? else {
-            return Ok(false);
-        };
-        let identity_ok = !emby_db::repo::users::policy_is_disabled_flag(&policy)
-            && super::is_admin(&policy) == auth.is_admin
-            && user_policy_allows_device(&policy, &allowed_device)
-            && user_policy_allows_device(&policy, device_id);
-        if !identity_ok {
-            return Ok(false);
-        }
-        let user_remote_ok = emby_catalog::user_policy::enable_remote_access(&policy)?;
-        self.socket_remote_access_allowed(known_is_lan, user_remote_ok, session_remote_ip)
-            .await
-    }
-
-    async fn load_socket_session_from_db(
-        &self,
-        auth: &AuthenticatedUser,
-        device_id: &str,
-    ) -> AppResult<Option<(String, Option<IpAddr>)>> {
-        if auth.is_api_key {
-            let Some(key) = emby_db::repo::api_keys::get_by_key(&self.db, &auth.token).await?
-            else {
-                return Ok(None);
-            };
-            if key.user_id.unwrap_or_else(Uuid::nil) != auth.user_id {
-                return Ok(None);
-            }
-            let ip = (!key.ip_address.is_empty())
-                .then(|| key.ip_address.parse::<IpAddr>().ok())
-                .flatten();
-            return Ok(Some((device_id.to_owned(), ip)));
-        }
-        let Some(row) = emby_db::repo::sessions::get_by_token(&self.db, &auth.token).await? else {
-            return Ok(None);
-        };
-        if !row.is_active || row.id != auth.session_id || row.user_id != Some(auth.user_id) {
-            return Ok(None);
-        }
-        let ip = row
-            .remote_end_point
-            .as_deref()
-            .and_then(|value| value.parse::<IpAddr>().ok());
-        Ok(Some((row.device_id, ip)))
-    }
 }
 
 #[cfg(test)]
@@ -1016,7 +858,7 @@ mod tests {
             device_name: None,
         };
         let request = || {
-            accounts.authenticate_token(
+            accounts.authenticate_token_with_epoch(
                 "key",
                 || Some("phone".into()),
                 |_, _| panic!("unexpected second device write"),
@@ -1041,7 +883,7 @@ mod tests {
             } else if disabled {
                 assert!(matches!(result, Err(TokenError::DeviceDisabled)));
             } else {
-                assert_eq!(result.unwrap().session_id, session.session_id);
+                assert_eq!(result.unwrap().0.session_id, session.session_id);
             }
         }
     }
@@ -1067,7 +909,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn socket_active_for_network_enforces_global_and_user_remote_access_flags() {
+    async fn revalidate_active_auth_for_device_enforces_global_and_user_remote_access_flags() {
         let state = crate::runtime::tests::test_state();
         let accounts = state.accounts();
         accounts.db.close().await;
@@ -1108,11 +950,15 @@ mod tests {
             .authorization
             .cache_user_policy(user_id, json!({ "EnableRemoteAccess": true }))
             .await;
+        let lan_peer = |_: &crate::runtime::ClientNetworkPolicy| Some(IpAddr::from([127, 0, 0, 1]));
+        let wan_peer =
+            |_: &crate::runtime::ClientNetworkPolicy| Some(IpAddr::from([203, 0, 113, 5]));
+
         assert!(
             accounts
-                .socket_active_for_network(&auth, "phone", false)
+                .revalidate_active_auth_for_device(&auth, "phone", Some(&wan_peer))
                 .await
-                .unwrap()
+                .is_ok()
         );
 
         // User-level EnableRemoteAccess=false blocks WAN while keeping LAN active.
@@ -1120,17 +966,17 @@ mod tests {
             .authorization
             .cache_user_policy(user_id, json!({ "EnableRemoteAccess": false }))
             .await;
-        assert!(
-            !accounts
-                .socket_active_for_network(&auth, "phone", false)
-                .await
-                .unwrap()
-        );
+        assert!(matches!(
+            accounts
+                .revalidate_active_auth_for_device(&auth, "phone", Some(&wan_peer))
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
         assert!(
             accounts
-                .socket_active_for_network(&auth, "phone", true)
+                .revalidate_active_auth_for_device(&auth, "phone", Some(&lan_peer))
                 .await
-                .unwrap()
+                .is_ok()
         );
 
         // Server-wide EnableRemoteAccess=false blocks WAN while keeping LAN active.
@@ -1139,29 +985,29 @@ mod tests {
             .cache_user_policy(user_id, json!({ "EnableRemoteAccess": true }))
             .await;
         state.runtime_config.write().await.enable_remote_access = Some(Ok(false));
-        assert!(
-            !accounts
-                .socket_active_for_network(&auth, "phone", false)
-                .await
-                .unwrap()
-        );
-        assert!(
+        assert!(matches!(
             accounts
-                .socket_active_for_network(&auth, "phone", true)
-                .await
-                .unwrap()
-        );
-
-        // Corrupt server-wide EnableRemoteAccess fails closed on WAN.
-        state.runtime_config.write().await.enable_remote_access = Some(Err(
-            emby_core::DomainError::InvalidConfiguration("corrupt".into()),
+                .revalidate_active_auth_for_device(&auth, "phone", Some(&wan_peer))
+                .await,
+            Err(AppError::Forbidden(_))
         ));
         assert!(
             accounts
-                .socket_active_for_network(&auth, "phone", false)
+                .revalidate_active_auth_for_device(&auth, "phone", Some(&lan_peer))
                 .await
-                .is_err()
+                .is_ok()
         );
+
+        // Corrupt server-wide EnableRemoteAccess fails closed on WAN as a domain error.
+        state.runtime_config.write().await.enable_remote_access = Some(Err(
+            emby_core::DomainError::InvalidConfiguration("corrupt".into()),
+        ));
+        assert!(matches!(
+            accounts
+                .revalidate_active_auth_for_device(&auth, "phone", Some(&wan_peer))
+                .await,
+            Err(AppError::Domain(_))
+        ));
     }
 
     #[tokio::test]
@@ -1200,12 +1046,13 @@ mod tests {
             ip_address: "127.0.0.1".into(),
         };
         let result = accounts
-            .establish_session(
+            .establish_session_verified(
                 "revoked",
                 ResolvedCredential::ApiKey(key),
                 None,
                 &device,
                 stale_epoch,
+                true,
             )
             .await
             .expect("stale epoch must return Ok(None) before touching closed DB");

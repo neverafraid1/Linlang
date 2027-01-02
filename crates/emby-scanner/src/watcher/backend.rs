@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 /// Classification of a native filesystem watcher registration failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,25 +189,6 @@ pub fn classify_notify_error(error: &notify::Error) -> WatchFailureKind {
         notify::ErrorKind::PathNotFound => WatchFailureKind::Transient,
         notify::ErrorKind::Io(io_err) => classify_io_watch_error(io_err),
         _ => WatchFailureKind::Degraded,
-    }
-}
-
-fn log_watch_root_failure(library_id: i64, failure: &FailedWatchRoot) {
-    match failure.kind {
-        WatchFailureKind::Degraded => warn!(
-            library_id,
-            path = %failure.path.display(),
-            reason = %failure.reason,
-            "Realtime watcher degraded for library root (non-retryable until config change). \
-             Check permissions or fs.inotify.max_user_watches / max_user_instances, \
-             or rely on scheduled scans / external push (CloudDrive2 or Webhook)."
-        ),
-        WatchFailureKind::Transient => warn!(
-            library_id,
-            path = %failure.path.display(),
-            reason = %failure.reason,
-            "Library root unavailable for realtime watching; will retry with bounded backoff"
-        ),
     }
 }
 
@@ -548,58 +529,6 @@ impl FsWatcherManager {
                 }),
             }
         }
-    }
-
-    /// Register a library's paths for native watching while keeping unchanged
-    /// healthy watches alive and reporting both watched and failed roots.
-    pub async fn watch_library_async(
-        &mut self,
-        library_id: i64,
-        paths: Vec<PathBuf>,
-    ) -> WatchRegistrationReport {
-        let mut unique_paths = Vec::with_capacity(paths.len());
-        for path in paths {
-            if !unique_paths.contains(&path) {
-                unique_paths.push(path);
-            }
-        }
-        self.retain_library_roots(library_id, &unique_paths);
-        if unique_paths.is_empty() {
-            return WatchRegistrationReport::default();
-        }
-        let mut report = WatchRegistrationReport::default();
-        for path in &unique_paths {
-            if self.is_root_watched(library_id, path) {
-                report.watched_roots.push(path.clone());
-                continue;
-            }
-            let outcome = self
-                .start_watch_root(
-                    library_id,
-                    path.clone(),
-                    &unique_paths,
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .await;
-            match outcome {
-                RootWatchOutcome::Watched(handle) => {
-                    report.watched_roots.push(handle.path.clone());
-                    self.install_watched_root(handle);
-                }
-                RootWatchOutcome::Failed(failure) => {
-                    log_watch_root_failure(library_id, &failure);
-                    report.failed_roots.push(failure);
-                }
-                RootWatchOutcome::Cancelled | RootWatchOutcome::AlreadyInFlight => {
-                    report.failed_roots.push(FailedWatchRoot {
-                        path: path.clone(),
-                        kind: WatchFailureKind::Transient,
-                        reason: "Watcher registration already in flight or cancelled".into(),
-                    });
-                }
-            }
-        }
-        report
     }
 
     /// Unregister a library's watcher.

@@ -8,7 +8,9 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
   const originalFetch = globalThis.fetch
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const browser = Object.getOwnPropertyDescriptor(globalThis, 'window')
-  const values = new Map<string, string>([['token', 'same-token'], ['userId', 'old']])
+  const values = new Map<string, string>([
+    ['linlang-auth', JSON.stringify({ token: 'same-token', userId: 'old', serverId: 'server', epoch: 'old' })],
+  ])
   const redirects: string[] = []
   const pending: Array<(response: Response) => void> = []
   try {
@@ -70,7 +72,6 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
     await Promise.all([...stale, logout])
     assert.equal(readIdentity()?.userId, 'new')
     assert.equal(readIdentity()?.token, 'same-token')
-    assert.equal(values.has('token'), false)
     assert.deepEqual(redirects, [])
 
     const oldProfile = api.getUser('new')
@@ -111,7 +112,9 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
     const replaced = assert.rejects(api.getLibraries(), /登录身份已变更/)
     pending.shift()!(delayed)
     await parsing
-    const next = { ...readIdentity(), userId: 'bob', token: 'new-token' }
+    const currentIdentity = readIdentity()
+    assert.ok(currentIdentity)
+    const next = { ...currentIdentity, userId: 'bob', token: 'new-token' }
     values.set('linlang-auth', JSON.stringify(next))
     finish(JSON.stringify({ message: 'User account is disabled.' }))
     await replaced

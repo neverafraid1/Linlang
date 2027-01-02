@@ -1,5 +1,5 @@
 use super::debounce::DebounceState;
-use super::events::{map_event_kind, map_notify_event, map_notify_event_with_protection};
+use super::events::{map_event_kind, map_notify_event_with_protection};
 use super::*;
 use emby_core::state::PathProtectionRegistry;
 use notify::{
@@ -30,7 +30,7 @@ fn native_burst(events: impl IntoIterator<Item = NotifyEvent>) -> Vec<FsEvent> {
     let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
     let roots = [PathBuf::from("/media/one"), PathBuf::from("/media/two")];
     for event in events {
-        for change in map_notify_event(10, &roots, event) {
+        for change in map_notify_event_with_protection(10, &roots, event, None) {
             state.push(change, now);
         }
     }
@@ -139,9 +139,15 @@ fn native_moves_across_libraries_split_even_with_the_same_cookie() {
         ),
     ] {
         let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
-        for change in map_notify_event(10, &[PathBuf::from("/media/one")], source)
-            .into_iter()
-            .chain(map_notify_event(20, &[PathBuf::from("/media/two")], target))
+        for change in
+            map_notify_event_with_protection(10, &[PathBuf::from("/media/one")], source, None)
+                .into_iter()
+                .chain(map_notify_event_with_protection(
+                    20,
+                    &[PathBuf::from("/media/two")],
+                    target,
+                    None,
+                ))
         {
             state.push(change, now);
         }
@@ -187,17 +193,20 @@ async fn debounce_flushes_pending_event_when_input_closes() {
         .unwrap();
     drop(raw_tx);
 
-    run_debounce_loop(
+    run_debounce_loop_with_protection(
         raw_rx,
         closed_watcher_rx(),
         debounced_tx,
         Duration::from_secs(60),
+        Duration::from_secs(240),
         2,
+        PathProtectionRegistry::new(),
+        std::future::pending(),
     )
     .await;
-    let event = debounced_rx.recv().await.unwrap();
-    assert_eq!(event.library_id, Some(library_id));
-    assert_eq!(event.path, PathBuf::from("/media/movie.mkv"));
+    let debounced = debounced_rx.recv().await.unwrap();
+    assert_eq!(debounced.event.library_id, Some(library_id));
+    assert_eq!(debounced.event.path, PathBuf::from("/media/movie.mkv"));
     assert!(debounced_rx.recv().await.is_none());
 }
 
@@ -262,12 +271,15 @@ fn debounce_waits_for_the_latest_event_for_a_path() {
 async fn debounce_overflow_coalesces_a_library_to_one_full_refresh() {
     let (raw_tx, raw_rx) = mpsc::channel(8);
     let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
-    let task = tokio::spawn(run_debounce_loop(
+    let task = tokio::spawn(run_debounce_loop_with_protection(
         raw_rx,
         closed_watcher_rx(),
         debounced_tx,
         Duration::from_millis(20),
+        Duration::from_millis(80),
         1,
+        PathProtectionRegistry::new(),
+        std::future::pending(),
     ));
     let library_id = 10_i64;
     for path in ["/media/one.mkv", "/media/two.mkv", "/media/three.mkv"] {
@@ -281,13 +293,13 @@ async fn debounce_overflow_coalesces_a_library_to_one_full_refresh() {
             .unwrap();
     }
 
-    let event = tokio::time::timeout(Duration::from_millis(100), debounced_rx.recv())
+    let debounced = tokio::time::timeout(Duration::from_millis(100), debounced_rx.recv())
         .await
         .expect("overflow should schedule one refresh")
         .expect("refresh event should be delivered");
-    assert_eq!(event.library_id, Some(library_id));
-    assert_eq!(event.path, PathBuf::from("/"));
-    assert!(matches!(event.kind, FsEventKind::ManualRefresh));
+    assert_eq!(debounced.event.library_id, Some(library_id));
+    assert_eq!(debounced.event.path, PathBuf::from("/"));
+    assert!(matches!(debounced.event.kind, FsEventKind::ManualRefresh));
     assert!(
         tokio::time::timeout(Duration::from_millis(30), debounced_rx.recv())
             .await
@@ -594,9 +606,9 @@ async fn ignores_linlang_atomic_temp_files_and_suppresses_self_writes_without_hi
     // 1. Atomic temp file create / modify / rename-from events are ignored synchronously.
     let create_temp = NotifyEvent::new(EventKind::Create(notify::event::CreateKind::Any))
         .add_path(temp_path.clone());
-    assert!(map_notify_event(10, roots, create_temp).is_empty());
+    assert!(map_notify_event_with_protection(10, roots, create_temp, None).is_empty());
     let from_temp = native_move(RenameMode::From, &[temp_path.to_str().unwrap()], 99);
-    assert!(map_notify_event(10, roots, from_temp).is_empty());
+    assert!(map_notify_event_with_protection(10, roots, from_temp, None).is_empty());
 
     // 2. Self-written NFO via atomic_write_bytes is flagged non-blockingly on the callback
     //    thread (verify_self_write = true) and suppressed asynchronously in the debounce loop
@@ -609,7 +621,7 @@ async fn ignores_linlang_atomic_temp_files_and_suppresses_self_writes_without_hi
     let both_atomic = NotifyEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
         .add_path(temp_path.clone())
         .add_path(nfo_path.clone());
-    let mapped_both = map_notify_event(10, roots, both_atomic);
+    let mapped_both = map_notify_event_with_protection(10, roots, both_atomic, None);
     assert_eq!(mapped_both.len(), 1);
     assert!(
         mapped_both[0].verify_self_write,
@@ -617,7 +629,7 @@ async fn ignores_linlang_atomic_temp_files_and_suppresses_self_writes_without_hi
     );
     let modify_echo =
         NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(nfo_path.clone());
-    let mapped_modify = map_notify_event(10, roots, modify_echo);
+    let mapped_modify = map_notify_event_with_protection(10, roots, modify_echo, None);
     assert_eq!(mapped_modify.len(), 1);
     assert!(mapped_modify[0].verify_self_write);
 
@@ -652,7 +664,7 @@ async fn ignores_linlang_atomic_temp_files_and_suppresses_self_writes_without_hi
         .unwrap();
     let external_modify =
         NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(nfo_path.clone());
-    let mapped = map_notify_event(10, roots, external_modify);
+    let mapped = map_notify_event_with_protection(10, roots, external_modify, None);
     assert_eq!(mapped.len(), 1);
     assert!(mapped[0].verify_self_write);
 
@@ -815,7 +827,7 @@ fn rename_then_delete_then_subsequent_event_relocates_deleted_source_without_clo
         NotifyEvent::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from(a)),
         NotifyEvent::new(EventKind::Create(CreateKind::Any)).add_path(PathBuf::from(b)),
     ] {
-        for change in map_notify_event(10, &roots, ev) {
+        for change in map_notify_event_with_protection(10, &roots, ev, None) {
             state.push(change, now);
         }
     }
@@ -1203,7 +1215,7 @@ async fn suppresses_self_written_mediainfo_sidecars_without_hiding_external_edit
     // Ordinary JSON files are not mediainfo sidecars and never trigger self-write verification.
     let plain_event =
         NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(plain_json.clone());
-    let plain_mapped = map_notify_event(10, roots, plain_event);
+    let plain_mapped = map_notify_event_with_protection(10, roots, plain_event, None);
     assert_eq!(plain_mapped.len(), 1);
     assert!(!plain_mapped[0].verify_self_write);
 
@@ -1216,12 +1228,12 @@ async fn suppresses_self_written_mediainfo_sidecars_without_hiding_external_edit
         let rename_both = NotifyEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
             .add_path(temp_path.clone())
             .add_path(sidecar.clone());
-        let mapped_both = map_notify_event(10, roots, rename_both);
+        let mapped_both = map_notify_event_with_protection(10, roots, rename_both, None);
         assert_eq!(mapped_both.len(), 1);
         assert!(mapped_both[0].verify_self_write, "{}", sidecar.display());
 
         let modify = NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(sidecar.clone());
-        let mapped_modify = map_notify_event(10, roots, modify);
+        let mapped_modify = map_notify_event_with_protection(10, roots, modify, None);
         assert_eq!(mapped_modify.len(), 1);
         assert!(mapped_modify[0].verify_self_write, "{}", sidecar.display());
 
@@ -1254,7 +1266,7 @@ async fn suppresses_self_written_mediainfo_sidecars_without_hiding_external_edit
         .unwrap();
     let external_event =
         NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(dash_sidecar.clone());
-    let mapped = map_notify_event(10, roots, external_event);
+    let mapped = map_notify_event_with_protection(10, roots, external_event, None);
     assert_eq!(mapped.len(), 1);
     assert!(mapped[0].verify_self_write);
 

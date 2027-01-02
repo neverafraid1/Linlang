@@ -62,8 +62,9 @@ use tracing_subscriber::{
 use emby_app::indexing::start_fs_watcher;
 
 use emby_app::workers::{
-    prune_rolled_logs, rendered_image_disk_cache_bytes, resolve_log_retention_days,
-    start_activity_updater, start_daily_maintenance_worker, start_log_retention_worker,
+    RenderedDiskCacheBudget, effective_rendered_image_disk_cache_budget, prune_rolled_logs,
+    rendered_image_disk_cache_bytes, resolve_log_retention_days, start_activity_updater,
+    start_daily_maintenance_worker, start_log_retention_worker,
     start_orphaned_image_cache_retention_worker, start_playback_progress_updater,
     start_rendered_image_cache_retention_worker,
 };
@@ -505,7 +506,6 @@ struct MaintenanceWorkerInputs<'a> {
     scrobble_state: &'a Arc<emby_app::scrobble::ScrobbleState>,
     scrobble_rx: mpsc::Receiver<emby_core::scrobble::ScrobbleEvent>,
     retry_network: bool,
-    rendered_image_budget: Option<std::num::NonZeroU64>,
 }
 
 fn start_maintenance_workers(
@@ -517,7 +517,6 @@ fn start_maintenance_workers(
     let pool = inputs.pool;
     let config = inputs.config;
     let retry_network = inputs.retry_network;
-    let rendered_image_budget = inputs.rendered_image_budget;
 
     started.push((
         "network_settings",
@@ -561,7 +560,7 @@ fn start_maintenance_workers(
         admission.start_worker(|stop| {
             start_rendered_image_cache_retention_worker(
                 config.cache_dir.clone(),
-                rendered_image_budget,
+                Arc::clone(&factory.rendered_disk_budget),
                 stop,
             )
         })?,
@@ -688,10 +687,12 @@ async fn main() -> ExitCode {
         std::process::exit(1)
     });
 
-    let rendered_image_budget = match rendered_image_disk_cache_bytes(
+    let rendered_disk_budget = match rendered_image_disk_cache_bytes(
         std::env::var_os("RENDERED_IMAGE_DISK_CACHE_MB").as_deref(),
     ) {
-        Ok(budget) => budget,
+        Ok(budget) => Arc::new(RenderedDiskCacheBudget::new(
+            effective_rendered_image_disk_cache_budget(budget).get(),
+        )),
         Err(error) => {
             eprintln!("FATAL: Failed to load configuration: {error}");
             std::process::exit(1);
@@ -746,6 +747,7 @@ async fn main() -> ExitCode {
         .media_cache
         .set_byte_limits(media_bytes, media_entry_bytes);
     let app_state = app_state
+        .with_rendered_disk_budget(rendered_disk_budget)
         .with_log_broadcast(log_broadcast_tx)
         .with_webhook_sender(webhook_tx)
         .with_posterizarr_dispatch(poster_tx)
@@ -925,9 +927,7 @@ async fn main() -> ExitCode {
         task_service.clone(),
         task_wiring.commands,
         Arc::new(scan_handle),
-        Arc::new(emby_app::tasks::RunScopedBackgroundJobs(
-            app_state.background_jobs(),
-        )),
+        Arc::new(app_state.background_jobs()),
         Arc::clone(&scrobble_state),
         task_shutdown_rx.clone(),
     );
@@ -950,7 +950,6 @@ async fn main() -> ExitCode {
             scrobble_state: &scrobble_state,
             scrobble_rx,
             retry_network,
-            rendered_image_budget,
         },
     ) {
         error!(%error, "Cannot start maintenance workers");

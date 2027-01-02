@@ -211,10 +211,10 @@ async fn set_cast_portrait(pool: &PgPool, root: &Path, credits: &Value) -> i64 {
     tokio::fs::write(&portrait, artwork("Primary"))
         .await
         .unwrap();
-    people::set_local_image(pool, key, portrait.to_str().unwrap(), "portrait")
+    let actor = people::get_by_identity(pool, key).await.unwrap().unwrap();
+    people::set_local_image_by_id(pool, actor.id, portrait.to_str().unwrap(), "portrait")
         .await
         .unwrap();
-    let actor = people::get_by_identity(pool, key).await.unwrap().unwrap();
     actor.id
 }
 

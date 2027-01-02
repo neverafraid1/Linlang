@@ -441,22 +441,9 @@ fn apply_item_scrape_flags(
 
 struct PostScan {
     scan: LibraryScan,
-    scan_new_entities: HashSet<i64>,
     touched_tmdb_collections: tokio::sync::Mutex<HashMap<String, Option<String>>>,
     metadata_updated: AtomicBool,
-    had_deferred_scrapes: AtomicBool,
     tracking: std::sync::Mutex<PostScanState>,
-}
-
-impl Drop for PostScan {
-    fn drop(&mut self) {
-        let keep_deferred = self.had_deferred_scrapes.load(Ordering::Acquire)
-            || scan_is_cancelled(&self.scan.cancel_rx);
-        self.scan
-            .state
-            .indexing
-            .finish_scan_new_entities(&self.scan_new_entities, keep_deferred);
-    }
 }
 
 impl LibraryScan {
@@ -474,16 +461,10 @@ impl LibraryScan {
             }
             return Ok(HashSet::new());
         };
-        self.state
-            .indexing
-            .register_scan_new_entities(&changes.new_entity_ids);
-        let scan_new_entities = changes.new_entity_ids.clone();
         let post = Arc::new(PostScan {
             scan: self,
-            scan_new_entities,
             touched_tmdb_collections: Default::default(),
             metadata_updated: AtomicBool::new(false),
-            had_deferred_scrapes: AtomicBool::new(false),
             tracking: PostScanState::shared(changes.new_entity_ids),
         });
         post.process_work(work).await?;
@@ -801,7 +782,6 @@ impl PostScan {
         }
         match disposition {
             SingleScrapeDisposition::DeferredToRetryQueue => {
-                self.had_deferred_scrapes.store(true, Ordering::Release);
                 lock_unpoisoned(&self.tracking)
                     .suppressed_probe_notifications
                     .insert(queued.id);
@@ -923,7 +903,7 @@ impl PostScan {
             .sibling_sidecar_checked
             .then_some(queued.mediainfo_sidecar_path.as_deref());
         let cloud = self.scan.state.indexing.cloud.clone();
-        let direct_link = state.effective_direct_link();
+        let direct_link = state.streams.direct_link();
         let is_local_strm = !source.is_remote()
             && (stored_row.strm_target().is_some()
                 || stored_row
@@ -1079,11 +1059,11 @@ impl PostScan {
             .filter(|path| self.scan.changed_sidecars.contains(*path));
         let edited_images = &queued.replace_local_image_paths;
         let edited = edited_nfo.is_some() || !edited_images.is_empty();
-        let automatic = queued.metadata == MetadataPlan::Scrape
-            && !(edited
-                && lock_unpoisoned(&self.tracking)
-                    .deferred_edits
-                    .contains(&item_id));
+        let deferred_edit = edited
+            && lock_unpoisoned(&self.tracking)
+                .deferred_edits
+                .contains(&item_id);
+        let automatic = queued.metadata == MetadataPlan::Scrape && !deferred_edit;
         apply_item_scrape_flags(
             &mut scrape_opts,
             automatic,
@@ -1117,9 +1097,13 @@ impl PostScan {
             && edited_images.is_empty()
         {
             debug!("No providers or local metadata configured, skipping scrape for '{name}'");
-            return SingleScrapeDisposition::Ready {
-                changed: false,
-                outcome: None,
+            return if scrape_mode == ScrapeMode::Queued || deferred_edit {
+                self.queued_disposition_if_unsettled(item_id).await
+            } else {
+                SingleScrapeDisposition::Ready {
+                    changed: false,
+                    outcome: None,
+                }
             };
         }
         let mpath = queued
@@ -1149,14 +1133,43 @@ impl PostScan {
                     self.record_scrape_outcome(item_id, item_type, outcome)
                         .await;
                 }
-                disposition
+                if (scrape_mode == ScrapeMode::Queued || deferred_edit)
+                    && matches!(disposition, SingleScrapeDisposition::Ready { .. })
+                    && self.has_unsettled_queue_row(item_id).await
+                {
+                    SingleScrapeDisposition::DeferredToRetryQueue
+                } else {
+                    disposition
+                }
             }
             Err(e) => {
                 warn!("Scrape failed for '{name}': {e}");
-                SingleScrapeDisposition::Ready {
-                    changed: false,
-                    outcome: None,
+                if scrape_mode == ScrapeMode::Queued || deferred_edit {
+                    self.queued_disposition_if_unsettled(item_id).await
+                } else {
+                    SingleScrapeDisposition::Ready {
+                        changed: false,
+                        outcome: None,
+                    }
                 }
+            }
+        }
+    }
+
+    async fn has_unsettled_queue_row(&self, item_id: i64) -> bool {
+        !matches!(
+            emby_db::repo::scrape_tracking::queue_row_snapshot(&self.scan.state.db, item_id).await,
+            Ok(None)
+        )
+    }
+
+    async fn queued_disposition_if_unsettled(&self, item_id: i64) -> SingleScrapeDisposition {
+        if self.has_unsettled_queue_row(item_id).await {
+            SingleScrapeDisposition::DeferredToRetryQueue
+        } else {
+            SingleScrapeDisposition::Ready {
+                changed: false,
+                outcome: None,
             }
         }
     }
@@ -1184,11 +1197,7 @@ impl PostScan {
                 return;
             }
         };
-        let claimed = lock_unpoisoned(&self.tracking).claim_notification(final_entity_id)
-            && state
-                .indexing
-                .claim_scan_new_entity(final_entity_id, &self.scan_new_entities);
-        if claimed {
+        if lock_unpoisoned(&self.tracking).claim_notification(final_entity_id) {
             if want_webhook {
                 state
                     .events

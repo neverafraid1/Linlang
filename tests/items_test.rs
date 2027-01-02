@@ -1938,11 +1938,12 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
     let pool = test_pool().await;
     let name = format!("episodes-{}", uuid::Uuid::new_v4());
     let library = insert_test_library(&pool, &name, "tvshows").await;
+    let series_tmdb = unique_tmdb_id();
     let (series, _) = insert_test_series_and_episodes(
         &pool,
         library,
         &name,
-        unique_tmdb_id(),
+        series_tmdb,
         100_000_000,
         &[(1, 2, "Local aired")],
     )
@@ -1991,9 +1992,21 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
             production_year: Some(2026),
         })
         .collect();
-    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &entries)
+    let series_entity = emby_db::repo::items::entity_id_for_version(&pool, series)
         .await
+        .unwrap()
         .unwrap();
+    let series_tmdb_str = series_tmdb.to_string();
+    episode_catalog::publish_scraped_catalog(
+        &pool,
+        series_entity,
+        "Tmdb",
+        "tmdb",
+        &series_tmdb_str,
+        &entries,
+    )
+    .await
+    .unwrap();
 
     let stamps = || {
         sqlx::query_as::<_, (i32, i64)>(
@@ -2007,29 +2020,57 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
     let before = stamps().await.unwrap();
     let mut edit = entries.clone();
     edit.reverse();
-    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &edit)
-        .await
-        .unwrap();
+    episode_catalog::publish_scraped_catalog(
+        &pool,
+        series_entity,
+        "Tmdb",
+        "tmdb",
+        &series_tmdb_str,
+        &edit,
+    )
+    .await
+    .unwrap();
     assert_eq!(stamps().await.unwrap(), before);
     edit[1].overview = None;
     edit.remove(0);
-    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &edit)
-        .await
-        .unwrap();
+    episode_catalog::publish_scraped_catalog(
+        &pool,
+        series_entity,
+        "Tmdb",
+        "tmdb",
+        &series_tmdb_str,
+        &edit,
+    )
+    .await
+    .unwrap();
     let after = stamps().await.unwrap();
     assert_eq!(after.len(), 8);
     assert_eq!(after[..7], before[..7]);
     assert_ne!(after[7], before[7]);
     edit.push(edit[0].clone());
     assert!(
-        episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &edit)
-            .await
-            .is_err()
+        episode_catalog::publish_scraped_catalog(
+            &pool,
+            series_entity,
+            "Tmdb",
+            "tmdb",
+            &series_tmdb_str,
+            &edit,
+        )
+        .await
+        .is_err()
     );
     assert_eq!(stamps().await.unwrap(), after);
-    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &entries)
-        .await
-        .unwrap();
+    episode_catalog::publish_scraped_catalog(
+        &pool,
+        series_entity,
+        "Tmdb",
+        "tmdb",
+        &series_tmdb_str,
+        &entries,
+    )
+    .await
+    .unwrap();
     assert_eq!(stamps().await.unwrap()[..7], before[..7]);
 
     for (kind, expected) in [("Missing", [4, 1, 3]), ("Upcoming", [8, 5, 7])] {
@@ -2134,11 +2175,12 @@ async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> a
     });
     let user = users::insert(&pool, &name, "", &policy, &json!({})).await?;
     let token = app.authenticate_token(&name, &name).await;
+    let series_tmdb = unique_tmdb_id();
     let (series, local) = insert_test_series_and_episodes(
         &pool,
         visible,
         &name,
-        unique_tmdb_id(),
+        series_tmdb,
         100_000_000,
         &[(1, 1, "First"), (1, 8, "Eighth")],
     )
@@ -2173,16 +2215,26 @@ async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> a
         entry(10, Some(now + Duration::days(1))),
     ];
     let sibling = async |library| -> anyhow::Result<i64> {
+        let tmdb = unique_tmdb_id();
         let (id, _) = insert_test_series_and_episodes(
             &pool,
             library,
             &format!("{name}-{library}"),
-            unique_tmdb_id(),
+            tmdb,
             0,
             &[],
         )
         .await;
-        episode_catalog::replace_series_catalog(&pool, id, "Tmdb", &known).await?;
+        let ent = items::entity_id_for_version(&pool, id).await?.unwrap();
+        episode_catalog::publish_scraped_catalog(
+            &pool,
+            ent,
+            "Tmdb",
+            "tmdb",
+            &tmdb.to_string(),
+            &known,
+        )
+        .await?;
         Ok(id)
     };
     let other = sibling(visible).await?;
@@ -2196,7 +2248,16 @@ async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> a
     let mut entries = known.to_vec();
     entries.push(entry(7, None));
     entries.push(entry(8, Some(now - Duration::days(1))));
-    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &entries).await?;
+    let series_ent = items::entity_id_for_version(&pool, series).await?.unwrap();
+    episode_catalog::publish_scraped_catalog(
+        &pool,
+        series_ent,
+        "Tmdb",
+        "tmdb",
+        &series_tmdb.to_string(),
+        &entries,
+    )
+    .await?;
 
     for (kind, number) in [("Missing", 4), ("Upcoming", 10)] {
         let url = format!("/Shows/{kind}?UserId={user}&EnableImages=false");
@@ -3509,7 +3570,7 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
         empty_media_insert, insert_test_library, insert_test_series_and_episodes, unique_tmdb_id,
     };
     use emby_db::repo::{
-        items::{self, EpisodeStructureUpdate, MediaItemUpdate, MigrationSeasonTarget},
+        items::{self, EpisodeStructureUpdate, MediaItemFields, MediaItemUpdate},
         libraries,
         search_index::entity_search_and_sort_keys,
     };
@@ -3547,18 +3608,80 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
     let edited = items::insert(&pool, &episode).await?;
 
     // An import can learn the season number after both files have landed.
-    let target = MigrationSeasonTarget {
-        id: first,
-        index_number: None,
-    };
-    let numbered = target.supply_number(&pool, series, 1).await?;
-    assert_eq!(numbered.index_number, Some(1));
-    assert_eq!(target.supply_number(&pool, series, 9).await?, numbered);
+    let edited_path = episode.path.clone().unwrap();
+    let (physical, observed_import) =
+        items::migration_targets_by_paths(&pool, library, std::slice::from_ref(&edited_path))
+            .await?
+            .pop()
+            .unwrap();
+    let imported = MediaItemUpdate {
+        parent_index_number: Some(1),
+        ..Default::default()
+    }
+    .apply_imported_checked(
+        &pool,
+        items::MigrationMetadata {
+            observed: &observed_import,
+            physical: Some(&physical),
+            number: Some(items::SeasonNumber {
+                series_id: series,
+                season_id: first,
+                number: 1,
+            }),
+            credits: &[],
+            media: None,
+            chapters: None,
+        },
+    )
+    .await?;
+    assert_eq!(imported.write.numbered_season.map(|s| s.number), Some(1));
+    let (physical_after, observed_after) =
+        items::migration_targets_by_paths(&pool, library, std::slice::from_ref(&edited_path))
+            .await?
+            .pop()
+            .unwrap();
+    assert!(matches!(
+        MediaItemUpdate {
+            parent_index_number: Some(9),
+            ..Default::default()
+        }
+        .apply_imported_checked(
+            &pool,
+            items::MigrationMetadata {
+                observed: &observed_after,
+                physical: Some(&physical_after),
+                number: Some(items::SeasonNumber {
+                    series_id: series,
+                    season_id: first,
+                    number: 9,
+                }),
+                credits: &[],
+                media: None,
+                chapters: None,
+            },
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert_eq!(
+        items::get_by_id(&pool, first).await?.unwrap().index_number,
+        Some(1)
+    );
     let before = items::get_by_id(&pool, edited).await?.unwrap();
     assert_eq!(before.parent_index_number, Some(1));
     let original_key =
         crate::common::content_for_alias(&pool, &format!("episode:tmdb:{tmdb}:s1:e1")).await;
-    let keys = items::content_ids_for_versions(&pool, &[first, sibling, edited]).await?;
+    let content_ids =
+        async |ids: &[i64]| -> emby_db::DbResult<std::collections::HashMap<i64, i64>> {
+            Ok(
+                items::get_by_ids_projected(&pool, ids, MediaItemFields::BASIC)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.id, row.content_id))
+                    .collect(),
+            )
+        };
+    let keys = content_ids(&[first, sibling, edited]).await?;
     assert_eq!(
         keys[&first],
         crate::common::content_for_alias(&pool, &format!("season:tmdb:{tmdb}:s1")).await
@@ -3567,18 +3690,30 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
     assert_eq!(keys[&edited], original_key);
 
     let labels = json!({"SeriesName": "三体", "SeasonName": "Season 2", "Ignored": 1});
-    let move_episode = async |patch: &Value| {
-        items::update_tv_episode_structure(
-            &pool,
-            edited,
-            second,
-            series,
-            second,
-            Some(3),
-            Some(2),
-            patch,
-        )
-        .await
+    let move_episode = async |patch: &Value| -> emby_db::DbResult<EpisodeStructureUpdate> {
+        let mut current =
+            items::get_scanner_items_by_paths(&pool, library, std::slice::from_ref(&edited_path))
+                .await?
+                .pop()
+                .unwrap();
+        Ok(current
+            .apply_scan(
+                &pool,
+                items::ScanUpdate {
+                    episode: Some(items::ScannedEpisode {
+                        series_id: series,
+                        season_id: second,
+                        index_number: Some(3),
+                        index_number_end: None,
+                        parent_index_number: Some(2),
+                        managed_extra_patch: patch.clone(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .unwrap()
+            .episode)
     };
     let mut observation =
         items::get_scanner_items_by_paths(&pool, library, &[episode.path.clone().unwrap()])
@@ -3635,7 +3770,7 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
     assert_eq!(unchanged.season_id, Some(first));
     assert_eq!(unchanged.index_number, Some(1));
     assert_eq!(unchanged.original_title, before.original_title);
-    let keys = items::content_ids_for_versions(&pool, &[sibling, edited]).await?;
+    let keys = content_ids(&[sibling, edited]).await?;
     assert_eq!(keys[&sibling], original_key);
     assert_eq!(
         keys[&edited],
@@ -3775,7 +3910,7 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
 
     // Clearing the series identity also invalidates keys of unedited descendants.
     items::reset_metadata_fields_for_versions(&pool, &[series]).await?;
-    let keys = items::content_ids_for_versions(&pool, &[sibling, edited]).await?;
+    let keys = content_ids(&[sibling, edited]).await?;
     assert_ne!(keys[&sibling], original_key);
     assert_ne!(keys[&sibling], keys[&edited]);
     for id in keys.values() {

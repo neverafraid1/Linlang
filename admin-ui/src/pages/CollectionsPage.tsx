@@ -17,7 +17,6 @@ import { useCurrentUser } from '../lib/useCurrentUser'
 import { useLibraries } from '../lib/useLibraries'
 import { collectAllPages, pageAfterRemoval } from '../lib/pagination'
 import CoverDialogs, { type CoverDialogState } from '../components/CoverDialogs'
-import CreateNameDialog from '../components/CreateNameDialog'
 import MediaPickerModal from '../components/MediaPickerModal'
 import MediaItemList from '../components/MediaItemList'
 import SafeImage from '../components/SafeImage'
@@ -46,8 +45,6 @@ import {
 
 const COLLECTIONS_CACHE_KEY = 'page:collections:split'
 const FETCH_BATCH_SIZE = 500
-
-type CollectionCreation = { step: 'name' } | { step: 'media'; name: string }
 
 interface CachedCollectionsSplit {
   isAdmin: boolean
@@ -145,7 +142,7 @@ function EditCollectionInfoModal({
 
 export default function CollectionsPage() {
   const navigate = useNavigate()
-  const { confirmDelete, toast } = useFeedback()
+  const { confirmDelete, prompt, toast } = useFeedback()
 
   const { user, isAdmin, loading: userLoading } = useCurrentUser()
   const { items: allLibraries, load: reloadLibraries } = useLibraries({ enabled: isAdmin })
@@ -196,7 +193,7 @@ export default function CollectionsPage() {
   const canManageItems = selectedPermissions.canManageItems
   const canEditSelectedMetadata = selectedPermissions.canEditMetadata
   const [showAddItems, setShowAddItems] = useState(false)
-  const [creation, setCreation] = useState<CollectionCreation | null>(null)
+  const [creatingName, setCreatingName] = useState<string | null>(null)
   const [editingCollection, setEditingCollection] = useState<BaseItem | null>(null)
   const [unadoptedOpen, setUnadoptedOpen] = useState(true)
   const [coverDialog, setCoverDialog] = useState<CoverDialogState>(null)
@@ -373,9 +370,18 @@ export default function CollectionsPage() {
     })
   }
 
+  async function startCreateCollection() {
+    const name = await prompt({
+      title: '新建合集',
+      label: '合集名称',
+      confirmLabel: '选择媒体',
+    })
+    if (name) setCreatingName(name)
+  }
+
   async function finishCreateCollection(itemIds: string[]) {
-    if (creation?.step !== 'media') return
-    await api.createCollection(creation.name, itemIds)
+    if (!creatingName) return
+    await api.createCollection(creatingName, itemIds)
     invalidateViewCache(['page:collections', 'page:media:', 'page:home', 'page:libraries'])
     toast.success('合集已创建')
     setCollectionPage(0)
@@ -437,7 +443,7 @@ export default function CollectionsPage() {
                 </Button>
               </>
             )}
-            <Button variant="primary" onClick={() => setCreation({ step: 'name' })}>
+            <Button variant="primary" onClick={() => void startCreateCollection()}>
               <Plus className="h-4 w-4" />
               新建合集
             </Button>
@@ -747,23 +753,12 @@ export default function CollectionsPage() {
         />
       )}
 
-      {creation?.step === 'name' && (
-        <CreateNameDialog
-          open
-          title="新建合集"
-          label="合集名称"
-          nextLabel="选择媒体"
-          onNext={name => setCreation({ step: 'media', name })}
-          onClose={() => setCreation(null)}
-        />
-      )}
-
-      {creation?.step === 'media' && (
+      {creatingName && (
         <MediaPickerModal
-          title={`选择「${creation.name}」的媒体`}
+          title={`选择「${creatingName}」的媒体`}
           excludeIds={[]}
           submitLabel="创建合集"
-          onClose={() => setCreation(null)}
+          onClose={() => setCreatingName(null)}
           onSubmit={finishCreateCollection}
         />
       )}

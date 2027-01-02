@@ -592,6 +592,21 @@ async fn assert_running_task(service: &TaskService, id: &str) -> anyhow::Result<
         .with_context(|| format!("missing start time for task {id}"))
 }
 
+async fn is_run_cancelling(
+    service: &TaskService,
+    key: &str,
+    started_at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    Ok(tasks::is_run_cancelling_or_superseded(
+        service.db(),
+        &tasks::ClaimedTaskRun {
+            key: key.to_owned(),
+            started_at,
+        },
+    )
+    .await?)
+}
+
 #[track_caller]
 fn assert_worker_unavailable(manual: AppResult<StartTaskResult>, scheduled: AppResult<()>) {
     assert!(
@@ -1434,19 +1449,7 @@ impl FakeServer {
 }
 
 impl BackgroundTaskHooks for FakeServer {
-    fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.complete(super::INTRO_MARKERS_TASK_KEY)
-    }
-
-    fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.complete(super::REFRESH_CHAPTER_IMAGES_TASK_KEY)
-    }
-
-    fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
-        self.complete(super::REFRESH_RECENT_EPISODES_TASK_KEY)
-    }
-
-    fn detect_markers_for_run<'a>(
+    fn detect_markers<'a>(
         &'a self,
         run: &'a tasks::ClaimedTaskRun,
     ) -> BoxFuture<'a, Result<(), String>> {
@@ -1454,7 +1457,7 @@ impl BackgroundTaskHooks for FakeServer {
         self.complete(super::INTRO_MARKERS_TASK_KEY)
     }
 
-    fn refresh_chapter_images_for_run<'a>(
+    fn refresh_chapter_images<'a>(
         &'a self,
         run: &'a tasks::ClaimedTaskRun,
     ) -> BoxFuture<'a, Result<(), String>> {
@@ -1462,7 +1465,7 @@ impl BackgroundTaskHooks for FakeServer {
         self.complete(super::REFRESH_CHAPTER_IMAGES_TASK_KEY)
     }
 
-    fn refresh_recent_episodes_for_run<'a>(
+    fn refresh_recent_episodes<'a>(
         &'a self,
         run: &'a tasks::ClaimedTaskRun,
     ) -> BoxFuture<'a, Result<(), String>> {
@@ -1601,6 +1604,7 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
             .id;
         dispatch_started(&service, &id).await?;
         timeout(SUPERVISOR_TIMEOUT, server.scan_started.notified()).await?;
+        let started_at = assert_running_task(&service, &id).await?;
         assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
         let shutdown_jobs = || {
             service.stop_accepting();
@@ -1613,7 +1617,7 @@ async fn server_shutdown_cancels_tasks_without_webhook_and_preserves_user_cancel
                 cancellation,
                 tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
             ));
-            assert!(tasks::is_cancelling(service.db(), key).await?);
+            assert!(is_run_cancelling(&service, key, started_at).await?);
         } else {
             assert_eq!(shutdown_jobs(), 1);
         }
@@ -1976,7 +1980,7 @@ async fn ambiguous_claim_commit_rollback_and_deferred_retry_never_affect_newer_r
         tasks::request_cancel(service.db(), id).await?,
         tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(is_run_cancelling(&service, key, t3).await?);
     resume_and_drain_settlements(&service, resume).await;
     let result = terminal_result(&state, &service, id).await?;
     assert_user_cancelled(&result, &mut events, id, key, t3)
@@ -2015,7 +2019,7 @@ async fn delayed_rollback_ack_preserves_newer_worker_cancellation() -> anyhow::R
     let claim_b = service.take_claimed(key).context("missing newer claim")?;
     assert_eq!(claim_b.run().started_at, started_b);
     let (mut worker, worker_guard) = state.jobs.register_task_cancellation(key);
-    assert!(!tasks::is_cancelling(service.db(), key).await?);
+    assert!(!tasks::is_run_cancelling_or_superseded(service.db(), claim_b.run()).await?);
     assert_eq!(worker_guard.reason(), None);
     assert!(!*worker.borrow());
 
@@ -2270,7 +2274,7 @@ async fn defer_queued_cancellation(
         tasks::request_cancel(service.db(), key).await?,
         tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(is_run_cancelling(service, key, started_at).await?);
 
     for _ in 0..=super::supervisor::TASK_COMPLETION_RETRY_DELAYS.len() {
         service.fail_next_settlement("defer queued completion");
@@ -2544,7 +2548,7 @@ async fn user_cancel_before_registration_beats_later_shutdown() -> anyhow::Resul
             timeout(SUPERVISOR_TIMEOUT, service.request_cancel(id)).await??,
             tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
         ));
-        assert!(tasks::is_cancelling(service.db(), key).await?);
+        assert!(is_run_cancelling(&service, key, started_at).await?);
         service.stop_accepting();
         stop.send_replace(true);
         if let Some(supervisor) = supervisor {
@@ -2632,6 +2636,7 @@ async fn completion_recomputes_next_run_from_trigger_changed_while_running() -> 
 
 async fn wait_for_scan_stop_commit(
     service: &TaskService,
+    started_at: DateTime<Utc>,
     stop: impl Future<Output = AppResult<tasks::CancelTaskResult>>,
     persisted: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
@@ -2640,7 +2645,7 @@ async fn wait_for_scan_stop_commit(
         _ = stop => anyhow::bail!("stop returned before the cancellation gate"),
         ready = timeout(SUPERVISOR_TIMEOUT, persisted) => ready??,
     }
-    assert!(tasks::is_cancelling(service.db(), super::REFRESH_LIBRARY_TASK_KEY).await?);
+    assert!(is_run_cancelling(service, super::REFRESH_LIBRARY_TASK_KEY, started_at).await?);
     Ok(())
 }
 
@@ -2656,7 +2661,7 @@ async fn delayed_cancel_ack_does_not_cancel_restarted_run() -> anyhow::Result<()
     let first = start_scan(&service, &server, &id).await?;
     let (persisted, resume) = service.arm_after_cancel_persist_gate();
     let mut stop = Box::pin(service.request_cancel(&id));
-    wait_for_scan_stop_commit(&service, &mut stop, persisted).await?;
+    wait_for_scan_stop_commit(&service, first, &mut stop, persisted).await?;
 
     // Run A finishes naturally while only PostgreSQL knows about its cancellation.
     server.finish_scan.notify_one();
@@ -2697,7 +2702,7 @@ async fn dropped_http_stop_request_still_signals_and_repeated_stop_resignals() -
     let first = start_scan(&service, &server, &id).await?;
     let (persisted, resume) = service.arm_after_cancel_persist_gate();
     let mut stop = Box::pin(service.request_cancel(&id));
-    wait_for_scan_stop_commit(&service, &mut stop, persisted).await?;
+    wait_for_scan_stop_commit(&service, first, &mut stop, persisted).await?;
     assert!(server.scan_cancelled.notified().now_or_never().is_none());
     drop(stop);
     assert!(resume.send(()).is_ok());
@@ -2713,7 +2718,7 @@ async fn dropped_http_stop_request_still_signals_and_repeated_stop_resignals() -
         tasks::request_cancel(service.db(), &id).await?,
         tasks::CancelTaskResult::CancelRequested(cancelled) if cancelled == key
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(is_run_cancelling(&service, key, second).await?);
     assert!(server.scan_cancelled.notified().now_or_never().is_none());
     assert!(matches!(
         timeout(SUPERVISOR_TIMEOUT, service.request_cancel(&id)).await??,
@@ -2947,7 +2952,7 @@ async fn shutdown_first_cancellation_beats_later_user_stop() -> anyhow::Result<(
         tasks::CancelTaskRunResult::CancelRequested(run)
             if run.key == key && run.started_at == started_at
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(is_run_cancelling(&service, key, started_at).await?);
     server.finish_scan.notify_one();
     let result = terminal_result(&state, &service, &id).await?;
     timeout(SUPERVISOR_TIMEOUT, supervisor).await??;
@@ -3057,7 +3062,7 @@ async fn late_in_flight_stop_after_shutdown_cannot_override_pre_registration_shu
         timeout(SUPERVISOR_TIMEOUT, stop).await??,
         Err(AppError::ServiceUnavailable(_))
     ));
-    assert!(!tasks::is_cancelling(service.db(), key).await?);
+    assert!(!is_run_cancelling(&service, key, started_at).await?);
     assert!(service.claimed_keys().is_empty());
     assert!(resume_claim.send(()).is_ok());
     let outcome = timeout(SUPERVISOR_TIMEOUT, dispatch).await??;
@@ -3143,7 +3148,7 @@ async fn check_pre_db_stop_timeout(
         timeout(SUPERVISOR_TIMEOUT, stop).await??,
         Err(AppError::ServiceUnavailable(_))
     ));
-    assert!(!tasks::is_cancelling(service.db(), key).await?);
+    assert!(!is_run_cancelling(service, key, started_at).await?);
 
     // A write after the broadcast must not count as an unresolved pre-shutdown stop.
     assert!(matches!(
@@ -3151,7 +3156,7 @@ async fn check_pre_db_stop_timeout(
         tasks::CancelTaskRunResult::CancelRequested(run)
             if run.key == key && run.started_at == started_at
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(is_run_cancelling(service, key, started_at).await?);
     Ok(())
 }
 
@@ -3182,7 +3187,7 @@ async fn committed_user_stop_pending_delivery_beats_later_shutdown() -> anyhow::
 
         let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
         let mut stop = Box::pin(service.request_cancel(&id));
-        wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
+        wait_for_scan_stop_commit(&service, started_at, &mut stop, committed).await?;
         assert!(!service.wait_for_cancels(Duration::ZERO).await);
 
         // Observe shutdown starting before checking that the broadcast is still blocked.
@@ -3247,7 +3252,7 @@ async fn non_shutdown_undelivered_settlement_preserves_committed_user_cancel() -
         tasks::CancelTaskRunResult::CancelRequested(run)
             if run.key == key && run.started_at == started_at
     ));
-    assert!(tasks::is_cancelling(service.db(), key).await?);
+    assert!(is_run_cancelling(&service, key, started_at).await?);
     assert!(events.is_empty());
     assert!(resume_claim.send(()).is_ok());
     assert!(matches!(
@@ -3341,7 +3346,7 @@ async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> 
     let sibling_start = assert_running_task(&service, sibling).await?;
     let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
     let mut stop = Box::pin(service.request_cancel(&id));
-    wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
+    wait_for_scan_stop_commit(&service, started_at, &mut stop, committed).await?;
 
     let broadcast = begin_cancel_drain(&state, &service, drain).await;
 
@@ -3392,7 +3397,7 @@ async fn committed_user_stop_pending_past_shutdown_timeout_is_preserved() -> any
     let started_at = start_scan(&service, &server, &id).await?;
     let (committed, resume_stop) = service.arm_after_cancel_persist_gate();
     let mut stop = Box::pin(service.request_cancel(&id));
-    wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
+    wait_for_scan_stop_commit(&service, started_at, &mut stop, committed).await?;
     assert_eq!(service.begin_shutdown(Duration::from_millis(50)).await, 1);
     timeout(SUPERVISOR_TIMEOUT, server.scan_cancelled.notified()).await?;
     assert!(resume_stop.send(()).is_ok());

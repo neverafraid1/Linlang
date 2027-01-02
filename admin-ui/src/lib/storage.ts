@@ -20,21 +20,14 @@ export interface Identity {
   token: string
   userId: string
   serverId: string
-  epoch?: string
+  epoch: string
 }
 
-const authKey = 'linlang-auth'
-const legacyKeys = ['token', 'userId', 'serverId']
-export const identityKeys = [authKey, ...legacyKeys]
+export const AUTH_STORAGE_KEY = 'linlang-auth'
 
 export function readIdentity(): Identity | null {
   try {
-    const token = localStorage.getItem('token')
-    const userId = localStorage.getItem('userId')
-    if (token !== null || userId !== null) {
-      return token && userId ? { token, userId, serverId: localStorage.getItem('serverId') ?? '' } : null
-    }
-    const raw = localStorage.getItem(authKey)
+    const raw = localStorage.getItem(AUTH_STORAGE_KEY)
     if (!raw) return null
     const value = JSON.parse(raw) as Identity
     if (typeof value?.token === 'string' && value.token && typeof value.userId === 'string'
@@ -49,12 +42,11 @@ export function readIdentity(): Identity | null {
 // with a new token. The caller retains the complete session in memory.
 export function storeIdentity(next: Identity | null) {
   try {
-    for (const key of [...legacyKeys, 'linlang-user-summary']) localStorage.removeItem(key)
-    if (next) localStorage.setItem(authKey, JSON.stringify(next))
-    else localStorage.removeItem(authKey)
+    if (next) localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(next))
+    else localStorage.removeItem(AUTH_STORAGE_KEY)
   } catch {
     try {
-      localStorage.removeItem(authKey)
+      localStorage.removeItem(AUTH_STORAGE_KEY)
     } catch {
       // Storage may be disabled entirely.
     }

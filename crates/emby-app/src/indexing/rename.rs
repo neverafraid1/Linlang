@@ -1,13 +1,12 @@
 //! Identity-preserving moves, linear rename chains and cross-window handoffs.
 
+use super::IndexingService;
 use super::deletion::{
-    BatchMutationEffects, DeleteContext, PendingDeleteRetry, delete_single_path_locked,
-    flush_single_delete_effects, sidecar_parent_exists,
+    BatchMutationEffects, DeleteContext, delete_file_batch_locked, sidecar_parent_exists,
 };
 use super::dispatcher::InterruptedScans;
 use super::event_router::{ClassifiedLibraryBatch, LibraryMutation, back_off_event_root};
-use super::{IndexingService, PendingScanQueue};
-use crate::workers::{DeletedMediaEvent, MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed};
+use crate::workers::{MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed};
 use emby_core::concurrency::lock_unpoisoned;
 use emby_core::state::PathProtectionHandle;
 use emby_db::{models::LibraryRow, repo::libraries};
@@ -20,7 +19,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 const MAX_RENAME_HANDOFFS_PER_LIBRARY: usize = 256;
@@ -509,11 +508,10 @@ impl RenameExecution<'_> {
                 shutdown: self.shutdown,
                 jobs_shutdown: self.jobs_shutdown,
             };
-            delete_single_path_locked(
+            delete_file_batch_locked(
                 self.state,
                 library,
-                from,
-                0,
+                vec![(from.to_path_buf(), 0)],
                 context,
                 self.effects,
                 self.interrupted.as_deref_mut(),
@@ -539,69 +537,6 @@ pub(super) async fn notify_renamed_items(state: &IndexingService, affected_ids: 
         .map(ToString::to_string)
         .collect();
     broadcast_library_changed(state, &[], &[], &updated_ids, &[]);
-}
-
-/// Handle a same-library `Renamed { from -> to }` event atomically by updating
-/// stored `path` values in PostgreSQL inside one transaction (preserving version
-/// IDs, `user_item_data`, playlists, and collections), then triggering an
-/// incremental scan on the destination for any sidecar/metadata updates.
-#[allow(clippy::too_many_arguments)]
-pub async fn handle_renamed_fs_event(
-    state: &IndexingService,
-    library_id: i64,
-    from: &Path,
-    to: &Path,
-    pending_scans: &tokio::sync::Mutex<PendingScanQueue>,
-    scan_notify: &tokio::sync::Notify,
-    deleted_media_tx: &mpsc::Sender<DeletedMediaEvent>,
-    delete_retries: &mut std::collections::VecDeque<PendingDeleteRetry>,
-    mount_protection: &SharedMountProtection,
-    next_backoff_warning: &mut Instant,
-) {
-    let mut effects = BatchMutationEffects::default();
-    let mut migrated_ids = Vec::new();
-    {
-        let pending = PendingRename::register(mount_protection, library_id, from, to);
-        let scan_lock = state.indexing.library_scan_lock(library_id);
-        let _mutation = scan_lock.lock().await;
-        let own = pending;
-        let library = match libraries::get_by_id(&state.db, library_id).await {
-            Ok(Some(library)) if !library.is_virtual() => library,
-            Ok(_) => return,
-            Err(error) => {
-                warn!(library_id, %error, "Failed to load library for rename, preserving catalog");
-                return;
-            }
-        };
-        RenameExecution {
-            state,
-            library: &library,
-            mount: mount_protection,
-            remaining: &[],
-            handoffs: None,
-            next_warning: next_backoff_warning,
-            effects: &mut effects,
-            migrated_ids: &mut migrated_ids,
-            shutdown: None,
-            jobs_shutdown: None,
-            interrupted: None,
-        }
-        .execute_resolved_rename_locked(from, to, &own, &[])
-        .await;
-        if !migrated_ids.is_empty() {
-            notify_renamed_items(state, &migrated_ids).await;
-        }
-    }
-    flush_single_delete_effects(
-        state,
-        library_id,
-        pending_scans,
-        scan_notify,
-        deleted_media_tx,
-        delete_retries,
-        effects,
-    )
-    .await;
 }
 
 #[cfg(test)]

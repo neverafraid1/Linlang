@@ -21,7 +21,6 @@ import {
   getMigrationFailureStageLabel,
   getMigrationJobBadge,
   getSourceLibraryDisplayMeta,
-  hasUnmappedSameNameWarning,
   isLibraryMigrationJob,
   isMigrationJobActive,
   isMigrationJobFinished,
@@ -71,40 +70,6 @@ test('parseTimezoneOffsetInput supports negative offsets and rejects partial or 
   assert.equal(parseTimezoneOffsetInput('-900'), null)
   assert.equal(parseTimezoneOffsetInput('900'), null)
   assert.equal(parseTimezoneOffsetInput('12.5'), null)
-})
-
-test('hasUnmappedSameNameWarning suppresses warning when a renamed previously-migrated account exists', () => {
-  const preview = {
-    ServerId: 'srv-1',
-    ExistingUsers: [
-      {
-        Id: 'local-migrated',
-        Name: 'AliceRenamed',
-        IsAdministrator: false,
-        IsDisabled: false,
-        SourceServerId: 'srv-1',
-        SourceUserId: 'src-alice',
-      },
-      {
-        Id: 'local-other',
-        Name: 'Alice',
-        IsAdministrator: false,
-        IsDisabled: false,
-        SourceServerId: null,
-        SourceUserId: null,
-      },
-    ],
-  }
-  // src-alice has a renamed previously-migrated account -> will auto-resume, NOT skip
-  assert.equal(
-    hasUnmappedSameNameWarning(preview, { Id: 'src-alice', Name: 'Alice' }, true, ''),
-    false,
-  )
-  // src-bob has NO previously-migrated account, collides by name with local-other -> warn!
-  assert.equal(
-    hasUnmappedSameNameWarning(preview, { Id: 'src-bob', Name: 'alice' }, true, ''),
-    true,
-  )
 })
 
 test('short playback retention keeps controlled default value inside select options', () => {

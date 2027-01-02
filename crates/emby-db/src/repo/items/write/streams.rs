@@ -29,15 +29,10 @@ async fn has_stream_path_on(db: &impl ConnectionTrait, path: &str) -> DbResult<b
         .is_some())
 }
 
-/// The streams column is authoritative, including for subtitles shared across
-/// containers and across library roots. Do not rely on the selected version alone.
-pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
-    has_stream_path_on(&orm_db(pool), path).await
-}
-
 enum StreamWrite<'a> {
     Edit,
-    Probe(Option<&'a crate::models::MediaItemRow>),
+    Replace,
+    Probe(&'a crate::models::MediaItemRow),
 }
 
 async fn lock_media_streams(
@@ -52,24 +47,26 @@ async fn lock_media_streams(
         StreamWrite::Edit => query
             .column(VerCol::MediaSources)
             .lock(LockType::NoKeyUpdate),
+        StreamWrite::Replace => query
+            .column_as(Expr::cust("'[]'::jsonb"), "media_sources")
+            .lock(LockType::NoKeyUpdate),
         // Probes replace sources. Skip the wide stored JSON and permit FK
         // ownership checks on a concurrently promoted sibling.
-        StreamWrite::Probe(observed) => {
-            let mut query = query.column_as(Expr::cust("'[]'::jsonb"), "media_sources");
-            if let Some(row) = observed {
-                // Resolving the first STRM target and refreshing a signed URL
-                // do not change the content revision. Check all three facts
-                // under the same lock before merging the observed streams.
-                query = query.filter(VerCol::ContentRevision.eq(row.content_revision));
-                for (column, value) in [
-                    (VerCol::Path, row.path.as_deref()),
-                    (VerCol::StrmTarget, row.strm_target.as_deref()),
-                ] {
-                    query = query.filter(match value {
-                        Some(value) => column.eq(value),
-                        None => column.is_null(),
-                    });
-                }
+        StreamWrite::Probe(row) => {
+            // Resolving the first STRM target and refreshing a signed URL
+            // do not change the content revision. Check all three facts
+            // under the same lock before merging the observed streams.
+            let mut query = query
+                .column_as(Expr::cust("'[]'::jsonb"), "media_sources")
+                .filter(VerCol::ContentRevision.eq(row.content_revision));
+            for (column, value) in [
+                (VerCol::Path, row.path.as_deref()),
+                (VerCol::StrmTarget, row.strm_target.as_deref()),
+            ] {
+                query = query.filter(match value {
+                    Some(value) => column.eq(value),
+                    None => column.is_null(),
+                });
             }
             query.lock(LockType::NoKeyUpdate)
         }
@@ -265,18 +262,6 @@ pub(super) fn reconcile_external_subtitle_streams(
     Some(result)
 }
 
-/// Compatibility entry point for callers without a scanner projection.
-pub async fn sync_external_subtitles(
-    pool: &PgPool,
-    version_id: i64,
-    desired: &[JsonValue],
-) -> DbResult<bool> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let changed = sync_scanner_subtitles(&tx, version_id, desired, None).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(changed)
-}
-
 fn stream_update(id: i64, sources: JsonValue, streams: JsonValue) -> UpdateStatement {
     Query::update()
         .table(MediaVersions)
@@ -374,44 +359,6 @@ pub(super) async fn sync_scanner_subtitles(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn update_media_info(
-    pool: &PgPool,
-    id: i64,
-    media_sources: &JsonValue,
-    media_streams: &JsonValue,
-    video_codec: Option<&str>,
-    audio_codec: Option<&str>,
-    width: Option<i32>,
-    height: Option<i32>,
-    average_frame_rate: Option<f32>,
-    container: Option<&str>,
-    size: Option<i64>,
-    run_time_ticks: Option<i64>,
-) -> DbResult<()> {
-    write_media_info(
-        pool,
-        id,
-        None,
-        &emby_core::media_info::ProbedMediaFields {
-            media_sources: media_sources.clone(),
-            media_streams: media_streams.clone(),
-            video_codec: video_codec.map(str::to_owned),
-            audio_codec: audio_codec.map(str::to_owned),
-            width,
-            height,
-            frame_rate: average_frame_rate,
-            container: container.map(str::to_owned),
-            size,
-            run_time_ticks,
-            bitrate: None,
-            has_av_stream: false,
-        },
-    )
-    .await?;
-    Ok(())
-}
-
 /// Apply only facts obtained for the current content. The primary item and its
 /// playable version are locked in the same order as moves and deletions.
 pub async fn persist_probed_media(
@@ -419,20 +366,20 @@ pub async fn persist_probed_media(
     observed: &crate::models::MediaItemRow,
     fields: &emby_core::media_info::ProbedMediaFields,
 ) -> DbResult<bool> {
-    write_media_info(pool, observed.id, Some(observed), fields).await
+    write_media_info(pool, observed, fields).await
 }
 
 async fn write_media_info(
     pool: &PgPool,
-    id: i64,
-    observed: Option<&crate::models::MediaItemRow>,
+    observed: &crate::models::MediaItemRow,
     fields: &emby_core::media_info::ProbedMediaFields,
 ) -> DbResult<bool> {
+    let id = observed.id;
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_item_for_edit(&tx, id).await?;
     let mut update = Query::update();
     update.table(MediaVersions).and_where(VerCol::Id.eq(id));
-    if !set_media_info(&tx, id, &mut update, fields, observed).await? {
+    if !set_media_info(&tx, &mut update, fields, observed).await? {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     }
@@ -446,19 +393,37 @@ async fn write_media_info(
 
 pub(super) async fn set_media_info(
     tx: &DatabaseTransaction,
+    update: &mut UpdateStatement,
+    fields: &emby_core::media_info::ProbedMediaFields,
+    observed: &crate::models::MediaItemRow,
+) -> DbResult<bool> {
+    let Some((_, existing, _)) =
+        lock_media_streams(tx, observed.id, StreamWrite::Probe(observed)).await?
+    else {
+        return Ok(false);
+    };
+    apply_probed_media_fields(update, fields, existing);
+    Ok(true)
+}
+
+pub(super) async fn set_imported_media_info(
+    tx: &DatabaseTransaction,
     id: i64,
     update: &mut UpdateStatement,
     fields: &emby_core::media_info::ProbedMediaFields,
-    observed: Option<&crate::models::MediaItemRow>,
-) -> DbResult<bool> {
-    let Some((_, existing, _)) = lock_media_streams(tx, id, StreamWrite::Probe(observed)).await?
-    else {
-        return if observed.is_some() {
-            Ok(false)
-        } else {
-            Err(DbError::NotFound(format!("Item {id} not found")))
-        };
-    };
+) -> DbResult<()> {
+    let (_, existing, _) = lock_media_streams(tx, id, StreamWrite::Replace)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
+    apply_probed_media_fields(update, fields, existing);
+    Ok(())
+}
+
+fn apply_probed_media_fields(
+    update: &mut UpdateStatement,
+    fields: &emby_core::media_info::ProbedMediaFields,
+    existing: Vec<JsonValue>,
+) {
     let merged = merge_external_subtitles(&fields.media_streams, existing);
     let mut sources = fields.media_sources.clone();
     if merged != fields.media_streams {
@@ -479,14 +444,6 @@ pub(super) async fn set_media_info(
     if let Some(size) = fields.size.filter(|size| *size > 0) {
         update.value(VerCol::Size, size);
     }
-    Ok(true)
-}
-
-/// Clear stored technical media info on a physical version (e.g. when a local
-/// media file is replaced in-place with a different file size) so subsequent
-/// scan or on-demand playback re-probes fresh codecs, dimensions, and streams.
-pub async fn invalidate_media_info_for_version(pool: &PgPool, id: i64) -> DbResult<()> {
-    replace_media_content(pool, id, None).await
 }
 
 /// Replace the target and invalidate facts about the old asset in one write.
@@ -508,7 +465,7 @@ pub(super) async fn replace_media_content_tx(
     new_target: Option<&str>,
     replacement_size: Option<i64>,
 ) -> DbResult<()> {
-    let (_, mut streams, _) = lock_media_streams(tx, id, StreamWrite::Probe(None))
+    let (_, mut streams, _) = lock_media_streams(tx, id, StreamWrite::Replace)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
     streams.retain(is_external_subtitle);
@@ -553,10 +510,6 @@ pub(super) async fn replace_media_content_tx(
 
 /// A signed URL refresh changes only the typed target. Source JSON is a
 /// probe snapshot, never the authority for a STRM item's current path.
-pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> DbResult<()> {
-    update_strm_target_on(&orm_db(pool), id, strm_target).await
-}
-
 pub(super) async fn update_strm_target_on(
     db: &impl ConnectionTrait,
     id: i64,

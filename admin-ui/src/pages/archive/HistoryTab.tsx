@@ -8,10 +8,9 @@ import { Select } from '../../components/ui/select'
 import { SwitchRow } from '../../components/ui/switch'
 import { formatBytes, formatDateTime } from '../../lib/format'
 import { canReviewJob, decisionLabel, jobStatuses } from '../archiveLogic'
-import { JobList } from './JobList'
 import { ReviewActions } from './ReviewQueueTab'
 import { comparisonVersion, Delta, ScoreDiff, scoreReport } from './ScoreDiff'
-import { Editor, PathLine } from './shared'
+import { Editor, JobList, PathLine } from './shared'
 
 const roles: Record<ArchiveFileRole, string> = {
   primary: '主文件', subtitle: '字幕', incumbent: '已有版本', incumbent_subtitle: '旧版字幕',

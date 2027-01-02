@@ -7,10 +7,9 @@ import { AlertBanner, Badge } from '../../components/ui/primitives'
 import { useFeedback } from '../../components/Feedback'
 import { formatBytes, formatDateTime } from '../../lib/format'
 import { allowedResolveActions, buildResolution, decisionLabel, type IdentityDraft } from '../archiveLogic'
-import { Choice, PathLine } from './shared'
+import { Choice, JobList, PathLine } from './shared'
 import { ScoreDiff, scoreReport } from './ScoreDiff'
 import { ReviewCount } from './ReviewCount'
-import { JobList } from './JobList'
 
 const actions: Record<ArchiveResolveAction, string> = {
   wash_replace: '洗版替换', keep_multi_version: '保留多版本', discard_source: '丢弃新文件',

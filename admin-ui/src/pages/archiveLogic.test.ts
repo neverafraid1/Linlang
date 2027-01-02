@@ -222,7 +222,7 @@ test('offset rules cannot silently split a multi-episode sample', () => {
   }, { genres: [], language: '', countries: [] }), /部分集号/)
 })
 
-test('archive client preserves raw import strings, write-only secrets, dry run and trigger body shapes', async () => {
+test('archive client preserves raw import strings, write-only secrets and dry run body shape', async () => {
   const original = globalThis.fetch
   const calls: Array<[string, string, unknown]> = []
   const task = newTask()
@@ -231,12 +231,6 @@ test('archive client preserves raw import strings, write-only secrets, dry run a
     globalThis.fetch = async (path, init) => {
       const body = init?.body === undefined ? undefined : JSON.parse(String(init.body))
       calls.push([String(init?.method), String(path), body])
-      if (String(path).endsWith('/Trigger')) {
-        const headers = new Headers(init?.headers)
-        assert.equal(headers.get('X-Linlang-Archive-Secret'), 'task-only')
-        assert.equal(headers.has('X-Emby-Authorization'), false)
-        assert.equal(init?.credentials, 'omit')
-      }
       if (init?.method === 'DELETE') return new Response(null, { status: 204 })
       return Response.json({ DiscoveredCount: 3 }, { status: 202 })
     }
@@ -245,7 +239,6 @@ test('archive client preserves raw import strings, write-only secrets, dry run a
     await api.archive.tasks.get('task')
     await api.archive.dryRun('task', { Limit: 5, Paths: ['show.mkv'] })
     assert.equal((await api.archive.run('task')).DiscoveredCount, 3)
-    await api.archive.trigger('task', { Paths: ['film.mkv'] }, 'task-only')
     await api.archive.importSymedia(symedia)
     await api.archive.qualityProfiles.list()
     await api.archive.namingRules.remove('rule')
@@ -255,7 +248,6 @@ test('archive client preserves raw import strings, write-only secrets, dry run a
       ['GET', '/Linlang/Archive/Tasks/task', undefined],
       ['POST', '/Linlang/Archive/Tasks/task/DryRun', { Limit: 5, Paths: ['show.mkv'] }],
       ['POST', '/Linlang/Archive/Tasks/task/Run', undefined],
-      ['POST', '/Linlang/Archive/Tasks/task/Trigger', { Paths: ['film.mkv'] }],
       ['POST', '/Linlang/Archive/ImportSymedia', symedia],
       ['GET', '/Linlang/Archive/QualityProfiles', undefined],
       ['DELETE', '/Linlang/Archive/NamingRules/rule', undefined],

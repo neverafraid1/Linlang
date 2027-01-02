@@ -2,12 +2,11 @@ import type {
   ArchiveClearJobsQuery, ArchiveClearJobsResult, ArchiveDiscoveryResult, ArchiveDryRunItem,
   ArchiveDryRunRequest, ArchiveJobPage, ArchiveJobsQuery, ArchiveNamingPreview,
   ArchiveNamingPreviewRequest, ArchiveNamingRule, ArchiveQualityProfile, ArchiveResolveRequest,
-  ArchiveSymediaImportReport, ArchiveSymediaImportRequest, ArchiveTask, ArchiveTriggerRequest,
+  ArchiveSymediaImportReport, ArchiveSymediaImportRequest, ArchiveTask,
   UpsertArchiveNamingRuleRequest, UpsertArchiveQualityProfileRequest, UpsertArchiveTaskRequest,
 } from '../generated'
-import { BASE, postBody, queryString, requestJson, requestVoid } from '../transport.js'
+import { postBody, queryString, requestJson, requestVoid } from '../transport.js'
 import { encodePathSegment } from '../../lib/urls.js'
-import { responseError } from '../../lib/httpError.js'
 
 const root = '/Linlang/Archive'
 const taskPath = (id: string) => `${root}/Tasks/${encodePathSegment(id)}`
@@ -33,16 +32,6 @@ export const archiveClient = {
     requestJson<ArchiveDryRunItem[]>('POST', `${taskPath(id)}/DryRun`, body, signal),
   run: (id: string) => requestJson<ArchiveDiscoveryResult>('POST', `${taskPath(id)}/Run`),
   triggerPath,
-  // A failed task credential must never invalidate the administrator's own session.
-  async trigger(id: string, body: ArchiveTriggerRequest, secret: string): Promise<ArchiveDiscoveryResult> {
-    const response = await fetch(BASE + triggerPath(id), {
-      method: 'POST', credentials: 'omit', redirect: 'error',
-      headers: { 'Content-Type': 'application/json', 'X-Linlang-Archive-Secret': secret },
-      body: JSON.stringify(body),
-    })
-    if (!response.ok) throw await responseError(response)
-    return response.json()
-  },
   preview: (body: ArchiveNamingPreviewRequest, signal?: AbortSignal) =>
     requestJson<ArchiveNamingPreview>('POST', `${root}/NamingRules/Preview`, body, signal),
   importSymedia: postBody<ArchiveSymediaImportRequest, ArchiveSymediaImportReport>(`${root}/ImportSymedia`),

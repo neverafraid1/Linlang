@@ -3,10 +3,10 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use super::fonts::{
-    CachedFontEntry, FONT_CACHE_IDLE_TTL, FONT_SWEEPER_MIN_SLEEP, FontCacheKey, MAX_CACHED_FONTS,
-    ensure_font_cache_sweeper_for, evict_expired_cached_fonts, list_available_fonts,
-    load_cached_font_in, load_cover_fonts,
+    FONT_CACHE_IDLE_TTL, FontCacheStore, MAX_CACHED_FONTS, evict_cached_font_in,
+    evict_expired_cached_fonts, list_available_fonts, load_cached_font_in, load_cover_fonts,
 };
+use super::render::run_owned_with_target_guard;
 use super::test_support::build_test_ttf_bytes;
 use super::*;
 
@@ -302,6 +302,63 @@ async fn per_target_cover_locks_share_canonical_key_and_isolate_distinct_targets
     );
 }
 
+#[tokio::test]
+async fn cancelled_outer_publication_future_retains_target_lock_until_owned_commit_finishes() {
+    use tokio::sync::oneshot;
+
+    let state = crate::runtime::tests::test_state();
+    let key = "library:999002";
+    let target_guard = target_cover_lock(key).lock_owned().await;
+    let committed = Arc::new(AtomicBool::new(false));
+    let committed_writer = Arc::clone(&committed);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+
+    let mut outer_publication = Box::pin(run_owned_with_target_guard(
+        &state.jobs,
+        target_guard,
+        async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            committed_writer.store(true, Ordering::Release);
+            Ok(())
+        },
+    ));
+    tokio::select! {
+        res = &mut outer_publication => {
+            panic!("publication must stay blocked on release_rx: {res:?}");
+        }
+        started = started_rx => started.unwrap(),
+    }
+
+    // Simulate HTTP client timeout / disconnect dropping the outer handler future.
+    drop(outer_publication);
+    assert!(!committed.load(Ordering::Acquire));
+    assert!(
+        target_cover_lock(key).try_lock().is_err(),
+        "target_cover_lock must stay owned by run_owned after outer future cancellation"
+    );
+    let mut contender = std::pin::pin!(acquire_target_cover_lock(key, None));
+    assert!(futures_util::poll!(&mut contender).is_pending());
+
+    release_tx.send(()).unwrap();
+    let next_guard = tokio::time::timeout(Duration::from_secs(5), contender)
+        .await
+        .unwrap()
+        .expect("contender must acquire target_cover_lock once run_owned finishes");
+    assert!(
+        committed.load(Ordering::Acquire),
+        "contender must observe completed inner commit before acquiring target_cover_lock"
+    );
+    drop(next_guard);
+    assert!(
+        state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(5))
+            .await
+    );
+}
+
 #[test]
 fn font_scale_wires_through_config_patch_and_request_params() {
     let mut cfg = CoverGeneratorConfig::default();
@@ -355,38 +412,27 @@ fn font_scale_wires_through_config_patch_and_request_params() {
     assert_eq!(generate.overrides.font_scale, Some(CoverFontScale::Large));
 }
 
-// Keep each test's clock and cache independent of other font loads and sweeps.
-type TestFontCache = Mutex<HashMap<FontCacheKey, CachedFontEntry>>;
-
 #[test]
 fn evict_expired_cached_fonts_evicts_entries_older_than_60s() {
-    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
-    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static STORE: LazyLock<FontCacheStore> = LazyLock::new(FontCacheStore::default);
 
     assert_eq!(FONT_CACHE_IDLE_TTL, Duration::from_secs(60));
-    assert_eq!(FONT_SWEEPER_MIN_SLEEP, Duration::from_millis(250));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("TtlTest.ttf");
     std::fs::write(&path, build_test_ttf_bytes(&[('A', 600)], &[])).unwrap();
-    let loaded = load_cached_font_in(
-        &path,
-        &CACHE,
-        &RUNNING,
-        FONT_CACHE_IDLE_TTL,
-        FONT_SWEEPER_MIN_SLEEP,
-    );
+    let loaded = load_cached_font_in(&path, &STORE, FONT_CACHE_IDLE_TTL);
     assert!(loaded.is_some());
-    let last_used = CACHE.lock().unwrap().values().next().unwrap().last_used;
-    evict_expired_cached_fonts(&CACHE, last_used + Duration::from_secs(59));
-    assert_eq!(CACHE.lock().unwrap().len(), 1);
-    evict_expired_cached_fonts(&CACHE, last_used + Duration::from_secs(60));
-    assert!(CACHE.lock().unwrap().is_empty());
+    assert!(!STORE.is_sweeper_running());
+    let last_used = STORE.lock().entries.values().next().unwrap().last_used;
+    evict_expired_cached_fonts(&STORE, last_used + Duration::from_secs(59));
+    assert_eq!(STORE.lock().entries.len(), 1);
+    evict_expired_cached_fonts(&STORE, last_used + Duration::from_secs(60));
+    assert!(STORE.lock().entries.is_empty());
 }
 
 #[test]
 fn fifth_cached_font_evicts_the_least_recently_used_entry() {
-    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
-    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static STORE: LazyLock<FontCacheStore> = LazyLock::new(FontCacheStore::default);
 
     assert_eq!(MAX_CACHED_FONTS, 4);
     let dir = tempfile::tempdir().unwrap();
@@ -394,33 +440,26 @@ fn fifth_cached_font_evicts_the_least_recently_used_entry() {
     let load = |index| {
         let path = dir.path().join(format!("Font{index}.ttf"));
         std::fs::write(&path, &font).unwrap();
-        load_cached_font_in(
-            &path,
-            &CACHE,
-            &RUNNING,
-            FONT_CACHE_IDLE_TTL,
-            FONT_SWEEPER_MIN_SLEEP,
-        )
-        .unwrap();
+        load_cached_font_in(&path, &STORE, FONT_CACHE_IDLE_TTL).unwrap();
         path
     };
     let paths: Vec<_> = (0..4).map(load).collect();
     {
-        let mut entries = CACHE.lock().unwrap();
-        assert_eq!(entries.len(), 4);
+        let mut state = STORE.lock();
+        assert_eq!(state.entries.len(), 4);
         // Make one entry unambiguously oldest even on a coarse clock.
-        for (key, entry) in entries.iter_mut() {
+        for (key, entry) in state.entries.iter_mut() {
             if key.path == paths[0] {
                 entry.last_used -= Duration::from_secs(1);
             }
         }
     }
     let fifth = load(4);
-    let entries = CACHE.lock().unwrap();
-    assert_eq!(entries.len(), 4);
-    assert!(!entries.keys().any(|key| key.path == paths[0]));
+    let state = STORE.lock();
+    assert_eq!(state.entries.len(), 4);
+    assert!(!state.entries.keys().any(|key| key.path == paths[0]));
     for path in paths[1..].iter().chain([&fifth]) {
-        assert!(entries.keys().any(|key| &key.path == path));
+        assert!(state.entries.keys().any(|key| &key.path == path));
     }
 }
 
@@ -483,64 +522,57 @@ fn load_cover_fonts_never_panics_when_missing() {
     }
 }
 
-#[test]
-fn active_background_sweeper_evicts_idle_fonts_and_stops_when_empty() {
-    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
-    static RUNNING: AtomicBool = AtomicBool::new(false);
+#[tokio::test(start_paused = true)]
+async fn active_background_sweeper_evicts_idle_fonts_and_stops_when_empty() {
+    static STORE: LazyLock<FontCacheStore> = LazyLock::new(FontCacheStore::default);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ActiveEvict.ttf");
     let bytes = build_test_ttf_bytes(&[('A', 600), ('B', 600)], &[]);
     std::fs::write(&path, bytes).unwrap();
-    for _ in 0..2 {
-        // Seed under an existing owner, age the entry, then join the actual
-        // replacement sweeper. No scheduling assumptions about the worker.
-        assert!(!RUNNING.swap(true, Ordering::AcqRel));
-        let loaded = load_cached_font_in(
-            &path,
-            &CACHE,
-            &RUNNING,
-            FONT_CACHE_IDLE_TTL,
-            FONT_SWEEPER_MIN_SLEEP,
-        );
-        assert!(loaded.is_some());
-        CACHE.lock().unwrap().values_mut().next().unwrap().last_used -= FONT_CACHE_IDLE_TTL;
-        RUNNING.store(false, Ordering::Release);
-        ensure_font_cache_sweeper_for(
-            &CACHE,
-            &RUNNING,
-            FONT_CACHE_IDLE_TTL,
-            FONT_SWEEPER_MIN_SLEEP,
-        )
-        .unwrap()
-        .join()
-        .unwrap();
-        assert!(CACHE.lock().unwrap().is_empty());
-        assert!(!RUNNING.load(Ordering::Acquire));
-    }
+
+    // 1. Virtual clock advances to earliest_expiry, evicts the idle entry, and exits.
+    let t0 = tokio::time::Instant::now();
+    assert!(load_cached_font_in(&path, &STORE, FONT_CACHE_IDLE_TTL).is_some());
+    assert!(STORE.is_sweeper_running());
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(STORE.lock().entries.len(), 1);
+    assert!(STORE.is_sweeper_running());
+    STORE.wait_for_sweeper_stop().await;
+    assert_eq!(tokio::time::Instant::now() - t0, FONT_CACHE_IDLE_TTL);
+    assert!(STORE.lock().entries.is_empty());
+    assert!(!STORE.is_sweeper_running());
+
+    // 2. Explicit eviction emptying the cache wakes Notify and exits immediately (0s elapsed).
+    let t1 = tokio::time::Instant::now();
+    assert!(load_cached_font_in(&path, &STORE, FONT_CACHE_IDLE_TTL).is_some());
+    assert!(STORE.is_sweeper_running());
+    evict_cached_font_in(&STORE, &path, FONT_CACHE_IDLE_TTL);
+    STORE.wait_for_sweeper_stop().await;
+    assert_eq!(tokio::time::Instant::now(), t1);
+    assert!(STORE.lock().entries.is_empty());
+    assert!(!STORE.is_sweeper_running());
 }
 
 #[tokio::test]
 async fn cache_accepts_metrics_only_fonts_but_uploads_require_unicode() {
-    static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
-    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static STORE: LazyLock<FontCacheStore> = LazyLock::new(FontCacheStore::default);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("NoCmap.ttf");
     let mut bytes = build_test_ttf_bytes(&[('A', 600)], &[]);
     assert_eq!(&bytes[12..16], b"cmap");
     bytes[12..16].copy_from_slice(b"CMAP");
     tokio::fs::write(&path, &bytes).await.unwrap();
+    let load_path = path.clone();
     let loaded = tokio::task::spawn_blocking(move || {
-        load_cached_font_in(
-            &path,
-            &CACHE,
-            &RUNNING,
-            FONT_CACHE_IDLE_TTL,
-            FONT_SWEEPER_MIN_SLEEP,
-        )
+        load_cached_font_in(&load_path, &STORE, FONT_CACHE_IDLE_TTL)
     })
     .await
     .unwrap();
     assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
+    assert!(STORE.is_sweeper_running());
+    evict_cached_font_in(&STORE, &path, FONT_CACHE_IDLE_TTL);
+    STORE.wait_for_sweeper_stop().await;
+    assert!(!STORE.is_sweeper_running());
     assert!(matches!(
         save_custom_font(dir.path(), "NoCmap.ttf", bytes).await,
         Err(AppError::ValidationError(_))

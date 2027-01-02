@@ -230,6 +230,7 @@ pub struct WebhookService {
     retry_load: tokio::sync::Notify,
     pub(super) test_slots: tokio::sync::Semaphore,
     deliveries: Arc<StdMutex<VecDeque<WebhookDeliveryRecord>>>,
+    delivery_seq: watch::Sender<u64>,
     http_client: Arc<ProxyHttpClientCache>,
     artwork: Artwork,
     remote_images: RemoteImages,
@@ -276,6 +277,7 @@ impl crate::runtime::ServiceFactory {
             deliveries: Arc::new(StdMutex::new(VecDeque::with_capacity(
                 DELIVERY_LOG_CAPACITY,
             ))),
+            delivery_seq: watch::channel(0).0,
             http_client: Arc::new(ProxyHttpClientCache::new()),
             auth_fail_seen: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -510,15 +512,23 @@ impl WebhookService {
         guard.clear();
     }
 
+    pub fn subscribe_deliveries(&self) -> watch::Receiver<u64> {
+        self.delivery_seq.subscribe()
+    }
+
     fn record_delivery(&self, record: WebhookDeliveryRecord) {
-        let mut guard = self
-            .deliveries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.len() >= DELIVERY_LOG_CAPACITY {
-            guard.pop_back();
+        {
+            let mut guard = self
+                .deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.len() >= DELIVERY_LOG_CAPACITY {
+                guard.pop_back();
+            }
+            guard.push_front(record);
         }
-        guard.push_front(record);
+        self.delivery_seq
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     async fn http_client(
@@ -564,6 +574,7 @@ impl WebhookService {
         };
         TelegramDispatchDeps {
             db: &self.db,
+            maintenance: &self.jobs.maintenance,
             artwork: &self.artwork,
             remote_images: &self.remote_images,
             runtime_config: &self.runtime_config,
@@ -760,9 +771,18 @@ impl WebhookService {
                 now,
                 |id, rev| snapshot.live(id, rev).is_some(),
                 |id, rev, library, series, versions, overflow| {
-                    state.queues.try_merge_pending_telegram_series(
+                    if state.queues.try_merge_pending_telegram_series(
                         id, rev, library, series, versions, overflow,
-                    )
+                    ) {
+                        crate::webhooks::telegram::batching::QueuedSeriesDisposition::MergedIntoQueued
+                    } else if state
+                        .queues
+                        .has_active_telegram_series(id, rev, library, series)
+                    {
+                        crate::webhooks::telegram::batching::QueuedSeriesDisposition::ActiveInFlight
+                    } else {
+                        crate::webhooks::telegram::batching::QueuedSeriesDisposition::None
+                    }
                 },
             )
         };
@@ -841,6 +861,7 @@ impl WebhookService {
         mut joined: Result<(tokio::task::Id, Attempt), tokio::task::JoinError>,
     ) {
         let snapshot = self.configs.read().await;
+        let mut extracted_series = None;
         if let Ok((_, attempt)) = &mut joined
             && let Some(feedback) = attempt.telegram.take()
         {
@@ -848,11 +869,14 @@ impl WebhookService {
                 // A late 429 must not re-arm a cleared chat or park the drain.
                 attempt.retryable = false;
             } else {
-                self.apply_feedback(&mut state.coalescer, &snapshot, feedback);
+                extracted_series = self.apply_feedback(&mut state.coalescer, &snapshot, feedback);
             }
         }
         if let Some(record) = state.queues.finish(joined, &snapshot) {
             self.record_delivery(record);
+        }
+        if let Some((id, rev, unit)) = extracted_series {
+            state.enqueue_ready(id, rev, ReadyTelegramJob::Unit(unit));
         }
     }
 
@@ -861,18 +885,22 @@ impl WebhookService {
         coalescer: &mut TelegramCoalescer,
         snapshot: &ConfigSnapshot,
         feedback: TelegramWorkerFeedback,
-    ) {
+    ) -> Option<(Uuid, DateTime<Utc>, BulkDigestUnit)> {
         feedback.update_throttle(&mut lock_unpoisoned(&self.chat_throttle), Deadline::now());
         match feedback.series_update {
             SeriesCacheUpdate::Record(key, message)
                 if snapshot.live(key.endpoint_id, key.updated_at).is_some() =>
             {
                 coalescer.record_sent_series(key, message);
+                coalescer
+                    .take_stage_b_series(key)
+                    .map(|unit| (key.endpoint_id, key.updated_at, unit))
             }
             SeriesCacheUpdate::Evict(key) => {
                 coalescer.evict_recent_series(&key);
+                None
             }
-            SeriesCacheUpdate::Record(..) | SeriesCacheUpdate::None => {}
+            SeriesCacheUpdate::Record(..) | SeriesCacheUpdate::None => None,
         }
     }
 

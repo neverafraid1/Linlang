@@ -29,7 +29,7 @@ pub use settings::{
     ClientNetworkPolicy, ParsedNetwork, RuntimeConfigStore, ScanDeleteSettings,
     is_endpoint_ip_in_networks, is_local_ip_in_networks, is_local_network_address,
 };
-pub(crate) use settings::{network_policy_key, validate_proxy};
+pub(crate) use settings::{NETWORK_POLICY_SCOPE, network_policy_key, validate_proxy};
 mod sessions;
 pub use sessions::*;
 mod jobs;

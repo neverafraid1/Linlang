@@ -92,9 +92,11 @@ async fn failed_cancellation_check_never_starts_library_scan() -> anyhow::Result
         hooks: Arc::new(UnexpectedWorker),
         scrobble: Arc::new(ScrobbleState::new()),
     };
-    let result = execution
-        .run(state.task_context(), REFRESH_LIBRARY_TASK_KEY.into())
-        .await;
+    let run = ClaimedTaskRun {
+        key: REFRESH_LIBRARY_TASK_KEY.into(),
+        started_at: chrono::Utc::now(),
+    };
+    let result = execution.run(state.task_context(), run).await;
     assert!(matches!(
         result,
         Err(message) if message.contains("Failed to check scheduled task cancellation state")

@@ -963,6 +963,35 @@ pub async fn is_cancelling(pool: &PgPool, key: &str) -> DbResult<bool> {
         .map_err(orm_err)
 }
 
+fn run_is_cancelling_or_superseded(
+    live: Option<(String, Option<DateTimeWithTimeZone>)>,
+    run: &ClaimedTaskRun,
+) -> bool {
+    let expected = run.started_at.fixed_offset();
+    !matches!(
+        live,
+        Some((state, Some(started_at))) if state == "Running" && started_at == expected
+    )
+}
+
+/// Fail-closed cancellation and run-identity check: returns `Ok(true)` when the
+/// task row is missing, no longer `"Running"` (including `"Cancelling"` and
+/// `"Idle"`), or owned by a different `started_at` generation.
+pub async fn is_run_cancelling_or_superseded(
+    pool: &PgPool,
+    run: &ClaimedTaskRun,
+) -> DbResult<bool> {
+    let live = ScheduledTasks::find()
+        .select_only()
+        .columns([Column::State, Column::StartedAt])
+        .filter(Column::Key.eq(&run.key))
+        .into_tuple::<(String, Option<DateTimeWithTimeZone>)>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(run_is_cancelling_or_superseded(live, run))
+}
+
 pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> DbResult<()> {
     // Concurrent workers can finish their writes out of order. Each new run
     // resets current_progress when claimed, so only advance the active run.
@@ -976,6 +1005,41 @@ pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> DbR
                 .add(Column::CurrentProgress.is_null())
                 .add(Column::CurrentProgress.lt(progress)),
         )
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
+fn progress_for_run_update(
+    run: &ClaimedTaskRun,
+    progress: f32,
+) -> sea_orm::UpdateMany<ScheduledTasks> {
+    let progress = progress.clamp(0.0, 100.0);
+    ScheduledTasks::update_many()
+        .col_expr(Column::CurrentProgress, Expr::val(Some(progress)))
+        .filter(Column::Key.eq(&run.key))
+        .filter(Column::StartedAt.eq(run.started_at.fixed_offset()))
+        .filter(Column::State.is_in(["Running", "Cancelling"]))
+        .filter(
+            sea_orm::Condition::any()
+                .add(Column::CurrentProgress.is_null())
+                .add(Column::CurrentProgress.lt(progress)),
+        )
+}
+
+/// Update `current_progress` only while `(key, started_at)` still belongs to
+/// `run`, preventing a late write from an exited/superseded worker from
+/// mutating a newer execution.
+pub async fn set_progress_for_run(
+    pool: &PgPool,
+    run: &ClaimedTaskRun,
+    progress: f32,
+) -> DbResult<()> {
+    if progress.is_nan() {
+        return Ok(());
+    }
+    progress_for_run_update(run, progress)
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
@@ -2041,5 +2105,50 @@ mod tests {
         assert_eq!(after.current_progress, before.current_progress);
         assert_eq!(after.last_execution_result, before.last_execution_result);
         delete_tasks(&pool, &[running, cancelling, idle]).await
+    }
+
+    #[test]
+    fn run_identity_guards_progress_and_cancellation_checks() {
+        use sea_orm::QueryTrait as _;
+
+        let started_at = truncate_to_micros(Utc::now());
+        let run = ClaimedTaskRun {
+            key: "RefreshLibrary".into(),
+            started_at,
+        };
+        assert!(!run_is_cancelling_or_superseded(
+            Some(("Running".into(), Some(started_at.fixed_offset()))),
+            &run,
+        ));
+        assert!(run_is_cancelling_or_superseded(None, &run));
+        assert!(run_is_cancelling_or_superseded(
+            Some(("Cancelling".into(), Some(started_at.fixed_offset()))),
+            &run,
+        ));
+        assert!(run_is_cancelling_or_superseded(
+            Some(("Idle".into(), None)),
+            &run,
+        ));
+        assert!(run_is_cancelling_or_superseded(
+            Some(("Running".into(), None)),
+            &run,
+        ));
+        assert!(run_is_cancelling_or_superseded(
+            Some((
+                "Running".into(),
+                Some((started_at + Duration::microseconds(1)).fixed_offset()),
+            )),
+            &run,
+        ));
+
+        let sql = progress_for_run_update(&run, 42.5)
+            .build(DbBackend::Postgres)
+            .sql;
+        assert!(sql.contains(r#""scheduled_tasks"."key""#), "{sql}");
+        assert!(sql.contains(r#""scheduled_tasks"."started_at""#), "{sql}");
+        assert!(
+            sql.contains(r#""scheduled_tasks"."current_progress""#),
+            "{sql}"
+        );
     }
 }

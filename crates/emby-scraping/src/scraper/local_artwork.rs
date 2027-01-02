@@ -393,12 +393,13 @@ impl CopyRequest {
     }
 }
 
-pub(super) async fn save_local_artwork_copy(
+pub(super) async fn save_local_artwork_copy_verified(
     session: &ScrapeSession<'_>,
     image_type: &str,
     image_index: i32,
     blob_path: &Path,
     format: &str,
+    expected_entity_slot_tag: Option<(i64, &str)>,
 ) -> anyhow::Result<()> {
     let Some(media) = session.media_path else {
         return Ok(());
@@ -416,13 +417,73 @@ pub(super) async fn save_local_artwork_copy(
         roots: session.library_roots().await?,
     };
     if let Some((dest, bytes)) = session.read_artwork(move || request.prepare()).await? {
+        let verifier =
+            expected_entity_slot_tag
+                .filter(|_| overwrite)
+                .map(|(entity_id, expected_tag)| {
+                    move || async move {
+                        if !session.verify_sidecar_export_snapshot().await? {
+                            return Ok(false);
+                        }
+                        emby_db::repo::scrape_tracking::entity_image_slot_matches_tag(
+                            session.pool,
+                            entity_id,
+                            image_type,
+                            image_index,
+                            expected_tag,
+                        )
+                        .await
+                        .map_err(anyhow::Error::from)
+                    }
+                });
         // Atomic publication retains the scanner's path lock and temp guard
         // until the OS completes. It is never part of the read deadline.
-        write_artwork_copy(&dest, bytes, overwrite)
-            .await
-            .map_err(MetadataError::IoError)?;
+        let written = publish_artwork_copy_with_verifier(&dest, bytes, overwrite, verifier).await?;
+        if !written {
+            info!(
+                item_id = session.item_id,
+                entity_id = session.observed_identity.entity_id,
+                image_type,
+                image_index,
+                path = %dest.display(),
+                "Skipping local artwork overwrite because entity snapshot or image slot tag changed concurrently"
+            );
+        }
     }
     Ok(())
+}
+
+pub(super) async fn publish_artwork_copy_with_verifier<V, VFut>(
+    dest: &Path,
+    bytes: Vec<u8>,
+    overwrite: bool,
+    verify_overwrite: Option<V>,
+) -> anyhow::Result<bool>
+where
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    if overwrite && let Some(verify) = verify_overwrite {
+        let lock = emby_scanner::sidecar::lock_sidecar_path(dest)
+            .await
+            .map_err(MetadataError::IoError)?;
+        if !verify().await? {
+            return Ok(false);
+        }
+        emby_scanner::sidecar::publish_with_held_lock(
+            lock,
+            dest,
+            bytes,
+            emby_scanner::sidecar::PublishMode::Replace,
+        )
+        .await
+        .map_err(MetadataError::IoError)?;
+        return Ok(true);
+    }
+    write_artwork_copy(dest, bytes, overwrite)
+        .await
+        .map_err(MetadataError::IoError)?;
+    Ok(true)
 }
 
 pub(super) async fn write_artwork_copy(

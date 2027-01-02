@@ -123,9 +123,30 @@ pub(crate) struct MockState {
     pub get_sub_files_empty_no_trailer: std::sync::atomic::AtomicBool,
     pub find_file_pause: RpcPause,
     pub cancel_pause: RpcPause,
+    pub event_notify: Notify,
 }
 
 impl MockState {
+    pub(crate) async fn wait_until(
+        &self,
+        timeout: std::time::Duration,
+        predicate: impl Fn(&Self) -> bool,
+    ) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.event_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if predicate(self) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for MockState condition");
+    }
+
     pub(crate) fn file(path: &str) -> CloudDriveFile {
         CloudDriveFile {
             id: format!("id-{path}"),
@@ -370,6 +391,7 @@ async fn handle_get_token(State(state): State<Arc<MockState>>, body: Bytes) -> R
         w.write_bool(1, false);
         w.write_string(2, "Bad credentials");
     }
+    state.event_notify.notify_waiters();
     grpc_ok_response(&[w.into_bytes()])
 }
 
@@ -381,6 +403,7 @@ async fn handle_get_mount_points(
         return resp;
     }
     state.get_mount_points_calls.fetch_add(1, Ordering::SeqCst);
+    state.event_notify.notify_waiters();
     state.get_mount_points_pause.pause_if_armed().await;
     let fail_left = state.get_mount_points_fail_count.load(Ordering::SeqCst);
     if fail_left > 0 {
@@ -428,6 +451,7 @@ async fn handle_find_file_by_path(
         return resp;
     }
     state.find_file_calls.fetch_add(1, Ordering::SeqCst);
+    state.event_notify.notify_waiters();
     state.find_file_pause.pause_if_armed().await;
     let slice = unwrap_request_frame(&body);
     let mut r = ProtoReader::new(slice);
@@ -497,6 +521,7 @@ async fn handle_get_sub_files(
             .lock()
             .unwrap()
             .push(req.path.clone());
+        state.event_notify.notify_waiters();
     }
     if state.get_sub_files_empty_no_trailer.load(Ordering::SeqCst) {
         return (
@@ -557,6 +582,7 @@ async fn handle_write(
     state.write_pause.pause_if_armed().await;
     let reply = write.apply(&mut state.remote_files.lock().unwrap());
     state.write_calls.lock().unwrap().push(write);
+    state.event_notify.notify_waiters();
     grpc_reply(
         &[reply],
         state.write_trailer_status.load(Ordering::SeqCst),
@@ -648,6 +674,7 @@ fn relocate(files: &mut [CloudDriveFile], src: &str, dst: &str) -> FileOperation
 
 async fn handle_push_message(State(state): State<Arc<MockState>>, headers: HeaderMap) -> Response {
     state.push_stream_calls.fetch_add(1, Ordering::SeqCst);
+    state.event_notify.notify_waiters();
     state.push_header_pause.pause_if_armed().await;
     if state
         .push_unavailable_count
@@ -681,6 +708,7 @@ async fn handle_push_message(State(state): State<Arc<MockState>>, headers: Heade
     }
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     *state.push_tx.lock().unwrap() = Some(tx);
+    state.event_notify.notify_waiters();
 
     let stream = async_stream::stream! {
         while let Some(frame) = rx.recv().await {
@@ -743,6 +771,7 @@ async fn handle_prefetch(
         ttl_seconds: req.ttl_seconds,
         replace_existing: req.replace_existing,
     });
+    state.event_notify.notify_waiters();
     let mut reply = ProtoWriter::new();
     reply.write_varint(1, 1);
     reply.write_varint(2, u64::from(accepted));
@@ -770,6 +799,7 @@ async fn handle_cancel_prefetch(
     }
     state.cancel_pause.pause_if_armed().await;
     state.cancelled_prefetches.lock().unwrap().push(req.path);
+    state.event_notify.notify_waiters();
     grpc_ok_response(&[Vec::new()])
 }
 
@@ -793,6 +823,7 @@ async fn handle_close_reader(
         }
     }
     state.closed_readers.lock().unwrap().push(req.path);
+    state.event_notify.notify_waiters();
     grpc_ok_response(&[Vec::new()])
 }
 

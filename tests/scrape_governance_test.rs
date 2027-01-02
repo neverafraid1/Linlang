@@ -42,19 +42,21 @@ async fn history(pool: &PgPool, item_id: i64) -> Result<EntityScrapeState> {
         .context("entity")
 }
 
-async fn wait_for_status(pool: &PgPool, id: i64, expected: &str) -> Result<EntityScrapeState> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let state = history(pool, id).await?;
-        if state.status.as_deref() == Some(expected) {
-            return Ok(state);
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "item {id} did not reach {expected}"
-        );
-        tokio::task::yield_now().await;
-    }
+async fn wait_for_status(app: &TestApp, id: i64, expected: &str) -> Result<EntityScrapeState> {
+    anyhow::ensure!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(std::time::Duration::from_secs(10))
+            .await,
+        "timed out waiting for background metadata job on item {id}"
+    );
+    let state = history(&app.state.db, id).await?;
+    anyhow::ensure!(
+        state.status.as_deref() == Some(expected),
+        "item {id} reached {:?} instead of {expected}",
+        state.status
+    );
+    Ok(state)
 }
 
 async fn movie(
@@ -317,7 +319,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         .send()
         .await?;
     assert_eq!(response.status(), 204);
-    let success = wait_for_status(pool, id, "ok").await?;
+    let success = wait_for_status(&app, id, "ok").await?;
     assert!(success.error.is_none() && success.next_retry_at.is_none());
     assert!(tracking::can_catch_up(pool, id).await?);
     verify_queued_sidecar_after_rescan(&app, lib).await?;
@@ -1159,7 +1161,10 @@ async fn observe(pool: &PgPool, version: i64) -> Result<ObservedScrapeIdentity> 
     let row = items::get_by_id(pool, version)
         .await?
         .context("observe version")?;
-    Ok(ObservedScrapeIdentity::from_row(&row)?.with_scrape_state(history(pool, version).await?))
+    let target = tracking::scrape_target(pool, version)
+        .await?
+        .context("observe scrape target")?;
+    Ok(ObservedScrapeIdentity::from_row(&row)?.with_scrape_target(target))
 }
 
 enum LockGate {
@@ -2191,7 +2196,7 @@ async fn ambiguous_title_search_keeps_metadata_until_manual_identification() -> 
     );
     // TestApp has no live providers. The explicit selection survives the
     // background refresh even when no additional metadata is available.
-    let state = wait_for_status(pool, editable.item_id, "no_match").await?;
+    let state = wait_for_status(&app, editable.item_id, "no_match").await?;
     assert!(state.error.is_none());
     let row = items::get_by_id(pool, editable.item_id)
         .await?
@@ -2238,7 +2243,7 @@ async fn scrape_apply_bypasses_a_deferred_job_and_acknowledges_it() -> Result<()
     assert_eq!(response.status(), 204);
     // This TestApp has no remote providers. Identification saves the ID,
     // then the new background attempt records a miss instead of the old error.
-    let state = wait_for_status(pool, id, "no_match").await?;
+    let state = wait_for_status(&app, id, "no_match").await?;
     assert!(state.error.is_none());
     let row = items::get_by_id(pool, id)
         .await?

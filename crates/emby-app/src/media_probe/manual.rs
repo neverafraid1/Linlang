@@ -47,6 +47,10 @@ impl ManualProbePort for ManualProbe {
         row: &emby_db::models::MediaItemRow,
         options: ProbeOptions,
     ) -> Result<bool, String> {
+        if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
+            return Ok(false);
+        }
+        let _item_guard = super::lock_item_probe(row.id).await;
         let _permit = self.gate.acquire().await;
         self.refresh_item_media_info(row, options)
             .await

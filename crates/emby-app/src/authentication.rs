@@ -25,6 +25,10 @@ pub enum AccessPrincipal {
     AnonymousImage,
 }
 
+/// Auth-cache epoch observed when a request passed authentication middleware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestAuthEpoch(pub u64);
+
 /// Information about the authenticated user, injected into request extensions.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {

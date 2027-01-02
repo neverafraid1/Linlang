@@ -40,6 +40,25 @@ use tokio::sync::watch;
 use tracing::error;
 use uuid::Uuid;
 
+const REVIEW_DEBOUNCE_WINDOW: Duration = Duration::from_secs(60);
+const CONTENDED_CLAIM_BACKOFF: Duration = Duration::from_millis(50);
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn arm_review_flush_if_needed(
+    pending: &Reviews,
+    review_flush_at: &mut Option<tokio::time::Instant>,
+) {
+    if !pending.is_empty() && review_flush_at.is_none() {
+        *review_flush_at = Some(tokio::time::Instant::now() + REVIEW_DEBOUNCE_WINDOW);
+    }
+}
+
 impl ArchiveService {
     pub async fn dry_run_task(
         &self,
@@ -106,46 +125,130 @@ impl ArchiveService {
     }
 
     pub(super) async fn writer_loop(&self, mut stop: watch::Receiver<bool>) {
-        let mut deferred = tokio::time::interval(Duration::from_secs(30));
-        let mut debounce = tokio::time::interval(Duration::from_secs(60));
         let mut pending = HashMap::new();
-        let mut drain = queue_timer();
+        let mut review_flush_at: Option<tokio::time::Instant> = None;
+        let mut contended_retry_at: Option<tokio::time::Instant> = None;
+        let mut has_deferred = false;
+        let mut deferred_recheck_at: Option<tokio::time::Instant> = None;
+        let mut recheck_due = true;
+        let playback_ended = self.playback.subscribe_playback_ended();
+        let stream_idle = self.streams.subscribe_stream_idle();
+        self.runtime.wake.notify_one();
+
         while !*stop.borrow() {
+            let pb = playback_ended.notified();
+            let st = stream_idle.notified();
+            let tc_arc = self
+                .runtime
+                .transcode_manager()
+                .map(|tm| tm.subscribe_transcode_ended());
+            tokio::pin!(pb, st);
+            let tc_fut = async {
+                match &tc_arc {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::pin!(tc_fut);
+            if recheck_due || has_deferred {
+                pb.as_mut().enable();
+                st.as_mut().enable();
+                let _ = futures_util::poll!(&mut tc_fut);
+            }
+            if recheck_due {
+                recheck_due = false;
+                let (still_deferred, next_at) = self.recheck_deferred().await;
+                has_deferred = still_deferred;
+                deferred_recheck_at = next_at;
+            }
+
             tokio::select! {
+                biased;
                 _ = stop.changed() => break,
-                _ = deferred.tick() => {
-                    if let Err(error) = self.resume_idle().await {
-                        error!(%error, "Archive playback recheck failed");
-                    }
+                _ = self.runtime.deferred_wake.notified() => {
+                    recheck_due = true;
+                }
+                _ = &mut pb, if has_deferred => {
+                    recheck_due = true;
+                }
+                _ = &mut st, if has_deferred => {
+                    recheck_due = true;
+                }
+                _ = &mut tc_fut, if has_deferred => {
+                    recheck_due = true;
+                }
+                _ = sleep_until_opt(deferred_recheck_at) => {
+                    deferred_recheck_at = None;
+                    recheck_due = true;
                 }
                 _ = self.runtime.retention.notified() => {
                     if let Err(error) = self.sweep().await {
                         error!(%error, "Archive recycle sweep failed");
                     }
                 }
-                _ = debounce.tick() => self.publish_reviews(&mut pending),
-                _ = dispatch_due(&self.runtime.wake, &mut drain) => {
-                    if let Err(error) = self.run_next(&mut pending).await {
-                        error!(%error, "Archive dispatch failed");
-                    }
+                _ = sleep_until_opt(review_flush_at) => {
+                    review_flush_at = None;
+                    self.publish_reviews(&mut pending);
+                }
+                _ = self.runtime.wake.notified() => {
+                    contended_retry_at = self.dispatch_next(&mut pending, &mut review_flush_at).await;
+                }
+                _ = sleep_until_opt(contended_retry_at) => {
+                    contended_retry_at = self.dispatch_next(&mut pending, &mut review_flush_at).await;
                 }
             }
         }
         self.publish_reviews(&mut pending);
     }
 
-    async fn run_next(&self, pending: &mut Reviews) -> AppResult<()> {
-        if let Some(job) = db::claim_next_queued_job(&self.db).await? {
-            self.runtime.wake.notify_one();
-            // The dispatcher owns the lease through reconciliation and the final CAS.
-            let mut lease = None;
-            if let Err(error) = self.execute(&job, pending, &mut lease).await {
-                error!(job=%job.id,%error,"Archive execution failed");
-                self.settle_error(&job, &error, pending, lease.as_ref())
-                    .await?;
+    async fn recheck_deferred(&self) -> (bool, Option<tokio::time::Instant>) {
+        match self.resume_idle().await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                error!(%error, "Archive playback recheck failed");
+                (
+                    true,
+                    Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+                )
             }
         }
-        Ok(())
+    }
+
+    async fn dispatch_next(
+        &self,
+        pending: &mut Reviews,
+        review_flush_at: &mut Option<tokio::time::Instant>,
+    ) -> Option<tokio::time::Instant> {
+        let result = self.run_next(pending).await;
+        arm_review_flush_if_needed(pending, review_flush_at);
+        match result {
+            Ok(retry_at) => retry_at,
+            Err(error) => {
+                error!(%error, "Archive dispatch failed");
+                Some(tokio::time::Instant::now() + Duration::from_secs(2))
+            }
+        }
+    }
+
+    async fn run_next(&self, pending: &mut Reviews) -> AppResult<Option<tokio::time::Instant>> {
+        match db::claim_next_queued_job_outcome(&self.db).await? {
+            db::ClaimArchiveJobOutcome::Empty => Ok(None),
+            db::ClaimArchiveJobOutcome::Contended => {
+                Ok(Some(tokio::time::Instant::now() + CONTENDED_CLAIM_BACKOFF))
+            }
+            db::ClaimArchiveJobOutcome::Claimed(job) => {
+                self.runtime.bump_progress();
+                self.runtime.wake.notify_one();
+                // The dispatcher owns the lease through reconciliation and the final CAS.
+                let mut lease = None;
+                if let Err(error) = self.execute(&job, pending, &mut lease).await {
+                    error!(job=%job.id,%error,"Archive execution failed");
+                    self.settle_error(&job, &error, pending, lease.as_ref())
+                        .await?;
+                }
+                Ok(None)
+            }
+        }
     }
 
     async fn execute(
@@ -157,6 +260,9 @@ impl ArchiveService {
         let task = self
             .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
             .await?;
+        if !task.enabled {
+            return self.transition(job, "queued", JobPatch::default()).await;
+        }
         let storage = self.storage();
         let path = Path::new(&job.source_path);
         task.relative(path)?;
@@ -201,6 +307,19 @@ impl ArchiveService {
         .evaluate()
         .await?;
         storage.verify(path, &job.source_fingerprint).await?;
+
+        let current_task = self
+            .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
+            .await?;
+        if !current_task.enabled {
+            return self.transition(job, "queued", JobPatch::default()).await;
+        }
+        if current_task.updated_at != task.updated_at {
+            self.transition(job, "queued", JobPatch::default()).await?;
+            self.runtime.wake.notify_one();
+            return Ok(());
+        }
+
         match action {
             Action::Skip => self.transition(job, "skipped", patch).await,
             Action::Confirm => {
@@ -208,16 +327,18 @@ impl ArchiveService {
                     .decision
                     .clone()
                     .ok_or_else(|| internal("Missing confirmation reason"))?;
-                let library = patch.target_library_id.unwrap_or(task.default_library_id);
+                let library = patch
+                    .target_library_id
+                    .unwrap_or(current_task.default_library_id);
                 self.transition(job, "needs_confirmation", patch).await?;
                 review(pending, job, library, reason)
             }
             Action::Defer => self.transition(job, "deferred_in_use", patch).await,
             Action::Operate(op) => {
                 if manual_discard && matches!(op, Operation::Reject { .. }) {
-                    self.validate_paths(&task, &storage).await?;
+                    self.validate_paths(&current_task, &storage).await?;
                 }
-                self.operate(job, &task, &storage, &mut patch, op, lease)
+                self.operate(job, &current_task, &storage, &mut patch, op, lease)
                     .await
             }
         }
@@ -270,33 +391,101 @@ impl ArchiveService {
             _ => Ok(()),
         }
     }
-    async fn in_use(&self, id: i64) -> AppResult<bool> {
-        Ok(self
-            .playback
+    pub(super) fn is_version_in_use_in_memory(&self, id: i64) -> bool {
+        self.playback
             .is_version_active_at(id, std::time::Instant::now())
+            || self
+                .streams
+                .is_version_streaming_at(id, tokio::time::Instant::now())
+            || self
+                .runtime
+                .transcode_manager()
+                .is_some_and(|tm| tm.is_version_transcoding(id))
+    }
+
+    pub(super) async fn in_use(&self, id: i64) -> AppResult<bool> {
+        Ok(self.is_version_in_use_in_memory(id)
             || catalog::is_version_actively_playing(&self.db, id).await?)
     }
-    async fn resume_idle(&self) -> AppResult<()> {
-        let mut offset = 0;
-        loop {
-            let page =
-                db::list_jobs_paginated(&self.db, None, Some("deferred_in_use"), offset, 200)
-                    .await?;
-            if page.items.is_empty() {
-                return Ok(());
+
+    async fn version_in_use_recheck(&self, id: i64) -> AppResult<Option<Option<Duration>>> {
+        let std_now = std::time::Instant::now();
+        let tokio_now = tokio::time::Instant::now();
+        let pb_rem = self.playback.version_active_remaining_at(id, std_now);
+        let stream_active = self.streams.is_version_streaming_at(id, tokio_now);
+        let stream_ttl_rem = self.streams.version_stream_remaining_at(id, tokio_now);
+        let (transcode_active, transcode_live_proc) = match self.runtime.transcode_manager() {
+            Some(tm) => {
+                let active = tm.is_version_transcoding(id);
+                let live_proc = active
+                    && tm
+                        .active_tasks
+                        .iter()
+                        .any(|entry| entry.value().item_id.trim().parse::<i64>() == Ok(id));
+                (active, live_proc)
             }
-            for job in page.items {
+            None => (false, false),
+        };
+        if pb_rem.is_none() && !stream_active && !transcode_active {
+            if catalog::is_version_actively_playing(&self.db, id).await? {
+                return Ok(Some(Some(Duration::from_secs(30))));
+            }
+            return Ok(None);
+        }
+        let has_open_permit = stream_active && stream_ttl_rem.is_none();
+        if has_open_permit || transcode_live_proc {
+            return Ok(Some(None));
+        }
+        let mut wait: Option<Duration> = None;
+        for rem in [
+            pb_rem,
+            stream_ttl_rem,
+            transcode_active.then_some(Duration::from_secs(30)),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            wait = Some(wait.map_or(rem, |cur| cur.max(rem)));
+        }
+        Ok(Some(Some(
+            wait.unwrap_or(Duration::from_secs(1))
+                .max(Duration::from_millis(10)),
+        )))
+    }
+
+    async fn resume_idle(&self) -> AppResult<(bool, Option<tokio::time::Instant>)> {
+        let mut cursor = None;
+        let mut has_deferred = false;
+        let mut earliest_recheck: Option<tokio::time::Instant> = None;
+        loop {
+            let page = db::list_deferred_in_use_jobs_after(&self.db, cursor, 200).await?;
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                cursor = Some((last.created_at, last.id));
+            }
+            for job in page {
                 let id = job
                     .target_version_id
                     .ok_or_else(|| conflict("Missing deferred version"))?;
-                if !self.in_use(id).await? {
-                    self.transition(&job, "queued", JobPatch::default()).await?;
-                    self.runtime.wake.notify_one();
-                } else {
-                    offset += 1;
+                match self.version_in_use_recheck(id).await? {
+                    None => {
+                        self.transition(&job, "queued", JobPatch::default()).await?;
+                        self.runtime.wake.notify_one();
+                    }
+                    Some(recheck_after) => {
+                        has_deferred = true;
+                        if let Some(wait) = recheck_after {
+                            let at = tokio::time::Instant::now() + wait;
+                            earliest_recheck = Some(earliest_recheck.map_or(at, |cur| cur.min(at)));
+                        }
+                    }
                 }
             }
+            if page_len < 200 {
+                break;
+            }
         }
+        Ok((has_deferred, earliest_recheck))
     }
     fn publish_reviews(&self, pending: &mut Reviews) {
         for ((task_id, library_id, task_name), reasons) in pending.drain() {
@@ -341,20 +530,6 @@ fn handle_episode_overlap(
         "partial_episode_overlap",
         patch,
     ))
-}
-
-// SKIP LOCKED can return an empty queue while its only row is locked.
-// The immediate tick handles startup, later ticks bound the wait for a fresh claim.
-fn queue_timer() -> tokio::time::Interval {
-    let mut timer = tokio::time::interval(Duration::from_secs(30));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    timer
-}
-async fn dispatch_due(wake: &tokio::sync::Notify, drain: &mut tokio::time::Interval) {
-    tokio::select! {
-        _ = wake.notified() => {},
-        _ = drain.tick() => {},
-    }
 }
 
 type Reviews = HashMap<(Uuid, i64, String), HashMap<String, usize>>;
@@ -1078,14 +1253,56 @@ fn choose<'a>(
 mod tests {
     use super::*;
     #[tokio::test(start_paused = true)]
-    async fn archive_queue_rearms_after_an_empty_claim_without_an_event() {
-        let wake = tokio::sync::Notify::new();
-        let mut timer = queue_timer();
-        dispatch_due(&wake, &mut timer).await;
-        let mut next = std::pin::pin!(dispatch_due(&wake, &mut timer));
-        assert!(futures_util::poll!(&mut next).is_pending());
-        tokio::time::advance(Duration::from_secs(30)).await;
-        next.await;
+    async fn archive_idle_timers_stay_quiescent_until_armed_and_stream_transcode_block_wash()
+    -> AppResult<()> {
+        // 1. `sleep_until_opt(None)` and unarmed `arm_review_flush_if_needed` incur 0 wakeups.
+        let mut flush_at = None;
+        let mut pending = Reviews::new();
+        arm_review_flush_if_needed(&pending, &mut flush_at);
+        assert!(flush_at.is_none());
+        let mut idle_wait = std::pin::pin!(sleep_until_opt(flush_at));
+        tokio::time::advance(Duration::from_secs(86_400)).await;
+        assert!(futures_util::poll!(&mut idle_wait).is_pending());
+
+        // First review arms a one-shot 60s flush deadline.
+        let start = tokio::time::Instant::now();
+        pending
+            .entry((Uuid::new_v4(), 1, "Task".into()))
+            .or_default()
+            .insert("unidentified".into(), 1);
+        arm_review_flush_if_needed(&pending, &mut flush_at);
+        assert_eq!(flush_at, Some(start + REVIEW_DEBOUNCE_WINDOW));
+
+        // 2. Transport `StreamSlots` and `TranscodeManager` block `is_version_in_use_in_memory`.
+        let state = crate::runtime::tests::test_state();
+        let tm = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
+            &state.config.ffmpeg_path,
+            &state.config.transcode_dir,
+        ));
+        let service = state.archive();
+        service.attach_transcode_manager(tm.clone());
+        assert!(!service.is_version_in_use_in_memory(77));
+
+        let auth = crate::authentication::AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            user_name: None,
+            is_admin: false,
+            is_api_key: false,
+            device_id: "tv".into(),
+            client_name: None,
+            token: "tok".into(),
+            session_id: "sess-77".into(),
+        };
+        let mut permit = state
+            .session_cache
+            .streams
+            .reserve(&auth, 0, 77, None)?
+            .expect("revocation permit");
+        assert!(permit.deliver());
+        assert!(service.is_version_in_use_in_memory(77));
+        drop(permit);
+        assert!(!service.is_version_in_use_in_memory(77));
+        Ok(())
     }
 
     #[tokio::test]

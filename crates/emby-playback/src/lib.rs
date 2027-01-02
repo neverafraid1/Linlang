@@ -218,8 +218,10 @@ impl PlaybackSessionRuntime {
             && self.recently_stopped.iter().any(|stopped| {
                 now.saturating_duration_since(stopped.recorded_at) <= STOPPED_INSTANCE_TTL
                     && item_id.is_none_or(|id| id == stopped.item_id)
-                    && play_session_id
-                        .is_none_or(|ps| stopped.play_session_id.as_deref() == Some(ps))
+                    && stopped
+                        .play_session_id
+                        .as_deref()
+                        .is_none_or(|stopped_ps| play_session_id.is_none_or(|ps| stopped_ps == ps))
             })
         {
             return None;
@@ -321,16 +323,18 @@ impl PlaybackSessionRuntime {
         true
     }
 
-    pub fn finish_report(
+    fn finish_report(
         &mut self,
         item_id: i64,
         play_session_id: Option<String>,
         now: Instant,
         received_at: tokio::time::Instant,
-    ) {
-        if self.finish(item_id, play_session_id, now) {
+    ) -> bool {
+        let finished = self.finish(item_id, play_session_id, now);
+        if finished {
             self.record_received_at(received_at);
         }
+        finished
     }
 
     fn remember_stop(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
@@ -348,9 +352,18 @@ pub struct PlaybackRuntime {
     playback_lifecycle_locks: KeyedAsyncLocks<String>,
     version_admissions: KeyedAsyncLocks<i64>,
     playback_runtimes: DashMap<String, PlaybackSessionRuntime>,
+    playback_started_notify: Arc<tokio::sync::Notify>,
+    playback_ended_notify: Arc<tokio::sync::Notify>,
 }
 
 impl PlaybackRuntime {
+    pub fn subscribe_playback_started(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.playback_started_notify)
+    }
+
+    pub fn subscribe_playback_ended(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.playback_ended_notify)
+    }
     /// Locate owners by the effective playback user, including delegated
     /// sessions. No map guard escapes into the asynchronous lock acquisition.
     pub fn sessions_for_content(&self, user: Uuid, content_ids: &HashSet<i64>) -> Vec<String> {
@@ -402,10 +415,15 @@ impl PlaybackRuntime {
     /// was cleared in PostgreSQL by background stale-session maintenance so
     /// their next heartbeat synchronously re-binds the DB row.
     pub fn mark_db_bindings_cleared(&self, session_ids: &[String]) {
+        let mut any = false;
         for session_id in session_ids {
             if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
                 runtime.mark_db_binding_cleared();
+                any = true;
             }
+        }
+        if any {
+            self.playback_ended_notify.notify_waiters();
         }
     }
 
@@ -470,9 +488,26 @@ impl PlaybackRuntime {
     }
 
     pub fn activate(&self, session_id: &str, snapshot: PlaybackRuntimeSnapshot) {
-        self.update_playback_session(session_id, |runtime| {
+        let switched = self.update_playback_session(session_id, |runtime| {
+            let next_resolved = if snapshot.resolved_item_id > 0 {
+                snapshot.resolved_item_id
+            } else {
+                snapshot.item_id
+            };
+            let prev_resolved = runtime.active.as_ref().map(|a| {
+                if a.resolved_item_id > 0 {
+                    a.resolved_item_id
+                } else {
+                    a.item_id
+                }
+            });
             runtime.activate(snapshot, Instant::now());
+            prev_resolved.is_some_and(|prev| prev != next_resolved)
         });
+        self.playback_started_notify.notify_waiters();
+        if switched {
+            self.playback_ended_notify.notify_waiters();
+        }
     }
 
     pub fn activate_report(
@@ -482,15 +517,35 @@ impl PlaybackRuntime {
         received_at: tokio::time::Instant,
         rebound_db: bool,
     ) {
-        self.update_playback_session(session_id, |runtime| {
+        let switched = self.update_playback_session(session_id, |runtime| {
+            let next_resolved = if snapshot.resolved_item_id > 0 {
+                snapshot.resolved_item_id
+            } else {
+                snapshot.item_id
+            };
+            let prev_resolved = runtime.active.as_ref().map(|a| {
+                if a.resolved_item_id > 0 {
+                    a.resolved_item_id
+                } else {
+                    a.item_id
+                }
+            });
             runtime.activate_report(snapshot, Instant::now(), received_at, rebound_db);
+            prev_resolved.is_some_and(|prev| prev != next_resolved)
         });
+        self.playback_started_notify.notify_waiters();
+        if switched {
+            self.playback_ended_notify.notify_waiters();
+        }
     }
 
     pub fn finish(&self, session_id: &str, item_id: i64, play_session_id: Option<String>) {
-        self.update_playback_session(session_id, |runtime| {
-            let _ = runtime.finish(item_id, play_session_id, Instant::now());
+        let finished = self.update_playback_session(session_id, |runtime| {
+            runtime.finish(item_id, play_session_id, Instant::now())
         });
+        if finished {
+            self.playback_ended_notify.notify_waiters();
+        }
     }
 
     pub fn finish_report(
@@ -500,9 +555,12 @@ impl PlaybackRuntime {
         play_session_id: Option<String>,
         received_at: tokio::time::Instant,
     ) {
-        self.update_playback_session(session_id, |runtime| {
-            runtime.finish_report(item_id, play_session_id, Instant::now(), received_at);
+        let finished = self.update_playback_session(session_id, |runtime| {
+            runtime.finish_report(item_id, play_session_id, Instant::now(), received_at)
         });
+        if finished {
+            self.playback_ended_notify.notify_waiters();
+        }
     }
 
     fn any_active_at(
@@ -522,14 +580,31 @@ impl PlaybackRuntime {
     }
 
     pub fn is_version_active_at(&self, version_id: i64, now: Instant) -> bool {
-        self.any_active_at(now, |active| {
-            let resolved = if active.resolved_item_id > 0 {
-                active.resolved_item_id
-            } else {
-                active.item_id
-            };
-            resolved == version_id
-        })
+        self.version_active_remaining_at(version_id, now).is_some()
+    }
+
+    /// Returns the remaining active TTL if `version_id` is currently playing in
+    /// any session (maximum across active sessions playing `version_id`), or
+    /// `None` if no session is actively playing `version_id`.
+    pub fn version_active_remaining_at(&self, version_id: i64, now: Instant) -> Option<Duration> {
+        self.playback_runtimes
+            .iter()
+            .filter_map(|entry| {
+                let runtime = entry.value();
+                let active = runtime.active.as_ref()?;
+                let resolved = if active.resolved_item_id > 0 {
+                    active.resolved_item_id
+                } else {
+                    active.item_id
+                };
+                if resolved != version_id {
+                    return None;
+                }
+                PLAYBACK_ACTIVE_RUNTIME_TTL
+                    .checked_sub(now.saturating_duration_since(runtime.cached_at))
+                    .filter(|rem| !rem.is_zero())
+            })
+            .max()
     }
 }
 
@@ -595,6 +670,43 @@ mod tests {
         assert!(
             session
                 .target(Progress, Some(100), Some("stop-id"), later)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn play_session_less_stop_tombstone_blocks_delayed_progress_with_play_session_id() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let mut session = PlaybackSessionRuntime::default();
+        session.activate(playback_snapshot(100, None), now);
+        assert!(session.finish(100, None, now));
+
+        // Delayed out-of-order reports carrying a PlaySessionId for the just-stopped
+        // item must NOT pierce the `stopped.play_session_id == None` tombstone.
+        for kind in [Progress, Completion, Stop] {
+            assert!(session.target(kind, Some(100), Some("ps-1"), now).is_none());
+            assert!(session.target(kind, None, Some("ps-1"), now).is_none());
+            assert!(session.target(kind, Some(100), None, now).is_none());
+        }
+
+        // An explicit new Start on the same item or Progress on a different item is allowed.
+        assert!(
+            session
+                .target(Start, Some(100), Some("ps-1"), now)
+                .is_some()
+        );
+        assert!(
+            session
+                .target(Progress, Some(101), Some("ps-2"), now)
+                .is_some()
+        );
+
+        // Once STOPPED_INSTANCE_TTL expires, progress-only playback on item 100 is allowed again.
+        let after_ttl = now + STOPPED_INSTANCE_TTL + Duration::from_secs(1);
+        assert!(
+            session
+                .target(Progress, Some(100), Some("ps-1"), after_ttl)
                 .is_some()
         );
     }

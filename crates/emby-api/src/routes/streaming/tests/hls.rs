@@ -557,10 +557,51 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
         .body(Body::empty())
         .unwrap();
     assert_eq!(
-        routes.oneshot(req).await.unwrap().status(),
+        routes.clone().oneshot(req).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
     assert!(!tm.has_hls_session("ps-video"));
+
+    // 4. Deterministic 403 on `main.m3u8` slow-path refresh for a caller-owned active HLS
+    //    session must also immediately retire the zombie FFmpeg session.
+    let _ = state
+        .seed_hls(
+            &tm,
+            &services.encoders,
+            user_id,
+            "ps-playlist-revoked",
+            42,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(tm.has_hls_session("ps-playlist-revoked"));
+    state
+        .accounts()
+        .invalidate_user_authorization_cache(user_id)
+        .await;
+    state
+        .authorization
+        .cache_user_policy(
+            user_id,
+            json!({
+                "EnableMediaPlayback": false,
+            }),
+        )
+        .await;
+    let playlist_req = axum::http::Request::get(
+        "/Videos/42/main.m3u8?PlaySessionId=ps-playlist-revoked&VideoCodec=h264&AudioCodec=aac",
+    )
+    .body(Body::empty())
+    .unwrap();
+    assert_eq!(
+        routes.oneshot(playlist_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !tm.has_hls_session("ps-playlist-revoked"),
+        "revoked HLS session must be retired immediately on main.m3u8 403 denial"
+    );
 
     let _ = tokio::fs::remove_dir_all(&root).await;
 }

@@ -275,6 +275,7 @@ struct DynamicGateState {
 pub struct DynamicGate {
     state: StdMutex<DynamicGateState>,
     notify: Notify,
+    active_notify: Notify,
 }
 
 impl DynamicGate {
@@ -285,6 +286,7 @@ impl DynamicGate {
                 limit: limit.max(1),
             }),
             notify: Notify::new(),
+            active_notify: Notify::new(),
         }
     }
 
@@ -294,6 +296,21 @@ impl DynamicGate {
 
     pub fn active(&self) -> usize {
         lock_unpoisoned(&self.state).active
+    }
+
+    /// Wait until at least one execution permit is currently held (`active > 0`).
+    pub async fn wait_until_active(&self) {
+        loop {
+            let notified = self.active_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if self.active() > 0 {
+                return;
+            }
+
+            notified.await;
+        }
     }
 
     /// Update the maximum concurrency limit. If capacity increased, wakes all
@@ -313,15 +330,21 @@ impl DynamicGate {
 
     /// Non-blocking permit acquisition: succeeds immediately when `active < limit`.
     pub fn try_acquire(self: &Arc<Self>) -> Option<DynamicGatePermit> {
-        let mut state = lock_unpoisoned(&self.state);
-        if state.active < state.limit {
-            state.active += 1;
-            Some(DynamicGatePermit {
-                gate: Arc::clone(self),
-            })
-        } else {
-            None
+        let permit = {
+            let mut state = lock_unpoisoned(&self.state);
+            if state.active < state.limit {
+                state.active += 1;
+                Some(DynamicGatePermit {
+                    gate: Arc::clone(self),
+                })
+            } else {
+                None
+            }
+        };
+        if permit.is_some() {
+            self.active_notify.notify_waiters();
         }
+        permit
     }
 
     /// Acquire one execution permit, waiting until `active < limit`.
@@ -371,7 +394,7 @@ impl Drop for DynamicGatePermit {
 /// burst once permits free up.
 #[derive(Default)]
 pub struct RemoteStrmThrottle {
-    last_start: AsyncMutex<Option<Instant>>,
+    last_start: AsyncMutex<Option<tokio::time::Instant>>,
 }
 
 impl RemoteStrmThrottle {
@@ -388,12 +411,9 @@ impl RemoteStrmThrottle {
         let interval = Duration::from_millis(interval_ms);
         let mut last = self.last_start.lock().await;
         if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < interval {
-                tokio::time::sleep(interval - elapsed).await;
-            }
+            tokio::time::sleep_until(prev + interval).await;
         }
-        *last = Some(Instant::now());
+        *last = Some(tokio::time::Instant::now());
     }
 }
 
@@ -406,7 +426,7 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Waker};
     use std::time::{Duration, Instant};
-    use tokio::sync::{oneshot, watch};
+    use tokio::sync::watch;
     use tokio::time::timeout;
 
     // Poll once to place the caller at a known wait point before signalling it.
@@ -474,7 +494,7 @@ mod tests {
         assert_eq!(table.next_prune_at, 256);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn keyed_async_locks_coalesce_and_prune_dead_entries() {
         let locks = Arc::new(KeyedAsyncLocks::with_prune_threshold(4));
         let first = locks.lock_for("same-key".to_string());
@@ -482,17 +502,14 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
 
         let first_guard = first.lock().await;
-        let (entered_tx, mut entered_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let _second_guard = second.lock().await;
-            let _ = entered_tx.send(());
-        });
-        tokio::task::yield_now().await;
-        assert!(entered_rx.try_recv().is_err());
+        {
+            let mut waiter = pin!(second.lock());
+            assert_pending(waiter.as_mut());
 
-        drop(first_guard);
-        assert!(entered_rx.await.is_ok());
-
+            drop(first_guard);
+            let _second_guard = waiter.await;
+        }
+        drop(second);
         drop(first);
         // Trigger threshold pruning with transient keys.
         for idx in 0..8 {
@@ -501,31 +518,50 @@ mod tests {
         assert_eq!(locks.active_count(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dynamic_gate_enforces_and_resizes_live_limits() {
         let gate = Arc::new(DynamicGate::new(1));
         let p1 = gate.acquire().await;
         assert_eq!(gate.active(), 1);
 
-        let gate_clone = Arc::clone(&gate);
-        let (entered_tx, mut entered_rx) = oneshot::channel();
-        let waiter = tokio::spawn(async move {
-            let _p2 = gate_clone.acquire().await;
-            let _ = entered_tx.send(());
-        });
-        tokio::task::yield_now().await;
-        assert!(entered_rx.try_recv().is_err());
+        let mut waiter = pin!(gate.acquire());
+        assert_pending(waiter.as_mut());
 
         // Raising the limit wakes the blocked waiter immediately.
         gate.set_limit(2);
-        assert!(entered_rx.await.is_ok());
-        waiter.await.unwrap();
-        assert_eq!(gate.active(), 1);
+        let p2 = waiter.await;
+        assert_eq!(gate.active(), 2);
 
         // Lowering limit while active > new_limit stays safe until release.
         gate.set_limit(1);
+        drop(p2);
+        assert_eq!(gate.active(), 1);
         drop(p1);
         assert_eq!(gate.active(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_gate_wait_until_active_wakes_on_acquire_and_returns_when_already_active() {
+        let gate = Arc::new(DynamicGate::new(2));
+        assert_eq!(gate.active(), 0);
+
+        let mut waiter = pin!(gate.wait_until_active());
+        assert_pending(waiter.as_mut());
+
+        let permit = gate.try_acquire().expect("slot is available");
+        waiter.await;
+        assert_eq!(gate.active(), 1);
+
+        // Already active: resolves immediately without waiting for another permit.
+        gate.wait_until_active().await;
+
+        drop(permit);
+        assert_eq!(gate.active(), 0);
+        let mut second_waiter = pin!(gate.wait_until_active());
+        assert_pending(second_waiter.as_mut());
+        let permit = gate.acquire().await;
+        second_waiter.await;
+        drop(permit);
     }
 
     #[tokio::test]
@@ -547,12 +583,13 @@ mod tests {
         assert_eq!(gate.active(), 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn remote_strm_throttle_enforces_minimum_gap_between_starts() {
         let throttle = RemoteStrmThrottle::new();
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         throttle.pace(40).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
         throttle.pace(40).await;
-        assert!(start.elapsed() >= std::time::Duration::from_millis(35));
+        assert_eq!(start.elapsed(), Duration::from_millis(40));
     }
 }

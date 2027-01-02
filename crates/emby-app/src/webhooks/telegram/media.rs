@@ -19,6 +19,7 @@ use crate::{
     },
     authentication::AccessPrincipal,
     image_store::spawn_image_task,
+    runtime::{MaintenanceAdmission, MaintenanceLease},
     webhooks::payload::is_remote_url_path,
 };
 
@@ -180,14 +181,17 @@ async fn acquire_render_permit(remote: &RemoteImages) -> Option<ImageRenderPermi
 }
 
 async fn render_candidate(
+    lease: Option<MaintenanceLease>,
     permit: ImageRenderPermit,
     path: PathBuf,
     roots: Vec<PathBuf>,
 ) -> Result<Vec<u8>, String> {
-    // A timed-out worker retains its render slot until it drops the image buffers.
+    // A timed-out worker retains both its render slot and maintenance lease
+    // until the blocking read finishes and drops the image buffers.
     tokio::time::timeout(
         TELEGRAM_IMAGE_READ_TIMEOUT,
         spawn_image_task(permit, move || {
+            let _lease = lease;
             let raw = read_contained_image_bytes(&path, &roots, MAX_STORED_IMAGE_BYTES)?;
             encode_telegram_jpeg(&raw).ok_or_else(|| "Invalid or oversized artwork".to_owned())
         }),
@@ -213,6 +217,23 @@ pub async fn load_telegram_photo_jpeg_with_abort<F, Fut>(
     db: &emby_db::PgPool,
     target: TelegramPhotoTarget,
     mode: TelegramImageMode,
+    should_abort: F,
+) -> Option<Vec<u8>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    load_telegram_photo_jpeg_with_maintenance(None, artwork, remote, db, target, mode, should_abort)
+        .await
+}
+
+pub async fn load_telegram_photo_jpeg_with_maintenance<F, Fut>(
+    maintenance: Option<&MaintenanceAdmission>,
+    artwork: &Artwork,
+    remote: &RemoteImages,
+    db: &emby_db::PgPool,
+    target: TelegramPhotoTarget,
+    mode: TelegramImageMode,
     mut should_abort: F,
 ) -> Option<Vec<u8>>
 where
@@ -223,6 +244,10 @@ where
         if should_abort().await {
             return None;
         }
+        let lease = match maintenance {
+            Some(admission) => Some(admission.admit().ok()?),
+            None => None,
+        };
         let Some((path, roots)) = resolve_local_artwork(artwork, db, entity_id, image_type).await
         else {
             continue;
@@ -235,7 +260,7 @@ where
         if should_abort().await {
             return None;
         }
-        match render_candidate(permit, path, roots).await {
+        match render_candidate(lease, permit, path, roots).await {
             Ok(jpeg) => return Some(jpeg),
             Err(error) => {
                 tracing::warn!(entity_id, image_type, %error, "Telegram artwork render failed");
@@ -393,5 +418,26 @@ mod tests {
             assert!(pixel.iter().all(|v| v.abs_diff(expected) <= 5));
         }
         check_contained_reads(&png)
+    }
+
+    #[tokio::test]
+    async fn closed_maintenance_admission_skips_local_telegram_photo_read_before_db_or_fs() {
+        let state = crate::runtime::tests::test_state();
+        state.db.close().await;
+        let remote = state.remote_images();
+        let artwork = state.artwork(remote.clone());
+        state.jobs.maintenance.stop_workers();
+
+        let photo = load_telegram_photo_jpeg_with_maintenance(
+            Some(&state.jobs.maintenance),
+            &artwork,
+            &remote,
+            &state.db,
+            TelegramPhotoTarget::Movie { entity_id: 1 },
+            TelegramImageMode::PosterFirst,
+            || async { false },
+        )
+        .await;
+        assert!(photo.is_none());
     }
 }

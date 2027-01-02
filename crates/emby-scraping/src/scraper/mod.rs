@@ -52,7 +52,9 @@ use emby_metadata::provider::{
     title_search_candidates,
 };
 use emby_scanner::nfo::{NfoMetadata, parse_file};
-use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};
+use emby_scanner::nfo_writer::{
+    NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo_with_held_lock,
+};
 use emby_scanner::provider_ids::{
     clean_release_title, extract_provider_ids_from_path, is_release_year, strip_provider_id_tags,
     x_episode_marker,
@@ -215,6 +217,23 @@ impl ScrapeSession<'_> {
             !self.observed_identity.is_locked && !self.observed_identity.locked_fields.is_empty();
         ScrapeOutcome::locked(changed)
     }
+
+    pub(super) async fn verify_sidecar_export_snapshot(&self) -> anyhow::Result<bool> {
+        let version_id = self.observed_identity.version_id;
+        if !emby_db::repo::scrape_tracking::verify_observed_scrape_identity(
+            self.pool,
+            &self.observed_identity,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+        let paths = emby_db::repo::items::version_paths_by_ids(self.pool, &[version_id]).await?;
+        let Some(live_path) = paths.get(&version_id) else {
+            return Ok(false);
+        };
+        Ok(live_path.as_deref() == self.expected_version_path)
+    }
 }
 
 pub struct ScrapeRequest<'a> {
@@ -268,6 +287,12 @@ pub(crate) struct ScrapeAdmission<'a> {
     pub(crate) catalog_written: std::sync::Arc<AtomicBool>,
 }
 
+pub(crate) struct TrackedScrapeReport {
+    pub(crate) result: anyhow::Result<ScrapeOutcome>,
+    pub(crate) surviving_version_id: i64,
+    pub(crate) queue_settled: bool,
+}
+
 /// Scrape one version, recording the result against the surviving version.
 pub async fn scrape_item_full(
     pool: &PgPool,
@@ -299,6 +324,53 @@ pub async fn scrape_item_full(
         },
     )
     .await
+    .result
+}
+
+enum AdmittedScrapeTarget {
+    Missing,
+    SkippedLocked,
+    Ready {
+        row: Box<MediaItemRow>,
+        retrying: bool,
+        pending_confirmation: bool,
+        observed_identity: Box<ObservedScrapeIdentity>,
+    },
+}
+
+async fn load_admitted_scrape_target(
+    pool: &PgPool,
+    item_id: i64,
+    initial_entity_id: i64,
+    initial_is_locked: bool,
+    admission: &ScrapeAdmission<'_>,
+) -> anyhow::Result<AdmittedScrapeTarget> {
+    let Some(current_row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
+        return Ok(AdmittedScrapeTarget::Missing);
+    };
+    let Some(current_target) = scrape_target(pool, item_id).await? else {
+        return Ok(AdmittedScrapeTarget::Missing);
+    };
+    if current_row.entity_id != initial_entity_id
+        || current_target.entity_id != current_row.entity_id
+        || current_target.is_locked != current_row.is_locked()
+        || (initial_is_locked && !current_row.is_locked())
+        || (matches!(admission.queue, QueueSettlement::Queued(_))
+            && current_row.path.as_deref() != admission.observed_version_path)
+    {
+        return Ok(AdmittedScrapeTarget::SkippedLocked);
+    }
+    let retrying = current_target.scrape_status.as_deref() == Some("failed");
+    let pending_confirmation =
+        current_target.scrape_status.as_deref() == Some("needs_confirmation");
+    let observed_identity =
+        ObservedScrapeIdentity::from_row(&current_row)?.with_scrape_target(current_target);
+    Ok(AdmittedScrapeTarget::Ready {
+        row: Box::new(current_row),
+        retrying,
+        pending_confirmation,
+        observed_identity: Box::new(observed_identity),
+    })
 }
 
 pub(crate) async fn scrape_tracked(
@@ -308,36 +380,68 @@ pub(crate) async fn scrape_tracked(
     request: ScrapeRequest<'_>,
     actor_enrichment: Option<&ActorEnrichmentRuntime>,
     admission: ScrapeAdmission<'_>,
-) -> anyhow::Result<ScrapeOutcome> {
+) -> TrackedScrapeReport {
     let item_id = request.item_id;
-    let Some(initial) = scrape_target(pool, item_id).await? else {
-        return Ok(ScrapeOutcome::NoMatch);
+    let initial = match scrape_target(pool, item_id).await {
+        Ok(Some(initial)) => initial,
+        Ok(None) => {
+            return TrackedScrapeReport {
+                result: Ok(ScrapeOutcome::NoMatch),
+                surviving_version_id: item_id,
+                queue_settled: false,
+            };
+        }
+        Err(error) => {
+            return TrackedScrapeReport {
+                result: Err(error.into()),
+                surviving_version_id: item_id,
+                queue_settled: false,
+            };
+        }
     };
     // Reload under the entity single-flight guard before any local or remote
     // work. A missing row or a failed read cannot authorize settlement.
     let _entity_guard = GLOBAL_SCRAPE_SINGLE_FLIGHT
         .lock(&format!("entity:{}", initial.entity_id))
         .await;
-    let Some(current_row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
-        return Ok(ScrapeOutcome::NoMatch);
-    };
-    let Some(current_target) = scrape_target(pool, item_id).await? else {
-        return Ok(ScrapeOutcome::NoMatch);
-    };
-    if current_row.entity_id != initial.entity_id
-        || current_target.entity_id != current_row.entity_id
-        || current_target.is_locked != current_row.is_locked()
-        || (initial.is_locked && !current_row.is_locked())
-        || (matches!(admission.queue, QueueSettlement::Queued(_))
-            && current_row.path.as_deref() != admission.observed_version_path)
-    {
-        return Ok(ScrapeOutcome::SkippedLocked);
-    }
-    let retrying = current_target.scrape_status.as_deref() == Some("failed");
-    let pending_confirmation =
-        current_target.scrape_status.as_deref() == Some("needs_confirmation");
-    let observed_identity = ObservedScrapeIdentity::from_row(&current_row)?
-        .with_scrape_state(current_target.into_scrape_state());
+    let (current_row, retrying, pending_confirmation, observed_identity) =
+        match load_admitted_scrape_target(
+            pool,
+            item_id,
+            initial.entity_id,
+            initial.is_locked,
+            &admission,
+        )
+        .await
+        {
+            Ok(AdmittedScrapeTarget::Ready {
+                row,
+                retrying,
+                pending_confirmation,
+                observed_identity,
+            }) => (*row, retrying, pending_confirmation, *observed_identity),
+            Ok(AdmittedScrapeTarget::Missing) => {
+                return TrackedScrapeReport {
+                    result: Ok(ScrapeOutcome::NoMatch),
+                    surviving_version_id: item_id,
+                    queue_settled: false,
+                };
+            }
+            Ok(AdmittedScrapeTarget::SkippedLocked) => {
+                return TrackedScrapeReport {
+                    result: Ok(ScrapeOutcome::SkippedLocked),
+                    surviving_version_id: item_id,
+                    queue_settled: false,
+                };
+            }
+            Err(error) => {
+                return TrackedScrapeReport {
+                    result: Err(error),
+                    surviving_version_id: item_id,
+                    queue_settled: false,
+                };
+            }
+        };
     let mut session = ScrapeSession {
         pool,
         item_id,
@@ -421,9 +525,14 @@ fn settlement_result<'a>(
 }
 
 impl ScrapeSession<'_> {
-    async fn settle(&self, result: anyhow::Result<ScrapeOutcome>) -> anyhow::Result<ScrapeOutcome> {
+    async fn settle(&self, result: anyhow::Result<ScrapeOutcome>) -> TrackedScrapeReport {
+        let version_id = self.observed_identity.version_id;
         if self.options.local_sidecar_only || self.stale_snapshot.load(Ordering::Relaxed) {
-            return result;
+            return TrackedScrapeReport {
+                result,
+                surviving_version_id: version_id,
+                queue_settled: false,
+            };
         }
         let message = result
             .as_ref()
@@ -431,20 +540,34 @@ impl ScrapeSession<'_> {
             .map(|error| format!("{error:#}"))
             .unwrap_or_default();
         let Some(status) = settlement_result(&result, self.preserved_field_lock, &message) else {
-            return result;
+            return TrackedScrapeReport {
+                result,
+                surviving_version_id: version_id,
+                queue_settled: false,
+            };
         };
         if result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed) {
             self.catalog_written.store(true, Ordering::Relaxed);
         }
-        let version_id = self.observed_identity.version_id;
-        let settled = settle_scrape_attempt(
+        let settled = match settle_scrape_attempt(
             self.pool,
             version_id,
             status,
             Some(&self.observed_identity),
             &self.queue_settlement,
         )
-        .await?;
+        .await
+        {
+            Ok(settled) => settled,
+            Err(error) => {
+                return TrackedScrapeReport {
+                    result: Err(error.into()),
+                    surviving_version_id: version_id,
+                    queue_settled: false,
+                };
+            }
+        };
+        let queue_settled = settled == SettlementOutcome::Settled && result.is_ok();
         if settled == SettlementOutcome::SkippedStaleOrSuperseded
             && !self.catalog_written.load(Ordering::Relaxed)
             && matches!(result, Ok(ScrapeOutcome::NoMatch) | Err(_))
@@ -453,9 +576,17 @@ impl ScrapeSession<'_> {
                 item_id = version_id,
                 "Skipping stale or superseded scrape settlement"
             );
-            return Ok(ScrapeOutcome::SkippedLocked);
+            return TrackedScrapeReport {
+                result: Ok(ScrapeOutcome::SkippedLocked),
+                surviving_version_id: version_id,
+                queue_settled: false,
+            };
         }
-        result
+        TrackedScrapeReport {
+            result,
+            surviving_version_id: version_id,
+            queue_settled,
+        }
     }
 }
 
@@ -753,16 +884,36 @@ async fn persist_scrape(
     if !merged.lock_data
         && let Some(path) = nfo_write_path
     {
-        let nfo_data = build_effective_nfo_data(&existing_row, merged, &update, item_type);
-        // The catalog and artwork have committed. An export failure must
-        // not schedule provider lookup and persistence all over again.
-        if let Err(error) = save_local_nfo_data(Some(path), &nfo_data).await {
-            warn!(
-                item_id = metadata_item_id,
-                path = %path.display(),
-                error = %sanitize_scrape_error(&error.to_string()),
-                "Metadata committed but local NFO export failed"
-            );
+        // Re-verify the post-apply entity snapshot (`entity_date_modified`,
+        // bindings, locks, hierarchy) and version path while holding the
+        // canonical sidecar path lock so concurrent UI edits during related
+        // metadata refresh can never be overwritten by an outdated NFO.
+        match export_local_nfo_with_verifier(
+            path,
+            || build_effective_nfo_data(&existing_row, merged, &update, item_type),
+            || session.verify_sidecar_export_snapshot(),
+        )
+        .await?
+        {
+            Ok(VerifiedNfoExportOutcome::Written) => {}
+            Ok(VerifiedNfoExportOutcome::SkippedStaleSnapshot) => {
+                info!(
+                    item_id = metadata_item_id,
+                    entity_id = session.observed_identity.entity_id,
+                    path = %path.display(),
+                    "Skipping local NFO export because entity snapshot or version path changed concurrently"
+                );
+            }
+            Err(error) => {
+                // The catalog and artwork have committed. An export failure must
+                // not schedule provider lookup and persistence all over again.
+                warn!(
+                    item_id = metadata_item_id,
+                    path = %path.display(),
+                    error = %sanitize_scrape_error(&error.to_string()),
+                    "Metadata committed but local NFO export failed"
+                );
+            }
         }
     }
     info!("Scraped '{}' successfully", name);

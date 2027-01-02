@@ -655,3 +655,44 @@ async fn enclosing_delete_is_deferred_before_a_later_rename_in_the_same_batch() 
         assert!(!state.rename_blocks_deletion(library.id, &parent, None, &[]));
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn delete_retry_queue_notifies_router_and_routes_due_entries_without_periodic_polling() {
+    let ctx = router_context();
+    let queues = Arc::new(std::sync::Mutex::new(LibraryEventQueues::default()));
+    let retries = DeleteRetryQueue::default();
+    let mut workers = tokio::task::JoinSet::new();
+    assert!(retries.next_retry_at().is_none());
+
+    let notified = retries.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let mut effects = BatchMutationEffects::default();
+    effects.failed(
+        55,
+        PathBuf::from("/media/movies/transient.mkv"),
+        0,
+        &emby_db::DbError::test_sqlstate("40001"),
+    );
+    retries.flush_effects(&mut effects);
+
+    assert!(
+        futures_util::poll!(&mut notified).is_ready(),
+        "pushing a delete retry must wake the router immediately"
+    );
+    let due_at = retries
+        .next_retry_at()
+        .expect("transient DB error must schedule retry deadline");
+
+    // Before deadline: retry remains deferred.
+    route_due_delete_retries(&queues, &retries, &ctx, &mut workers, None);
+    assert!(retries.next_retry_at().is_some());
+    assert!(workers.is_empty());
+
+    // Advance virtual time to the retry deadline: entry routes and clears the retry queue.
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    route_due_delete_retries(&queues, &retries, &ctx, &mut workers, Some(due_at));
+    assert!(retries.next_retry_at().is_none());
+    while workers.join_next().await.is_some() {}
+}

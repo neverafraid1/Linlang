@@ -683,16 +683,32 @@ async fn build_scrobble_test_app_with_debounce(
     Arc<MockUpstreamState>,
     Arc<MockUpstreamState>,
 ) {
+    let (app, pool, trakt_mock, ducklog_mock, _sync_rx) =
+        build_scrobble_test_app_with_debounce_and_sync_rx(library_sync_debounce).await;
+    (app, pool, trakt_mock, ducklog_mock)
+}
+
+async fn build_scrobble_test_app_with_debounce_and_sync_rx(
+    library_sync_debounce: Option<Duration>,
+) -> (
+    TestApp,
+    PgPool,
+    Arc<MockUpstreamState>,
+    Arc<MockUpstreamState>,
+    tokio::sync::watch::Receiver<u64>,
+) {
     let trakt_mock = MockUpstreamState::new("trakt-access-1", "trakt-refresh-1");
     let ducklog_mock = MockUpstreamState::new("ducklog-access-1", "ducklog-refresh-1");
     let trakt_url = spawn_mock_upstream("trakt", Arc::clone(&trakt_mock)).await;
     let ducklog_url = spawn_mock_upstream("ducklog", Arc::clone(&ducklog_mock)).await;
+    let (post_scrape_sync_tx, post_scrape_sync_rx) = tokio::sync::watch::channel(0_u64);
 
     let mut overrides = ScrobbleRuntimeOverrides {
         endpoints: HashMap::new(),
         write_spacing: Some(Duration::from_millis(10)),
         device_code_spacing: Some(Duration::from_millis(10)),
         library_sync_debounce,
+        post_scrape_sync_tx: Some(post_scrape_sync_tx),
     };
     overrides.endpoints.insert(
         ScrobbleProvider::Trakt,
@@ -713,7 +729,7 @@ async fn build_scrobble_test_app_with_debounce(
 
     let app = TestApp::spawn_with_scrobble(overrides).await;
     let pool = test_pool().await;
-    (app, pool, trakt_mock, ducklog_mock)
+    (app, pool, trakt_mock, ducklog_mock, post_scrape_sync_rx)
 }
 
 async fn advance_poll_window() {
@@ -2993,8 +3009,8 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_items_safely() {
-    let (app, pool, trakt_mock, _ducklog_mock) =
-        build_scrobble_test_app_with_debounce(Some(Duration::from_millis(80))).await;
+    let (app, pool, trakt_mock, _ducklog_mock, mut sync_rx) =
+        build_scrobble_test_app_with_debounce_and_sync_rx(Some(Duration::from_millis(80))).await;
     let suffix = Uuid::new_v4().simple().to_string();
     let (user_id, token, _) = app
         .create_and_login_user(&pool, &format!("sc_libscan_{suffix}"), false)
@@ -3136,9 +3152,10 @@ async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_it
         .emit_scrobble_library_items(lib_id, vec![newly_added_paused]);
 
     trakt_mock.wait_for_calls("/sync/playback/movies", 1).await;
-    // Check the committed playstate of both items after the targeted fetch.
+    // Check the committed playstate of both items after the post-scrape sync completion signal.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
+        let _ = *sync_rx.borrow_and_update();
         let w = emby_db::repo::playstate::get(&pool, user_id, newly_added_watched)
             .await
             .unwrap();
@@ -3150,11 +3167,10 @@ async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_it
         {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for debounced post-scan scrobble pull"
-        );
-        tokio::task::yield_now().await;
+        tokio::time::timeout_at(deadline, sync_rx.changed())
+            .await
+            .expect("timed out waiting for debounced post-scan scrobble pull")
+            .expect("scrobble post-scrape sync sender closed");
     }
 
     // 1. Newly added movies automatically received watched & resume state without ETag 304 blocking!

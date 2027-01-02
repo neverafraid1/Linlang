@@ -33,11 +33,61 @@ pub type ScrapeResult<T> = Result<T, ScrapeError>;
 
 use emby_core::posterizarr::PosterizarrDispatchEvent;
 
+/// Terminal or deferred disposition of a single-item scrape attempt so
+/// post-scan orchestration can suppress premature `LibraryNew` notifications
+/// whenever transient failures leave the item in `metadata_scrape_queue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleScrapeDisposition {
+    Ready {
+        changed: bool,
+        outcome: Option<ScrapeOutcome>,
+    },
+    DeferredToRetryQueue,
+    SkippedOrCancelled,
+}
+
+impl SingleScrapeDisposition {
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        matches!(self, Self::DeferredToRetryQueue)
+    }
+
+    pub fn catalog_changed(&self) -> bool {
+        matches!(self, Self::Ready { changed: true, .. })
+    }
+
+    pub fn outcome(&self) -> Option<&ScrapeOutcome> {
+        match self {
+            Self::Ready { outcome, .. } => outcome.as_ref(),
+            Self::DeferredToRetryQueue | Self::SkippedOrCancelled => None,
+        }
+    }
+}
+
+pub(crate) struct QueuedResumeOutcome {
+    pub(crate) surviving_version_id: i64,
+    pub(crate) observed_type: String,
+    pub(crate) was_new: bool,
+    pub(crate) outcome: ScrapeOutcome,
+    pub(crate) queue_settled: bool,
+}
+
 #[async_trait::async_trait]
 pub trait ScrapeHooks: Send + Sync {
     async fn settings(&self) -> crate::settings::ScrapeSettings;
     async fn invalidate(&self);
     fn identified(&self, library_id: i64, ids: Vec<i64>, from_resume: bool);
+    async fn batch_settled(
+        &self,
+        library_id: i64,
+        changed_version_ids: &[i64],
+        newly_ready_items: &[(i64, String)],
+    ) {
+        let _ = (library_id, changed_version_ids, newly_ready_items);
+    }
 }
 #[derive(Clone)]
 pub struct ScrapeService {
@@ -98,6 +148,63 @@ async fn until_cancelled_any<T>(
 
 pub(crate) fn metadata_only(job: &scrape_tracking::QueueRowSnapshot) -> bool {
     job.nfo_path.is_none() && job.image_paths.is_empty() && job.replace_local_image_paths.is_empty()
+}
+
+pub(crate) fn queue_row_is_actionable(
+    queue_row: &scrape_tracking::QueueRowSnapshot,
+    target: &scrape_tracking::ScrapeTarget,
+) -> bool {
+    let status_retryable = match target.scrape_status.as_deref() {
+        None | Some("ok" | "no_match") => true,
+        Some("failed") => target.scrape_next_retry_at.is_some(),
+        _ => false,
+    };
+    !target.is_locked && target.item_type == queue_row.observed_type && status_retryable
+}
+
+async fn is_actionable_in_retry_queue(
+    pool: &PgPool,
+    version_id: i64,
+) -> Result<bool, emby_db::DbError> {
+    let Some(queue_row) = scrape_tracking::queue_row_snapshot(pool, version_id).await? else {
+        return Ok(false);
+    };
+    let Some(target) = scrape_tracking::scrape_target(pool, version_id).await? else {
+        return Ok(false);
+    };
+    Ok(queue_row_is_actionable(&queue_row, &target))
+}
+
+async fn any_version_actionable_in_retry_queue(
+    pool: &PgPool,
+    initial_version_id: i64,
+    surviving_version_id: i64,
+) -> Result<bool, emby_db::DbError> {
+    if is_actionable_in_retry_queue(pool, surviving_version_id).await? {
+        return Ok(true);
+    }
+    if initial_version_id != surviving_version_id {
+        return is_actionable_in_retry_queue(pool, initial_version_id).await;
+    }
+    Ok(false)
+}
+
+async fn classify_unadmitted_queued_version(
+    pool: &PgPool,
+    version_id: i64,
+) -> Result<SingleScrapeDisposition, ScrapeError> {
+    let Some(target) = scrape_tracking::scrape_target(pool, version_id).await? else {
+        return Ok(SingleScrapeDisposition::SkippedOrCancelled);
+    };
+    if let Some(queue_row) = scrape_tracking::queue_row_snapshot(pool, version_id).await?
+        && queue_row_is_actionable(&queue_row, &target)
+    {
+        return Ok(SingleScrapeDisposition::DeferredToRetryQueue);
+    }
+    Ok(SingleScrapeDisposition::Ready {
+        changed: false,
+        outcome: None,
+    })
 }
 
 fn execution_error(error: anyhow::Error) -> ScrapeError {
@@ -189,6 +296,7 @@ impl ScrapeService {
     ) -> Result<ScrapeOutcome, ScrapeError> {
         self.execute(request, ScrapeMode::Manual, None, guard, None)
             .await?
+            .into_outcome()
             .ok_or(ScrapeError::Cancelled)
     }
 
@@ -208,6 +316,7 @@ impl ScrapeService {
             Some(scrape_tracking::QueueSettlement::Manual(owned)),
         )
         .await?
+        .into_outcome()
         .ok_or(ScrapeError::Cancelled)
     }
 
@@ -217,8 +326,125 @@ impl ScrapeService {
         mode: ScrapeMode,
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<ScrapeOutcome>, ScrapeError> {
-        self.execute(request, mode, cancel, None, None).await
+        self.execute(request, mode, cancel, None, None)
+            .await
+            .map(|res| res.into_outcome())
     }
+
+    pub(crate) async fn run_queued_for_resume(
+        &self,
+        request: ScrapeRequest<'_>,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Option<QueuedResumeOutcome>, ScrapeError> {
+        match self
+            .execute(request, ScrapeMode::Queued, Some(cancel), None, None)
+            .await?
+        {
+            ExecutionStep::Completed {
+                outcome,
+                surviving_version_id,
+                queued_snapshot: Some(snapshot),
+                queue_settled,
+            } => {
+                let snapshot = *snapshot;
+                Ok(Some(QueuedResumeOutcome {
+                    surviving_version_id,
+                    observed_type: snapshot.observed_type,
+                    was_new: snapshot.is_new,
+                    outcome,
+                    queue_settled,
+                }))
+            }
+            ExecutionStep::Completed {
+                queued_snapshot: None,
+                ..
+            }
+            | ExecutionStep::CancelledOrSkipped
+            | ExecutionStep::UnadmittedQueued { .. } => Ok(None),
+        }
+    }
+
+    /// Execute a single-item scrape (used by `PostScan`) and classify whether
+    /// the item settled cleanly (`Ready`), fell back into `metadata_scrape_queue`
+    /// awaiting `resume` retry (`DeferredToRetryQueue`), or was skipped/cancelled.
+    pub async fn scrape_single_item(
+        &self,
+        request: ScrapeRequest<'_>,
+        mode: ScrapeMode,
+        cancel: Option<&watch::Receiver<bool>>,
+    ) -> Result<SingleScrapeDisposition, ScrapeError> {
+        let item_id = request.item_id;
+        let item_name = request.name;
+        let Some(_guard) = until_cancelled_any(
+            cancel,
+            &self.shutdown,
+            VERSION_LOCKS.lock_for(item_id).lock_owned(),
+        )
+        .await
+        else {
+            return Ok(SingleScrapeDisposition::SkippedOrCancelled);
+        };
+        let step = self
+            .execute_with_version_guard(request, mode, cancel, _guard, None)
+            .await;
+        match step {
+            Ok(ExecutionStep::CancelledOrSkipped) | Err(ExecFailure::Cancelled) => {
+                Ok(SingleScrapeDisposition::SkippedOrCancelled)
+            }
+            Ok(ExecutionStep::UnadmittedQueued { item_id }) => {
+                classify_unadmitted_queued_version(&self.db, item_id).await
+            }
+            Ok(ExecutionStep::Completed {
+                outcome,
+                surviving_version_id,
+                queue_settled,
+                ..
+            }) => {
+                if mode == ScrapeMode::Queued
+                    && !queue_settled
+                    && any_version_actionable_in_retry_queue(
+                        &self.db,
+                        item_id,
+                        surviving_version_id,
+                    )
+                    .await?
+                {
+                    if outcome.catalog_changed() {
+                        self.hooks.invalidate().await;
+                    }
+                    return Ok(SingleScrapeDisposition::DeferredToRetryQueue);
+                }
+                Ok(SingleScrapeDisposition::Ready {
+                    changed: outcome.catalog_changed(),
+                    outcome: Some(outcome),
+                })
+            }
+            Err(ExecFailure::Failed {
+                error,
+                surviving_version_id,
+            }) => {
+                if mode == ScrapeMode::Queued
+                    && any_version_actionable_in_retry_queue(
+                        &self.db,
+                        item_id,
+                        surviving_version_id,
+                    )
+                    .await?
+                {
+                    tracing::warn!(
+                        item_id,
+                        surviving_version_id,
+                        name = item_name,
+                        %error,
+                        "Transient scrape failure deferred to metadata retry queue"
+                    );
+                    return Ok(SingleScrapeDisposition::DeferredToRetryQueue);
+                }
+                Err(error)
+            }
+        }
+    }
+
     async fn execute(
         &self,
         request: ScrapeRequest<'_>,
@@ -226,38 +452,58 @@ impl ScrapeService {
         cancel: Option<&watch::Receiver<bool>>,
         existing_guard: Option<OwnedMutexGuard<()>>,
         manual_queue: Option<scrape_tracking::QueueSettlement>,
-    ) -> Result<Option<ScrapeOutcome>, ScrapeError> {
-        let _guard = match existing_guard {
+    ) -> Result<ExecutionStep, ScrapeError> {
+        let guard = match existing_guard {
             Some(guard) => guard,
             None => {
                 let lock = VERSION_LOCKS.lock_for(request.item_id);
                 let Some(guard) =
                     until_cancelled_any(cancel, &self.shutdown, lock.lock_owned()).await
                 else {
-                    return Ok(None);
+                    return Ok(ExecutionStep::CancelledOrSkipped);
                 };
                 guard
             }
         };
+        self.execute_with_version_guard(request, mode, cancel, guard, manual_queue)
+            .await
+            .map_err(|failure| match failure {
+                ExecFailure::Cancelled => ScrapeError::Cancelled,
+                ExecFailure::Failed { error, .. } => error,
+            })
+    }
+
+    async fn execute_with_version_guard(
+        &self,
+        request: ScrapeRequest<'_>,
+        mode: ScrapeMode,
+        cancel: Option<&watch::Receiver<bool>>,
+        _guard: OwnedMutexGuard<()>,
+        manual_queue: Option<scrape_tracking::QueueSettlement>,
+    ) -> Result<ExecutionStep, ExecFailure> {
         let Some(_permit) = until_cancelled_any(cancel, &self.shutdown, self.gate.acquire()).await
         else {
-            return Ok(None);
+            return Ok(ExecutionStep::CancelledOrSkipped);
         };
         let item_id = request.item_id;
         let mut options = Cow::Borrowed(request.options);
         let job;
         let images;
         let mut observed_version_path = None;
+        let mut queued_snapshot = None;
         let mut queue_settlement = scrape_tracking::QueueSettlement::Manual(None);
         let request = match mode {
             ScrapeMode::Queued => {
                 let Some((current, snapshot)) =
-                    scrape_tracking::due_scrape_queue_item_with_snapshot(&self.db, item_id).await?
+                    scrape_tracking::due_scrape_queue_item_with_snapshot(&self.db, item_id)
+                        .await
+                        .map_err(|err| ExecFailure::db(item_id, err))?
                 else {
-                    return Ok(None);
+                    return Ok(ExecutionStep::UnadmittedQueued { item_id });
                 };
                 job = current;
                 observed_version_path = job.observed_version_path.as_deref();
+                queued_snapshot = Some(snapshot.clone());
                 queue_settlement = scrape_tracking::QueueSettlement::Queued(Some(snapshot));
                 images = apply_queued_job_options(&mut options, &job);
                 ScrapeRequest {
@@ -271,8 +517,11 @@ impl ScrapeService {
                 }
             }
             ScrapeMode::CatchUp => {
-                if !scrape_tracking::can_catch_up(&self.db, item_id).await? {
-                    return Ok(None);
+                if !scrape_tracking::can_catch_up(&self.db, item_id)
+                    .await
+                    .map_err(|err| ExecFailure::db(item_id, err))?
+                {
+                    return Ok(ExecutionStep::CancelledOrSkipped);
                 }
                 queue_settlement = scrape_tracking::QueueSettlement::CatchUp;
                 request
@@ -291,7 +540,8 @@ impl ScrapeService {
                 } else {
                     scrape_tracking::QueueSettlement::Manual(
                         scrape_tracking::queue_row_snapshot(&self.db, item_id)
-                            .await?
+                            .await
+                            .map_err(|err| ExecFailure::db(item_id, err))?
                             .filter(metadata_only),
                     )
                 };
@@ -302,10 +552,10 @@ impl ScrapeService {
         // scrape retains its version guard until every DB write and acknowledgement
         // completes. Dropping this future could discard a commit acknowledgement.
         if is_cancelled_any(cancel, &self.shutdown) {
-            return Ok(None);
+            return Ok(ExecutionStep::CancelledOrSkipped);
         }
         let catalog_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let result = scrape_tracked(
+        let report = scrape_tracked(
             &self.db,
             &self.cache_dir,
             self.artwork,
@@ -323,6 +573,9 @@ impl ScrapeService {
             },
         )
         .await;
+        let surviving_version_id = report.surviving_version_id;
+        let queue_settled = report.queue_settled;
+        let result = report.result;
         if result.is_err() && catalog_written.load(std::sync::atomic::Ordering::Relaxed) {
             self.hooks.invalidate().await;
         }
@@ -331,15 +584,62 @@ impl ScrapeService {
             .is_err_and(crate::scraper::is_cancelled_anyhow)
         {
             return if is_cancelled_any(cancel, &self.shutdown) {
-                Ok(None)
+                Ok(ExecutionStep::CancelledOrSkipped)
             } else {
-                Err(ScrapeError::Cancelled)
+                Err(ExecFailure::Cancelled)
             };
         }
-        let outcome = result.map_err(execution_error)?;
-        self.emit_for_outcome(item_id, &outcome, options.replace_images)
+        let outcome = result.map_err(|err| ExecFailure::Failed {
+            error: execution_error(err),
+            surviving_version_id,
+        })?;
+        self.emit_for_outcome(surviving_version_id, &outcome, options.replace_images)
             .await;
-        Ok(Some(outcome))
+        Ok(ExecutionStep::Completed {
+            outcome,
+            surviving_version_id,
+            queued_snapshot: queued_snapshot.map(Box::new),
+            queue_settled,
+        })
+    }
+}
+
+enum ExecutionStep {
+    CancelledOrSkipped,
+    UnadmittedQueued {
+        item_id: i64,
+    },
+    Completed {
+        outcome: ScrapeOutcome,
+        surviving_version_id: i64,
+        queued_snapshot: Option<Box<scrape_tracking::QueueRowSnapshot>>,
+        queue_settled: bool,
+    },
+}
+
+impl ExecutionStep {
+    fn into_outcome(self) -> Option<ScrapeOutcome> {
+        match self {
+            Self::Completed { outcome, .. } => Some(outcome),
+            Self::CancelledOrSkipped | Self::UnadmittedQueued { .. } => None,
+        }
+    }
+}
+
+enum ExecFailure {
+    Cancelled,
+    Failed {
+        error: ScrapeError,
+        surviving_version_id: i64,
+    },
+}
+
+impl ExecFailure {
+    fn db(surviving_version_id: i64, error: emby_db::DbError) -> Self {
+        Self::Failed {
+            error: error.into(),
+            surviving_version_id,
+        }
     }
 }
 
@@ -479,5 +779,91 @@ mod tests {
             rewritten_opts.replace_local_image_paths,
             vec![PathBuf::from("/new/poster.jpg")]
         );
+    }
+
+    #[test]
+    fn queue_row_actionable_classification_distinguishes_deferred_retry_from_terminal_states() {
+        let now = chrono::Utc::now();
+        let queue_row = scrape_tracking::QueueRowSnapshot {
+            version_id: 10,
+            observed_type: "Episode".into(),
+            name: "Ep 1".into(),
+            production_year: Some(2026),
+            media_path: Some("/tv/Show/S01E01.mkv".into()),
+            nfo_path: None,
+            image_paths: vec![],
+            replace_local_image_paths: vec![],
+            force_title_search: false,
+            is_new: true,
+            attempts: 1,
+            updated_at: now,
+        };
+        let mk_target =
+            |is_locked: bool,
+             item_type: &str,
+             status: Option<&str>,
+             next_retry: Option<chrono::DateTime<chrono::Utc>>| {
+                scrape_tracking::ScrapeTarget {
+                    entity_id: 99,
+                    library_id: 1,
+                    item_type: item_type.into(),
+                    is_locked,
+                    entity_date_modified: None,
+                    scrape_status: status.map(str::to_owned),
+                    scrape_error: None,
+                    scrape_attempted_at: Some(now),
+                    scrape_next_retry_at: next_retry,
+                }
+            };
+
+        // Transiently failed item with future retry deadline -> DeferredToRetryQueue.
+        assert!(queue_row_is_actionable(
+            &queue_row,
+            &mk_target(
+                false,
+                "Episode",
+                Some("failed"),
+                Some(now + chrono::Duration::minutes(5))
+            )
+        ));
+        // Fresh Episode deferred behind its parent Series (`scrape_status = None`) -> DeferredToRetryQueue.
+        assert!(queue_row_is_actionable(
+            &queue_row,
+            &mk_target(false, "Episode", None, None)
+        ));
+        // Terminal failed (no retry deadline), needs_confirmation, locked, or type mismatch -> not actionable.
+        assert!(!queue_row_is_actionable(
+            &queue_row,
+            &mk_target(false, "Episode", Some("failed"), None)
+        ));
+        assert!(!queue_row_is_actionable(
+            &queue_row,
+            &mk_target(false, "Episode", Some("needs_confirmation"), None)
+        ));
+        assert!(!queue_row_is_actionable(
+            &queue_row,
+            &mk_target(
+                true,
+                "Episode",
+                Some("failed"),
+                Some(now + chrono::Duration::minutes(5))
+            )
+        ));
+        assert!(!queue_row_is_actionable(
+            &queue_row,
+            &mk_target(false, "Movie", None, None)
+        ));
+
+        let ready = SingleScrapeDisposition::Ready {
+            changed: true,
+            outcome: Some(ScrapeOutcome::ReusedExisting),
+        };
+        assert!(ready.is_ready());
+        assert!(!ready.is_deferred());
+        assert!(ready.catalog_changed());
+        assert_eq!(ready.outcome(), Some(&ScrapeOutcome::ReusedExisting));
+        assert!(SingleScrapeDisposition::DeferredToRetryQueue.is_deferred());
+        assert!(!SingleScrapeDisposition::DeferredToRetryQueue.catalog_changed());
+        assert!(!SingleScrapeDisposition::SkippedOrCancelled.is_ready());
     }
 }

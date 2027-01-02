@@ -91,6 +91,8 @@ pub struct BackupContext {
     config: Arc<AppConfig>,
     jobs: crate::runtime::JobRuntime,
     caches: crate::runtime::CacheInvalidation,
+    session_cache: crate::runtime::SessionRegistry,
+    transcode_manager: Option<Arc<emby_media::transcode::TranscodeManager>>,
     pub status: Arc<StdMutex<BackupStatus>>,
     pub server_control_tx: Option<watch::Sender<ServerControl>>,
 }
@@ -101,11 +103,22 @@ impl ServiceFactory {
         status: Arc<StdMutex<BackupStatus>>,
         server_control_tx: Option<watch::Sender<ServerControl>>,
     ) -> BackupContext {
+        self.backups_with_transcode(status, server_control_tx, None)
+    }
+
+    pub fn backups_with_transcode(
+        &self,
+        status: Arc<StdMutex<BackupStatus>>,
+        server_control_tx: Option<watch::Sender<ServerControl>>,
+        transcode_manager: Option<Arc<emby_media::transcode::TranscodeManager>>,
+    ) -> BackupContext {
         BackupContext {
             db: self.db.clone(),
             config: self.config.clone(),
             jobs: self.jobs.clone(),
             caches: self.caches(),
+            session_cache: self.session_cache.clone(),
+            transcode_manager,
             status,
             server_control_tx,
         }
@@ -736,10 +749,43 @@ async fn restore_verified_backup(
     result
 }
 
+const WS_RESTORE_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
 async fn quiesce_for_restore(state: &BackupContext, restart: &mut bool) -> AppResult<()> {
-    state.jobs.maintenance.quiesce().await.inspect_err(|_| {
-        *restart = state.jobs.maintenance.restart_required();
-    })
+    let pre_drain = async {
+        let stop_ws = async {
+            let remaining = state
+                .session_cache
+                .shutdown_websockets(WS_RESTORE_DRAIN_TIMEOUT)
+                .await;
+            if remaining > 0 {
+                warn!(
+                    remaining,
+                    timeout_secs = WS_RESTORE_DRAIN_TIMEOUT.as_secs(),
+                    "Timed out waiting for active WebSocket connections to drain before restore"
+                );
+            }
+        };
+        let stop_transcodes = async {
+            if let Some(tm) = &state.transcode_manager {
+                let _ = tm.shutdown_all().await;
+            }
+        };
+        tokio::join!(stop_ws, stop_transcodes);
+    };
+    let post_drain = async {
+        if let Some(tm) = &state.transcode_manager {
+            let _ = tm.shutdown_all().await;
+        }
+    };
+    state
+        .jobs
+        .maintenance
+        .quiesce_with(pre_drain, post_drain)
+        .await
+        .inspect_err(|_| {
+            *restart = state.jobs.maintenance.restart_required();
+        })
 }
 
 async fn install_verified_backup(

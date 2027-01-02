@@ -251,6 +251,9 @@ pub(super) async fn render_or_fetch_cached_variant(
                     move || render_fn().map_err(|error| shared_render_error(error, source_path)),
                 )
                 .await;
+                // Drop `entry` strictly after `persist_variant_to_disk` finishes so
+                // `InflightEntryGuard::drop` advances `ImageState`'s generation only
+                // once disk-cache publication and cleanup are complete.
                 drop(entry);
                 drop(lease);
             });

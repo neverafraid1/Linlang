@@ -21,3 +21,4 @@ urlencoding = { workspace = true }
 [dev-dependencies]
 async-stream = { workspace = true }
 axum = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

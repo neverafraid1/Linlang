@@ -23,7 +23,7 @@ use emby_app::runtime::ServiceFactory;
 use serde_json::json;
 use tracing::debug;
 
-pub use emby_app::authentication::{AccessPrincipal, AuthenticatedUser};
+pub use emby_app::authentication::{AccessPrincipal, AuthenticatedUser, RequestAuthEpoch};
 /// Parsed Emby authorization header fields.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct EmbyAuthHeader {
@@ -627,6 +627,7 @@ pub async fn auth_middleware(
         Some(t) => t,
         None => {
             if is_image_request_without_auth_allowed(&req) {
+                let epoch = state.auth_cache_epoch();
                 if let Some(denied) =
                     remote_access_denial(&state, req.headers(), peer_ip, None).await
                 {
@@ -642,6 +643,7 @@ pub async fn auth_middleware(
                     token: String::new(),
                     session_id: String::new(),
                 });
+                req.extensions_mut().insert(RequestAuthEpoch(epoch));
                 return next.run(req).await;
             }
             return invalid_or_expired_access_token_response();
@@ -653,7 +655,7 @@ pub async fn auth_middleware(
     let uri = req.uri();
     let headers = req.headers();
     let result = state
-        .authenticate_token(
+        .authenticate_token_with_epoch(
             &token,
             || request_device_id(uri, headers, &parsed),
             |proxy, networks| {
@@ -672,8 +674,8 @@ pub async fn auth_middleware(
             },
         )
         .await;
-    let session = match result {
-        Ok(session) => session,
+    let (session, epoch) = match result {
+        Ok(authenticated) => authenticated,
         Err(TokenError::DeviceDisabled) => return disabled_device_response(),
         Err(TokenError::UserDisabled) => return disabled_user_response(),
         Err(TokenError::Invalid) => return invalid_or_expired_access_token_response(),
@@ -706,6 +708,7 @@ pub async fn auth_middleware(
         token,
         session_id: session.session_id,
     });
+    req.extensions_mut().insert(RequestAuthEpoch(epoch));
     if is_websocket_path(req.uri().path())
         || req.headers().contains_key(axum::http::header::UPGRADE)
         || req.method() == axum::http::Method::CONNECT
@@ -1480,5 +1483,101 @@ mod tests {
                 .is_none()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn middleware_injects_request_auth_epoch_on_authenticated_and_anonymous_image_requests() {
+        use axum::{Extension, Router, middleware, routing::get};
+        use emby_app::runtime::{ClientNetworkConfig, SessionCache};
+        use emby_core::config::AppConfig;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
+        let config = AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 2,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            transcode_dir: std::env::temp_dir(),
+            cache_dir: std::env::temp_dir(),
+            config_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            server_id: "auth-epoch-test".into(),
+            web_dir: None,
+        };
+        let state = ServiceFactory::isolated(config).unwrap();
+        state.db.close().await;
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+
+        let user_id = uuid::Uuid::new_v4();
+        state
+            .session_cache
+            .cache_device_disabled("dev-ep".into(), false)
+            .await;
+        state
+            .session_cache
+            .cache_session(
+                "tok-ep".into(),
+                SessionCache {
+                    session_id: "sess-ep".into(),
+                    user_id,
+                    user_name: Some("alice".into()),
+                    device_id: "dev-ep".into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+            )
+            .await;
+        let expected_epoch = state.session_cache.auth_cache_epoch();
+
+        let app = Router::new()
+            .route(
+                "/Items",
+                get(
+                    |Extension(_auth): Extension<AuthenticatedUser>,
+                     Extension(epoch): Extension<RequestAuthEpoch>| async move {
+                        epoch.0.to_string()
+                    },
+                ),
+            )
+            .route(
+                "/Items/{id}/Images/{image_type}",
+                get(
+                    |Extension(_auth): Extension<AuthenticatedUser>,
+                     Extension(epoch): Extension<RequestAuthEpoch>| async move {
+                        epoch.0.to_string()
+                    },
+                ),
+            )
+            .layer(middleware::from_fn_with_state(
+                state.accounts(),
+                auth_middleware,
+            ));
+
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        for (uri, tok) in [
+            ("/Items", Some("tok-ep")),
+            ("/Items/42/Images/Primary", None),
+        ] {
+            let mut builder = Request::builder().uri(uri);
+            if let Some(t) = tok {
+                builder = builder.header("X-Emby-Token", t);
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
+            assert_eq!(
+                std::str::from_utf8(&bytes).unwrap(),
+                expected_epoch.to_string()
+            );
+        }
     }
 }

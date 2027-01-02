@@ -335,15 +335,20 @@ async fn watcher_reconcile_concurrent_and_cancelable_when_fuse_mount_hangs()
         let mut hung_started = false;
         let mut healthy_installed = false;
         while !hung_started || !healthy_installed {
-            assert!(futures_util::poll!(&mut fut).is_pending());
-            if !hung_started && futures_util::poll!(&mut started_rx).is_ready() {
-                hung_started = true;
+            tokio::select! {
+                biased;
+                interrupt = &mut fut => {
+                    panic!("reconcile unexpectedly finished early: {interrupt:?}");
+                }
+                res = &mut started_rx, if !hung_started => {
+                    res?;
+                    hung_started = true;
+                }
+                Some(installed) = install_rx.recv(), if !healthy_installed => {
+                    assert_eq!(installed, (2, healthy_root.clone()));
+                    healthy_installed = true;
+                }
             }
-            if !healthy_installed && let Ok(installed) = install_rx.try_recv() {
-                assert_eq!(installed, (2, healthy_root.clone()));
-                healthy_installed = true;
-            }
-            tokio::task::yield_now().await;
         }
 
         // Shutdown interrupts immediately without waiting for the 30s timeout or hung FUSE mount.
@@ -584,14 +589,19 @@ async fn watcher_reconcile_reload_interrupt_persists_pending_initial_scans_to_ne
         let mut slow_started = false;
         let mut installed = HashSet::new();
         while !slow_started || !installed.contains(&1) || !installed.contains(&3) {
-            assert!(futures_util::poll!(&mut fut).is_pending());
-            if !slow_started && futures_util::poll!(&mut started_rx).is_ready() {
-                slow_started = true;
+            tokio::select! {
+                biased;
+                interrupt = &mut fut => {
+                    panic!("reconcile unexpectedly finished early: {interrupt:?}");
+                }
+                res = &mut started_rx, if !slow_started => {
+                    res.expect("slow root started");
+                    slow_started = true;
+                }
+                Some((lib_id, _)) = install_rx.recv(), if !installed.contains(&1) || !installed.contains(&3) => {
+                    installed.insert(lib_id);
+                }
             }
-            while let Ok((lib_id, _)) = install_rx.try_recv() {
-                installed.insert(lib_id);
-            }
-            tokio::task::yield_now().await;
         }
 
         // Reload interrupts Pass 1 after Library A & C installed but before Slow B finished.
@@ -711,4 +721,24 @@ async fn runtime_invalidation_and_silent_remount_force_scoped_catch_up() {
             vec![key.clone(); pass]
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn root_maintenance_incurs_zero_verification_wakeups_when_no_roots_are_registered() {
+    let mut backend = MockWatchBackend::new();
+    backend.replaced.push((1, PathBuf::from("/media/a")));
+    let mut state = WatcherReconcileState::default();
+    let mut timer = verification_interval();
+
+    let mut wait = std::pin::pin!(wait_for_root_maintenance(
+        &mut backend,
+        &mut state,
+        &mut timer
+    ));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    tokio::time::advance(WATCH_VERIFY_INTERVAL * 10).await;
+    assert!(
+        futures_util::poll!(&mut wait).is_pending(),
+        "empty registered set must disable 30s verification wakeups"
+    );
 }

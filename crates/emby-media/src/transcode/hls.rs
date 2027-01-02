@@ -161,7 +161,7 @@ impl TranscodeManager {
         }
         output
             .last_access_unix
-            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+            .store(self.now_secs(), Ordering::Relaxed);
         Some(existing.handle(&output.plan))
     }
 
@@ -253,7 +253,7 @@ impl TranscodeManager {
                 .refresh_epochs(request_meta.access_epoch, request_meta.catalog_epoch);
             output
                 .last_access_unix
-                .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+                .store(self.now_secs(), Ordering::Relaxed);
             return Ok(existing.handle(&output.plan));
         }
 
@@ -317,7 +317,7 @@ impl TranscodeManager {
                 generation,
                 plan: plan.clone(),
                 output_dir: output_dir.clone(),
-                last_access_unix: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp())),
+                last_access_unix: Arc::new(AtomicI64::new(self.now_secs())),
                 completed_at_unix: Arc::new(AtomicI64::new(0)),
                 completed_successfully: Arc::new(AtomicBool::new(false)),
             },

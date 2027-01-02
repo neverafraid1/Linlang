@@ -38,9 +38,9 @@ pub use catalog::{
     ensure_builtin_tasks, sync_catch_up_default_trigger_tx,
 };
 pub use emby_db::repo::tasks::{
-    CancelTaskResult, ScheduledTaskRow, TaskCompletion, TaskCompletionStatus,
+    CancelTaskResult, ClaimedTaskRun, ScheduledTaskRow, TaskCompletion, TaskCompletionStatus,
 };
-pub use execution::{BackgroundTaskHooks, ScanHandle};
+pub use execution::{BackgroundTaskHooks, RunScopedBackgroundJobs, ScanHandle};
 pub use scheduler::TaskScheduler;
 pub use service::{DEFAULT_TASK_QUEUE_CAPACITY, StartTaskResult, TaskCommand, TaskService};
 pub use supervisor::TaskSupervisor;

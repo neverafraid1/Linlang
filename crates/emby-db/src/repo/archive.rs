@@ -19,7 +19,7 @@ use crate::{
         archive_naming_rules as rules, archive_quality_profiles as profiles,
         archive_tasks::{self as tasks, Column as Task, Entity as Tasks},
     },
-    orm::orm_db,
+    orm::{fetch_optional_value, orm_db},
     repo::{PagedResult, locks::lock_id_exists, pagination::saturating_count},
 };
 
@@ -289,6 +289,8 @@ const UNFINISHED: &str = "task_id IS NOT NULL AND status NOT IN ('completed', 's
 const ACTIVE_SOURCE: &str =
     "task_id IS NOT NULL AND status NOT IN ('completed', 'skipped', 'failed_needs_review')";
 const TERMINAL_FP: &str = "task_id IS NOT NULL AND status IN ('skipped', 'failed_needs_review')";
+const ENABLED_TASK: &str =
+    "EXISTS (SELECT 1 FROM archive_tasks t WHERE t.id = archive_jobs.task_id AND t.enabled = TRUE)";
 
 /// FOR UPDATE conflicts with the FK key-share lock of every new job. Take a
 /// fresh READ COMMITTED snapshot for the guard after acquiring that lock.
@@ -544,17 +546,54 @@ pub async fn upsert_observed_job(
     Ok(row.map(Into::into))
 }
 
-pub async fn list_due_observations(pool: &PgPool, limit: u64) -> DbResult<Vec<ArchiveJobRow>> {
-    let rows = Jobs::find()
+fn due_observations_query(limit: u64) -> sea_orm::Select<Jobs> {
+    Jobs::find()
         .filter(Expr::cust("status = 'observing'"))
         .filter(Expr::col(Job::ObserveAfterAt).lte(Expr::current_timestamp()))
+        .filter(Expr::cust(ENABLED_TASK))
         .order_by_asc(Job::ObserveAfterAt)
         .order_by_asc(Job::CreatedAt)
         .order_by_asc(Job::Id)
         .limit(limit)
-        .all(&orm_db(pool))
-        .await?;
+}
+
+pub async fn list_due_observations(pool: &PgPool, limit: u64) -> DbResult<Vec<ArchiveJobRow>> {
+    let rows = due_observations_query(limit).all(&orm_db(pool)).await?;
     Ok(rows.into_iter().map(Into::into).collect())
+}
+
+fn delay_secs_to_duration(secs: Option<f64>) -> Option<std::time::Duration> {
+    let secs = secs?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return Some(std::time::Duration::ZERO);
+    }
+    Some(std::time::Duration::try_from_secs_f64(secs).unwrap_or(std::time::Duration::MAX))
+}
+
+fn next_due_observation_delay_query() -> sea_orm::sea_query::SelectStatement {
+    Query::select()
+        .expr(Expr::cust(
+            "CASE WHEN MIN(archive_jobs.observe_after_at) IS NULL THEN NULL \
+             ELSE EXTRACT(EPOCH FROM GREATEST(MIN(archive_jobs.observe_after_at) - clock_timestamp(), INTERVAL '0 seconds'))::double precision \
+             END",
+        ))
+        .from(Jobs)
+        .and_where(Expr::cust("status = 'observing'"))
+        .and_where(Expr::col(Job::ObserveAfterAt).is_not_null())
+        .and_where(Expr::cust(ENABLED_TASK))
+        .take()
+}
+
+/// Earliest remaining observation window across enabled archive tasks according
+/// to PostgreSQL's own `clock_timestamp()`. Returns `Ok(None)` when no enabled
+/// task has an observing job, `Ok(Some(Duration::ZERO))` when already due, or
+/// the exact remaining duration otherwise.
+pub async fn next_due_observation_delay(pool: &PgPool) -> DbResult<Option<std::time::Duration>> {
+    let secs =
+        fetch_optional_value::<Option<f64>>(&orm_db(pool), &next_due_observation_delay_query())
+            .await?
+            .flatten();
+    Ok(delay_secs_to_duration(secs))
 }
 
 /// The caller must re-stat the source after its persisted deadline. Pass the
@@ -657,11 +696,19 @@ pub async fn promote_due_observations(
     Ok(result.rows_affected)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimArchiveJobOutcome {
+    Claimed(Box<ArchiveJobRow>),
+    Contended,
+    Empty,
+}
+
 fn claim_update(execution_id: Uuid) -> UpdateMany<Jobs> {
     let next = Query::select()
         .column(Job::Id)
         .from(Jobs)
         .and_where(Expr::cust("status = 'queued'"))
+        .and_where(Expr::cust(ENABLED_TASK))
         .order_by(Job::CreatedAt, Order::Asc)
         .order_by(Job::Id, Order::Asc)
         .limit(1)
@@ -674,6 +721,14 @@ fn claim_update(execution_id: Uuid) -> UpdateMany<Jobs> {
         .filter(Expr::col(Job::Id).eq(Expr::SubQuery(None, Box::new(next.into()))))
 }
 
+fn has_enabled_queued_job_query() -> sea_orm::sea_query::SelectStatement {
+    Query::select()
+        .expr(Expr::cust(
+            "EXISTS (SELECT 1 FROM archive_jobs j INNER JOIN archive_tasks t ON t.id = j.task_id WHERE j.status = 'queued' AND t.enabled = TRUE)",
+        ))
+        .take()
+}
+
 /// The subselect and UPDATE RETURNING run in one statement. Every claim,
 /// including recovery after a rollback, receives a fresh random owner.
 pub async fn claim_next_queued_job(pool: &PgPool) -> DbResult<Option<ArchiveJobRow>> {
@@ -681,6 +736,59 @@ pub async fn claim_next_queued_job(pool: &PgPool) -> DbResult<Option<ArchiveJobR
         .exec_with_returning(&orm_db(pool))
         .await?;
     Ok(rows.into_iter().next().map(Into::into))
+}
+
+/// Distinguish a genuinely empty enabled queue (`Empty`) from a momentary row
+/// lock collision under `FOR UPDATE SKIP LOCKED` (`Contended`) without polling.
+pub async fn claim_next_queued_job_outcome(pool: &PgPool) -> DbResult<ClaimArchiveJobOutcome> {
+    if let Some(job) = claim_next_queued_job(pool).await? {
+        return Ok(ClaimArchiveJobOutcome::Claimed(Box::new(job)));
+    }
+    let has_queued = fetch_optional_value::<bool>(&orm_db(pool), &has_enabled_queued_job_query())
+        .await?
+        .unwrap_or(false);
+    Ok(if has_queued {
+        ClaimArchiveJobOutcome::Contended
+    } else {
+        ClaimArchiveJobOutcome::Empty
+    })
+}
+
+fn deferred_in_use_jobs_after_query(
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: u64,
+) -> sea_orm::Select<Jobs> {
+    let mut query = Jobs::find()
+        .filter(Expr::cust("status = 'deferred_in_use'"))
+        .filter(Expr::cust(ENABLED_TASK));
+    if let Some((after_created_at, after_id)) = after {
+        let after_created_at = after_created_at.fixed_offset();
+        query = query.filter(Job::CreatedAt.gte(after_created_at)).filter(
+            Job::CreatedAt.gt(after_created_at).or(Job::CreatedAt
+                .eq(after_created_at)
+                .and(Job::Id.gt(after_id))),
+        );
+    }
+    query
+        .order_by_asc(Job::CreatedAt)
+        .order_by_asc(Job::Id)
+        .limit(limit)
+}
+
+/// Keyset cursor scan over enabled `'deferred_in_use'` jobs ordered by
+/// `(created_at ASC, id ASC)`, matching `idx_archive_jobs_dispatch`.
+pub async fn list_deferred_in_use_jobs_after(
+    pool: &PgPool,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: u64,
+) -> DbResult<Vec<ArchiveJobRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = deferred_in_use_jobs_after_query(after, limit)
+        .all(&orm_db(pool))
+        .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// Only supplied fields are written. Checkpoints can append facts, the
@@ -947,10 +1055,63 @@ mod tests {
         let token = Uuid::new_v4();
         let sql = claim_update(token).build(DbBackend::Postgres).to_string();
         assert!(sql.contains("status = 'queued'"), "{sql}");
+        assert!(sql.contains("t.enabled = TRUE"), "{sql}");
         assert!(sql.contains("LIMIT 1 FOR UPDATE SKIP LOCKED"), "{sql}");
         assert!(
             sql.contains(&format!(r#""execution_id" = '{token}'"#)),
             "{sql}"
+        );
+    }
+
+    #[test]
+    fn dispatch_and_observation_queries_gate_on_enabled_tasks_and_clamp_delays() {
+        use sea_orm::sea_query::PostgresQueryBuilder;
+
+        let due_sql = due_observations_query(32).build(DbBackend::Postgres).sql;
+        assert!(due_sql.contains("status = 'observing'"), "{due_sql}");
+        assert!(due_sql.contains("t.enabled = TRUE"), "{due_sql}");
+
+        let queued_exists_sql = has_enabled_queued_job_query().to_string(PostgresQueryBuilder);
+        assert!(
+            queued_exists_sql.contains("j.status = 'queued' AND t.enabled = TRUE"),
+            "{queued_exists_sql}"
+        );
+
+        let deferred_sql = deferred_in_use_jobs_after_query(Some((Utc::now(), Uuid::new_v4())), 16)
+            .build(DbBackend::Postgres)
+            .sql;
+        assert!(
+            deferred_sql.contains("status = 'deferred_in_use'"),
+            "{deferred_sql}"
+        );
+        assert!(deferred_sql.contains("t.enabled = TRUE"), "{deferred_sql}");
+        assert!(
+            deferred_sql
+                .contains(r#"ORDER BY "archive_jobs"."created_at" ASC, "archive_jobs"."id" ASC"#),
+            "{deferred_sql}"
+        );
+
+        let delay_sql = next_due_observation_delay_query().to_string(PostgresQueryBuilder);
+        assert!(delay_sql.contains("status = 'observing'"), "{delay_sql}");
+        assert!(delay_sql.contains("t.enabled = TRUE"), "{delay_sql}");
+        assert!(delay_sql.contains("clock_timestamp()"), "{delay_sql}");
+        assert!(
+            delay_sql.contains("WHEN MIN(archive_jobs.observe_after_at) IS NULL THEN NULL"),
+            "{delay_sql}"
+        );
+
+        assert_eq!(delay_secs_to_duration(None), None);
+        assert_eq!(
+            delay_secs_to_duration(Some(0.0)),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            delay_secs_to_duration(Some(-2.5)),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            delay_secs_to_duration(Some(1.5)),
+            Some(std::time::Duration::from_millis(1500))
         );
     }
 

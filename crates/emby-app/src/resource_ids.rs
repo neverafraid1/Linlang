@@ -80,9 +80,10 @@ pub(crate) async fn resource_kind(
     if let Some(kind) = cache.cached_media_resource_kind(id) {
         return Ok(Some(kind));
     }
+    let expected_epoch = cache.snapshot_resource_kind_epoch();
     let resolved = emby_db::repo::resource_ids::resolve_resource_kind(db, id).await?;
     if let Some(kind) = resolved {
-        cache.cache_media_resource_kind(id, kind);
+        cache.cache_media_resource_kind_if_current(id, kind, expected_epoch);
     }
     Ok(resolved)
 }

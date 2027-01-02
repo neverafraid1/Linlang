@@ -29,6 +29,25 @@ struct IntegrationMockCd2State {
     cancelled_paths: Mutex<Vec<String>>,
     closed_paths: Mutex<Vec<String>>,
     force_refreshed: Mutex<Vec<String>>,
+    changed: tokio::sync::Notify,
+}
+
+impl IntegrationMockCd2State {
+    async fn wait_until(&self, predicate: impl Fn(&Self) -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if predicate(self) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for mock CloudDrive2 RPC");
+    }
 }
 
 fn trailer_ok() -> Vec<u8> {
@@ -188,6 +207,7 @@ async fn spawn_mock_cd2() -> (
                     }
                     if force_refresh {
                         st.force_refreshed.lock().unwrap().push(path.clone());
+                        st.changed.notify_waiters();
                     }
                     let mut reply = ProtoWriter::new();
                     if path == "/" {
@@ -248,6 +268,7 @@ async fn spawn_mock_cd2() -> (
                     }
                     let path = read_string_field(unwrap_frame(&body), 1);
                     st.prefetched_paths.lock().unwrap().push(path);
+                    st.changed.notify_waiters();
                     let mut reply = ProtoWriter::new();
                     reply.write_varint(1, 1);
                     reply.write_varint(2, 2);
@@ -266,6 +287,7 @@ async fn spawn_mock_cd2() -> (
                     }
                     let path = read_string_field(unwrap_frame(&body), 1);
                     st.cancelled_paths.lock().unwrap().push(path);
+                    st.changed.notify_waiters();
                     grpc_ok(Vec::new())
                 },
             ),
@@ -281,6 +303,7 @@ async fn spawn_mock_cd2() -> (
                     }
                     let path = read_string_field(unwrap_frame(&body), 1);
                     st.closed_paths.lock().unwrap().push(path);
+                    st.changed.notify_waiters();
                     grpc_ok(Vec::new())
                 },
             ),
@@ -617,12 +640,10 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .unwrap();
     assert_eq!(start_resp.status(), 204);
 
-    // Wait briefly for spawned prefetch start RPC
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mock_state.prefetched_paths.lock().unwrap().is_empty() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    // Wait deterministically for spawned prefetch start RPC
+    mock_state
+        .wait_until(|st| !st.prefetched_paths.lock().unwrap().is_empty())
+        .await;
     assert_eq!(
         mock_state.prefetched_paths.lock().unwrap()[0],
         "/115(10001)/TV/Show/S01E01.mkv"
@@ -638,11 +659,9 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .unwrap();
     assert_eq!(prog_resp.status(), 204);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mock_state.prefetched_paths.lock().unwrap().len() < 2 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    mock_state
+        .wait_until(|st| st.prefetched_paths.lock().unwrap().len() >= 2)
+        .await;
     assert_eq!(
         mock_state.prefetched_paths.lock().unwrap()[1],
         "/115(10001)/TV/Show/S01E02.mkv"
@@ -658,11 +677,9 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .unwrap();
     assert_eq!(stop_resp.status(), 204);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mock_state.closed_paths.lock().unwrap().is_empty() {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    mock_state
+        .wait_until(|st| !st.closed_paths.lock().unwrap().is_empty())
+        .await;
     assert_eq!(
         mock_state.cancelled_paths.lock().unwrap().as_slice(),
         &["/115(10001)/TV/Show/S01E01.mkv".to_string()]
@@ -684,11 +701,9 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .send()
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mock_state.prefetched_paths.lock().unwrap().len() < 3 {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    mock_state
+        .wait_until(|st| st.prefetched_paths.lock().unwrap().len() >= 3)
+        .await;
     let closed_before_direct = mock_state.closed_paths.lock().unwrap().len();
 
     let invalid = app
@@ -730,8 +745,8 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         "Non-admin PlaybackDirect must reject paths outside authorized libraries"
     );
 
-    // User B's own Playing IS skipped
-    let _ = app
+    // User B's own Playing IS skipped synchronously inside publish_start -> begin_start
+    let user_b_play = app
         .post("/Sessions/Playing")
         .header("X-Emby-Authorization", emby_auth_header(&user_b_token))
         .json(&json!({
@@ -742,22 +757,16 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .send()
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let pf: Value = app
-            .get_auth("/CloudDrive/PrefetchStatus", &admin_token)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if pf["DirectSkips"].as_i64().unwrap_or(0) >= 1 {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "pf={pf}");
-        tokio::task::yield_now().await;
-    }
+    assert_eq!(user_b_play.status(), 204);
+    let pf: Value = app
+        .get_auth("/CloudDrive/PrefetchStatus", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pf["DirectSkips"].as_i64().unwrap_or(0) >= 1, "pf={pf}");
 
     // Stop Admin's active session cleanly
     let _ = app
@@ -771,11 +780,9 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .send()
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mock_state.closed_paths.lock().unwrap().len() <= closed_before_direct {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    mock_state
+        .wait_until(|st| st.closed_paths.lock().unwrap().len() > closed_before_direct)
+        .await;
 
     // 6. Multi-version MediaSourceId prefetch selects the exact chosen physical version
     let v1080_id = items::insert(
@@ -842,11 +849,9 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .await
         .unwrap();
     assert_eq!(play_4k_resp.status(), 204);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while mock_state.prefetched_paths.lock().unwrap().len() <= count_before_4k {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::task::yield_now().await;
-    }
+    mock_state
+        .wait_until(|st| st.prefetched_paths.lock().unwrap().len() > count_before_4k)
+        .await;
     assert_eq!(
         mock_state
             .prefetched_paths

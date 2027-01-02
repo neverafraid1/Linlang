@@ -212,7 +212,8 @@ pub async fn sidecar_file_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-pub(crate) enum PublishMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishMode {
     Create,
     Replace,
 }
@@ -379,14 +380,14 @@ impl Drop for SelfWriteRegistrationGuard {
 /// Owned per-canonical-path async mutex guard acquired before reading/patching
 /// a sidecar and handed directly into [`publish_with_held_lock`] when a disk
 /// write is needed.
-pub(crate) struct SidecarPathLock {
+pub struct SidecarPathLock {
     guard: tokio::sync::OwnedMutexGuard<()>,
     canonical_key: PathBuf,
 }
 
 /// Acquire the per-canonical-path async lock for `path` after a bounded 15s
 /// parent canonicalization probe so a stalled mount cannot hang indefinitely.
-pub(crate) async fn lock_sidecar_path(path: &Path) -> std::io::Result<SidecarPathLock> {
+pub async fn lock_sidecar_path(path: &Path) -> std::io::Result<SidecarPathLock> {
     let canonical_key = canonical_path_key(path).await?;
     let guard = SIDECAR_MUTATIONS.lock_owned(canonical_key.clone()).await;
     Ok(SidecarPathLock {
@@ -398,7 +399,7 @@ pub(crate) async fn lock_sidecar_path(path: &Path) -> std::io::Result<SidecarPat
 /// Hand an already-held [`SidecarPathLock`] into an owned blocking publish task
 /// so cancelling/dropping the caller future after publish starts never releases
 /// the path lock or abandons a staged temporary file mid-syscall.
-pub(crate) async fn publish_with_held_lock(
+pub async fn publish_with_held_lock(
     lock: SidecarPathLock,
     path: &Path,
     bytes: Vec<u8>,
@@ -655,30 +656,22 @@ mod tests {
             "dropping caller future must not release the path lock before blocking op finishes"
         );
 
-        let (second_entered_tx, mut second_entered_rx) = tokio::sync::oneshot::channel();
-        let alias_for_second = alias_target.clone();
-        let temp_for_second = temp_path.clone();
-        let second_task = tokio::spawn(async move {
-            run_with_sidecar_lock::<bool, std::io::Error, _>(&alias_for_second, move |_, _| {
-                let _ = second_entered_tx.send(());
-                Ok(std::fs::metadata(&temp_for_second).is_err())
-            })
-            .await
-        });
-
-        // Wait until second_task has progressed to waiting on the lock without sleep.
-        tokio::task::yield_now().await;
+        let alias_key = canonical_path_key(&alias_target).await?;
+        assert_eq!(alias_key, expected_key);
+        let mut second_lock = std::pin::pin!(SIDECAR_MUTATIONS.lock_owned(alias_key));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
-            second_entered_rx.try_recv().is_err(),
+            std::future::Future::poll(second_lock.as_mut(), &mut cx).is_pending(),
             "second writer on symlink alias must wait while cancelled owner still holds lock"
         );
 
         // Release first blocking task -> TempFileGuard unlinks temp_path BEFORE dropping path lock.
         let _ = release_tx.send(());
-        let second_saw_clean_dir = tokio::time::timeout(Duration::from_secs(5), second_task)
+        let second_guard = tokio::time::timeout(Duration::from_secs(5), second_lock)
             .await
-            .expect("second writer should acquire lock once owner finishes")
-            .expect("second writer task must not panic")?;
+            .expect("second writer should acquire lock once owner finishes");
+        let second_saw_clean_dir = std::fs::metadata(&temp_path).is_err();
+        drop(second_guard);
         assert!(
             second_saw_clean_dir,
             "TempFileGuard must unlink staged temp file before releasing path lock"

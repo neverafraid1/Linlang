@@ -53,6 +53,12 @@ pub struct ObservedScrapeIdentity {
     /// Row-only callers lack history. Tracked attempts also guard the outcome
     /// observed on the current owner, even after its queue row disappears.
     pub scrape_state: Option<EntityScrapeState>,
+    /// Authoritative `media_entities.date_modified` (`Some(None)` before any
+    /// entity metadata edit, `Some(Some(ts))` thereafter). `None` for row-only
+    /// [`MediaItemRow`] callers because `MediaItemRow.date_modified` projects
+    /// `GREATEST(entity.date_modified, version.date_modified)` and advances on
+    /// `ffprobe` stream updates without modifying `media_entities`.
+    pub entity_date_modified: Option<Option<DateTime<Utc>>>,
     pub series_entity_id: Option<i64>,
     /// Normalized provider bindings of the parent `Series` entity when child
     /// lookup resolved through the parent series or when captured post-bind.
@@ -101,6 +107,7 @@ impl ObservedScrapeIdentity {
             is_locked: row.is_locked,
             locked_fields: super::items::decode_locked_fields(&row.locked_fields)?,
             scrape_state: None,
+            entity_date_modified: None,
             series_entity_id: row.series_entity_id,
             parent_provider_ids: None,
             parent_index_number: row.parent_index_number,
@@ -114,9 +121,28 @@ impl ObservedScrapeIdentity {
         self
     }
 
+    pub fn with_entity_date_modified(
+        mut self,
+        entity_date_modified: Option<DateTime<Utc>>,
+    ) -> Self {
+        self.entity_date_modified = Some(entity_date_modified);
+        self
+    }
+
+    pub fn with_scrape_target(self, target: ScrapeTarget) -> Self {
+        let entity_date_modified = target.entity_date_modified;
+        self.with_scrape_state(target.into_scrape_state())
+            .with_entity_date_modified(entity_date_modified)
+    }
+
     pub fn matches_live(&self, live: &Self) -> bool {
         if let Some(expected) = &self.scrape_state
             && live.scrape_state.as_ref() != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected_modified) = &self.entity_date_modified
+            && live.entity_date_modified.as_ref() != Some(expected_modified)
         {
             return false;
         }
@@ -377,6 +403,7 @@ struct LockedObservedEntityRow {
     id: i64,
     is_locked: bool,
     locked_fields: JsonValue,
+    entity_date_modified: Option<DateTime<Utc>>,
     scrape_status: Option<String>,
     scrape_error: Option<String>,
     scrape_attempted_at: Option<DateTime<Utc>>,
@@ -401,6 +428,10 @@ pub(crate) async fn load_observed_scrape_identity_tx(
         .column((MediaEntities, EntCol::Id))
         .column((MediaEntities, EntCol::IsLocked))
         .column((MediaEntities, EntCol::LockedFields))
+        .expr_as(
+            Expr::col((MediaEntities, EntCol::DateModified)),
+            "entity_date_modified",
+        )
         .column((MediaEntities, EntCol::ScrapeStatus))
         .column((MediaEntities, EntCol::ScrapeError))
         .column((MediaEntities, EntCol::ScrapeAttemptedAt))
@@ -442,6 +473,7 @@ pub(crate) async fn load_observed_scrape_identity_tx(
             attempted_at: row.scrape_attempted_at,
             next_retry_at: row.scrape_next_retry_at,
         }),
+        entity_date_modified: Some(row.entity_date_modified),
         normalized_provider_ids,
         is_locked: row.is_locked,
         locked_fields: super::items::decode_locked_fields(&row.locked_fields)?,
@@ -451,6 +483,63 @@ pub(crate) async fn load_observed_scrape_identity_tx(
         index_number: row.index_number,
         index_number_end: row.index_number_end,
     }))
+}
+
+/// Read-only snapshot check before sidecar file writes (local NFO export or
+/// sibling poster overwrite). Returns `Ok(false)` when either the version or
+/// entity disappeared, the version rebound to another entity, or any field
+/// tracked by `expected` drifted.
+pub async fn verify_observed_scrape_identity(
+    pool: &PgPool,
+    expected: &ObservedScrapeIdentity,
+) -> DbResult<bool> {
+    let tx = crate::DbTransaction::begin_repeatable_read_read_only(pool).await?;
+    let owner = MediaVersions::find_by_id(expected.version_id)
+        .select_only()
+        .column(VerCol::EntityId)
+        .into_tuple::<i64>()
+        .one(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    if owner != Some(expected.entity_id) {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let live = load_observed_scrape_identity_tx(tx.conn(), expected.version_id, expected.entity_id)
+        .await?;
+    tx.commit().await?;
+    Ok(live.is_some_and(|live| expected.matches_live(&live)))
+}
+
+fn entity_image_slot_matches_tag_query(
+    entity_id: i64,
+    image_type: &str,
+    image_index: i32,
+    expected_tag: &str,
+) -> sea_orm::Select<crate::entities::images::Entity> {
+    use crate::entities::images::{Column as ImgCol, Entity as Images};
+
+    Images::find()
+        .filter(ImgCol::EntityId.eq(entity_id))
+        .filter(ImgCol::ImageType.eq(image_type))
+        .filter(ImgCol::ImageIndex.eq(image_index))
+        .filter(ImgCol::Tag.eq(expected_tag))
+}
+
+/// Verify before overwriting a sibling local artwork file that `(entity_id,
+/// image_type, image_index)` still carries `expected_tag` and has not been
+/// replaced or deleted concurrently by a user.
+pub async fn entity_image_slot_matches_tag(
+    pool: &PgPool,
+    entity_id: i64,
+    image_type: &str,
+    image_index: i32,
+    expected_tag: &str,
+) -> DbResult<bool> {
+    entity_image_slot_matches_tag_query(entity_id, image_type, image_index, expected_tag)
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 #[derive(FromQueryResult)]
@@ -689,6 +778,7 @@ query_result! {
         pub library_id: i64,
         pub item_type: String,
         pub is_locked: bool,
+        pub entity_date_modified: Option<DateTime<Utc>>,
         pub scrape_status: Option<String>,
         pub scrape_error: Option<String>,
         pub scrape_attempted_at: Option<DateTime<Utc>>,
@@ -699,6 +789,15 @@ query_result! {
 }
 
 impl ScrapeTarget {
+    pub fn scrape_state(&self) -> EntityScrapeState {
+        EntityScrapeState {
+            status: self.scrape_status.clone(),
+            error: self.scrape_error.clone(),
+            attempted_at: self.scrape_attempted_at,
+            next_retry_at: self.scrape_next_retry_at,
+        }
+    }
+
     pub fn into_scrape_state(self) -> EntityScrapeState {
         EntityScrapeState {
             status: self.scrape_status,
@@ -716,6 +815,7 @@ pub async fn scrape_target(pool: &PgPool, version_id: i64) -> DbResult<Option<Sc
         .select_only()
         .column_as(EntCol::Id, "entity_id")
         .column_as(EntCol::Type, "item_type")
+        .column_as(EntCol::DateModified, "entity_date_modified")
         .columns([
             EntCol::LibraryId,
             EntCol::IsLocked,
@@ -2192,5 +2292,18 @@ mod tests {
         coalesced
             .apply_transfer(TransferredScrapeQueue::CoalescedIntoExisting { from: 10, to: 20 });
         assert_eq!(coalesced, QueueSettlement::Queued(None));
+    }
+
+    #[test]
+    fn entity_image_slot_tag_query_filters_entity_type_index_and_tag() {
+        use sea_orm::QueryTrait as _;
+
+        let sql = entity_image_slot_matches_tag_query(42, "Primary", 0, "tag123")
+            .build(DbBackend::Postgres)
+            .sql;
+        assert!(sql.contains(r#""images"."entity_id""#), "{sql}");
+        assert!(sql.contains(r#""images"."image_type""#), "{sql}");
+        assert!(sql.contains(r#""images"."image_index""#), "{sql}");
+        assert!(sql.contains(r#""images"."tag""#), "{sql}");
     }
 }

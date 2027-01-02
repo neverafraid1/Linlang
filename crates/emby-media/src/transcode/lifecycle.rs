@@ -18,6 +18,7 @@ pub(super) struct StopFilter<'a> {
     pub(super) play_session_id: Option<&'a str>,
     pub(super) auth_session_id: Option<&'a str>,
     pub(super) item_id: Option<&'a str>,
+    pub(super) item_ids: Option<&'a std::collections::HashSet<i64>>,
     pub(super) exclude_auth_session_id: Option<&'a str>,
     pub(super) user_id: Option<Uuid>,
     pub(super) device_id: Option<&'a str>,
@@ -78,6 +79,9 @@ impl TranscodeManager {
                 task.user_id,
                 &task.device_id,
             ) && filter.item_id.is_none_or(|id| id == task.item_id)
+                && filter
+                    .item_ids
+                    .is_none_or(|ids| matches_item_id_set(&task.item_id, ids))
             {
                 let targets = snapshot.entry(task.key().clone()).or_default();
                 targets.active_generation = Some(task.generation);
@@ -90,7 +94,10 @@ impl TranscodeManager {
                 &reservation.auth_session_id,
                 reservation.user_id,
                 &reservation.device_id,
-            ) && filter.item_id.is_none()
+            ) && filter.item_id.is_none_or(|id| id == reservation.item_id)
+                && filter
+                    .item_ids
+                    .is_none_or(|ids| matches_item_id_set(&reservation.item_id, ids))
             {
                 let targets = snapshot.entry(reservation.key().clone()).or_default();
                 targets.fallback_generation = Some(reservation.generation);
@@ -99,9 +106,18 @@ impl TranscodeManager {
                 }
             }
         }
+        let mut removed_fallback = false;
         for (session_id, generation) in revoked_fallbacks {
-            self.progressive_fallbacks
-                .remove_if(&session_id, |_, r| r.generation == generation);
+            if self
+                .progressive_fallbacks
+                .remove_if(&session_id, |_, r| r.generation == generation)
+                .is_some()
+            {
+                removed_fallback = true;
+            }
+        }
+        if removed_fallback {
+            self.transcode_ended_notify.notify_waiters();
         }
         for output in self.hls_outputs.iter() {
             let owner_uid = Uuid::parse_str(&output.access.user_id).ok();
@@ -112,11 +128,14 @@ impl TranscodeManager {
                 &output.access.device_id,
             ) && filter.item_id.is_none_or(|id| {
                 id == output.access.item_id || id == output.access.requested_item_id
+            }) && filter.item_ids.is_none_or(|ids| {
+                matches_item_id_set(&output.access.item_id, ids)
+                    || matches_item_id_set(&output.access.requested_item_id, ids)
             }) {
                 let targets = snapshot.entry(output.session_id.clone()).or_default();
                 // A Stop can name the logical item, while the active task
                 // records the physical version. Match the exact output owner.
-                if filter.item_id.is_some()
+                if (filter.item_id.is_some() || filter.item_ids.is_some())
                     && targets.active_generation.is_none()
                     && self
                         .process_controls
@@ -201,6 +220,7 @@ impl TranscodeManager {
         self.hls_sessions.remove_if(session_id, |_, session| {
             session.storage_id == target.storage_id
         });
+        self.transcode_ended_notify.notify_waiters();
         Some(output.output_dir)
     }
 
@@ -321,6 +341,7 @@ impl TranscodeManager {
             self.hls_outputs.remove(&storage_id);
             remove_hls_dir(&dir).await;
         }
+        self.transcode_ended_notify.notify_waiters();
     }
 
     /// Returns `true` when `session_id` has an active transcode, pending
@@ -428,6 +449,19 @@ impl TranscodeManager {
             device_id: Some(device),
             play_session_id: play_id,
             item_id: item.as_deref(),
+            ..Default::default()
+        });
+    }
+
+    /// Cancel all active progressive/HLS transcodes, pending fallbacks, and
+    /// tracked HLS sessions/outputs whose physical `item_id` or
+    /// `requested_item_id` matches any ID in `item_ids`.
+    pub fn cancel_by_items(&self, item_ids: &std::collections::HashSet<i64>) {
+        if item_ids.is_empty() {
+            return;
+        }
+        self.cancel_matching(StopFilter {
+            item_ids: Some(item_ids),
             ..Default::default()
         });
     }

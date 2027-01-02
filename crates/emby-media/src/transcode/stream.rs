@@ -221,6 +221,7 @@ impl TranscodeManager {
                         auth_session_id: auth_session_id.clone(),
                         user_id,
                         device_id: device_id.clone(),
+                        item_id: item_id.clone(),
                     },
                 );
                 ProgressiveFallbackGuard {

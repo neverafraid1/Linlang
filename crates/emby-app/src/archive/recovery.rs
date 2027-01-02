@@ -137,11 +137,11 @@ pub(super) struct Plan {
     policy: Option<DisposalPolicy>,
     expires_at: Option<i64>,
     files: Vec<FileOp>,
-    version_id: Option<i64>,
-    expected_content_revision: Option<i64>,
+    pub(super) version_id: Option<i64>,
+    pub(super) expected_content_revision: Option<i64>,
     pub summary: Option<ArchiveWashNotification>,
     winner: Option<Winner>,
-    published_revision: Option<i64>,
+    pub(super) published_revision: Option<i64>,
     manual: Option<ResolveRequest>,
     #[serde(default)]
     defer_for_playback: bool,
@@ -408,11 +408,20 @@ fn verify_disposal(
 
 #[derive(Debug, PartialEq, Eq)]
 enum DisposalClassification {
-    AlreadyComplete,
+    AlreadyComplete {
+        updated_done: bool,
+    },
     Pending {
         pending: Vec<usize>,
         disposed: Vec<usize>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhysicalReplayOutcome {
+    Restored,
+    Disposed,
+    ReturnedToConfirmation,
 }
 
 async fn classify_disposal_with<F, Fut>(
@@ -427,6 +436,7 @@ where
 {
     let mut pending = vec![];
     let mut disposed = vec![];
+    let mut updated_done = false;
     for (i, f) in plan
         .files
         .iter_mut()
@@ -458,12 +468,15 @@ where
             pending.push(i);
         } else {
             // A crash after rename, before persisting the checkpoint.
-            f.done = true;
+            if !f.done {
+                f.done = true;
+                updated_done = true;
+            }
             disposed.push(i);
         }
     }
     if pending.is_empty() {
-        Ok(DisposalClassification::AlreadyComplete)
+        Ok(DisposalClassification::AlreadyComplete { updated_done })
     } else {
         Ok(DisposalClassification::Pending { pending, disposed })
     }
@@ -645,23 +658,30 @@ impl ArchiveService {
         let _lease = self.jobs.maintenance.admit()?;
         let jobs = db::list_unfinished_jobs_for_recovery(&self.db).await?;
         // Protect the entire set before inspecting the first physical path.
-        let _guards: Vec<_> = jobs
-            .iter()
+        let protected_jobs: Vec<_> = jobs
+            .into_iter()
             .map(|job| {
                 let mut paths = vec![PathBuf::from(&job.source_path)];
                 paths.extend(job.target_path.iter().map(PathBuf::from));
                 paths.extend(job.recycle_paths.iter().map(PathBuf::from));
-                if let Ok(plan) = from_job(job) {
+                if let Ok(plan) = from_job(&job) {
                     paths.extend(plan.lock_paths())
                 }
-                self.index.indexing.path_protection.protect(None, paths)
+                let guard = self.index.indexing.path_protection.protect(None, paths);
+                (job, guard)
             })
             .collect();
-        for job in jobs {
+        for (job, startup_guard) in protected_jobs {
             match recovery_step(&job.status) {
-                Step::Wait => {}
-                Step::Requeue => self.transition(&job, "queued", JobPatch::default()).await?,
-                _ => self.recover_operation(&job, None).await?,
+                Step::Wait => drop(startup_guard),
+                Step::Requeue => {
+                    drop(startup_guard);
+                    self.transition(&job, "queued", JobPatch::default()).await?;
+                }
+                _ => {
+                    self.recover_operation_with_guard(&job, None, Some(startup_guard))
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -678,15 +698,69 @@ impl ArchiveService {
         job: &ArchiveJobRow,
         active: Option<&Lease>,
     ) -> AppResult<()> {
+        self.recover_operation_with_guard(job, active, None).await
+    }
+
+    async fn recover_operation_with_guard(
+        &self,
+        job: &ArchiveJobRow,
+        active: Option<&Lease>,
+        startup_guard: Option<emby_core::state::PathProtectionGuard>,
+    ) -> AppResult<()> {
         let mut plan = match from_job(job) {
             Ok(plan) => plan,
-            Err(error) => return self.quarantine(job, error).await,
+            Err(error) => {
+                drop(startup_guard);
+                return self.quarantine(job, error).await;
+            }
         };
         let lease = self.recovery_lease(active, &plan).await;
-        if let Err(error) = self.replay(job, &mut plan, &lease).await {
-            return self.quarantine(job, error).await;
+        let physical = self.replay_physical(job, &mut plan, &lease).await;
+        // Release PathProtection and per-path deletion locks before any
+        // post-commit metadata scrape or notification publication.
+        drop(lease);
+        drop(startup_guard);
+
+        match (recovery_step(&job.status), physical) {
+            (Step::DisposeOld, Ok(PhysicalReplayOutcome::Disposed)) => {
+                self.index.media_cache.invalidate_media_read_cache().await;
+                if let Err(error) = self.publish_committed(job, &mut plan, true).await {
+                    return self.quarantine(job, error).await;
+                }
+                Ok(())
+            }
+            (Step::DisposeOld, Err(disposal_err)) => {
+                if let Err(pub_err) = self.publish_committed(job, &mut plan, false).await {
+                    warn!(error = %pub_err, id = %job.id, "Cannot publish committed archive item before quarantine");
+                }
+                self.quarantine(job, disposal_err).await
+            }
+            (Step::Reject, Ok(PhysicalReplayOutcome::Disposed)) => {
+                if let Err(error) = self
+                    .transition(
+                        job,
+                        "completed",
+                        JobPatch {
+                            operation_plan: Some(json(&plan)?),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    return self.quarantine(job, error).await;
+                }
+                Ok(())
+            }
+            (
+                _,
+                Ok(PhysicalReplayOutcome::Restored | PhysicalReplayOutcome::ReturnedToConfirmation),
+            ) => Ok(()),
+            (_, Ok(PhysicalReplayOutcome::Disposed)) => {
+                self.quarantine(job, conflict("Unexpected physical disposal step"))
+                    .await
+            }
+            (_, Err(error)) => self.quarantine(job, error).await,
         }
-        Ok(())
     }
 
     pub(super) async fn quarantine(&self, job: &ArchiveJobRow, error: AppError) -> AppResult<()> {
@@ -702,18 +776,25 @@ impl ArchiveService {
         .await
     }
 
-    async fn replay(&self, job: &ArchiveJobRow, plan: &mut Plan, lease: &Lease) -> AppResult<()> {
+    async fn replay_physical(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &mut Plan,
+        lease: &Lease,
+    ) -> AppResult<PhysicalReplayOutcome> {
         // Serialize with any pending catalog commit before authorizing mutation.
         self.transition(job, &job.status, JobPatch::default())
             .await?;
         let store = self.storage();
-        if job.status == "disposing_old" {
-            self.publish_wash(job, plan).await?;
-        }
         plan.validate(self, job, &store).await?;
         match recovery_step(&job.status) {
-            Step::RestoreSource => self.restore(job, plan, &store, lease).await,
-            Step::DisposeOld | Step::Reject => self.finish_disposal(job, plan, &store, lease).await,
+            Step::RestoreSource => {
+                self.restore(job, plan, &store, lease).await?;
+                Ok(PhysicalReplayOutcome::Restored)
+            }
+            Step::DisposeOld | Step::Reject => {
+                self.dispose_physical(job, plan, &store, lease).await
+            }
             _ => Err(conflict("Invalid recovery step")),
         }
     }
@@ -831,18 +912,37 @@ impl ArchiveService {
             current.target_entity_id = Some(target_entity_id);
             current.target_version_id = Some(target_version_id);
             current.committed_content_revision = Some(committed_content_revision);
-            if plan.version_id.is_none() {
-                self.publish(&current, &mut plan).await?;
-                cleanup(&plan, store, lease).await;
-                return Ok(());
-            }
             current.status = "disposing_old".into();
-            if let Err(error) = self.publish_wash(&current, &mut plan).await {
-                return self.quarantine(&current, error).await;
-            }
+            self.index.media_cache.invalidate_media_read_cache().await;
+
+            let disposal = self
+                .dispose_physical(&current, &mut plan, store, lease)
+                .await;
+            // Physical file disposal and empty staging cleanup are finished;
+            // release `PathProtection` and `deletion_locks` before scraping!
+            *active = None;
+            disposal?;
+            return self.publish_committed(&current, &mut plan, true).await;
         }
-        self.finish_disposal(&current, &mut plan, store, lease)
-            .await
+        let outcome = self
+            .dispose_physical(&current, &mut plan, store, lease)
+            .await;
+        *active = None;
+        match outcome? {
+            PhysicalReplayOutcome::ReturnedToConfirmation => Ok(()),
+            PhysicalReplayOutcome::Disposed => {
+                self.transition(
+                    &current,
+                    "completed",
+                    JobPatch {
+                        operation_plan: Some(json(&plan)?),
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+            PhysicalReplayOutcome::Restored => Err(conflict("Unexpected restore in rejection")),
+        }
     }
 
     async fn build_plan(
@@ -1044,38 +1144,7 @@ impl ArchiveService {
 
     pub(super) async fn reconcile_publication(&self, job: &ArchiveJobRow) -> AppResult<()> {
         let mut plan = from_job(job)?;
-        self.publish_wash(job, &mut plan).await
-    }
-
-    async fn publish_wash(&self, job: &ArchiveJobRow, plan: &mut Plan) -> AppResult<()> {
-        let revision = job
-            .committed_content_revision
-            .ok_or_else(|| conflict("No committed revision"))?;
-        if job.status != "disposing_old"
-            || plan.summary.is_none()
-            || plan.version_id != job.target_version_id
-            || plan
-                .expected_content_revision
-                .and_then(|v| v.checked_add(1))
-                != Some(revision)
-        {
-            return Err(conflict("Invalid wash publication checkpoint"));
-        }
-        match plan.published_revision {
-            Some(previous) if previous == revision => return Ok(()),
-            Some(_) => return Err(conflict("Unexpected published revision")),
-            None => {}
-        }
-        self.publish(job, plan).await
-    }
-
-    pub(super) async fn mark_published(
-        &self,
-        job: &ArchiveJobRow,
-        plan: &mut Plan,
-    ) -> AppResult<()> {
-        plan.published_revision = job.committed_content_revision;
-        self.save_plan(job, plan).await
+        self.publish_committed(job, &mut plan, false).await
     }
 
     async fn verify_commit(
@@ -1084,19 +1153,19 @@ impl ArchiveService {
         plan: &Plan,
         store: &Storage,
     ) -> AppResult<()> {
-        let id = plan
-            .version_id
-            .ok_or_else(|| conflict("No incumbent version"))?;
-        if job.target_version_id != Some(id) {
-            return Err(conflict("Catalog no longer matches committed wash"));
-        }
         let row = self.verified_committed_item(job).await?;
-        if plan
-            .expected_content_revision
-            .and_then(|r| r.checked_add(1))
-            != Some(row.content_revision)
-        {
-            return Err(conflict("Catalog no longer matches committed wash"));
+        if let Some(id) = plan.version_id {
+            if job.target_version_id != Some(id)
+                || plan.summary.is_none()
+                || plan
+                    .expected_content_revision
+                    .and_then(|r| r.checked_add(1))
+                    != Some(row.content_revision)
+            {
+                return Err(conflict("Catalog no longer matches committed wash"));
+            }
+        } else if plan.summary.is_some() || plan.expected_content_revision.is_some() {
+            return Err(conflict("Catalog no longer matches committed arrival"));
         }
         for f in plan.files.iter().filter(|f| !f.role.old()) {
             let dst = f
@@ -1173,33 +1242,13 @@ impl ArchiveService {
             .await
     }
 
-    async fn complete_disposal(
-        &self,
-        job: &ArchiveJobRow,
-        plan: &Plan,
-        store: &Storage,
-        lease: &Lease,
-    ) -> AppResult<()> {
-        self.transition(
-            job,
-            "completed",
-            JobPatch {
-                operation_plan: Some(json(plan)?),
-                ..Default::default()
-            },
-        )
-        .await?;
-        cleanup(plan, store, lease).await;
-        Ok(())
-    }
-
-    async fn finish_disposal(
+    async fn dispose_physical(
         &self,
         job: &ArchiveJobRow,
         plan: &mut Plan,
         store: &Storage,
         lease: &Lease,
-    ) -> AppResult<()> {
+    ) -> AppResult<PhysicalReplayOutcome> {
         let old = job.status == "disposing_old";
         if old {
             self.verify_commit(job, plan, store).await?;
@@ -1213,16 +1262,20 @@ impl ArchiveService {
             })
             .await?
             {
-                DisposalClassification::AlreadyComplete => {
-                    return self.complete_disposal(job, plan, store, lease).await;
+                DisposalClassification::AlreadyComplete { updated_done } => {
+                    if updated_done {
+                        self.save_plan(job, plan).await?;
+                    }
+                    cleanup(plan, store, lease).await;
+                    return Ok(PhysicalReplayOutcome::Disposed);
                 }
                 DisposalClassification::Pending { pending, disposed } => (pending, disposed),
             };
         for index in pending {
             if !old && let Err(error) = self.verify_rejection_evidence(job, plan, store).await {
-                return self
-                    .handle_rejection_winner_loss(job, plan, &disposed, store, lease, error)
-                    .await;
+                self.handle_rejection_winner_loss(job, plan, &disposed, store, lease, error)
+                    .await?;
+                return Ok(PhysicalReplayOutcome::ReturnedToConfirmation);
             }
             if is_path_referenced_elsewhere(&self.db, None, text(&plan.files[index].src_path)?)
                 .await?
@@ -1242,7 +1295,8 @@ impl ArchiveService {
             self.checkpoint(job, plan, index).await?;
             disposed.push(index);
         }
-        self.complete_disposal(job, plan, store, lease).await
+        cleanup(plan, store, lease).await;
+        Ok(PhysicalReplayOutcome::Disposed)
     }
 }
 
@@ -1515,7 +1569,10 @@ mod tests {
 
         let classified =
             classify_disposal_with(&mut plan, false, &store, |_| async { Ok(false) }).await?;
-        assert_eq!(classified, DisposalClassification::AlreadyComplete);
+        assert_eq!(
+            classified,
+            DisposalClassification::AlreadyComplete { updated_done: true }
+        );
         assert!(plan.files.iter().all(|f| f.done));
         Ok(())
     }

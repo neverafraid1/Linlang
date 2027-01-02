@@ -218,10 +218,53 @@ pub(super) fn playlist_response(
     }
 }
 
+fn caller_owned_hls_session(
+    state: &StreamState,
+    q: &StreamQuery,
+    auth: &AuthenticatedUser,
+    id: &str,
+) -> Option<(String, String)> {
+    let parsed = parse_media_id(id);
+    let source_version = q
+        .media_source_id
+        .as_deref()
+        .map(str::trim)
+        .and_then(|ms| ms.strip_prefix("mediasource_").or(Some(ms)))
+        .and_then(parse_media_id);
+    for candidate_id in [source_version, parsed, Some(0)].into_iter().flatten() {
+        if let Ok(playback) = hls_playback(q, auth, candidate_id)
+            && state.execution.owns_hls_session(
+                &playback.session_id,
+                auth.user_id,
+                &playback.device_id,
+            )
+        {
+            return Some((playback.session_id, playback.device_id));
+        }
+    }
+    None
+}
+
+async fn retire_owned_hls_on_denial(
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    owned_session: Option<(String, String)>,
+    status: StatusCode,
+) {
+    if let Some((session_id, device_id)) = owned_session
+        && matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN)
+    {
+        state
+            .execution
+            .retire_hls_output(&session_id, auth.user_id, &device_id)
+            .await;
+    }
+}
+
 pub(super) async fn hls_media_playlist(
     method: Method,
     State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    (Extension(auth), auth_epoch): AuthenticatedCaller,
     Path(id): Path<String>,
     Query(mut q): Query<StreamQuery>,
     headers: HeaderMap,
@@ -230,6 +273,7 @@ pub(super) async fn hls_media_playlist(
     if let Err(error) = validate_and_normalize_stream_query(&mut q) {
         return ApiError::from(error).into_response();
     }
+    let owned_session = caller_owned_hls_session(&state, &q, &auth, &id);
     let media_source_id = normalized_media_source_id(&q);
     let user_id_str = auth.user_id.to_string();
     let peer = connect_info.as_ref().map(|Extension(info)| info);
@@ -238,6 +282,7 @@ pub(super) async fn hls_media_playlist(
         match try_prepare_reusable_hls(
             &state,
             &auth,
+            auth_epoch,
             &q,
             parsed_id,
             &media_source_id,
@@ -248,7 +293,11 @@ pub(super) async fn hls_media_playlist(
         )
         .await
         {
-            Err(response) => return *response,
+            Err(response) => {
+                let status = response.status();
+                retire_owned_hls_on_denial(&state, &auth, owned_session, status).await;
+                return *response;
+            }
             Ok(None) => {}
             Ok(Some(ReusedPlaylist::Head(path))) => {
                 return hls_playlist_head_ok_response(
@@ -274,10 +323,11 @@ pub(super) async fn hls_media_playlist(
         }
     }
 
-    start_or_preview_hls_playlist(
+    let response = start_or_preview_hls_playlist(
         method,
         &state,
         &auth,
+        auth_epoch,
         &id,
         q,
         media_source_id,
@@ -285,7 +335,10 @@ pub(super) async fn hls_media_playlist(
         peer,
         fallback_target,
     )
-    .await
+    .await;
+    let status = response.status();
+    retire_owned_hls_on_denial(&state, &auth, owned_session, status).await;
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,6 +346,7 @@ async fn start_or_preview_hls_playlist(
     method: Method,
     state: &StreamState,
     auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     id: &str,
     mut q: StreamQuery,
     media_source_id: Option<String>,
@@ -380,10 +434,23 @@ async fn start_or_preview_hls_playlist(
         catalog_epoch,
     };
 
+    let session_id_for_recheck = target.session_id.clone();
+    let device_id_for_recheck = target.device_id.clone();
     let result = state
         .execution
         .playlist(target, prepared.params, request_meta, fallback_target)
         .await;
+    if let Err(response) = revalidate_stream_auth_epoch(state, auth, auth_epoch).await {
+        state
+            .execution
+            .retire_hls_output(
+                &session_id_for_recheck,
+                auth.user_id,
+                &device_id_for_recheck,
+            )
+            .await;
+        return response;
+    }
     playback_response(
         permit,
         playlist_response(

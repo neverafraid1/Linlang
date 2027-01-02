@@ -629,12 +629,13 @@ impl ArtworkRefresh<'_> {
             if !accepted_types.contains(&image.image_type) {
                 continue;
             }
-            save_published_copy(
+            save_published_copy_verified(
                 session,
                 &image.image_type,
                 image.image_index,
                 Path::new(&image.path),
                 &image.format,
+                Some((self.observed.entity_id, image.tag.as_str())),
             )
             .await?;
         }
@@ -833,12 +834,28 @@ async fn save_published_copy(
     path: &Path,
     format: &str,
 ) -> anyhow::Result<()> {
+    save_published_copy_verified(session, kind, index, path, format, None).await
+}
+
+async fn save_published_copy_verified(
+    session: &ScrapeSession<'_>,
+    kind: &str,
+    index: i32,
+    path: &Path,
+    format: &str,
+    expected_entity_slot_tag: Option<(i64, &str)>,
+) -> anyhow::Result<()> {
     if session.options.save_artwork_into_media_folders {
-        save_local_artwork_copy(session, kind, index, path, format)
-            .await
-            .map_err(|error| {
-                error.context(format!("Cannot save {kind} artwork beside the media"))
-            })?;
+        save_local_artwork_copy_verified(
+            session,
+            kind,
+            index,
+            path,
+            format,
+            expected_entity_slot_tag,
+        )
+        .await
+        .map_err(|error| error.context(format!("Cannot save {kind} artwork beside the media")))?;
     }
     Ok(())
 }

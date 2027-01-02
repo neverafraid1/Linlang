@@ -187,10 +187,19 @@ struct AdmissionState {
     critical_closed: bool,
 }
 
+type QuiesceHook = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
+
+#[derive(Default)]
+struct RestoreQuiesceHooks {
+    before_lease_drain: Option<QuiesceHook>,
+    after_jobs_drained: Option<QuiesceHook>,
+}
+
 /// The phase lock only covers admission. Receiver lifetime covers the actual
 /// work, including off-thread I/O and dedicated (non-pool) PG connections.
 pub struct MaintenanceAdmission {
     state: std::sync::Mutex<AdmissionState>,
+    quiesce_hooks: std::sync::Mutex<RestoreQuiesceHooks>,
     leases: watch::Sender<()>,
     ordinary_jobs: ActiveJobTracker,
     stop: watch::Sender<bool>,
@@ -202,6 +211,7 @@ impl Default for MaintenanceAdmission {
     fn default() -> Self {
         Self {
             state: Default::default(),
+            quiesce_hooks: Default::default(),
             leases: watch::channel(()).0,
             ordinary_jobs: ActiveJobTracker::default(),
             stop: watch::channel(false).0,
@@ -336,9 +346,44 @@ impl MaintenanceAdmission {
         }
     }
 
+    /// Register server-level quiesce hooks executed once when entering restore
+    /// maintenance:
+    /// - `before_lease_drain`: stops independent schedulers, upgraded WebSockets,
+    ///   and active FFmpeg child processes before waiting for request/worker leases;
+    /// - `after_jobs_drained`: flushes in-memory batch consumers to PostgreSQL
+    ///   before closing `PgPool` and creating the rollback dump.
+    pub fn install_restore_quiesce_hooks<Pre, PreFut, Post, PostFut>(
+        &self,
+        before_lease_drain: Pre,
+        after_jobs_drained: Post,
+    ) where
+        Pre: FnOnce() -> PreFut + Send + 'static,
+        PreFut: Future<Output = bool> + Send + 'static,
+        Post: FnOnce() -> PostFut + Send + 'static,
+        PostFut: Future<Output = bool> + Send + 'static,
+    {
+        let mut hooks = self.quiesce_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.before_lease_drain = Some(Box::new(move || Box::pin(before_lease_drain())));
+        hooks.after_jobs_drained = Some(Box::new(move || Box::pin(after_jobs_drained())));
+    }
+
+    fn take_quiesce_hooks(&self) -> RestoreQuiesceHooks {
+        let mut hooks = self.quiesce_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *hooks)
+    }
+
     /// All fallible preflight work precedes this one-way transition. Workers
     /// must never restart with stale state after the pool has been closed.
+    #[cfg(test)]
     pub(crate) async fn quiesce(&self) -> crate::AppResult<()> {
+        self.quiesce_with(async {}, async {}).await
+    }
+
+    pub(crate) async fn quiesce_with(
+        &self,
+        extra_before_lease_drain: impl Future<Output = ()>,
+        extra_after_jobs_drained: impl Future<Output = ()>,
+    ) -> crate::AppResult<()> {
         {
             let mut state = self.state();
             if state.phase != AdmissionPhase::Open {
@@ -348,7 +393,21 @@ impl MaintenanceAdmission {
             }
             state.phase = AdmissionPhase::Quiescing;
         }
+        let hooks = self.take_quiesce_hooks();
         self.stop_workers();
+        let pre_ok = match hooks.before_lease_drain {
+            Some(pre) => {
+                let (ok, ()) = tokio::join!(pre(), extra_before_lease_drain);
+                ok
+            }
+            None => {
+                extra_before_lease_drain.await;
+                true
+            }
+        };
+        if !pre_ok {
+            self.failed.store(true, Ordering::Release);
+        }
         self.drain_critical_exchanges().await;
         self.drain_leases().await;
         // Claim producers have now stopped and handed off their final runs.
@@ -362,6 +421,19 @@ impl MaintenanceAdmission {
                 active = self.ordinary_jobs.active_count(),
                 "Waiting for pre-restore jobs"
             );
+        }
+        let post_ok = match hooks.after_jobs_drained {
+            Some(post) => {
+                let (ok, ()) = tokio::join!(post(), extra_after_jobs_drained);
+                ok
+            }
+            None => {
+                extra_after_jobs_drained.await;
+                true
+            }
+        };
+        if !post_ok {
+            self.failed.store(true, Ordering::Release);
         }
         if self.failed.load(Ordering::Acquire) {
             // The pool and live files are untouched. Workers cannot be resumed,

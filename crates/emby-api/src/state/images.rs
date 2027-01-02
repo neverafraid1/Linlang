@@ -8,6 +8,7 @@ pub(crate) struct ImageState {
     image_target_cache: Arc<ImageTargetCache>,
     missing_image_target_cache: Arc<ImageTargetCache>,
     inflight_renders: Arc<DashMap<String, Arc<InflightRenderJob>>>,
+    inflight_render_state_tx: watch::Sender<u64>,
     inflight_render_owner_semaphore: Arc<tokio::sync::Semaphore>,
     image_header_probe_semaphore: Arc<tokio::sync::Semaphore>,
     rendered_image_disk_write_semaphore: Arc<tokio::sync::Semaphore>,
@@ -34,6 +35,7 @@ impl ImageState {
                 MISSING_IMAGE_TARGET_CACHE_TTL,
             )),
             inflight_renders: Arc::new(DashMap::new()),
+            inflight_render_state_tx: watch::channel(0).0,
             inflight_render_owner_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 MAX_INFLIGHT_RENDERS,
             )),
@@ -457,19 +459,25 @@ struct InflightJobState {
     persist_to_disk: bool,
 }
 
+fn bump_inflight_generation(state_tx: &watch::Sender<u64>) {
+    state_tx.send_modify(|generation| *generation = generation.wrapping_add(1));
+}
+
 pub(crate) struct InflightRenderJob {
     state: StdMutex<InflightJobState>,
+    state_tx: watch::Sender<u64>,
     cancel_notify: tokio::sync::Notify,
     result_tx: watch::Sender<Option<Result<CachedRenderedImage, SharedRenderError>>>,
 }
 
 impl InflightRenderJob {
-    fn new(persist_to_disk: bool) -> Self {
+    fn new(persist_to_disk: bool, state_tx: watch::Sender<u64>) -> Self {
         Self {
             state: StdMutex::new(InflightJobState {
                 phase: InflightPhase::Queued { waiters: 1 },
                 persist_to_disk,
             }),
+            state_tx,
             cancel_notify: tokio::sync::Notify::new(),
             result_tx: watch::channel(None).0,
         }
@@ -506,11 +514,14 @@ impl InflightRenderJob {
     }
 
     pub(crate) fn begin_running(&self) -> bool {
-        let mut state = lock_unpoisoned(&self.state);
-        if !matches!(state.phase, InflightPhase::Queued { .. }) {
-            return false;
+        {
+            let mut state = lock_unpoisoned(&self.state);
+            if !matches!(state.phase, InflightPhase::Queued { .. }) {
+                return false;
+            }
+            state.phase = InflightPhase::Running;
         }
-        state.phase = InflightPhase::Running;
+        bump_inflight_generation(&self.state_tx);
         true
     }
 
@@ -557,20 +568,25 @@ pub(crate) struct InflightWaiterGuard {
 
 impl Drop for InflightWaiterGuard {
     fn drop(&mut self) {
-        {
+        let cancelled_all = {
             let mut state = lock_unpoisoned(&self.job.state);
             let InflightPhase::Queued { waiters } = &mut state.phase else {
                 return;
             };
             *waiters -= 1;
-            if *waiters != 0 {
-                return;
+            if *waiters == 0 {
+                state.phase = InflightPhase::CancelledBeforeStart;
+                true
+            } else {
+                false
             }
-            state.phase = InflightPhase::CancelledBeforeStart;
+        };
+        if cancelled_all {
+            self.map
+                .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.job));
+            self.job.cancel_notify.notify_waiters();
         }
-        self.map
-            .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.job));
-        self.job.cancel_notify.notify_waiters();
+        bump_inflight_generation(&self.job.state_tx);
     }
 }
 
@@ -586,15 +602,18 @@ impl Drop for InflightEntryGuard {
     fn drop(&mut self) {
         self.map
             .remove_if(&self.key, |_, existing| Arc::ptr_eq(existing, &self.job));
-        let mut state = lock_unpoisoned(&self.job.state);
-        if matches!(
-            state.phase,
-            InflightPhase::Queued { .. } | InflightPhase::Running
-        ) {
-            state.phase = InflightPhase::Failed;
-            let error = SharedRenderError::Failed("Image render task aborted".into());
-            self.job.result_tx.send_replace(Some(Err(error)));
+        {
+            let mut state = lock_unpoisoned(&self.job.state);
+            if matches!(
+                state.phase,
+                InflightPhase::Queued { .. } | InflightPhase::Running
+            ) {
+                state.phase = InflightPhase::Failed;
+                let error = SharedRenderError::Failed("Image render task aborted".into());
+                self.job.result_tx.send_replace(Some(Err(error)));
+            }
         }
+        bump_inflight_generation(&self.job.state_tx);
     }
 }
 
@@ -617,7 +636,8 @@ impl InflightRenderJoin {
         key: String,
     ) -> Self {
         let owners = Arc::new(tokio::sync::Semaphore::new(1));
-        let Ok(join) = Self::join_or_start_bounded(map, &owners, key, true) else {
+        let state_tx = watch::channel(0).0;
+        let Ok(join) = Self::join_or_start_bounded(map, &owners, &state_tx, key, true) else {
             unreachable!("fresh single-permit semaphore cannot be exhausted");
         };
         join
@@ -626,6 +646,7 @@ impl InflightRenderJoin {
     pub(super) fn join_or_start_bounded(
         map: &Arc<DashMap<String, Arc<InflightRenderJob>>>,
         owners: &Arc<tokio::sync::Semaphore>,
+        state_tx: &watch::Sender<u64>,
         key: String,
         allow_disk_write: bool,
     ) -> Result<Self, SharedRenderError> {
@@ -638,7 +659,7 @@ impl InflightRenderJoin {
                             "Too many concurrent image renders".into(),
                         ));
                     };
-                    let job = Arc::new(InflightRenderJob::new(allow_disk_write));
+                    let job = Arc::new(InflightRenderJob::new(allow_disk_write, state_tx.clone()));
                     vacant.insert(Arc::clone(&job));
                     let entry = InflightEntryGuard {
                         key: key.clone(),
@@ -661,6 +682,7 @@ impl InflightRenderJoin {
             job: Arc::clone(&job),
             map: Arc::clone(map),
         };
+        bump_inflight_generation(state_tx);
         Ok(match entry {
             Some(entry) => Self::Leader { job, waiter, entry },
             None => Self::Follower { job, waiter },
@@ -842,9 +864,27 @@ impl ArtworkRoutes {
         InflightRenderJoin::join_or_start_bounded(
             &self.images.inflight_renders,
             &self.images.inflight_render_owner_semaphore,
+            &self.images.inflight_render_state_tx,
             canonical_key,
             allow_disk_write,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_inflight_render_state(&self) -> watch::Receiver<u64> {
+        self.images.inflight_render_state_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_inflight_queued_waiters(
+        &self,
+        key: &str,
+        expected: Option<usize>,
+    ) {
+        let mut rx = self.subscribe_inflight_render_state();
+        let _ = rx
+            .wait_for(|_| self.inflight_render_queued_waiters(key) == expected)
+            .await;
     }
 
     #[cfg(test)]

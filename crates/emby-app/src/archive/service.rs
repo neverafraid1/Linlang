@@ -7,6 +7,7 @@ use crate::{
     indexing::IndexingService,
     runtime::{JobRuntime, LibraryEvents, ResourceBudget, RuntimeConfigStore, ServiceFactory},
 };
+use chrono::{DateTime, Utc};
 use emby_core::library_options::physical_library_roots;
 use emby_db::{
     PgPool,
@@ -19,18 +20,22 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use subtle::ConstantTimeEq;
 use template::{RenderedPath, TemplateContext};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use uuid::Uuid;
 
 pub(crate) struct ArchiveRuntime {
     pub(super) changes: Mutex<Option<mpsc::Receiver<emby_clouddrive::CloudFsChange>>>,
     pub(super) reload: Notify,
+    pub(super) observe_wake: Notify,
     pub(super) wake: Notify,
+    pub(super) deferred_wake: Notify,
     pub(super) retention: Notify,
+    pub(super) progress_tx: watch::Sender<u64>,
+    transcode_manager: OnceLock<Arc<emby_media::transcode::TranscodeManager>>,
     // Source ownership is a cross-task invariant, including simultaneous creates.
     edits: Semaphore,
 }
@@ -39,10 +44,31 @@ impl ArchiveRuntime {
         Self {
             changes: Mutex::new(Some(rx)),
             reload: Notify::new(),
+            observe_wake: Notify::new(),
             wake: Notify::new(),
+            deferred_wake: Notify::new(),
             retention: Notify::new(),
+            progress_tx: watch::channel(0_u64).0,
+            transcode_manager: OnceLock::new(),
             edits: Semaphore::new(1),
         }
+    }
+
+    pub(crate) fn attach_transcode_manager(
+        &self,
+        tm: Arc<emby_media::transcode::TranscodeManager>,
+    ) {
+        let _ = self.transcode_manager.set(tm);
+    }
+
+    pub(crate) fn transcode_manager(
+        &self,
+    ) -> Option<&Arc<emby_media::transcode::TranscodeManager>> {
+        self.transcode_manager.get()
+    }
+
+    pub(super) fn bump_progress(&self) {
+        self.progress_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -55,6 +81,7 @@ pub struct ArchiveService {
     pub(super) db: PgPool,
     pub(super) runtime: Arc<ArchiveRuntime>,
     pub(super) playback: Arc<emby_playback::PlaybackRuntime>,
+    pub(super) streams: crate::streaming::StreamSlots,
     pub(super) index: IndexingService,
     pub(super) budget: ResourceBudget,
     pub(super) jobs: JobRuntime,
@@ -73,6 +100,7 @@ impl ServiceFactory {
             db: self.db.clone(),
             runtime: self.archive.clone(),
             playback: self.playback.clone(),
+            streams: self.session_cache.streams.clone(),
             index: self.indexer(),
             budget: self.budget.clone(),
             jobs: self.jobs.clone(),
@@ -183,6 +211,8 @@ fn paths_lexically_overlap(a: &Path, b: &Path) -> bool {
 
 pub(super) struct Task {
     pub id: Uuid,
+    pub enabled: bool,
+    pub updated_at: DateTime<Utc>,
     pub source_path: PathBuf,
     pub default_library_id: i64,
     pub default_dest_root: String,
@@ -195,6 +225,11 @@ pub(super) struct Task {
     pub wash: ArchiveWashConfig,
 }
 impl Task {
+    pub fn from_row(row: &ArchiveTaskRow) -> AppResult<Self> {
+        let mut task = Self::decode(row.id, &row.config)?;
+        task.updated_at = row.updated_at;
+        Ok(task)
+    }
     pub fn decode(id: Uuid, config: &ArchiveTaskConfig) -> AppResult<Self> {
         let filter =
             ArchiveFilterConfig::parse_persisted_value(&config.filter_config).map_err(invalid)?;
@@ -224,6 +259,8 @@ impl Task {
         .map_err(invalid)?;
         Ok(Self {
             id,
+            enabled: config.enabled,
+            updated_at: DateTime::<Utc>::UNIX_EPOCH,
             source_path: PathBuf::from(&config.source_path),
             default_library_id: config.default_library_id,
             default_dest_root: config.default_dest_root.clone(),
@@ -385,6 +422,18 @@ impl ArchiveService {
     pub fn import_symedia(&self, input: &SymediaImportInput) -> AppResult<SymediaImportReport> {
         import_sy::import_symedia_rules(input).map_err(invalid)
     }
+    pub fn attach_transcode_manager(&self, tm: Arc<emby_media::transcode::TranscodeManager>) {
+        self.runtime.attach_transcode_manager(tm);
+    }
+
+    pub fn notify_observations_changed(&self) {
+        self.runtime.observe_wake.notify_one();
+    }
+
+    pub fn subscribe_progress(&self) -> watch::Receiver<u64> {
+        self.runtime.progress_tx.subscribe()
+    }
+
     /// Daily maintenance coalesces a request. Only the archive writer mutates files.
     pub(crate) fn schedule_retention(&self) {
         self.runtime.retention.notify_one();
@@ -404,7 +453,7 @@ impl ArchiveService {
     }
     pub(super) async fn task(&self, id: Uuid) -> AppResult<Task> {
         let row = found(db::get_task(&self.db, id).await?, id)?;
-        Task::decode(id, &row.config)
+        Task::from_row(&row)
     }
     pub async fn get_task(&self, id: Uuid) -> AppResult<ArchiveTaskRow> {
         let row = found(db::get_task(&self.db, id).await?, id)?;
@@ -448,6 +497,12 @@ impl ArchiveService {
             .await
             .map_err(edit_error)?;
         self.runtime.reload.notify_one();
+        if row.config.enabled {
+            self.runtime.observe_wake.notify_one();
+            self.runtime.wake.notify_one();
+            self.runtime.deferred_wake.notify_one();
+        }
+        self.runtime.bump_progress();
         Ok(row)
     }
     /// None keeps the credential. An explicitly empty value revokes it.
@@ -471,11 +526,18 @@ impl ArchiveService {
             id,
         )?;
         self.runtime.reload.notify_one();
+        if row.config.enabled {
+            self.runtime.observe_wake.notify_one();
+            self.runtime.wake.notify_one();
+            self.runtime.deferred_wake.notify_one();
+        }
+        self.runtime.bump_progress();
         Ok(row)
     }
     pub async fn delete_task(&self, id: Uuid) -> AppResult<bool> {
         let deleted = db::delete_task(&self.db, id).await.map_err(edit_error)?;
         self.runtime.reload.notify_one();
+        self.runtime.bump_progress();
         Ok(deleted)
     }
 
@@ -695,7 +757,7 @@ impl ArchiveService {
             record.task.config.enabled,
             rel_paths,
         )?;
-        let task = Task::decode(task_id, &record.task.config)?;
+        let task = Task::from_row(&record.task)?;
         self.discover(
             &task,
             rel_paths,
@@ -710,6 +772,9 @@ impl ArchiveService {
     pub async fn trigger_manual_run(&self, task_id: Uuid) -> AppResult<u64> {
         let _lease = self.jobs.maintenance.admit()?;
         let task = self.task(task_id).await?;
+        if !task.enabled {
+            return Err(conflict("Archive task disabled"));
+        }
         let count = self
             .discover(
                 &task,
@@ -774,6 +839,9 @@ impl ArchiveService {
         let task = self
             .task(job.task_id.ok_or_else(|| conflict("Missing task"))?)
             .await?;
+        if !task.enabled {
+            return Err(conflict("Archive task disabled"));
+        }
         let path = Path::new(&job.source_path);
         task.relative(path)?;
         self.storage().verify(path, &job.source_fingerprint).await?;
@@ -795,7 +863,7 @@ impl ArchiveService {
         self.runtime.wake.notify_one();
         Ok(())
     }
-    pub(super) async fn transition(
+    pub(super) async fn transition_without_notify(
         &self,
         job: &ArchiveJobRow,
         next: &str,
@@ -807,6 +875,20 @@ impl ArchiveService {
         if !db::transition_job_cas(&self.db, job.id, owner, &job.status, next, patch).await? {
             return Err(conflict("Archive state or owner changed"));
         }
+        if next == "deferred_in_use" {
+            self.runtime.deferred_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn transition(
+        &self,
+        job: &ArchiveJobRow,
+        next: &str,
+        patch: db::JobPatch,
+    ) -> AppResult<()> {
+        self.transition_without_notify(job, next, patch).await?;
+        self.runtime.bump_progress();
         Ok(())
     }
 }

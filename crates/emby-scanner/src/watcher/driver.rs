@@ -122,6 +122,34 @@ pub async fn run_debounce_loop_with_protection(
     .await;
 }
 
+fn normalize_raw_event(mut event: FsEvent) -> Option<WatcherEvent> {
+    let to_is_temp = crate::is_linlang_atomic_temp_path(&event.path);
+    match &mut event.kind {
+        FsEventKind::Renamed { from } => {
+            let from_is_temp = crate::is_linlang_atomic_temp_path(from);
+            match (from_is_temp, to_is_temp) {
+                (true, true) => return None,
+                (true, false) => event.kind = FsEventKind::Modified,
+                (false, true) => {
+                    event.path = std::mem::take(from);
+                    event.kind = FsEventKind::Deleted;
+                }
+                (false, false) => {}
+            }
+        }
+        FsEventKind::ManualRefresh | FsEventKind::ManualDirectoryRefresh => {}
+        FsEventKind::Created | FsEventKind::Modified | FsEventKind::Deleted => {
+            if to_is_temp {
+                return None;
+            }
+        }
+    }
+    let verify_self_write = super::events::is_self_write_candidate(&event.path, &event.kind);
+    let mut watcher_event = WatcherEvent::from(event);
+    watcher_event.verify_self_write = verify_self_write;
+    Some(watcher_event)
+}
+
 async fn should_drop_self_write(event: &WatcherEvent, state: &DebounceState, now: Instant) -> bool {
     if !event.verify_self_write || state.paired_rename(event, now).is_some() {
         return false;
@@ -152,7 +180,14 @@ async fn run_debounce_loop_core<Flush, FlushFut>(
                 watcher_rx.close();
             }
             event = raw_rx.recv(), if raw_open => match event {
-                Some(event) => state.push(event.into(), Instant::now()),
+                Some(event) => {
+                    if let Some(watcher_event) = normalize_raw_event(event) {
+                        let now = Instant::now();
+                        if !should_drop_self_write(&watcher_event, &state, now).await {
+                            state.push(watcher_event, Instant::now());
+                        }
+                    }
+                }
                 None => raw_open = false,
             },
             event = watcher_rx.recv(), if watcher_open => match event {

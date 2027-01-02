@@ -5,9 +5,10 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::Utc;
+use tokio::time::Instant;
 
 use crate::{
     client::CloudDriveClient,
@@ -26,6 +27,7 @@ pub const NEXT_FILE_THRESHOLD: f64 = 0.90;
 /// Client-direct opt-out TTL (matches official plugin).
 pub const DIRECT_TTL: Duration = Duration::from_secs(12 * 3600);
 pub const STALE_SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
+const INTERRUPTED_SWEEP_RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_RECENT_ENTRIES: usize = 20;
 const MAX_RECENT_ENTRY_BYTES: usize = 512;
 pub const MAX_DIRECT_PATH_BYTES: usize = 4096;
@@ -281,6 +283,7 @@ struct ActivePlaybackInstance {
     canon_server_path: String,
     cloud_path: Option<String>,
     last_seen: Instant,
+    retry_sweep_after: Option<Instant>,
     last_used_seq: u64,
     resolution: AttemptBudget,
     next_hint: AttemptBudget,
@@ -288,7 +291,15 @@ struct ActivePlaybackInstance {
 
 impl ActivePlaybackInstance {
     fn expired_at(&self, at: Instant) -> bool {
-        at.saturating_duration_since(self.last_seen) > STALE_SESSION_TTL
+        at.saturating_duration_since(self.last_seen) >= STALE_SESSION_TTL
+    }
+
+    fn next_sweep_deadline(&self) -> Instant {
+        let expiry = self.last_seen + STALE_SESSION_TTL;
+        match self.retry_sweep_after {
+            Some(retry_at) if retry_at > expiry => retry_at,
+            _ => expiry,
+        }
     }
 }
 
@@ -379,7 +390,26 @@ impl PrefetchState {
 
     fn sweep_direct(&mut self, now: Instant) {
         self.direct
-            .retain(|_, entry| now.saturating_duration_since(entry.registered_at) <= DIRECT_TTL);
+            .retain(|_, entry| now.saturating_duration_since(entry.registered_at) < DIRECT_TTL);
+    }
+
+    fn next_stale_deadline(&self) -> Option<Instant> {
+        let inst_min = self
+            .instances
+            .values()
+            .map(ActivePlaybackInstance::next_sweep_deadline)
+            .min();
+        let direct_min = self
+            .direct
+            .values()
+            .map(|entry| entry.registered_at + DIRECT_TTL)
+            .min();
+        match (inst_min, direct_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn is_direct(&mut self, auth_session_id: &str, canon_path: &str, now: Instant) -> bool {
@@ -387,7 +417,7 @@ impl PrefetchState {
         let Some(entry) = self.direct.get(&key).copied() else {
             return false;
         };
-        if now.saturating_duration_since(entry.registered_at) > DIRECT_TTL {
+        if now.saturating_duration_since(entry.registered_at) >= DIRECT_TTL {
             self.direct.remove(&key);
             return false;
         }
@@ -504,6 +534,7 @@ impl PrefetchState {
             && instance.canon_server_path == canon_path
         {
             instance.last_seen = now;
+            instance.retry_sweep_after = None;
             instance.last_used_seq = seq;
         }
     }
@@ -521,6 +552,7 @@ impl PrefetchState {
             && instance.canon_server_path == canon_path
         {
             instance.last_seen = now;
+            instance.retry_sweep_after = None;
             instance.last_used_seq = seq;
             return Vec::new();
         }
@@ -543,6 +575,7 @@ impl PrefetchState {
                 canon_server_path: canon_path.to_owned(),
                 cloud_path: None,
                 last_seen: now,
+                retry_sweep_after: None,
                 last_used_seq: seq,
                 resolution: AttemptBudget::Ready(MAX_PREFETCH_ATTEMPTS),
                 next_hint: AttemptBudget::Ready(MAX_PREFETCH_ATTEMPTS),
@@ -678,6 +711,7 @@ impl PrefetchState {
                 return true;
             }
             if let Some(path) = &instance.cloud_path {
+                instance.retry_sweep_after = Some(now + INTERRUPTED_SWEEP_RETRY_DELAY);
                 paths.insert(path.clone());
                 true
             } else {
@@ -705,6 +739,9 @@ pub struct PlaybackPrefetchService {
     state: Mutex<PrefetchState>,
     path_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     rpc_semaphore: Arc<tokio::sync::Semaphore>,
+    activity_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    state_notify: tokio::sync::Notify,
 }
 
 impl Default for PlaybackPrefetchService {
@@ -718,12 +755,63 @@ impl PlaybackPrefetchService {
         Self::with_rpc_concurrency(MAX_CONCURRENT_PREFETCH_RPCS)
     }
 
+    pub(crate) fn with_activity_notify(activity_notify: Arc<tokio::sync::Notify>) -> Self {
+        Self::with_rpc_concurrency_and_notify(MAX_CONCURRENT_PREFETCH_RPCS, activity_notify)
+    }
+
     pub(crate) fn with_rpc_concurrency(max_concurrent_rpcs: usize) -> Self {
+        Self::with_rpc_concurrency_and_notify(
+            max_concurrent_rpcs,
+            Arc::new(tokio::sync::Notify::new()),
+        )
+    }
+
+    pub(crate) fn with_rpc_concurrency_and_notify(
+        max_concurrent_rpcs: usize,
+        activity_notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
         Self {
             state: Mutex::default(),
             path_locks: Mutex::default(),
             rpc_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_rpcs)),
+            activity_notify,
+            #[cfg(test)]
+            state_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Returns an event handle notified whenever `instances` or `direct` gains
+    /// a new entry from empty (or an earlier stale deadline), or when the
+    /// owning [`crate::CloudDriveService`] is reconfigured.
+    pub fn prefetch_activity_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.activity_notify)
+    }
+
+    /// Returns the earliest `tokio::time::Instant` at which any active
+    /// `instances` or `direct` entry expires, or `None` when both are empty.
+    pub fn next_stale_prefetch_deadline(&self) -> Option<Instant> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next_stale_deadline()
+    }
+
+    #[cfg(test)]
+    async fn wait_for_state(&self, timeout: Duration, predicate: impl Fn(&PrefetchState) -> bool) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.state_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if predicate(&guard) {
+                        return;
+                    }
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for PlaybackPrefetchService state");
     }
 
     pub(crate) fn try_acquire_rpc_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -797,24 +885,35 @@ impl PlaybackPrefetchService {
             return Err("Path exceeds maximum allowed length.");
         }
 
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (auth_session_id.to_string(), canon.clone());
-        if !direct {
-            guard.direct.remove(&key);
-            guard.record(format!("direct off {canon}"));
-            return Ok(Vec::new());
-        }
+        let (released, should_notify) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (auth_session_id.to_string(), canon.clone());
+            if !direct {
+                guard.direct.remove(&key);
+                guard.record(format!("direct off {canon}"));
+                return Ok(Vec::new());
+            }
 
-        let now = Instant::now();
-        guard.insert_direct_bounded(
-            auth_session_id,
-            canon.clone(),
-            now,
-            MAX_DIRECT_ENTRIES_PER_SESSION,
-            MAX_DIRECT_ENTRIES_GLOBAL,
-        );
-        guard.record(format!("direct {canon}"));
-        Ok(guard.release_session_instances(auth_session_id, Some(&canon)))
+            let prev_deadline = guard.next_stale_deadline();
+            let now = Instant::now();
+            guard.insert_direct_bounded(
+                auth_session_id,
+                canon.clone(),
+                now,
+                MAX_DIRECT_ENTRIES_PER_SESSION,
+                MAX_DIRECT_ENTRIES_GLOBAL,
+            );
+            guard.record(format!("direct {canon}"));
+            let released = guard.release_session_instances(auth_session_id, Some(&canon));
+            let should_notify = guard
+                .next_stale_deadline()
+                .is_some_and(|next| prev_deadline.is_none_or(|prev| next < prev));
+            (released, should_notify)
+        };
+        if should_notify {
+            self.activity_notify.notify_waiters();
+        }
+        Ok(released)
     }
 
     /// Synchronously register a playback start before spawning any async RPC,
@@ -837,25 +936,42 @@ impl PlaybackPrefetchService {
             return None;
         }
 
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if guard.is_direct(&key.auth_session_id, &canon, now) {
-            guard.direct_skips += 1;
-            guard.record(format!("skip start (client-direct) {canon}"));
-            return None;
+        let (token, should_notify) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if guard.is_direct(&key.auth_session_id, &canon, now) {
+                guard.direct_skips += 1;
+                guard.record(format!("skip start (client-direct) {canon}"));
+                return None;
+            }
+            let prev_deadline = guard.next_stale_deadline();
+            let released_clouds = guard.touch_instance(&key, &canon, now);
+            let should_notify = guard
+                .next_stale_deadline()
+                .is_some_and(|next| prev_deadline.is_none_or(|prev| next < prev));
+            let instance = guard.instances.get_mut(&key)?;
+            if !instance.resolution.begin() {
+                drop(guard);
+                if should_notify {
+                    self.activity_notify.notify_waiters();
+                }
+                return None;
+            }
+            let generation = instance.generation;
+            (
+                StartedPlaybackToken {
+                    key,
+                    canon_path: canon,
+                    generation,
+                    released_clouds,
+                },
+                should_notify,
+            )
+        };
+        if should_notify {
+            self.activity_notify.notify_waiters();
         }
-        let released_clouds = guard.touch_instance(&key, &canon, now);
-        let instance = guard.instances.get_mut(&key)?;
-        if !instance.resolution.begin() {
-            return None;
-        }
-        let generation = instance.generation;
-        Some(StartedPlaybackToken {
-            key,
-            canon_path: canon,
-            generation,
-            released_clouds,
-        })
+        Some(token)
     }
 
     // Playing and progress-only clients share the same resolve and attachment
@@ -876,24 +992,32 @@ impl PlaybackPrefetchService {
             return None;
         }
         let resolved = client.resolve_file(path).await;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = guard.next_instance_seq();
-        let inst = guard.current_instance_mut(key, generation)?;
-        inst.resolution.finish(resolved.as_ref().err());
-        match resolved {
-            Ok((cloud_path, size)) => {
-                inst.cloud_path = Some(cloud_path.clone());
-                inst.last_seen = Instant::now();
-                inst.last_used_seq = seq;
-                Some((cloud_path, size))
+        let outcome = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = guard.next_instance_seq();
+            let inst = guard.current_instance_mut(key, generation)?;
+            inst.resolution.finish(resolved.as_ref().err());
+            match resolved {
+                Ok((cloud_path, size)) => {
+                    inst.cloud_path = Some(cloud_path.clone());
+                    inst.last_seen = Instant::now();
+                    inst.retry_sweep_after = None;
+                    inst.last_used_seq = seq;
+                    Some((cloud_path, size))
+                }
+                Err(error) => {
+                    // Keep the instance (and exhausted budget) until Stop, a path
+                    // switch, config reload or inactivity retires it.
+                    guard.last_error = Some(format!("resolve playback path: {error}"));
+                    None
+                }
             }
-            Err(error) => {
-                // Keep the instance (and exhausted budget) until Stop, a path
-                // switch, config reload or inactivity retires it.
-                guard.last_error = Some(format!("resolve playback path: {error}"));
-                None
-            }
+        };
+        #[cfg(test)]
+        if outcome.is_some() {
+            self.state_notify.notify_waiters();
         }
+        outcome
     }
 
     pub(crate) async fn complete_start(
@@ -992,38 +1116,55 @@ impl PlaybackPrefetchService {
                 && (position_ticks as f64) / (rt as f64) >= NEXT_FILE_THRESHOLD
         });
 
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if guard.is_direct(&key.auth_session_id, &canon, now) {
-            if past_threshold {
-                guard.direct_skips += 1;
-                guard.record(format!("skip next (client-direct) {canon}"));
+        let (action, should_notify) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if guard.is_direct(&key.auth_session_id, &canon, now) {
+                if past_threshold {
+                    guard.direct_skips += 1;
+                    guard.record(format!("skip next (client-direct) {canon}"));
+                }
+                return None;
             }
-            return None;
-        }
 
-        let released_clouds = guard.touch_instance(&key, &canon, now);
-        let inst = guard.instances.get_mut(&key)?;
-        let resolve = inst.cloud_path.is_none();
-        if resolve && !inst.resolution.begin() {
-            return None;
+            let prev_deadline = guard.next_stale_deadline();
+            let released_clouds = guard.touch_instance(&key, &canon, now);
+            let should_notify = guard
+                .next_stale_deadline()
+                .is_some_and(|next| prev_deadline.is_none_or(|prev| next < prev));
+            let inst = guard.instances.get_mut(&key)?;
+            let resolve = inst.cloud_path.is_none();
+            if resolve && !inst.resolution.begin() {
+                drop(guard);
+                if should_notify {
+                    self.activity_notify.notify_waiters();
+                }
+                return None;
+            }
+            let generation = inst.generation;
+            // Reserve the hint only after a successful lookup. Failed resolution
+            // must not spend a hint attempt or leave one permanently in flight.
+            let trigger_next_hint = past_threshold && (resolve || inst.next_hint.begin());
+            if !resolve && !trigger_next_hint {
+                (None, should_notify)
+            } else {
+                (
+                    Some(ProgressAction {
+                        key,
+                        canon_path: canon,
+                        generation,
+                        cached_cloud_path: inst.cloud_path.clone(),
+                        trigger_next_hint,
+                        released_clouds,
+                    }),
+                    should_notify,
+                )
+            }
+        };
+        if should_notify {
+            self.activity_notify.notify_waiters();
         }
-        let generation = inst.generation;
-        // Reserve the hint only after a successful lookup. Failed resolution
-        // must not spend a hint attempt or leave one permanently in flight.
-        let trigger_next_hint = past_threshold && (resolve || inst.next_hint.begin());
-        if !resolve && !trigger_next_hint {
-            return None;
-        }
-
-        Some(ProgressAction {
-            key,
-            canon_path: canon,
-            generation,
-            cached_cloud_path: inst.cloud_path.clone(),
-            trigger_next_hint,
-            released_clouds,
-        })
+        action
     }
 
     pub(crate) async fn complete_progress(
@@ -1256,9 +1397,13 @@ impl PlaybackPrefetchService {
         }
         match client.close_file_reader(cloud_path).await {
             Ok(()) => {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.readers_closed += 1;
-                guard.record(format!("stop {cloud_path}"));
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.readers_closed += 1;
+                    guard.record(format!("stop {cloud_path}"));
+                }
+                #[cfg(test)]
+                self.state_notify.notify_waiters();
             }
             Err(error) => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1642,13 +1787,9 @@ mod tests {
         assert!(state.closed_readers.lock().unwrap().is_empty());
 
         state.cancel_pause.resume();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while service.prefetch_status().readers_closed == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        snap.prefetch
+            .wait_for_state(Duration::from_secs(3), |st| st.readers_closed > 0)
+            .await;
         assert_eq!(
             state.cancelled_prefetches.lock().unwrap().as_slice(),
             &[cloud_path]
@@ -1761,11 +1902,9 @@ mod tests {
             .complete_start(client, &snap.config, pending)
             .await;
         service.spawn_playback_start("disabled".into(), None, path.into());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while service.prefetch_status().readers_closed == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        snap.prefetch
+            .wait_for_state(Duration::from_secs(3), |st| st.readers_closed > 0)
+            .await;
         assert_eq!(state.closed_readers.lock().unwrap().as_slice(), &[cloud]);
         assert_eq!(state.prefetches.lock().unwrap().len(), 1);
         assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 1);
@@ -1843,13 +1982,9 @@ mod tests {
         let mut restart = std::pin::pin!(svc.on_playback_start(&client, &cfg, k2.clone(), path));
         tokio::select! {
             _ = &mut restart => panic!("restart must wait for the active cancellation"),
-            _ = async {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                while !svc.state.lock().unwrap().has_active_cloud_ref("/115/Movies/Race.mkv") {
-                    assert!(tokio::time::Instant::now() < deadline);
-                    tokio::task::yield_now().await;
-                }
-            } => {}
+            _ = svc.wait_for_state(Duration::from_secs(3), |st| {
+                st.has_active_cloud_ref("/115/Movies/Race.mkv")
+            }) => {}
         }
         state.cancel_pause.resume();
         restart.await;
@@ -2125,5 +2260,77 @@ mod tests {
             state.closed_readers.lock().unwrap().as_slice(),
             &["/115/Movies/Old-0.mkv".to_string()]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefetch_activity_notify_and_next_stale_deadline_enable_zero_wakeup_idle_sweep() {
+        let service = crate::CloudDriveService::new(CloudDriveConfig::default());
+        let notify = service.prefetch_activity_notify();
+
+        // Unconfigured / prefetch disabled -> None.
+        assert!(service.next_stale_prefetch_deadline().is_none());
+
+        // Reconfiguring fires `prefetch_activity_notify` even across server swaps.
+        let woken = notify.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: "http://127.0.0.1:19798".into(),
+            api_token: "tok-1".into(),
+            enable_playback_prefetch: true,
+            ..Default::default()
+        };
+        service.reconfigure(cfg.clone());
+        woken.await;
+        // Still empty tables -> None (0 idle wakeups).
+        assert!(service.next_stale_prefetch_deadline().is_none());
+
+        // Inserting a direct marker notifies activity and sets deadline = t0 + DIRECT_TTL (12h).
+        let t0 = Instant::now();
+        let woken_direct = notify.notified();
+        tokio::pin!(woken_direct);
+        woken_direct.as_mut().enable();
+        assert!(
+            service
+                .mark_direct("sess-direct", "/media/a.mkv", true)
+                .accepted
+        );
+        woken_direct.await;
+        assert_eq!(
+            service.next_stale_prefetch_deadline(),
+            Some(t0 + DIRECT_TTL)
+        );
+
+        // Inserting a playback instance (2h STALE_SESSION_TTL < 12h DIRECT_TTL) shortens
+        // the earliest deadline and fires `prefetch_activity_notify`.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let t1 = Instant::now();
+        let woken_inst = notify.notified();
+        tokio::pin!(woken_inst);
+        woken_inst.as_mut().enable();
+        let _ = service.snapshot().prefetch.begin_start(
+            &cfg,
+            PlaybackInstanceKey::new("sess-play", Some("p1")),
+            "/media/b.mkv",
+        );
+        woken_inst.await;
+        assert_eq!(
+            service.next_stale_prefetch_deadline(),
+            Some(t1 + STALE_SESSION_TTL)
+        );
+
+        // Advance to exact instance expiry -> sweep clears the instance, leaving direct deadline.
+        tokio::time::advance(STALE_SESSION_TTL).await;
+        service.sweep_stale_prefetch_sessions().await;
+        assert_eq!(
+            service.next_stale_prefetch_deadline(),
+            Some(t0 + DIRECT_TTL)
+        );
+
+        // Advance to exact direct expiry -> sweep clears direct, returning None (idle suspension).
+        let remaining = (t0 + DIRECT_TTL).saturating_duration_since(Instant::now());
+        tokio::time::advance(remaining).await;
+        service.sweep_stale_prefetch_sessions().await;
+        assert!(service.next_stale_prefetch_deadline().is_none());
     }
 }

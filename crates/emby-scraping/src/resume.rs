@@ -1,10 +1,10 @@
 //! Replay interrupted scans and deferred scrapes, one bounded page at a time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::execution::{ScrapeError, ScrapeMode, ScrapeService};
+use crate::execution::{QueuedResumeOutcome, ScrapeError, ScrapeService};
 use crate::scraper::{ScrapeOutcome, ScrapeRequest, ScrapeSources};
 use crate::settings::ScrapeSettings;
 use emby_core::concurrency::{KeyedAsyncLocks, wait_for_shutdown};
@@ -70,13 +70,16 @@ async fn wait_for_resume_trigger(
     timeout: Option<Duration>,
 ) -> bool {
     match timeout {
-        Some(delay) => tokio::select! {
-            biased;
-            _ = wait_for_shutdown(shutdown_rx) => true,
-            _ = wait_for_shutdown(cancelled) => true,
-            _ = notified => false,
-            _ = tokio::time::sleep(delay) => false,
-        },
+        Some(delay) => {
+            let deadline = tokio::time::Instant::now() + delay;
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown_rx) => true,
+                _ = wait_for_shutdown(cancelled) => true,
+                _ = notified => false,
+                _ = tokio::time::sleep_until(deadline) => false,
+            }
+        }
         None => tokio::select! {
             biased;
             _ = wait_for_shutdown(shutdown_rx) => true,
@@ -119,10 +122,11 @@ fn worker_backoff(error: &ScrapeError) -> Option<Duration> {
 
 async fn resolve_next_scrape_wait(
     service: &ScrapeService,
-    stopped: &Stopped,
+    excluded_libraries: &[i64],
+    stopped_items: &[i64],
 ) -> ScrapeResult<Option<Duration>> {
     let delay =
-        scrape_tracking::next_due_delay_excluding(&service.db, &stopped.libraries, &stopped.items)
+        scrape_tracking::next_due_delay_excluding(&service.db, excluded_libraries, stopped_items)
             .await?;
     Ok(delay.map(|seconds| {
         compute_scrape_resume_wait(seconds, Duration::from_secs(5), Duration::from_secs(3600))
@@ -137,27 +141,16 @@ pub async fn metadata_scrape_resume_worker(
     service: ScrapeService,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    const INITIAL_BOOT_DELAY: Duration = Duration::from_secs(10);
     let mut stopped = Stopped::default();
     let mut cancelled = service.shutdown.clone();
-    if wait_for_resume_trigger(
-        &mut shutdown_rx,
-        &mut cancelled,
-        std::future::pending::<()>(),
-        Some(INITIAL_BOOT_DELAY),
-    )
-    .await
-    {
-        return;
-    }
-
     let cancel = cancelled.clone();
     loop {
         if should_stop_resume(&cancel, &shutdown_rx) {
             break;
         }
-        // Enable the wakeup listener before querying PostgreSQL so rows
-        // enqueued concurrently with `drain_due` cannot miss a notification.
+        // Enable the wakeup listener before querying PostgreSQL or probing
+        // `LIBRARY_SCRAPES` so concurrent queue notifications and `PostScan`
+        // lock releases cannot miss a wakeup.
         let notified = service.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -170,7 +163,9 @@ pub async fn metadata_scrape_resume_worker(
             break;
         }
         let schedule = match drain_result {
-            Ok(()) => resolve_next_scrape_wait(&service, &stopped).await,
+            Ok(excluded_libraries) => {
+                resolve_next_scrape_wait(&service, &excluded_libraries, &stopped.items).await
+            }
             Err(error) => Err(error),
         };
         let sleep_timeout = match schedule {
@@ -196,9 +191,70 @@ struct LibraryResumeContext {
     providers: ProviderBundle,
 }
 
-async fn publish_resume_changes(service: &ScrapeService, changed: &mut bool) {
-    if std::mem::take(changed) {
-        service.hooks.invalidate().await;
+#[derive(Default)]
+struct LibrarySettledBatch {
+    changed_version_ids: Vec<i64>,
+    newly_ready_items: Vec<(i64, String)>,
+    identified_ids: Vec<i64>,
+}
+
+#[derive(Default)]
+struct ResumeSettlementBuffer {
+    by_library: BTreeMap<i64, LibrarySettledBatch>,
+}
+
+impl ResumeSettlementBuffer {
+    fn is_empty(&self) -> bool {
+        self.by_library.is_empty()
+    }
+
+    fn record_resumed(&mut self, library_id: i64, resumed: &QueuedResumeOutcome) {
+        let catalog_changed = resumed.outcome.catalog_changed();
+        let newly_ready = resumed.was_new && resumed.queue_settled;
+        let identified = catalog_changed
+            && matches!(resumed.outcome, ScrapeOutcome::Updated { .. })
+            && matches!(resumed.observed_type.as_str(), "Movie" | "Episode");
+        if !catalog_changed && !newly_ready && !identified {
+            return;
+        }
+        let entry = self.by_library.entry(library_id).or_default();
+        let vid = resumed.surviving_version_id;
+        if catalog_changed && !entry.changed_version_ids.contains(&vid) {
+            entry.changed_version_ids.push(vid);
+        }
+        if newly_ready && !entry.newly_ready_items.iter().any(|(id, _)| *id == vid) {
+            entry
+                .newly_ready_items
+                .push((vid, resumed.observed_type.clone()));
+        }
+        if identified && !entry.identified_ids.contains(&vid) {
+            entry.identified_ids.push(vid);
+        }
+    }
+}
+
+async fn publish_resume_changes(service: &ScrapeService, pending: &mut ResumeSettlementBuffer) {
+    if pending.is_empty() {
+        return;
+    }
+    let batches = std::mem::take(&mut pending.by_library);
+    service.hooks.invalidate().await;
+    for (library_id, batch) in batches {
+        if !batch.identified_ids.is_empty() {
+            service
+                .hooks
+                .identified(library_id, batch.identified_ids, true);
+        }
+        if !batch.changed_version_ids.is_empty() || !batch.newly_ready_items.is_empty() {
+            service
+                .hooks
+                .batch_settled(
+                    library_id,
+                    &batch.changed_version_ids,
+                    &batch.newly_ready_items,
+                )
+                .await;
+        }
     }
 }
 
@@ -221,34 +277,40 @@ async fn resume_context(
     }))
 }
 
+fn push_unique_library(list: &mut Vec<i64>, library_id: i64) {
+    if !list.contains(&library_id) {
+        list.push(library_id);
+    }
+}
+
 async fn drain_due(
     service: &ScrapeService,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
     stopped: &mut Stopped,
-) -> ScrapeResult<()> {
-    let mut dirty = false;
+) -> ScrapeResult<Vec<i64>> {
+    let mut pending = ResumeSettlementBuffer::default();
     let mut last_flush = Instant::now();
     let mut busy = stopped.libraries.clone();
     let outcome = drain_due_batches(
         service,
         cancel,
         shutdown_rx,
-        &mut dirty,
+        &mut pending,
         &mut last_flush,
         &mut busy,
         stopped,
     )
     .await;
-    publish_resume_changes(service, &mut dirty).await;
-    outcome
+    publish_resume_changes(service, &mut pending).await;
+    outcome.map(|()| busy)
 }
 
 async fn drain_due_batches(
     service: &ScrapeService,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
-    dirty: &mut bool,
+    pending: &mut ResumeSettlementBuffer,
     last_flush: &mut Instant,
     busy: &mut Vec<i64>,
     stopped: &mut Stopped,
@@ -276,39 +338,37 @@ async fn drain_due_batches(
             let ctx = match resume_context(service, &rt, cancel, library_id).await {
                 Ok(Some(ctx)) => ctx,
                 Ok(None) => {
-                    busy.push(library_id);
+                    push_unique_library(busy, library_id);
                     continue;
                 }
                 Err(error) if retryable(&error) => return Err(error),
                 Err(error) => {
                     tracing::error!(library_id, %error, "Stopping replay for this library until restart");
-                    stopped.libraries.push(library_id);
-                    busy.push(library_id);
+                    push_unique_library(&mut stopped.libraries, library_id);
+                    push_unique_library(busy, library_id);
                     continue;
                 }
             };
-            match resume_library(service, &ctx, &rt, batch, cancel, shutdown_rx, stopped).await {
-                Ok((finished, changed)) => {
-                    if changed {
-                        *dirty = true;
-                    }
-                    if !finished {
-                        busy.push(library_id);
-                    }
-                }
-                Err((changed_before_err, error)) => {
-                    if changed_before_err {
-                        *dirty = true;
-                    }
-                    return Err(error);
-                }
+            let finished = resume_library(
+                service,
+                &ctx,
+                &rt,
+                batch,
+                cancel,
+                shutdown_rx,
+                stopped,
+                pending,
+            )
+            .await?;
+            if !finished {
+                push_unique_library(busy, library_id);
             }
         }
-        if *dirty
+        if !pending.is_empty()
             && !should_stop_resume(cancel, shutdown_rx)
             && last_flush.elapsed() >= RESUME_CACHE_FLUSH_INTERVAL
         {
-            publish_resume_changes(service, dirty).await;
+            publish_resume_changes(service, pending).await;
             *last_flush = Instant::now();
         }
     }
@@ -340,6 +400,7 @@ fn resume_scrape_options(
     opts
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resume_library(
     service: &ScrapeService,
     ctx: &LibraryResumeContext,
@@ -348,10 +409,10 @@ async fn resume_library(
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
     stopped: &mut Stopped,
-) -> Result<(bool, bool), (bool, ScrapeError)> {
+    pending: &mut ResumeSettlementBuffer,
+) -> ScrapeResult<bool> {
     let sources = ctx.providers.scrape_sources();
     let lock = LIBRARY_SCRAPES.lock_for(ctx.lib.id);
-    let mut changed = false;
     let mut finished = true;
     batch.sort_by_key(|item| scrape_type_priority(&item.item_type));
     for item in batch {
@@ -376,27 +437,18 @@ async fn resume_library(
             proxy_url: rt.http_proxy.as_deref(),
             options: &opts,
         };
-        match service.run(request, ScrapeMode::Queued, Some(cancel)).await {
-            Ok(Some(outcome)) if outcome.catalog_changed() => {
-                changed = true;
-                if matches!(outcome, ScrapeOutcome::Updated { .. })
-                    && matches!(item.item_type.as_str(), "Movie" | "Episode")
-                {
-                    service
-                        .hooks
-                        .identified(ctx.lib.id, vec![item.item_id], true);
-                }
+        match service.run_queued_for_resume(request, cancel).await {
+            Ok(Some(resumed)) => {
+                pending.record_resumed(ctx.lib.id, &resumed);
             }
-            Ok(_) => {}
-            Err(ScrapeError::Cancelled) => return Ok((false, changed)),
+            Ok(None) => {}
+            Err(ScrapeError::Cancelled) => return Ok(false),
             Err(error) => {
-                handle_failed_item(service, stopped, item.item_id, error)
-                    .await
-                    .map_err(|err| (changed, err))?;
+                handle_failed_item(service, stopped, item.item_id, error).await?;
             }
         }
     }
-    Ok((finished, changed))
+    Ok(finished)
 }
 
 async fn handle_failed_item(
@@ -500,5 +552,240 @@ mod tests {
         assert!(watcher_opts.reuse_existing_canonical);
         assert!(watcher_opts.replace_local_image_paths.is_empty());
         assert!(!watcher_opts.replace_images);
+    }
+
+    struct NoopArtwork;
+    #[async_trait::async_trait]
+    impl crate::artwork::ArtworkPort for NoopArtwork {
+        async fn remove_unreferenced(
+            &self,
+            _: &emby_db::PgPool,
+            _: &std::path::Path,
+            _: &[String],
+        ) -> emby_db::DbResult<u64> {
+            Ok(0)
+        }
+    }
+
+    struct NoopProbe;
+    #[async_trait::async_trait]
+    impl crate::refresh::ManualProbePort for NoopProbe {
+        async fn probe(
+            &self,
+            _: &emby_db::models::MediaItemRow,
+            _: crate::refresh::ProbeOptions,
+        ) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingHooks {
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::execution::ScrapeHooks for RecordingHooks {
+        async fn settings(&self) -> ScrapeSettings {
+            unreachable!("settings not queried in unit test")
+        }
+
+        async fn invalidate(&self) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("invalidate".into());
+        }
+
+        fn identified(&self, library_id: i64, ids: Vec<i64>, from_resume: bool) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("identified:{library_id}:{ids:?}:{from_resume}"));
+        }
+
+        async fn batch_settled(
+            &self,
+            library_id: i64,
+            changed_version_ids: &[i64],
+            newly_ready_items: &[(i64, String)],
+        ) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!(
+                    "batch_settled:{library_id}:{changed_version_ids:?}:{newly_ready_items:?}"
+                ));
+        }
+    }
+
+    fn test_service(
+        pool: emby_db::PgPool,
+        hooks: std::sync::Arc<dyn crate::execution::ScrapeHooks>,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+        shutdown: watch::Receiver<bool>,
+    ) -> ScrapeService {
+        static NOOP_ARTWORK: NoopArtwork = NoopArtwork;
+        let actor_enrichment = crate::scraper::ActorEnrichmentRuntime::new(shutdown.clone());
+        ScrapeService {
+            db: pool,
+            cache_dir: std::path::PathBuf::new(),
+            gate: std::sync::Arc::new(emby_core::concurrency::DynamicGate::new(2)),
+            notify,
+            shutdown,
+            actor_enrichment,
+            artwork: &NOOP_ARTWORK,
+            probe: std::sync::Arc::new(NoopProbe),
+            hooks,
+            dispatch: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resume_worker_starts_without_10s_boot_sleep_and_suspends_without_5s_poll_when_busy()
+    -> anyhow::Result<()> {
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        pool.close().await;
+        let hooks = std::sync::Arc::new(RecordingHooks::default());
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let service = test_service(pool, hooks, notify.clone(), shutdown_rx.clone());
+
+        // 1. No 10-second INITIAL_BOOT_DELAY: worker drains immediately on boot and
+        //    exits on the closed pool without advancing virtual time at all.
+        let boot_instant = tokio::time::Instant::now();
+        metadata_scrape_resume_worker(service, shutdown_rx.clone()).await;
+        assert_eq!(tokio::time::Instant::now(), boot_instant);
+
+        // 2. When all remaining queued libraries are excluded as `busy_libraries`
+        //    (`timeout = None`), `wait_for_resume_trigger` performs ZERO 5-second polls
+        //    across 60s of virtual time and wakes in 0ms on `notify_one()`.
+        let mut worker_shutdown = shutdown_rx.clone();
+        let mut worker_cancel = shutdown_rx.clone();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut wait = std::pin::pin!(wait_for_resume_trigger(
+            &mut worker_shutdown,
+            &mut worker_cancel,
+            notified,
+            None,
+        ));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(
+            futures_util::poll!(&mut wait).is_pending(),
+            "busy library wait must remain suspended with zero 5s timer wakeups"
+        );
+        let wake_instant = tokio::time::Instant::now();
+        notify.notify_one();
+        assert!(!wait.await);
+        assert_eq!(tokio::time::Instant::now(), wake_instant);
+
+        // 3. Finite due deadline uses `sleep_until` accurately under virtual time.
+        let mut timed_shutdown = shutdown_rx.clone();
+        let mut timed_cancel = shutdown_rx;
+        let mut timed_wait = std::pin::pin!(wait_for_resume_trigger(
+            &mut timed_shutdown,
+            &mut timed_cancel,
+            std::future::pending::<()>(),
+            Some(Duration::from_secs(12)),
+        ));
+        assert!(futures_util::poll!(&mut timed_wait).is_pending());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(futures_util::poll!(&mut timed_wait).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!timed_wait.await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publish_resume_changes_invalidates_cache_before_emitting_batch_settled()
+    -> anyhow::Result<()> {
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        pool.close().await;
+        let hooks = std::sync::Arc::new(RecordingHooks::default());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let service = test_service(
+            pool,
+            hooks.clone(),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            shutdown_rx,
+        );
+
+        let mut pending = ResumeSettlementBuffer::default();
+        // Existing item with NoMatch and `was_new == false` produces zero invalidation or callbacks.
+        pending.record_resumed(
+            7,
+            &QueuedResumeOutcome {
+                surviving_version_id: 100,
+                observed_type: "Movie".into(),
+                was_new: false,
+                outcome: ScrapeOutcome::NoMatch,
+                queue_settled: true,
+            },
+        );
+        publish_resume_changes(&service, &mut pending).await;
+        assert!(
+            hooks
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+
+        // Unsettled stale snapshot (`queue_settled == false`) must NOT claim `newly_ready_items`.
+        pending.record_resumed(
+            7,
+            &QueuedResumeOutcome {
+                surviving_version_id: 101,
+                observed_type: "Episode".into(),
+                was_new: true,
+                outcome: ScrapeOutcome::SkippedLocked,
+                queue_settled: false,
+            },
+        );
+        assert!(pending.is_empty());
+
+        // Settled new Movie + settled existing Series update: `invalidate` MUST fire BEFORE `batch_settled`.
+        pending.record_resumed(
+            7,
+            &QueuedResumeOutcome {
+                surviving_version_id: 201,
+                observed_type: "Movie".into(),
+                was_new: true,
+                outcome: ScrapeOutcome::Updated {
+                    posterizarr_dispatch_needed: false,
+                    tmdb_collection_id: None,
+                    tmdb_collection_name: None,
+                },
+                queue_settled: true,
+            },
+        );
+        pending.record_resumed(
+            7,
+            &QueuedResumeOutcome {
+                surviving_version_id: 202,
+                observed_type: "Series".into(),
+                was_new: false,
+                outcome: ScrapeOutcome::ReusedExisting,
+                queue_settled: true,
+            },
+        );
+        publish_resume_changes(&service, &mut pending).await;
+        let events = hooks
+            .events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            events,
+            vec![
+                "invalidate",
+                "identified:7:[201]:true",
+                "batch_settled:7:[201, 202]:[(201, \"Movie\")]",
+            ]
+        );
+        Ok(())
     }
 }

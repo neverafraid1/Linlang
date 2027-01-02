@@ -340,6 +340,7 @@ mod tests {
             is_locked: false,
             locked_fields: Vec::new(),
             scrape_state: None,
+            entity_date_modified: None,
             series_entity_id: None,
             parent_provider_ids: None,
             parent_index_number: Some(1),

@@ -145,6 +145,7 @@ struct ProgressiveFallbackReservation {
     auth_session_id: String,
     user_id: Option<Uuid>,
     device_id: String,
+    item_id: String,
 }
 
 struct ProgressiveFallbackGuard<'a> {
@@ -155,9 +156,14 @@ struct ProgressiveFallbackGuard<'a> {
 
 impl Drop for ProgressiveFallbackGuard<'_> {
     fn drop(&mut self) {
-        self.manager
+        if self
+            .manager
             .progressive_fallbacks
-            .remove_if(&self.session_id, |_, r| r.generation == self.generation);
+            .remove_if(&self.session_id, |_, r| r.generation == self.generation)
+            .is_some()
+        {
+            self.manager.transcode_ended_notify.notify_waiters();
+        }
     }
 }
 
@@ -567,11 +573,30 @@ const FAILED_HLS_IDLE_RETENTION: Duration = Duration::from_secs(60);
 // or FFmpeg is stuck before producing output. Release the scarce transcode
 // slot instead of retaining it forever.
 const ACTIVE_HLS_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
-const HLS_REAPER_INTERVAL: Duration = Duration::from_secs(30);
 const FFMPEG_STDERR_TAIL_LIMIT: usize = 32 * 1024;
+
+pub(super) fn monotonic_now_secs(base: tokio::time::Instant) -> i64 {
+    i64::try_from(
+        tokio::time::Instant::now()
+            .saturating_duration_since(base)
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX - 1)
+    .saturating_add(1)
+}
+
+pub(super) fn parses_to_item_id(raw: &str, expected: i64) -> bool {
+    raw.trim().parse::<i64>() == Ok(expected)
+}
+
+pub(super) fn matches_item_id_set(raw: &str, ids: &std::collections::HashSet<i64>) -> bool {
+    raw.trim().parse::<i64>().is_ok_and(|id| ids.contains(&id))
+}
 
 /// Manages active FFmpeg transcode processes.
 pub struct TranscodeManager {
+    /// Monotonic origin used for virtual-time-safe HLS idle/expiry timestamps.
+    pub(super) clock_base: tokio::time::Instant,
     /// Active tasks: play_session_id → task info
     pub active_tasks: Arc<DashMap<String, TranscodeTaskInfo>>,
     /// Cancellation handles for active FFmpeg child processes.
@@ -600,9 +625,16 @@ pub struct TranscodeManager {
     launches_drained: Notify,
     /// Starts a single output reaper lazily from the first HLS request.
     hls_reaper_started: Arc<AtomicBool>,
-    /// Wakes the HLS reaper whenever a new output directory is tracked, so
-    /// the reaper sleeps completely with zero wakeups while no HLS outputs exist.
+    /// Wakes the HLS reaper whenever a new output directory is tracked or an
+    /// active HLS process exits early with failure, so the reaper sleeps until
+    /// the exact earliest expiry deadline with zero idle polling.
     hls_reaper_notify: Arc<Notify>,
+    #[cfg(test)]
+    pub(super) reaper_wakeups: Arc<AtomicUsize>,
+    /// Notifies subscribers whenever a new transcode process starts.
+    transcode_started_notify: Arc<Notify>,
+    /// Notifies subscribers whenever a transcode process exits or is cancelled/detached.
+    transcode_ended_notify: Arc<Notify>,
     /// Shared dynamic capacity across direct-stream and HLS FFmpeg processes.
     transcode_slots: Arc<DynamicGate>,
     /// Path to the ffmpeg binary fixed at startup.
@@ -625,6 +657,7 @@ impl TranscodeManager {
         max_concurrent_transcodes: usize,
     ) -> Self {
         Self {
+            clock_base: tokio::time::Instant::now(),
             active_tasks: Arc::new(DashMap::new()),
             process_controls: Arc::new(DashMap::new()),
             progressive_fallbacks: Arc::new(DashMap::new()),
@@ -637,11 +670,77 @@ impl TranscodeManager {
             launches_drained: Notify::new(),
             hls_reaper_started: Arc::new(AtomicBool::new(false)),
             hls_reaper_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            reaper_wakeups: Arc::new(AtomicUsize::new(0)),
+            transcode_started_notify: Arc::new(Notify::new()),
+            transcode_ended_notify: Arc::new(Notify::new()),
             transcode_slots: Arc::new(DynamicGate::new(max_concurrent_transcodes)),
             ffmpeg_path: ffmpeg_path.into(),
             hardware_acceleration: Arc::new(RwLock::new(None)),
             transcode_dir: transcode_dir.into(),
         }
+    }
+
+    pub(super) fn now_secs(&self) -> i64 {
+        monotonic_now_secs(self.clock_base)
+    }
+
+    /// Subscribe to notifications emitted whenever a new transcode process starts.
+    pub fn subscribe_transcode_started(&self) -> Arc<Notify> {
+        Arc::clone(&self.transcode_started_notify)
+    }
+
+    /// Subscribe to notifications emitted whenever a transcode process exits or
+    /// an HLS transcode session is cancelled/detached.
+    pub fn subscribe_transcode_ended(&self) -> Arc<Notify> {
+        Arc::clone(&self.transcode_ended_notify)
+    }
+
+    /// Returns `true` when `version_id` currently has an active progressive or
+    /// HLS FFmpeg process, a pending progressive hardware-to-software fallback,
+    /// or a tracked HLS session whose FFmpeg process is still running or whose
+    /// output is within the recent active segment-access window.
+    pub fn is_version_transcoding(&self, version_id: i64) -> bool {
+        if version_id <= 0 {
+            return false;
+        }
+        if self
+            .active_tasks
+            .iter()
+            .any(|entry| parses_to_item_id(&entry.value().item_id, version_id))
+        {
+            return true;
+        }
+        if self
+            .progressive_fallbacks
+            .iter()
+            .any(|entry| parses_to_item_id(&entry.value().item_id, version_id))
+        {
+            return true;
+        }
+        let now_secs = self.now_secs();
+        let active_window_secs = ACTIVE_HLS_IDLE_TIMEOUT.as_secs() as i64;
+        self.hls_sessions.iter().any(|entry| {
+            let session = entry.value();
+            if !parses_to_item_id(&session.access.item_id, version_id)
+                && !parses_to_item_id(&session.access.requested_item_id, version_id)
+            {
+                return false;
+            }
+            if !session.outcome_tx.borrow().is_finished() {
+                return true;
+            }
+            self.hls_outputs
+                .get(&session.storage_id)
+                .is_some_and(|output| {
+                    let completed_at = output.completed_at_unix.load(Ordering::Acquire);
+                    completed_at <= 0
+                        || (output.completed_successfully.load(Ordering::Acquire)
+                            && now_secs
+                                .saturating_sub(output.last_access_unix.load(Ordering::Relaxed))
+                                < active_window_secs)
+                })
+        })
     }
 
     fn acquire_transcode_slot(&self) -> MediaResult<DynamicGatePermit> {

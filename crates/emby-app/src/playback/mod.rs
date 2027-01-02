@@ -130,6 +130,7 @@ struct PendingReport {
     activity: Option<PlaybackActivity>,
     capabilities: Option<PendingCapabilities>,
     tracks: Option<TrackSelectionWrite>,
+    version_changed: bool,
 }
 
 impl ServiceFactory {
@@ -227,7 +228,7 @@ impl PlaybackService {
             .report(auth.user_id, &auth.session_id, quota_items, play_id, true);
     }
 
-    pub async fn report(self, auth: PlaybackCaller, mut input: PlaybackReport) -> AppResult<()> {
+    pub async fn report(self, auth: PlaybackCaller, mut input: PlaybackReport) -> AppResult<bool> {
         let kind = match (input.kind, input.report.played_to_completion) {
             (PlaybackReportKind::Progress, Some(true)) => PlaybackReportKind::Completion,
             (kind, _) => kind,
@@ -256,7 +257,7 @@ impl PlaybackService {
                     .as_ref()
                     .is_some_and(|t| t.is_stale_report(input.received_at))
             {
-                return Ok(());
+                return Ok(false);
             }
             self.stop_transport(
                 &auth,
@@ -266,15 +267,22 @@ impl PlaybackService {
             );
         }
         let Some(mut target) = target else {
-            return Ok(());
+            return Ok(kind == PlaybackReportKind::Stop);
         };
         let session_last_received_at = target.session_last_received_at;
         if is_stale_monotonic_report(kind, input.received_at, session_last_received_at) {
-            return Ok(());
+            return Ok(false);
         }
         let user = bind_playback_user(&mut target, kind, input.playback_user, input.inherit)?;
         let binding = target.binding;
+        if kind == PlaybackReportKind::Start
+            && binding == SessionBinding::Unbound
+            && session_last_received_at.is_some_and(|last| input.received_at < last)
+        {
+            return Ok(false);
+        }
         let fresh_start = binding == SessionBinding::Unbound;
+        let previous_resolved_item_id = target.cached.as_ref().map(|c| c.resolved_item_id);
         let reauthorize = input.legacy
             || kind == PlaybackReportKind::Start
             || (kind == PlaybackReportKind::Stop && input.item_id.is_some());
@@ -283,7 +291,7 @@ impl PlaybackService {
         if kind == PlaybackReportKind::Start {
             input.kind = plan::normalize_start(&runtime, &mut input.report, input.legacy);
             if is_stale_monotonic_report(input.kind, input.received_at, session_last_received_at) {
-                return Ok(());
+                return Ok(false);
             }
         }
         let action = self.plan(&auth, &input, &runtime, binding).await?;
@@ -306,22 +314,31 @@ impl PlaybackService {
         let capabilities = self
             .stage_player_update(&auth.session_id, &input, fresh_start)
             .await?;
+        let version_changed = input.kind != PlaybackReportKind::Stop
+            && previous_resolved_item_id != Some(runtime.resolved_item_id);
         // A time update only publishes in memory. Once a durable change can
         // begin, keep its session guard even if the HTTP future is cancelled.
         if !action.writes() && capabilities.is_none() && tracks.is_none() {
+            let _admission = if version_changed {
+                Some(self.playback.admit_version(runtime.resolved_item_id).await)
+            } else {
+                None
+            };
             self.publish(&auth, input, runtime, action, PublishFlags::default());
-            return Ok(());
+            return Ok(true);
         }
         let pending = PendingReport {
             action,
             activity,
             capabilities,
             tracks,
+            version_changed,
         };
         let jobs = self.jobs.clone();
         jobs.run_owned(async move {
             let _guard = guard;
-            self.apply(auth, input, runtime, pending).await
+            self.apply(auth, input, runtime, pending).await?;
+            Ok(true)
         })
         .await
     }
@@ -338,6 +355,7 @@ impl PlaybackService {
             activity,
             capabilities,
             tracks,
+            version_changed,
         } = pending;
         let id = &auth.session_id;
         let history = action.history(&runtime, &input);
@@ -346,7 +364,16 @@ impl PlaybackService {
             action,
             Action::Start { .. } | Action::Progress { starting: true, .. }
         );
-        let _admission = if starting {
+        let switching_active = self
+            .playback
+            .target(id, PlaybackReportKind::Progress, None, None)
+            .and_then(|t| t.cached)
+            .is_some_and(|active| active.resolved_item_id != runtime.resolved_item_id);
+        let _admission = if starting
+            || capabilities.is_some()
+            || version_changed
+            || (input.kind != PlaybackReportKind::Stop && switching_active)
+        {
             Some(self.playback.admit_version(runtime.resolved_item_id).await)
         } else {
             None

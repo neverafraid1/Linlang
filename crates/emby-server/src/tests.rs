@@ -4609,16 +4609,23 @@ fn startup_distinguishes_missing_config_from_a_failed_read_or_corruption() {
 #[cfg(test)]
 #[tokio::test]
 async fn marker_detection_propagates_cancellation_check_failure() -> anyhow::Result<()> {
-    use emby_app::tasks::{self, BackgroundTaskHooks};
+    use emby_app::tasks;
     let state = shutdown_test_state()?;
     state.db.close().await;
-    let check = emby_db::repo::tasks::is_cancelling(&state.db, tasks::INTRO_MARKERS_TASK_KEY).await;
+    let run = emby_db::repo::tasks::ClaimedTaskRun {
+        key: tasks::INTRO_MARKERS_TASK_KEY.into(),
+        started_at: chrono::Utc::now(),
+    };
+    let check = emby_db::repo::tasks::is_run_cancelling_or_superseded(&state.db, &run).await;
     let Err(error) = check else {
         anyhow::bail!("closed pool returned a cancellation decision");
     };
     assert!(!error.is_retryable_db_error());
     let adapters = state.background_jobs();
-    assert_eq!(adapters.detect_markers().await, Err(error.to_string()));
+    assert_eq!(
+        adapters.detect_markers_for_run(&run).await,
+        Err(error.to_string())
+    );
     Ok(())
 }
 

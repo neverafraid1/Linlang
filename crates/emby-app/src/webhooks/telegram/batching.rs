@@ -579,6 +579,7 @@ type PublishKey = (Uuid, DateTime<Utc>);
 #[derive(Debug)]
 struct PendingPublishWindow {
     timer: DebounceWindow,
+    edit_window: Duration,
     bulk_digest_threshold: u16,
     units: Vec<BulkDigestUnit>,
     seen_entities: HashSet<(i64, i64)>,
@@ -593,6 +594,7 @@ impl PendingPublishWindow {
             } else {
                 DebounceWindow::new(now, STAGE_B_DEBOUNCE, STAGE_B_MAX_WINDOW)
             },
+            edit_window: Duration::ZERO,
             bulk_digest_threshold,
             units: Vec::new(),
             seen_entities: HashSet::new(),
@@ -603,6 +605,7 @@ impl PendingPublishWindow {
     /// Returns true only when promotion consumes a new publication slot.
     fn add_series(&mut self, key: SeriesBatchKey, batch: PendingSeriesBatch, now: Instant) -> bool {
         self.timer.slide(now);
+        self.edit_window = self.edit_window.max(batch.edit_window);
         for unit in &mut self.units {
             if let BulkDigestUnit::SeriesBatch {
                 library_id,
@@ -625,11 +628,59 @@ impl PendingPublishWindow {
         true
     }
 
+    fn take_series(&mut self, library_id: i64, series_entity_id: i64) -> Option<BulkDigestUnit> {
+        let pos = self.units.iter().position(|unit| {
+            matches!(
+                unit,
+                BulkDigestUnit::SeriesBatch {
+                    library_id: lib,
+                    series_entity_id: sid,
+                    ..
+                } if *lib == library_id && *sid == series_entity_id
+            )
+        })?;
+        Some(self.units.remove(pos))
+    }
+
     fn publish(
-        self,
+        mut self,
         (id, revision): PublishKey,
+        now: Instant,
+        recent_edits: &HashMap<EditCacheKey, RecentSeriesMessage>,
         output: &mut Vec<(Uuid, DateTime<Utc>, ReadyTelegramJob)>,
     ) {
+        if !self.edit_window.is_zero() {
+            let mut remaining = Vec::with_capacity(self.units.len());
+            for unit in self.units {
+                if let BulkDigestUnit::SeriesBatch {
+                    library_id,
+                    series_entity_id,
+                    ..
+                } = &unit
+                {
+                    let edit_key = EditCacheKey {
+                        event_kind: "library.new",
+                        endpoint_id: id,
+                        updated_at: revision,
+                        library_id: *library_id,
+                        series_entity_id: *series_entity_id,
+                    };
+                    let editable = recent_edits.get(&edit_key).is_some_and(|msg| {
+                        now.checked_duration_since(msg.sent_at)
+                            .is_some_and(|elapsed| elapsed < self.edit_window)
+                    });
+                    if editable {
+                        output.push((id, revision, unit.into()));
+                        continue;
+                    }
+                }
+                remaining.push(unit);
+            }
+            self.units = remaining;
+        }
+        if self.units.is_empty() {
+            return;
+        }
         let distinct_units = self.units.len() + self.overflow_count;
         let threshold = usize::from(self.bulk_digest_threshold);
         if threshold > 0 && distinct_units >= threshold {
@@ -670,6 +721,13 @@ impl PendingBudget {
             self.by_endpoint.remove(&endpoint_id);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedSeriesDisposition {
+    MergedIntoQueued,
+    ActiveInFlight,
+    None,
 }
 
 #[derive(Debug, Default)]
@@ -783,7 +841,14 @@ impl TelegramCoalescer {
         &mut self,
         now: Instant,
         is_live: impl Fn(Uuid, DateTime<Utc>) -> bool,
-        mut try_merge_queued_series: impl FnMut(Uuid, DateTime<Utc>, i64, i64, &[i64], usize) -> bool,
+        mut inspect_queued_series: impl FnMut(
+            Uuid,
+            DateTime<Utc>,
+            i64,
+            i64,
+            &[i64],
+            usize,
+        ) -> QueuedSeriesDisposition,
     ) -> Vec<(Uuid, DateTime<Utc>, ReadyTelegramJob)> {
         let mut output = Vec::new();
         for (key, batch) in self.due_series(now) {
@@ -792,7 +857,7 @@ impl TelegramCoalescer {
             if !is_live(key.endpoint_id, key.updated_at) {
                 continue;
             }
-            if try_merge_queued_series(
+            let active_in_flight = match inspect_queued_series(
                 key.endpoint_id,
                 key.updated_at,
                 key.library_id,
@@ -800,23 +865,26 @@ impl TelegramCoalescer {
                 &batch.version_ids,
                 batch.overflow_count,
             ) {
-                continue;
-            }
-            if self
+                QueuedSeriesDisposition::MergedIntoQueued => continue,
+                QueuedSeriesDisposition::ActiveInFlight => true,
+                QueuedSeriesDisposition::None => false,
+            };
+            let has_edit_target = self
                 .lookup_recent_series(&key.edit_key(), batch.edit_window, now)
                 .is_some()
-                || batch.bulk_digest_threshold == 0
-            {
+                || (!batch.edit_window.is_zero() && active_in_flight);
+            if has_edit_target || batch.bulk_digest_threshold == 0 {
                 output.push((key.endpoint_id, key.updated_at, batch.into_unit(key).into()));
             } else {
                 self.promote(key, batch, now);
             }
         }
         // Determine due publications only after every promotion has advanced its window.
-        for (key, window) in self.due_windows(now) {
+        let due_windows = self.due_windows(now);
+        for (key, window) in due_windows {
             self.pending.release(key.0, window.units.len());
             if is_live(key.0, key.1) && !window.units.is_empty() {
-                window.publish(key, &mut output);
+                window.publish(key, now, &self.recent_edits, &mut output);
             }
         }
         output
@@ -894,6 +962,27 @@ impl TelegramCoalescer {
             self.evict_recent_series(&oldest);
         }
         self.recent_edits.insert(key, msg);
+    }
+
+    /// Defense-in-depth: if Stage B already holds a batch for `key` when the
+    /// initial message completes, extract it immediately so it neither gets
+    /// swallowed into a `BulkDigest` nor gets overtaken by a third Stage A wave.
+    pub fn take_stage_b_series(&mut self, key: EditCacheKey) -> Option<BulkDigestUnit> {
+        if key.event_kind != "library.new" {
+            return None;
+        }
+        let publish_key = (key.endpoint_id, key.updated_at);
+        let window = self.stage_b.get_mut(&publish_key)?;
+        if window.edit_window.is_zero() {
+            return None;
+        }
+        let unit = window.take_series(key.library_id, key.series_entity_id)?;
+        let empty = window.units.is_empty() && window.overflow_count == 0;
+        if empty {
+            self.stage_b.remove(&publish_key);
+        }
+        self.pending.release(key.endpoint_id, 1);
+        Some(unit)
     }
 
     fn oldest_series(&self, endpoint_id: Uuid) -> Option<EditCacheKey> {
@@ -1025,8 +1114,15 @@ mod tests {
         TelegramEnqueueItem::movie(1, id, id)
     }
 
-    fn no_queued_series(_: Uuid, _: DateTime<Utc>, _: i64, _: i64, _: &[i64], _: usize) -> bool {
-        false
+    fn no_queued_series(
+        _: Uuid,
+        _: DateTime<Utc>,
+        _: i64,
+        _: i64,
+        _: &[i64],
+        _: usize,
+    ) -> QueuedSeriesDisposition {
+        QueuedSeriesDisposition::None
     }
 
     fn flush(batches: &mut TelegramCoalescer) -> Vec<ReadyTelegramJob> {
@@ -1432,7 +1528,7 @@ mod tests {
                     (ep.id, ep.updated_at, 1, 9, 0)
                 );
                 queued.extend_from_slice(versions);
-                true
+                QueuedSeriesDisposition::MergedIntoQueued
             },
         );
         assert_eq!(queued, [8, 10]);
@@ -1652,5 +1748,209 @@ mod tests {
         assert_eq!(batches.pending_units(), 36);
         assert!(enqueue(&mut batches, &other, movie(1)));
         assert_eq!(batches.clear_all(), 37);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_in_flight_series_bypasses_stage_b_digest_and_merges_third_wave_in_order() {
+        use crate::webhooks::{
+            dispatcher::ConfigSnapshot,
+            queue::{Deliveries, DeliveryJob, TelegramDeliveryJob},
+            telegram::rate_limit::ChatThrottle,
+        };
+        use std::sync::Mutex;
+
+        let ep = Arc::new(endpoint(1, 5));
+        let mut snapshot = ConfigSnapshot::default();
+        snapshot.endpoints.insert(ep.id, Arc::clone(&ep));
+        let throttle = Arc::new(Mutex::new(ChatThrottle::new()));
+        let mut queues = Deliveries::default();
+        let mut batches = TelegramCoalescer::new();
+
+        // 1. Wave 1 (E01) flushes through Stage A -> Stage B -> EndpointQueue and starts sendPhoto.
+        assert!(enqueue(&mut batches, &ep, episode(101, 9)));
+        advance(STAGE_B_DEBOUNCE).await;
+        assert!(flush(&mut batches).is_empty());
+        advance(STAGE_B_DEBOUNCE).await;
+        for (id, rev, job) in batches.flush_all_due(Instant::now(), |_, _| true, no_queued_series) {
+            let ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
+                library_id,
+                series_entity_id,
+                version_ids,
+                overflow_count,
+            }) = job
+            else {
+                panic!("expected Wave 1 SeriesBatch");
+            };
+            assert!(queues.push_or_merge_telegram_series(
+                SeriesBatchKey {
+                    endpoint_id: id,
+                    updated_at: rev,
+                    library_id,
+                    series_entity_id,
+                },
+                version_ids,
+                overflow_count,
+                0,
+                0,
+            ));
+        }
+        let (_, _, wave1_reservation) = queues
+            .next_ready(&snapshot, &throttle, Instant::now())
+            .expect("Wave 1 dispatched");
+        let dummy = tokio::spawn(async {});
+        let wave1_task = dummy.id();
+        dummy.await.unwrap();
+        queues.started(wave1_task, ep.id, None);
+        drop(wave1_reservation);
+
+        // 2. While Wave 1 sendPhoto is STILL in flight (recent_edits is empty!), Wave 2 (E02)
+        //    and 4 movies arrive concurrently (reaching BulkDigest threshold = 5 if promoted).
+        assert!(enqueue(&mut batches, &ep, episode(102, 9)));
+        for m in 1..=4 {
+            assert!(enqueue(&mut batches, &ep, movie(m)));
+        }
+        advance(STAGE_B_DEBOUNCE).await;
+        let wave2_ready = batches.flush_all_due(
+            Instant::now(),
+            |_, _| true,
+            |id, rev, lib, series, versions, overflow| {
+                if queues
+                    .try_merge_pending_telegram_series(id, rev, lib, series, versions, overflow)
+                {
+                    QueuedSeriesDisposition::MergedIntoQueued
+                } else if queues.has_active_telegram_series(id, rev, lib, series) {
+                    QueuedSeriesDisposition::ActiveInFlight
+                } else {
+                    QueuedSeriesDisposition::None
+                }
+            },
+        );
+        // Wave 2 MUST bypass Stage B (never swallowed into BulkDigest!) and queue at q.items[1],
+        // while the 4 movies stay below threshold 5 and emit individually.
+        let mut wave2_series = Vec::new();
+        let mut wave2_movies = 0usize;
+        for (id, rev, job) in wave2_ready {
+            match job {
+                ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
+                    library_id,
+                    series_entity_id,
+                    version_ids,
+                    overflow_count,
+                }) => {
+                    wave2_series.extend_from_slice(&version_ids);
+                    assert!(queues.push_or_merge_telegram_series(
+                        SeriesBatchKey {
+                            endpoint_id: id,
+                            updated_at: rev,
+                            library_id,
+                            series_entity_id,
+                        },
+                        version_ids,
+                        overflow_count,
+                        batches.endpoint_pending_units(id),
+                        batches.pending_units(),
+                    ));
+                }
+                ReadyTelegramJob::Unit(BulkDigestUnit::Movie { .. }) => wave2_movies += 1,
+                other => panic!("unexpected BulkDigest hijack: {other:?}"),
+            }
+        }
+        assert_eq!(wave2_series, vec![102]);
+        assert_eq!(wave2_movies, 4);
+
+        // 3. Wave 3 (E03) becomes due while Wave 1 is STILL in flight -> merges into q.items[1]
+        //    behind Wave 2 (`[102, 103]`), NEVER overtaking Wave 2!
+        assert!(enqueue(&mut batches, &ep, episode(103, 9)));
+        advance(Duration::from_secs(5)).await;
+        let wave3_ready = batches.flush_all_due(
+            Instant::now(),
+            |_, _| true,
+            |id, rev, lib, series, versions, overflow| {
+                if queues
+                    .try_merge_pending_telegram_series(id, rev, lib, series, versions, overflow)
+                {
+                    QueuedSeriesDisposition::MergedIntoQueued
+                } else if queues.has_active_telegram_series(id, rev, lib, series) {
+                    QueuedSeriesDisposition::ActiveInFlight
+                } else {
+                    QueuedSeriesDisposition::None
+                }
+            },
+        );
+        assert!(
+            wave3_ready.is_empty(),
+            "Wave 3 must merge into queued Wave 2"
+        );
+
+        let queued: Vec<_> = queues.queued_jobs(ep.id).cloned().collect();
+        assert_eq!(queued.len(), 2);
+        let DeliveryJob::Telegram {
+            job:
+                TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
+                    version_ids,
+                    ..
+                })),
+            ..
+        } = &queued[1]
+        else {
+            panic!("expected merged Wave 2+3 at q.items[1]");
+        };
+        assert_eq!(version_ids, &[102, 103]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stage_b_defense_in_depth_extracts_newly_editable_series_from_bulk_digest() {
+        // Case A: PendingPublishWindow::publish splits out series that hit recent_edits after promotion.
+        let mut batches = TelegramCoalescer::new();
+        let ep = endpoint(1, 5);
+        enqueue_mixed(&mut batches, &ep);
+        // Series 9 promotes into Stage B alongside 4 movies (total 5 units in Stage B).
+        advance(STAGE_B_DEBOUNCE).await;
+        assert!(flush(&mut batches).is_empty());
+        assert_eq!(batches.pending_units(), 5);
+
+        // Now Wave 1 records message_id while Wave 2 is already inside Stage B.
+        batches.record_sent_series(edit_key(&ep, 9), message(99));
+        advance(STAGE_B_DEBOUNCE).await;
+        let jobs = flush(&mut batches);
+        assert!(
+            !jobs
+                .iter()
+                .any(|job| matches!(job, ReadyTelegramJob::BulkDigest { .. })),
+            "editable series must be extracted before BulkDigest assembly: {jobs:?}"
+        );
+        assert_eq!(
+            jobs[0],
+            ReadyTelegramJob::Unit(BulkDigestUnit::SeriesBatch {
+                library_id: 1,
+                series_entity_id: 9,
+                version_ids: vec![10],
+                overflow_count: 0,
+            })
+        );
+        assert_eq!(jobs.len(), 5);
+        assert_eq!(batches.pending_units(), 0);
+
+        // Case B: take_stage_b_series extracts immediately on feedback and balances pending budget.
+        let mut batches = TelegramCoalescer::new();
+        enqueue_mixed(&mut batches, &ep);
+        advance(STAGE_B_DEBOUNCE).await;
+        assert!(flush(&mut batches).is_empty());
+        assert_eq!(batches.pending_units(), 5);
+        batches.record_sent_series(edit_key(&ep, 9), message(100));
+        let extracted = batches.take_stage_b_series(edit_key(&ep, 9));
+        assert_eq!(
+            extracted,
+            Some(BulkDigestUnit::SeriesBatch {
+                library_id: 1,
+                series_entity_id: 9,
+                version_ids: vec![10],
+                overflow_count: 0,
+            })
+        );
+        assert_eq!(batches.pending_units(), 4);
+        advance(STAGE_B_DEBOUNCE).await;
+        assert_eq!(flush(&mut batches).len(), 4);
+        assert_eq!(batches.pending_units(), 0);
     }
 }

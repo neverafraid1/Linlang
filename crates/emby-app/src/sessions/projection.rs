@@ -352,6 +352,7 @@ pub fn subscribe_sessions(state: &Sessions) -> tokio::sync::broadcast::Receiver<
 }
 
 async fn publish_sessions(state: Sessions, mut changes: tokio::sync::watch::Receiver<u64>) {
+    use emby_core::concurrency::wait_for_shutdown;
     use tokio::time::{Duration, MissedTickBehavior, interval};
 
     let updates = &state.session_updates;
@@ -359,9 +360,20 @@ async fn publish_sessions(state: Sessions, mut changes: tokio::sync::watch::Rece
     let mut limit = interval(Duration::from_millis(500));
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
     limit.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut job_shutdown = state.jobs.subscribe_job_shutdown();
+    let mut maintenance_stop = state.jobs.maintenance.subscribe_transfer_shutdown();
 
     loop {
         tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut job_shutdown) => {
+                updates.retire_on_shutdown();
+                return;
+            }
+            _ = wait_for_shutdown(&mut maintenance_stop) => {
+                updates.retire_on_shutdown();
+                return;
+            }
             _ = updates.messages.closed() => {
                 if updates.retire_if_idle() {
                     return;
@@ -371,10 +383,29 @@ async fn publish_sessions(state: Sessions, mut changes: tokio::sync::watch::Rece
             _ = changes.changed() => {}
             _ = refresh.tick() => {}
         }
-        // Coalesce a burst into one tick. Writes during assembly stay pending.
-        limit.tick().await;
+        // Coalesce a burst into one tick while immediately exiting on unsubscribe or shutdown.
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut job_shutdown) => {
+                updates.retire_on_shutdown();
+                return;
+            }
+            _ = wait_for_shutdown(&mut maintenance_stop) => {
+                updates.retire_on_shutdown();
+                return;
+            }
+            _ = updates.messages.closed() => {
+                if updates.retire_if_idle() {
+                    return;
+                }
+                continue;
+            }
+            _ = limit.tick() => {}
+        }
         changes.borrow_and_update();
-        if state.ws_admin_broadcast_tx.receiver_count() == 0
+        if *job_shutdown.borrow()
+            || *maintenance_stop.borrow()
+            || state.ws_admin_broadcast_tx.receiver_count() == 0
             || updates.messages.receiver_count() == 0
         {
             continue;
@@ -990,5 +1021,46 @@ mod tests {
         retain_sessions_controllable_by(&mut guest_controlled, guest, &json!({}));
         assert_eq!(guest_controlled.len(), 1);
         assert_eq!(guest_controlled[0].id, "owner-sess");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publish_sessions_exits_immediately_during_500ms_throttle_on_unsubscribe_or_maintenance()
+     {
+        // 1. Unsubscribe during the 500ms throttle sleep exits in 0ms virtual time.
+        let app_a = crate::runtime::tests::test_state();
+        app_a.db.close().await;
+        let updates_a = Arc::new(SessionUpdates::default());
+        let sessions_a = app_a.sessions(Arc::clone(&updates_a));
+        let (rx, worker) = updates_a.subscribe();
+        let changes = worker.expect("first subscriber starts publisher");
+        let mut publisher_a = std::pin::pin!(publish_sessions(sessions_a, changes));
+
+        // Initial poll consumes the immediate tick and arms the 500ms throttle window.
+        assert!(futures_util::poll!(&mut publisher_a).is_pending());
+        updates_a.invalidate();
+        assert!(futures_util::poll!(&mut publisher_a).is_pending());
+
+        let t0 = tokio::time::Instant::now();
+        drop(rx);
+        publisher_a.await;
+        assert_eq!(tokio::time::Instant::now(), t0);
+
+        // 2. Maintenance stop during the 500ms throttle sleep exits in 0ms even with an active receiver.
+        let app_b = crate::runtime::tests::test_state();
+        app_b.db.close().await;
+        let updates_b = Arc::new(SessionUpdates::default());
+        let sessions_b = app_b.sessions(Arc::clone(&updates_b));
+        let (_rx_b, worker_b) = updates_b.subscribe();
+        let changes_b = worker_b.expect("first subscriber starts publisher");
+        let mut publisher_b = std::pin::pin!(publish_sessions(sessions_b, changes_b));
+
+        assert!(futures_util::poll!(&mut publisher_b).is_pending());
+        updates_b.invalidate();
+        assert!(futures_util::poll!(&mut publisher_b).is_pending());
+
+        let t1 = tokio::time::Instant::now();
+        app_b.jobs.maintenance.stop_workers();
+        publisher_b.await;
+        assert_eq!(tokio::time::Instant::now(), t1);
     }
 }

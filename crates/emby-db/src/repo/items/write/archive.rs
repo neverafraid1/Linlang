@@ -571,10 +571,8 @@ fn catalog_patch(library: i64, entity: i64, version: i64, path: String, revision
     }
 }
 
-/// Call after inserting the arrival in this transaction. On false or error,
-/// the caller must roll back the insertion and all hierarchy changes.
 #[allow(clippy::too_many_arguments)]
-pub async fn complete_arrival_job_in_tx(
+async fn checkpoint_arrival_job_in_tx(
     tx: &DbTransaction,
     job_id: Uuid,
     execution_id: Uuid,
@@ -583,6 +581,7 @@ pub async fn complete_arrival_job_in_tx(
     target_version_id: i64,
     target_path: &str,
     committed_revision: i64,
+    next_status: &str,
 ) -> DbResult<bool> {
     validate_target(
         target_library_id,
@@ -602,8 +601,64 @@ pub async fn complete_arrival_job_in_tx(
         job_id,
         execution_id,
         "moving",
-        "completed",
+        next_status,
         patch,
+    )
+    .await
+}
+
+/// Stage an inserted arrival into `'disposing_old'` inside the catalog
+/// transaction so post-commit file publication / source cleanup finishes before
+/// transitioning to `'completed'`. On `false` or error, the caller must roll
+/// back the insertion and all hierarchy changes.
+#[allow(clippy::too_many_arguments)]
+pub async fn stage_arrival_job_in_tx(
+    tx: &DbTransaction,
+    job_id: Uuid,
+    execution_id: Uuid,
+    target_library_id: i64,
+    target_entity_id: i64,
+    target_version_id: i64,
+    target_path: &str,
+    committed_revision: i64,
+) -> DbResult<bool> {
+    checkpoint_arrival_job_in_tx(
+        tx,
+        job_id,
+        execution_id,
+        target_library_id,
+        target_entity_id,
+        target_version_id,
+        target_path,
+        committed_revision,
+        "disposing_old",
+    )
+    .await
+}
+
+/// Call after inserting the arrival in this transaction. On false or error,
+/// the caller must roll back the insertion and all hierarchy changes.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_arrival_job_in_tx(
+    tx: &DbTransaction,
+    job_id: Uuid,
+    execution_id: Uuid,
+    target_library_id: i64,
+    target_entity_id: i64,
+    target_version_id: i64,
+    target_path: &str,
+    committed_revision: i64,
+) -> DbResult<bool> {
+    checkpoint_arrival_job_in_tx(
+        tx,
+        job_id,
+        execution_id,
+        target_library_id,
+        target_entity_id,
+        target_version_id,
+        target_path,
+        committed_revision,
+        "completed",
     )
     .await
 }

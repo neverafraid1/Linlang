@@ -6,12 +6,22 @@ use emby_catalog::access::MediaPermissions;
 use emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+#[derive(Default)]
+struct StreamSlotsInner {
+    slots: DashMap<Uuid, Vec<Slot>>,
+    idle_notify: Arc<Notify>,
+    transcode_manager: OnceLock<Arc<emby_media::transcode::TranscodeManager>>,
+    direct_link: OnceLock<Arc<emby_playback::direct_link::DirectLinkService>>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct StreamSlots(Arc<DashMap<Uuid, Vec<Slot>>>);
+pub(crate) struct StreamSlots(Arc<StreamSlotsInner>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotMode {
@@ -39,9 +49,9 @@ impl Slot {
         // Unlimited / download-only slots never linger past transfer completion.
         Arc::weak_count(&self.session) > 0
             || (self.mode == SlotMode::QuotaPlayback
-                && self
-                    .last
-                    .is_some_and(|t| now.duration_since(t) < PLAYBACK_ACTIVE_RUNTIME_TTL))
+                && self.last.is_some_and(|t| {
+                    now.saturating_duration_since(t) < PLAYBACK_ACTIVE_RUNTIME_TTL
+                }))
     }
 }
 
@@ -76,7 +86,7 @@ impl StreamPermit {
         if self.started {
             return weak.strong_count() > 0;
         }
-        let Some(mut slots) = self.slots.0.get_mut(&self.user) else {
+        let Some(mut slots) = self.slots.0.slots.get_mut(&self.user) else {
             return false;
         };
         let Some(owner) = weak.upgrade() else {
@@ -85,12 +95,17 @@ impl StreamPermit {
         let Some(slot) = slots.iter_mut().find(|s| Arc::ptr_eq(&s.session, &owner)) else {
             return false;
         };
+        let previous_item = slot.item;
         if slot.item != self.item || self.play_id.is_some() {
             slot.play_id = self.play_id.take();
         }
         slot.item = self.item;
         slot.last = Some(Instant::now());
         self.started = true;
+        drop(slots);
+        if previous_item != self.item {
+            self.slots.0.idle_notify.notify_waiters();
+        }
         true
     }
 }
@@ -109,10 +124,11 @@ impl Drop for StreamPermit {
         }
         drop(owner);
         let now = Instant::now();
-        self.slots.0.remove_if_mut(&self.user, |_, slots| {
+        self.slots.0.slots.remove_if_mut(&self.user, |_, slots| {
             slots.retain(|slot| slot.live(now));
             slots.is_empty()
         });
+        self.slots.0.idle_notify.notify_waiters();
     }
 }
 
@@ -149,7 +165,7 @@ impl StreamSlots {
         } else {
             SlotMode::RevocationOnly
         };
-        let mut slots = self.0.entry(req.user).or_default();
+        let mut slots = self.0.slots.entry(req.user).or_default();
         slots.retain(|s| s.live(now));
         let existing = match mode {
             SlotMode::QuotaPlayback => slots
@@ -196,6 +212,89 @@ impl StreamSlots {
         })
     }
 
+    pub(crate) fn attach_transcode_manager(
+        &self,
+        tm: Arc<emby_media::transcode::TranscodeManager>,
+    ) {
+        let _ = self.0.transcode_manager.set(tm);
+    }
+
+    pub(crate) fn transcode_manager(&self) -> Option<Arc<emby_media::transcode::TranscodeManager>> {
+        self.0.transcode_manager.get().cloned()
+    }
+
+    pub(crate) fn attach_direct_link(
+        &self,
+        dl: Arc<emby_playback::direct_link::DirectLinkService>,
+    ) {
+        let _ = self.0.direct_link.set(dl);
+    }
+
+    pub(crate) fn direct_link(&self) -> Option<Arc<emby_playback::direct_link::DirectLinkService>> {
+        self.0.direct_link.get().cloned()
+    }
+
+    pub(crate) fn subscribe_stream_idle(&self) -> Arc<Notify> {
+        Arc::clone(&self.0.idle_notify)
+    }
+
+    pub(crate) fn is_version_streaming_at(&self, version_id: i64, now: Instant) -> bool {
+        if version_id <= 0 {
+            return false;
+        }
+        self.0.slots.iter().any(|entry| {
+            entry
+                .value()
+                .iter()
+                .any(|slot| slot.item == version_id && slot.live(now))
+        })
+    }
+
+    /// Returns the remaining silent `QuotaPlayback` TTL when `version_id` is
+    /// kept alive strictly by its idle TTL without any open `StreamPermit`
+    /// weak reference (open permits notify `idle_notify` immediately on drop).
+    pub(crate) fn version_stream_remaining_at(
+        &self,
+        version_id: i64,
+        now: Instant,
+    ) -> Option<Duration> {
+        if version_id <= 0 {
+            return None;
+        }
+        let mut max_remaining: Option<Duration> = None;
+        for entry in self.0.slots.iter() {
+            for slot in entry.value() {
+                if slot.item != version_id {
+                    continue;
+                }
+                if Arc::weak_count(&slot.session) > 0 {
+                    return None;
+                }
+                if slot.mode == SlotMode::QuotaPlayback
+                    && let Some(last) = slot.last
+                    && let Some(rem) = PLAYBACK_ACTIVE_RUNTIME_TTL
+                        .checked_sub(now.saturating_duration_since(last))
+                        .filter(|d| !d.is_zero())
+                {
+                    max_remaining = Some(max_remaining.map_or(rem, |cur| cur.max(rem)));
+                }
+            }
+        }
+        max_remaining
+    }
+
+    pub(crate) fn active_item_ids(&self, now: Instant) -> HashSet<i64> {
+        let mut ids = HashSet::new();
+        for entry in self.0.slots.iter() {
+            for slot in entry.value() {
+                if slot.item > 0 && slot.live(now) {
+                    ids.insert(slot.item);
+                }
+            }
+        }
+        ids
+    }
+
     /// Stop affects playback quota only. Login eviction separately releases downloads.
     pub(crate) fn report(
         &self,
@@ -206,9 +305,11 @@ impl StreamSlots {
         stopped: bool,
     ) {
         let now = Instant::now();
-        self.0.remove_if_mut(&user, |_, slots| {
+        let mut removed = false;
+        self.0.slots.remove_if_mut(&user, |_, slots| {
             slots.retain_mut(|slot| {
                 if !slot.live(now) {
+                    removed = true;
                     return false;
                 }
                 if slot.mode != SlotMode::QuotaPlayback {
@@ -230,6 +331,7 @@ impl StreamSlots {
                     return true;
                 }
                 if stopped {
+                    removed = true;
                     return false;
                 }
                 if slot.last.is_some() {
@@ -239,66 +341,131 @@ impl StreamSlots {
             });
             slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn evict_items(&self, item_ids: &HashSet<i64>) {
+        if item_ids.is_empty() {
+            return;
+        }
+        let mut removed = false;
+        self.0.slots.retain(|_, slots| {
+            let before = slots.len();
+            slots.retain(|slot| !item_ids.contains(&slot.item));
+            if slots.len() != before {
+                removed = true;
+            }
+            !slots.is_empty()
+        });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn evict_session(&self, user_id: Uuid, session_id: &str) {
         if session_id.is_empty() {
             return;
         }
-        self.0.remove_if_mut(&user_id, |_, slots| {
+        let mut removed = false;
+        self.0.slots.remove_if_mut(&user_id, |_, slots| {
+            let before = slots.len();
             slots.retain(|slot| &*slot.session != session_id);
+            if slots.len() != before {
+                removed = true;
+            }
             slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn evict_session_id(&self, session_id: &str) {
         if session_id.is_empty() {
             return;
         }
-        self.0.retain(|_, slots| {
+        let mut removed = false;
+        self.0.slots.retain(|_, slots| {
+            let before = slots.len();
             slots.retain(|slot| &*slot.session != session_id);
+            if slots.len() != before {
+                removed = true;
+            }
             !slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn evict_session_ids(&self, session_ids: &HashSet<&str>) {
         if session_ids.is_empty() {
             return;
         }
-        self.0.retain(|_, slots| {
+        let mut removed = false;
+        self.0.slots.retain(|_, slots| {
+            let before = slots.len();
             slots.retain(|slot| !session_ids.contains(&*slot.session));
+            if slots.len() != before {
+                removed = true;
+            }
             !slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn evict_user(&self, user_id: Uuid) {
-        self.0.remove(&user_id);
+        if self.0.slots.remove(&user_id).is_some() {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn evict_user_except(&self, user_id: Uuid, keep_session_id: Option<&str>) {
-        self.0.remove_if_mut(&user_id, |_, slots| {
+        let mut removed = false;
+        self.0.slots.remove_if_mut(&user_id, |_, slots| {
+            let before = slots.len();
             slots.retain(|slot| keep_session_id == Some(&*slot.session));
+            if slots.len() != before {
+                removed = true;
+            }
             slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     pub(crate) fn evict_device(&self, device_id: &str) {
         if device_id.is_empty() {
             return;
         }
-        self.0.retain(|_, slots| {
+        let mut removed = false;
+        self.0.slots.retain(|_, slots| {
+            let before = slots.len();
             slots.retain(|slot| slot.device_id != device_id);
+            if slots.len() != before {
+                removed = true;
+            }
             !slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 
     /// Evict every active slot matching `token_hash` and return their unique session IDs
     /// so callers can also cancel orphaned transcodes when the session cache has expired.
     pub(crate) fn evict_token_hash(&self, token_hash: &[u8; 32]) -> Vec<String> {
         let mut evicted_sessions = Vec::new();
-        self.0.retain(|_, slots| {
+        let mut removed = false;
+        self.0.slots.retain(|_, slots| {
             slots.retain(|slot| {
                 if slot.token_hash.as_ref() == Some(token_hash) {
+                    removed = true;
                     let sid = slot.session.as_ref();
                     if !sid.is_empty() && !evicted_sessions.iter().any(|existing| existing == sid) {
                         evicted_sessions.push(sid.to_owned());
@@ -309,15 +476,26 @@ impl StreamSlots {
             });
             !slots.is_empty()
         });
+        if removed {
+            self.0.idle_notify.notify_waiters();
+        }
         evicted_sessions
     }
 
     pub(crate) fn clear(&self) {
-        self.0.clear();
+        let had_entries = !self.0.slots.is_empty();
+        self.0.slots.clear();
+        if had_entries {
+            self.0.idle_notify.notify_waiters();
+        }
     }
 }
 
 impl crate::delivery::Delivery {
+    pub fn auth_cache_epoch(&self) -> u64 {
+        self.accounts.session_cache.auth_cache_epoch()
+    }
+
     pub fn reserve_stream(
         &self,
         auth: &AuthenticatedUser,
@@ -494,10 +672,10 @@ mod tests {
         // Unlimited (`limit == 0`) still issues a revocation permit and cleans up immediately on drop.
         let mut transient = slots.reserve(&auth_a1, 0, 10, None).unwrap().unwrap();
         assert!(transient.deliver());
-        assert!(slots.0.contains_key(&user_a));
+        assert!(slots.0.slots.contains_key(&user_a));
         drop(transient);
         assert!(
-            !slots.0.contains_key(&user_a),
+            !slots.0.slots.contains_key(&user_a),
             "unlimited slot must not linger for idle TTL after transfer ends"
         );
 
@@ -547,5 +725,56 @@ mod tests {
         // `evict_session` and `evict_user` clear remaining entries cleanly.
         slots.evict_session(user_b, "sess-b");
         assert!(!ipad_unlimited.deliver());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn version_streaming_queries_remaining_ttl_evict_items_and_idle_notifications() {
+        let slots = StreamSlots::default();
+        let idle = slots.subscribe_stream_idle();
+        let user = Uuid::new_v4();
+        let auth_dl = test_auth(user, "sess-dl", "dev-dl", "tok-dl");
+        let auth_pb = test_auth(user, "sess-pb", "dev-pb", "tok-pb");
+
+        // Open unlimited/download permit makes version active without TTL timer (notifies on drop).
+        let mut dl = slots.reserve(&auth_dl, 0, 501, None).unwrap().unwrap();
+        assert!(dl.deliver());
+        assert!(slots.is_version_streaming_at(501, Instant::now()));
+        assert_eq!(slots.version_stream_remaining_at(501, Instant::now()), None);
+
+        let notified = idle.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(dl);
+        notified.await;
+        assert!(!slots.is_version_streaming_at(501, Instant::now()));
+
+        // Quota playback slot dropped without Stop lingers for PLAYBACK_ACTIVE_RUNTIME_TTL
+        // and reports exact remaining duration.
+        let mut pb = slots
+            .reserve(&auth_pb, 1, 502, Some("ps-502"))
+            .unwrap()
+            .unwrap();
+        assert!(pb.deliver());
+        assert_eq!(slots.version_stream_remaining_at(502, Instant::now()), None);
+        drop(pb);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(slots.is_version_streaming_at(502, Instant::now()));
+        assert_eq!(
+            slots.version_stream_remaining_at(502, Instant::now()),
+            Some(PLAYBACK_ACTIVE_RUNTIME_TTL - Duration::from_secs(30))
+        );
+
+        // `evict_items` immediately retires matching item slots and fires `idle_notify`.
+        let mut pb_other = slots.reserve(&auth_dl, 0, 503, None).unwrap().unwrap();
+        assert!(pb_other.deliver());
+        let evict_notified = idle.notified();
+        tokio::pin!(evict_notified);
+        evict_notified.as_mut().enable();
+        slots.evict_items(&HashSet::from([502]));
+        evict_notified.await;
+        assert!(!slots.is_version_streaming_at(502, Instant::now()));
+        assert!(pb_other.deliver());
+        slots.evict_items(&HashSet::from([503]));
+        assert!(!pb_other.deliver());
     }
 }

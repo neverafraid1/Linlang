@@ -1,8 +1,9 @@
 //! Discovery, caching, upload and removal of cover fonts.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -21,9 +22,6 @@ pub const LINLANG_FONTS_DIR_ENV: &str = "LINLANG_FONTS_DIR";
 /// Evict cached raw font file bytes after 60 seconds of inactivity so idle
 /// server processes retain zero font file buffers in RAM.
 pub(super) const FONT_CACHE_IDLE_TTL: Duration = Duration::from_secs(60);
-
-/// Minimum sleep granularity for the active background font cache sweeper.
-pub(super) const FONT_SWEEPER_MIN_SLEEP: Duration = Duration::from_millis(250);
 
 /// Cap concurrent raw font file buffers retained during rapid preview switching.
 pub(super) const MAX_CACHED_FONTS: usize = 4;
@@ -152,13 +150,53 @@ pub(super) struct CachedFontEntry {
     pub(super) last_used: Instant,
 }
 
-static FONT_CACHE: OnceLock<Mutex<HashMap<FontCacheKey, CachedFontEntry>>> = OnceLock::new();
-static FONT_SWEEPER_RUNNING: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+pub(super) struct FontCacheState {
+    pub(super) entries: HashMap<FontCacheKey, CachedFontEntry>,
+    sweeper_running: bool,
+    scheduled_deadline: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct FontCacheStore {
+    state: Mutex<FontCacheState>,
+    notify: Notify,
+    #[cfg(test)]
+    sweeper_stopped: Notify,
+}
+
+impl FontCacheStore {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, FontCacheState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_sweeper_running(&self) -> bool {
+        self.lock().sweeper_running
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_sweeper_stop(&self) {
+        loop {
+            let notified = self.sweeper_stopped.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_sweeper_running() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+static FONT_CACHE: OnceLock<FontCacheStore> = OnceLock::new();
 static SYSTEM_CJK_FALLBACK_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 static SYSTEM_LATIN_FALLBACK_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-fn font_cache() -> &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>> {
-    FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn font_cache() -> &'static FontCacheStore {
+    FONT_CACHE.get_or_init(FontCacheStore::default)
 }
 
 fn evict_expired_entries_with_ttl(
@@ -169,85 +207,111 @@ fn evict_expired_entries_with_ttl(
     map.retain(|_, entry| now.saturating_duration_since(entry.last_used) < idle_ttl);
 }
 
+#[cfg(test)]
 fn evict_expired_entries(map: &mut HashMap<FontCacheKey, CachedFontEntry>, now: Instant) {
     evict_expired_entries_with_ttl(map, now, FONT_CACHE_IDLE_TTL);
 }
 
-pub(super) fn ensure_font_cache_sweeper_for(
-    cache: &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
-    running: &'static AtomicBool,
+fn earliest_expiry(
+    map: &HashMap<FontCacheKey, CachedFontEntry>,
     idle_ttl: Duration,
-    min_sleep: Duration,
-) -> Option<std::thread::JoinHandle<()>> {
-    if running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return None;
-    }
-    // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
-    let spawn_result = std::thread::Builder::new()
-        .name("linlang-font-cache-evict".into())
-        .spawn(move || run_font_cache_sweeper_loop(cache, running, idle_ttl, min_sleep));
-    spawn_result
-        .map_err(|error| {
-            running.store(false, Ordering::Release);
-            warn!(%error, "Failed to spawn cover font cache eviction thread");
-        })
-        .ok()
+) -> Option<Instant> {
+    map.values().map(|entry| entry.last_used + idle_ttl).min()
 }
 
-fn run_font_cache_sweeper_loop(
-    cache: &Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
-    running: &AtomicBool,
+pub(super) fn ensure_font_cache_sweeper_for(
+    store: &'static FontCacheStore,
     idle_ttl: Duration,
-    min_sleep: Duration,
-) {
-    loop {
-        let next_wait = {
-            let now = Instant::now();
-            let mut guard = cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            evict_expired_entries_with_ttl(&mut guard, now, idle_ttl);
-            if guard.is_empty() {
-                running.store(false, Ordering::Release);
-                break;
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return None;
+    };
+    let should_notify = {
+        let mut guard = store.lock();
+        let now = Instant::now();
+        evict_expired_entries_with_ttl(&mut guard.entries, now, idle_ttl);
+        let Some(earliest) = earliest_expiry(&guard.entries, idle_ttl) else {
+            if guard.sweeper_running {
+                guard.scheduled_deadline = None;
+                drop(guard);
+                store.notify.notify_one();
             }
-            guard
-                .values()
-                .map(|entry| {
-                    idle_ttl.saturating_sub(now.saturating_duration_since(entry.last_used))
-                })
-                .min()
-                .unwrap_or(min_sleep)
+            return None;
         };
-        // runtime-guard: allow-blocking(dedicated-font-cache-eviction-thread)
-        std::thread::sleep(next_wait.max(min_sleep));
+        if !guard.sweeper_running {
+            guard.sweeper_running = true;
+            guard.scheduled_deadline = Some(earliest);
+            drop(guard);
+            return Some(handle.spawn(run_font_cache_sweeper_loop(store, idle_ttl)));
+        }
+        guard
+            .scheduled_deadline
+            .is_none_or(|scheduled| earliest < scheduled)
+    };
+    if should_notify {
+        store.notify.notify_one();
+    }
+    None
+}
+
+async fn run_font_cache_sweeper_loop(store: &'static FontCacheStore, idle_ttl: Duration) {
+    loop {
+        let notified = store.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let deadline = {
+            let now = Instant::now();
+            let mut guard = store.lock();
+            evict_expired_entries_with_ttl(&mut guard.entries, now, idle_ttl);
+            let Some(earliest) = earliest_expiry(&guard.entries, idle_ttl) else {
+                guard.sweeper_running = false;
+                guard.scheduled_deadline = None;
+                drop(guard);
+                #[cfg(test)]
+                store.sweeper_stopped.notify_waiters();
+                return;
+            };
+            guard.scheduled_deadline = Some(earliest);
+            earliest
+        };
+
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
     }
 }
 
 /// Sweep any cached raw font buffers that have been idle for at least
 /// [`FONT_CACHE_IDLE_TTL`] (60 seconds) as of `now`.
 #[cfg(test)]
-pub(super) fn evict_expired_cached_fonts(
-    cache: &Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
-    now: Instant,
-) {
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    evict_expired_entries(&mut guard, now);
+pub(super) fn evict_expired_cached_fonts(store: &FontCacheStore, now: Instant) {
+    let mut guard = store.lock();
+    evict_expired_entries(&mut guard.entries, now);
+}
+
+pub(super) fn evict_cached_font_in(store: &FontCacheStore, path: &Path, idle_ttl: Duration) {
+    let should_notify = {
+        let mut guard = store.lock();
+        evict_expired_entries_with_ttl(&mut guard.entries, Instant::now(), idle_ttl);
+        guard.entries.retain(|key, _| key.path != path);
+        if guard.sweeper_running && guard.entries.is_empty() {
+            guard.scheduled_deadline = None;
+            true
+        } else {
+            false
+        }
+    };
+    if should_notify {
+        store.notify.notify_one();
+    }
 }
 
 /// Evict any cached font entries associated with `path` (e.g. after overwriting
 /// or deleting a custom font file).
 pub fn evict_cached_font(path: &Path) {
-    let mut guard = font_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    evict_expired_entries(&mut guard, Instant::now());
-    guard.retain(|key, _| key.path != path);
+    evict_cached_font_in(font_cache(), path, FONT_CACHE_IDLE_TTL);
 }
 
 /// Ordered search paths checked for built-in open-source fonts.
@@ -543,21 +607,13 @@ fn is_supported_font_extension(path: &Path) -> bool {
 }
 
 fn load_cached_font(path: &Path) -> Option<CoverFontBytes> {
-    load_cached_font_in(
-        path,
-        font_cache(),
-        &FONT_SWEEPER_RUNNING,
-        FONT_CACHE_IDLE_TTL,
-        FONT_SWEEPER_MIN_SLEEP,
-    )
+    load_cached_font_in(path, font_cache(), FONT_CACHE_IDLE_TTL)
 }
 
 pub(super) fn load_cached_font_in(
     path: &Path,
-    cache: &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
-    sweeper_running: &'static AtomicBool,
+    store: &'static FontCacheStore,
     idle_ttl: Duration,
-    min_sleep: Duration,
 ) -> Option<CoverFontBytes> {
     // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
     let metadata = std::fs::metadata(path).ok()?;
@@ -574,15 +630,13 @@ pub(super) fn load_cached_font_in(
 
     {
         let now = Instant::now();
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        evict_expired_entries_with_ttl(&mut guard, now, idle_ttl);
-        if let Some(cached) = guard.get_mut(&key) {
+        let mut guard = store.lock();
+        evict_expired_entries_with_ttl(&mut guard.entries, now, idle_ttl);
+        if let Some(cached) = guard.entries.get_mut(&key) {
             cached.last_used = now;
             let bytes = Arc::clone(&cached.bytes);
             drop(guard);
-            ensure_font_cache_sweeper_for(cache, sweeper_running, idle_ttl, min_sleep);
+            ensure_font_cache_sweeper_for(store, idle_ttl);
             return Some(bytes);
         }
     }
@@ -596,31 +650,32 @@ pub(super) fn load_cached_font_in(
     let shared: CoverFontBytes = Arc::from(raw_bytes.into_boxed_slice());
 
     let insert_now = Instant::now();
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    evict_expired_entries_with_ttl(&mut guard, insert_now, idle_ttl);
-    if let Some(existing) = guard.get_mut(&key) {
+    let mut guard = store.lock();
+    evict_expired_entries_with_ttl(&mut guard.entries, insert_now, idle_ttl);
+    if let Some(existing) = guard.entries.get_mut(&key) {
         existing.last_used = insert_now;
         let bytes = Arc::clone(&existing.bytes);
         drop(guard);
-        ensure_font_cache_sweeper_for(cache, sweeper_running, idle_ttl, min_sleep);
+        ensure_font_cache_sweeper_for(store, idle_ttl);
         return Some(bytes);
     }
     // Remove stale entries for the same path before inserting the updated file.
-    guard.retain(|existing_key, _| existing_key.path != path);
-    while guard.len() >= MAX_CACHED_FONTS {
+    guard
+        .entries
+        .retain(|existing_key, _| existing_key.path != path);
+    while guard.entries.len() >= MAX_CACHED_FONTS {
         let oldest_key = guard
+            .entries
             .iter()
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(k, _)| k.clone());
         if let Some(oldest_key) = oldest_key {
-            guard.remove(&oldest_key);
+            guard.entries.remove(&oldest_key);
         } else {
             break;
         }
     }
-    guard.insert(
+    guard.entries.insert(
         key,
         CachedFontEntry {
             bytes: Arc::clone(&shared),
@@ -628,7 +683,7 @@ pub(super) fn load_cached_font_in(
         },
     );
     drop(guard);
-    ensure_font_cache_sweeper_for(cache, sweeper_running, idle_ttl, min_sleep);
+    ensure_font_cache_sweeper_for(store, idle_ttl);
     Some(shared)
 }
 

@@ -177,6 +177,10 @@ impl From<emby_db::DbError> for TokenError {
 }
 
 impl Accounts {
+    pub fn auth_cache_epoch(&self) -> u64 {
+        self.session_cache.auth_cache_epoch()
+    }
+
     async fn cached_token<'a>(
         &self,
         token: &str,
@@ -230,36 +234,99 @@ impl Accounts {
         device_id: impl FnOnce() -> Option<String>,
         device: impl FnOnce(bool, &[crate::runtime::ParsedNetwork]) -> RequestDeviceInfo,
     ) -> Result<SessionCache, TokenError> {
+        self.authenticate_token_with_epoch(token, device_id, device)
+            .await
+            .map(|(session, _)| session)
+    }
+
+    pub async fn authenticate_token_with_epoch(
+        &self,
+        token: &str,
+        device_id: impl FnOnce() -> Option<String>,
+        device: impl FnOnce(bool, &[crate::runtime::ParsedNetwork]) -> RequestDeviceInfo,
+    ) -> Result<(SessionCache, u64), TokenError> {
         // Cached password sessions need device headers only for an active IP filter.
         let device_id =
             std::sync::LazyLock::new(|| device_id().unwrap_or_else(|| "unknown".into()));
+        let fast_epoch = self.session_cache.auth_cache_epoch();
         if let Some(session) = self.cached_token(token, || device_id.as_str()).await {
-            return self.accept_cached_token(session, device).await;
+            let accepted = self.accept_cached_token(session, device).await?;
+            return Ok((accepted, fast_epoch));
         }
         // Waiters re-read the live cache, including device and revocation checks.
         // API keys can authenticate several distinct devices concurrently.
         let _load = self.session_cache.lock_token_load(token, &device_id).await;
+        let wait_epoch = self.session_cache.auth_cache_epoch();
         if let Some(session) = self.cached_token(token, || device_id.as_str()).await {
-            return self.accept_cached_token(session, device).await;
+            let accepted = self.accept_cached_token(session, device).await?;
+            return Ok((accepted, wait_epoch));
         }
+
+        let mut lazy_device_fn = Some(device);
+        let mut resolved_base_device: Option<(RequestDeviceInfo, String)> = None;
+
+        for _ in 0..3 {
+            let epoch = self.session_cache.auth_cache_epoch();
+            let credential = self.load_credential(token).await?;
+            let user = self.resolve_credential_owner(&credential).await?;
+            if resolved_base_device.is_none()
+                && let Some(device_fn) = lazy_device_fn.take()
+            {
+                let network = self.network_settings().await?;
+                let base = device_fn(network.is_behind_proxy, &network.local_networks);
+                base.check_remote_ip(&network)?;
+                let raw_id = base.device_id.clone();
+                resolved_base_device = Some((base, raw_id));
+            }
+            let Some((base_request_device, raw_req_device_id)) = resolved_base_device.as_ref()
+            else {
+                return Err(TokenError::Invalid);
+            };
+            let mut request_device = base_request_device.clone();
+            merge_request_device_defaults(&mut request_device, &credential);
+            self.validate_device_access(&credential, user.as_ref(), &request_device.device_id)
+                .await?;
+            if self.session_cache.auth_cache_epoch() != epoch {
+                continue;
+            }
+            let Some(mut session) = self
+                .establish_session(token, credential, user, &request_device, epoch)
+                .await?
+            else {
+                continue;
+            };
+            self.publish_authenticated_session(token, raw_req_device_id, &session, epoch)
+                .await;
+            session.client_name = session.client_name.or(request_device.client_name);
+            return Ok((session, epoch));
+        }
+        // If revocations continuously advance the epoch across three back-to-back
+        // checks, verify liveness one final time without writing stale cache entries.
         let epoch = self.session_cache.auth_cache_epoch();
         let credential = self.load_credential(token).await?;
         let user = self.resolve_credential_owner(&credential).await?;
-        let network = self.network_settings().await?;
-        let mut request_device = device(network.is_behind_proxy, &network.local_networks);
-        request_device.check_remote_ip(&network)?;
-        let raw_req_device_id = request_device.device_id.clone();
+        let (mut request_device, _) = match resolved_base_device {
+            Some(pair) => pair,
+            None => {
+                let Some(device_fn) = lazy_device_fn.take() else {
+                    return Err(TokenError::Invalid);
+                };
+                let network = self.network_settings().await?;
+                let base = device_fn(network.is_behind_proxy, &network.local_networks);
+                base.check_remote_ip(&network)?;
+                let raw_id = base.device_id.clone();
+                (base, raw_id)
+            }
+        };
         merge_request_device_defaults(&mut request_device, &credential);
         self.validate_device_access(&credential, user.as_ref(), &request_device.device_id)
             .await?;
-
         let mut session = self
-            .establish_session(credential, user, &request_device, epoch)
-            .await?;
-        self.publish_authenticated_session(token, &raw_req_device_id, &session, epoch)
-            .await;
+            .establish_session_verified(token, credential, user, &request_device, epoch, false)
+            .await?
+            .ok_or(TokenError::Invalid)?;
         session.client_name = session.client_name.or(request_device.client_name);
-        Ok(session)
+        Ok((session, epoch))
     }
 
     async fn load_credential(&self, token: &str) -> Result<ResolvedCredential, TokenError> {
@@ -313,15 +380,80 @@ impl Accounts {
 
     async fn establish_session(
         &self,
+        token: &str,
         credential: ResolvedCredential,
         user: Option<UserAccessProfile>,
         device: &RequestDeviceInfo,
         epoch: u64,
-    ) -> Result<SessionCache, TokenError> {
-        let user_id = credential.owner_id().unwrap_or_else(Uuid::nil);
-        let is_admin = (matches!(credential, ResolvedCredential::ApiKey(_)) && user.is_none())
-            || user.as_ref().is_some_and(|u| super::is_admin(&u.policy));
-        let user_name = if let Some(profile) = user {
+    ) -> Result<Option<SessionCache>, TokenError> {
+        self.establish_session_verified(token, credential, user, device, epoch, true)
+            .await
+    }
+
+    async fn establish_session_verified(
+        &self,
+        token: &str,
+        credential: ResolvedCredential,
+        user: Option<UserAccessProfile>,
+        device: &RequestDeviceInfo,
+        epoch: u64,
+        require_stable_epoch: bool,
+    ) -> Result<Option<SessionCache>, TokenError> {
+        if require_stable_epoch && self.session_cache.auth_cache_epoch() != epoch {
+            return Ok(None);
+        }
+        match credential {
+            ResolvedCredential::Session(row) => {
+                self.establish_password_session(
+                    token,
+                    row,
+                    user,
+                    device,
+                    epoch,
+                    require_stable_epoch,
+                )
+                .await
+            }
+            ResolvedCredential::ApiKey(key) => {
+                self.establish_api_key_session(key, user, device, epoch, require_stable_epoch)
+                    .await
+            }
+        }
+    }
+
+    async fn establish_password_session(
+        &self,
+        token: &str,
+        row: TokenSession,
+        _initial_user: Option<UserAccessProfile>,
+        device: &RequestDeviceInfo,
+        epoch: u64,
+        require_stable_epoch: bool,
+    ) -> Result<Option<SessionCache>, TokenError> {
+        let live_row = emby_db::repo::sessions::get_by_token(&self.db, token)
+            .await?
+            .filter(|live| {
+                live.is_active
+                    && live.id == row.id
+                    && live.user_id == row.user_id
+                    && live.device_id == row.device_id
+            })
+            .ok_or(TokenError::Invalid)?;
+        let cred = ResolvedCredential::Session(live_row);
+        let live_user = self.resolve_credential_owner(&cred).await?;
+        self.validate_device_access(&cred, live_user.as_ref(), &device.device_id)
+            .await?;
+        if require_stable_epoch && self.session_cache.auth_cache_epoch() != epoch {
+            return Ok(None);
+        }
+        let ResolvedCredential::Session(live_row) = cred else {
+            return Err(TokenError::Invalid);
+        };
+        let user_id = live_row.user_id.unwrap_or_else(Uuid::nil);
+        let is_admin = live_user
+            .as_ref()
+            .is_some_and(|u| super::is_admin(&u.policy));
+        let user_name = if let Some(profile) = live_user {
             self.authorization
                 .cache_user_policy_if_current(user_id, profile.policy, epoch)
                 .await;
@@ -329,52 +461,114 @@ impl Accounts {
         } else {
             None
         };
-        upsert_device_info(self, user_id, user_name.as_deref(), device).await?;
-        match credential {
-            ResolvedCredential::Session(row) => {
-                let _ = self.session_cache.activity_tx.try_send(row.id.clone());
-                Ok(SessionCache {
-                    session_id: row.id,
-                    user_id,
-                    user_name,
-                    is_admin,
-                    is_api_key: false,
-                    client_name: row.client_name,
-                    device_name: row.device_name,
-                    device_id: row.device_id,
-                })
-            }
-            ResolvedCredential::ApiKey(key) => {
-                let session_id = api_key_session_id(key.id, &key.key, &device.device_id);
-                if device.device_id != "unknown" {
-                    emby_db::repo::sessions::upsert_api_key_session(
-                        &self.db,
-                        &session_id,
-                        &key,
-                        emby_db::repo::sessions::SessionDevice {
-                            id: &device.device_id,
-                            name: device.device_name.as_deref(),
-                            client: device.client_name.as_deref(),
-                            version: device.version.as_deref(),
-                            remote: device.remote_end_point.as_deref(),
-                        },
-                    )
-                    .await?;
-                }
-                if !emby_db::repo::api_keys::touch_last_used(&self.db, &key).await? {
+        if !require_stable_epoch || self.session_cache.auth_cache_epoch() == epoch {
+            upsert_device_info(self, user_id, user_name.as_deref(), device).await?;
+        }
+        let _ = self.session_cache.activity_tx.try_send(live_row.id.clone());
+        Ok(Some(SessionCache {
+            session_id: live_row.id,
+            user_id,
+            user_name,
+            is_admin,
+            is_api_key: false,
+            client_name: live_row.client_name,
+            device_name: live_row.device_name,
+            device_id: live_row.device_id,
+        }))
+    }
+
+    async fn establish_api_key_session(
+        &self,
+        key: ApiKeyRow,
+        _initial_user: Option<UserAccessProfile>,
+        device: &RequestDeviceInfo,
+        epoch: u64,
+        require_stable_epoch: bool,
+    ) -> Result<Option<SessionCache>, TokenError> {
+        if !emby_db::repo::api_keys::touch_last_used(&self.db, &key).await? {
+            return Err(TokenError::Invalid);
+        }
+        let cred = ResolvedCredential::ApiKey(key);
+        let live_user = self.resolve_credential_owner(&cred).await?;
+        self.validate_device_access(&cred, live_user.as_ref(), &device.device_id)
+            .await?;
+        if require_stable_epoch && self.session_cache.auth_cache_epoch() != epoch {
+            return Ok(None);
+        }
+        let user_id = cred.owner_id().unwrap_or_else(Uuid::nil);
+        let is_admin = live_user.is_none()
+            || live_user
+                .as_ref()
+                .is_some_and(|u| super::is_admin(&u.policy));
+        let ResolvedCredential::ApiKey(key) = cred else {
+            return Err(TokenError::Invalid);
+        };
+        let session_id = api_key_session_id(key.id, &key.key, &device.device_id);
+        if device.device_id != "unknown" {
+            self.upsert_verified_api_key_session(&session_id, &key, device)
+                .await?;
+        }
+        let user_name = if let Some(profile) = live_user {
+            self.authorization
+                .cache_user_policy_if_current(user_id, profile.policy, epoch)
+                .await;
+            Some(profile.name)
+        } else {
+            None
+        };
+        if !require_stable_epoch || self.session_cache.auth_cache_epoch() == epoch {
+            upsert_device_info(self, user_id, user_name.as_deref(), device).await?;
+        }
+        Ok(Some(SessionCache {
+            session_id,
+            user_id,
+            user_name,
+            is_admin,
+            is_api_key: true,
+            device_id: device.device_id.clone(),
+            client_name: device.client_name.clone(),
+            device_name: device.device_name.clone(),
+        }))
+    }
+
+    async fn upsert_verified_api_key_session(
+        &self,
+        session_id: &str,
+        key: &ApiKeyRow,
+        device: &RequestDeviceInfo,
+    ) -> Result<(), TokenError> {
+        let result = emby_db::repo::sessions::upsert_api_key_session(
+            &self.db,
+            session_id,
+            key,
+            emby_db::repo::sessions::SessionDevice {
+                id: &device.device_id,
+                name: device.device_name.as_deref(),
+                client: device.client_name.as_deref(),
+                version: device.version.as_deref(),
+                remote: device.remote_end_point.as_deref(),
+            },
+        )
+        .await;
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) if err.sqlstate_code().as_deref() == Some("23503") => {
+                if emby_db::repo::api_keys::get_by_key(&self.db, &key.key)
+                    .await?
+                    .is_none()
+                {
                     return Err(TokenError::Invalid);
                 }
-                Ok(SessionCache {
-                    session_id,
-                    user_id,
-                    user_name,
-                    is_admin,
-                    is_api_key: true,
-                    device_id: device.device_id.clone(),
-                    client_name: device.client_name.clone(),
-                    device_name: device.device_name.clone(),
-                })
+                if let Some(uid) = key.user_id.filter(|id| !id.is_nil())
+                    && emby_db::repo::users::access_profile(&self.db, uid)
+                        .await?
+                        .is_none()
+                {
+                    return Err(TokenError::MissingKeyOwner);
+                }
+                Err(TokenError::Invalid)
             }
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -463,6 +657,158 @@ impl Accounts {
 }
 
 impl Accounts {
+    /// Revalidate an already-authenticated request identity when `auth_cache_epoch`
+    /// has advanced after middleware authentication (for example right after
+    /// registering an active `StreamPermit` or transcode handle).
+    pub async fn revalidate_active_auth(&self, auth: &AuthenticatedUser) -> AppResult<()> {
+        let invalid_token = || AppError::Unauthorized("Access token is invalid or expired.".into());
+        if auth.token.is_empty() {
+            return Err(invalid_token());
+        }
+        if device_is_disabled(self, &auth.device_id).await? {
+            return Err(AppError::Forbidden("This device has been disabled.".into()));
+        }
+        if let Some(cached) = self.cached_revalidation_session(auth).await {
+            if cached {
+                return Ok(());
+            }
+            return Err(invalid_token());
+        }
+        self.revalidate_active_auth_from_db(auth).await
+    }
+
+    async fn cached_revalidation_session(&self, auth: &AuthenticatedUser) -> Option<bool> {
+        let cached = if auth.is_api_key {
+            self.session_cache
+                .cached_api_key_session(&auth.token, &auth.device_id)
+                .await
+        } else {
+            self.session_cache.cached_session(&auth.token).await
+        }?;
+        let rt = self.runtime_config.read().await;
+        if matches!(rt.enable_remote_access, Some(Err(_)))
+            || !rt.client_network.as_ref()?.permits_ip(None)
+        {
+            return None;
+        }
+        drop(rt);
+        Some(
+            cached.device_id == auth.device_id
+                && cached.user_id == auth.user_id
+                && cached.is_admin == auth.is_admin
+                && cached.is_api_key == auth.is_api_key
+                && (auth.is_api_key || cached.session_id == auth.session_id),
+        )
+    }
+
+    async fn revalidate_active_auth_from_db(&self, auth: &AuthenticatedUser) -> AppResult<()> {
+        let invalid_token = || AppError::Unauthorized("Access token is invalid or expired.".into());
+        let remote_ip = if auth.is_api_key {
+            self.revalidate_api_key_from_db(auth).await?
+        } else {
+            let Some(row) = emby_db::repo::sessions::get_by_token(&self.db, &auth.token).await?
+            else {
+                return Err(invalid_token());
+            };
+            if !row.is_active
+                || row.id != auth.session_id
+                || row.user_id != Some(auth.user_id)
+                || row.device_id != auth.device_id
+            {
+                return Err(invalid_token());
+            }
+            row.remote_end_point
+                .as_deref()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+        };
+        let user_remote_ok = if auth.user_id.is_nil() {
+            if !(auth.is_api_key && auth.is_admin) {
+                return Err(invalid_token());
+            }
+            true
+        } else {
+            let missing_msg = if auth.is_api_key {
+                "The API key user no longer exists."
+            } else {
+                "The session user no longer exists."
+            };
+            let Some(profile) =
+                emby_db::repo::users::access_profile(&self.db, auth.user_id).await?
+            else {
+                return Err(AppError::Unauthorized(missing_msg.into()));
+            };
+            if emby_db::repo::users::policy_is_disabled_flag(&profile.policy) {
+                return Err(AppError::Forbidden("User account is disabled.".into()));
+            }
+            if super::is_admin(&profile.policy) != auth.is_admin
+                || !user_policy_allows_device(&profile.policy, &auth.device_id)
+            {
+                return Err(invalid_token());
+            }
+            emby_catalog::user_policy::enable_remote_access(&profile.policy)?
+        };
+        self.revalidate_remote_ip_policy(remote_ip, user_remote_ok)
+            .await
+    }
+
+    async fn revalidate_api_key_from_db(
+        &self,
+        auth: &AuthenticatedUser,
+    ) -> AppResult<Option<IpAddr>> {
+        let invalid_token = || AppError::Unauthorized("Access token is invalid or expired.".into());
+        let Some(key) = emby_db::repo::api_keys::get_by_key(&self.db, &auth.token).await? else {
+            return Err(invalid_token());
+        };
+        let owner_id = key
+            .user_id
+            .filter(|id| !id.is_nil())
+            .unwrap_or_else(Uuid::nil);
+        if owner_id != auth.user_id {
+            return Err(invalid_token());
+        }
+        if auth.device_id != "unknown" {
+            let Some(session) =
+                emby_db::repo::sessions::get_active_by_id(&self.db, &auth.session_id).await?
+            else {
+                return Err(invalid_token());
+            };
+            if session.device_id != auth.device_id {
+                return Err(invalid_token());
+            }
+            if let Some(ip) = session
+                .remote_end_point
+                .as_deref()
+                .and_then(|value| value.parse::<IpAddr>().ok())
+            {
+                return Ok(Some(ip));
+            }
+        }
+        Ok((!key.ip_address.is_empty())
+            .then(|| key.ip_address.parse::<IpAddr>().ok())
+            .flatten())
+    }
+
+    async fn revalidate_remote_ip_policy(
+        &self,
+        remote_ip: Option<IpAddr>,
+        user_remote_ok: bool,
+    ) -> AppResult<()> {
+        let network = self.network_settings().await?;
+        if let Some(ip) = remote_ip {
+            if !network.permits_ip(Some(ip)) {
+                return Err(AppError::Forbidden("Remote access is disabled.".into()));
+            }
+            if !network.is_local_ip(Some(ip))
+                && (!self.remote_access_enabled().await? || !user_remote_ok)
+            {
+                return Err(AppError::Forbidden("Remote access is disabled.".into()));
+            }
+        } else if !network.permits_ip(None) {
+            return Err(AppError::Forbidden("Remote access is disabled.".into()));
+        }
+        Ok(())
+    }
+
     /// Revalidate the identity after registering the revocation receiver.
     pub async fn socket_active(
         &self,
@@ -816,5 +1162,113 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn establish_session_aborts_before_db_writes_when_auth_epoch_advances() {
+        let state = crate::runtime::tests::test_state();
+        let accounts = state.accounts();
+        // Pool is closed: any attempt to write devices or sessions would error.
+        accounts.db.close().await;
+        let stale_epoch = accounts.auth_cache_epoch();
+        accounts
+            .session_cache
+            .remove_cached_session("revoked")
+            .await;
+        assert_ne!(accounts.auth_cache_epoch(), stale_epoch);
+
+        let device = RequestDeviceInfo {
+            device_id: "tv".into(),
+            client_name: Some("Emby".into()),
+            device_name: Some("Living Room".into()),
+            version: Some("1.0".into()),
+            remote_end_point: Some("127.0.0.1".into()),
+            has_client_identity: true,
+            has_client_endpoint: true,
+        };
+        let key = ApiKeyRow {
+            id: 1,
+            key: "revoked".into(),
+            name: "Automation".into(),
+            user_id: None,
+            created_at: chrono::Utc::now(),
+            last_used_at: None,
+            app_version: "1.0".into(),
+            reported_device_id: Some("tv".into()),
+            device_id: Some(1),
+            device_name: Some("TV".into()),
+            ip_address: "127.0.0.1".into(),
+        };
+        let result = accounts
+            .establish_session(
+                "revoked",
+                ResolvedCredential::ApiKey(key),
+                None,
+                &device,
+                stale_epoch,
+            )
+            .await
+            .expect("stale epoch must return Ok(None) before touching closed DB");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn revalidate_active_auth_accepts_unrevoked_cached_session_and_rejects_disabled_device() {
+        let state = crate::runtime::tests::test_state();
+        let accounts = state.accounts();
+        accounts.db.close().await;
+        state.runtime_config.write().await.client_network = Some(Default::default());
+        state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+
+        let user_id = Uuid::new_v4();
+        let auth = AuthenticatedUser {
+            user_id,
+            user_name: Some("alice".into()),
+            is_admin: false,
+            is_api_key: false,
+            device_id: "phone".into(),
+            client_name: None,
+            token: "tok-live".into(),
+            session_id: "sess-live".into(),
+        };
+        accounts
+            .session_cache
+            .cache_device_disabled("phone".into(), false)
+            .await;
+        accounts
+            .session_cache
+            .cache_session(
+                "tok-live".into(),
+                SessionCache {
+                    session_id: "sess-live".into(),
+                    user_id,
+                    user_name: Some("alice".into()),
+                    device_id: "phone".into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+            )
+            .await;
+        assert!(accounts.revalidate_active_auth(&auth).await.is_ok());
+
+        accounts
+            .session_cache
+            .cache_device_disabled("phone".into(), true)
+            .await;
+        assert!(matches!(
+            accounts.revalidate_active_auth(&auth).await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        let empty_token = AuthenticatedUser {
+            token: String::new(),
+            ..auth
+        };
+        assert!(matches!(
+            accounts.revalidate_active_auth(&empty_token).await,
+            Err(AppError::Unauthorized(_))
+        ));
     }
 }

@@ -9,7 +9,7 @@ pub mod provider_ids;
 pub mod scanner;
 pub mod watcher;
 
-mod sidecar;
+pub mod sidecar;
 
 pub use sidecar::{
     atomic_write_bytes, create_sidecar_if_absent, has_recent_linlang_self_write_candidate,

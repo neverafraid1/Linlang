@@ -63,6 +63,8 @@ pub struct IndexingService {
     pub(crate) indexing: IndexingState,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
     pub(crate) ws_broadcast_tx: Arc<tokio::sync::broadcast::Sender<String>>,
+    pub(crate) direct_link: Option<Arc<emby_playback::direct_link::DirectLinkService>>,
+    streams: crate::streaming::StreamSlots,
     runtime_config: Arc<RuntimeConfigStore>,
     config: Arc<emby_core::config::AppConfig>,
     providers: emby_metadata::provider::ProviderResources,
@@ -72,6 +74,23 @@ pub struct IndexingService {
     scraping: emby_scraping::execution::ScrapeService,
     events: LibraryEvents,
 }
+impl IndexingService {
+    pub fn with_direct_link(
+        mut self,
+        direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
+    ) -> Self {
+        self.direct_link = Some(direct_link);
+        self
+    }
+
+    pub(crate) fn effective_direct_link(
+        &self,
+    ) -> Option<Arc<emby_playback::direct_link::DirectLinkService>> {
+        self.direct_link
+            .clone()
+            .or_else(|| self.streams.direct_link())
+    }
+}
 impl ServiceFactory {
     pub fn indexer(&self) -> IndexingService {
         IndexingService {
@@ -79,6 +98,8 @@ impl ServiceFactory {
             indexing: self.indexing.clone(),
             media_cache: self.media_cache.clone(),
             ws_broadcast_tx: self.ws_broadcast_tx.clone(),
+            direct_link: None,
+            streams: self.session_cache.streams.clone(),
             runtime_config: self.runtime_config.clone(),
             config: self.config.clone(),
             providers: self.providers.clone(),

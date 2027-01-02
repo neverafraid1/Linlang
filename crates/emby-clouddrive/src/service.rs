@@ -70,6 +70,7 @@ pub struct CloudDriveService {
     reconfigure_lock: StdMutex<()>,
     config_update_lock: AsyncMutex<()>,
     monitor: Arc<FileSystemChangeMonitor>,
+    prefetch_activity: Arc<tokio::sync::Notify>,
 }
 
 fn build_client(config: &CloudDriveConfig) -> Result<Arc<CloudDriveClient>, String> {
@@ -98,11 +99,14 @@ impl CloudDriveService {
             }
             Err(reason) => (CloudDriveConfig::default(), Err(reason.to_owned())),
         };
+        let prefetch_activity = Arc::new(tokio::sync::Notify::new());
         let initial_snapshot = Arc::new(RuntimeSnapshot {
             config: sanitized,
             config_loaded,
             client: initial_client,
-            prefetch: Arc::new(PlaybackPrefetchService::new()),
+            prefetch: Arc::new(PlaybackPrefetchService::with_activity_notify(Arc::clone(
+                &prefetch_activity,
+            ))),
         });
         let (snapshot_tx, _snapshot_rx) = watch::channel(initial_snapshot);
         Arc::new(Self {
@@ -110,6 +114,7 @@ impl CloudDriveService {
             reconfigure_lock: StdMutex::new(()),
             config_update_lock: AsyncMutex::new(()),
             monitor: Arc::new(FileSystemChangeMonitor::default()),
+            prefetch_activity,
         })
     }
 
@@ -165,7 +170,9 @@ impl CloudDriveService {
                 prefetch: if same_server {
                     Arc::clone(&old.prefetch)
                 } else {
-                    Arc::new(PlaybackPrefetchService::new())
+                    Arc::new(PlaybackPrefetchService::with_activity_notify(Arc::clone(
+                        &self.prefetch_activity,
+                    )))
                 },
             });
             let mut released = Vec::new();
@@ -181,6 +188,7 @@ impl CloudDriveService {
             });
             (old, released)
         };
+        self.prefetch_activity.notify_waiters();
 
         // Old readers must be closed with the old server and credentials.
         Self::spawn_cleanup(old, released);
@@ -211,6 +219,24 @@ impl CloudDriveService {
     pub fn prefetch_status(&self) -> PrefetchStatusDto {
         let snap = self.snapshot();
         snap.prefetch.status(&snap.config)
+    }
+
+    /// Returns a notification handle signalled whenever `instances` or `direct`
+    /// transitions from empty (or acquires an earlier sweep deadline) or when
+    /// [`Self::reconfigure`] publishes a new configuration.
+    pub fn prefetch_activity_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.prefetch_activity)
+    }
+
+    /// Returns the earliest `tokio::time::Instant` at which an active playback
+    /// prefetch instance or direct marker expires, or `None` when prefetch is
+    /// disabled/unconfigured or both tables are empty.
+    pub fn next_stale_prefetch_deadline(&self) -> Option<tokio::time::Instant> {
+        let snap = self.snapshot_tx.borrow();
+        if !snap.config.enable_playback_prefetch || !snap.config.is_configured() {
+            return None;
+        }
+        snap.prefetch.next_stale_prefetch_deadline()
     }
 
     pub async fn get_info(&self, plugin_version: &str, server_kind: &str) -> CloudDriveInfoDto {
@@ -957,21 +983,19 @@ mod tests {
         };
         service.reconfigure(live_cfg.clone());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !service.monitor_status().connected {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        service
+            .monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| st.connected)
+            .await;
 
         let mut disabled = live_cfg.clone();
         disabled.enable_library_refresh = false;
         service.reconfigure(disabled);
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while service.monitor_status().connected || service.monitor_status().running {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        service
+            .monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| !st.connected && !st.running)
+            .await;
 
         assert_eq!(service.get_path_mappings().await.mappings.len(), 1);
         state.mounts.lock().unwrap().extend([
@@ -1042,14 +1066,11 @@ mod tests {
             Some("play-1".into()),
             "/CloudNAS/115/Movies/A.mkv".into(),
         );
-        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state_a.prefetches.lock().unwrap().is_empty() {
-            assert!(
-                tokio::time::Instant::now() < start_deadline,
-                "expected Server A prefetch start to complete"
-            );
-            tokio::task::yield_now().await;
-        }
+        state_a
+            .wait_until(Duration::from_secs(2), |s| {
+                !s.prefetches.lock().unwrap().is_empty()
+            })
+            .await;
         assert_eq!(state_a.prefetches.lock().unwrap().len(), 1);
 
         // Switch service from Server A to Server B!
@@ -1061,14 +1082,11 @@ mod tests {
         });
 
         // Old reader MUST be closed on Server A (async cleanup spawned during reconfigure)
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state_a.closed_readers.lock().unwrap().is_empty() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "expected old Server A reader to be closed on endpoint switch"
-            );
-            tokio::task::yield_now().await;
-        }
+        state_a
+            .wait_until(Duration::from_secs(2), |s| {
+                !s.closed_readers.lock().unwrap().is_empty()
+            })
+            .await;
         assert_eq!(
             state_a.closed_readers.lock().unwrap().as_slice(),
             &["/115/Movies/A.mkv".to_string()]
@@ -1169,13 +1187,13 @@ mod tests {
         }
         assert_eq!(held.len(), crate::prefetch::MAX_CONCURRENT_PREFETCH_RPCS);
 
-        // Saturated semaphore must drop non-critical start prefetch without hitting CloudDrive.
+        // Saturated semaphore must drop non-critical start prefetch synchronously without hitting CloudDrive.
         service.spawn_playback_start(
             "sess-1".into(),
             Some("play-dropped".into()),
             "/CloudNAS/115/Movies/Bounded.mkv".into(),
         );
-        tokio::task::yield_now().await;
+        assert!(service.next_stale_prefetch_deadline().is_none());
         assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 0);
 
         // Releasing a permit allows new starts to proceed normally.
@@ -1185,11 +1203,11 @@ mod tests {
             Some("play-allowed".into()),
             "/CloudNAS/115/Movies/Bounded.mkv".into(),
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state.prefetches.lock().unwrap().is_empty() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        state
+            .wait_until(Duration::from_secs(2), |s| {
+                !s.prefetches.lock().unwrap().is_empty()
+            })
+            .await;
         assert_eq!(state.prefetches.lock().unwrap().len(), 1);
     }
 }

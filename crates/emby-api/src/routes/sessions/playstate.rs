@@ -105,7 +105,7 @@ async fn handle_playback_report(
     let before_caps = state
         .sessions
         .cached_capabilities_snapshot(&auth.session_id);
-    state
+    let accepted = state
         .playback
         .clone()
         .report(
@@ -123,6 +123,9 @@ async fn handle_playback_report(
             },
         )
         .await?;
+    if !accepted {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if kind == PlaybackReportKind::Stop {
         state
             .sessions

@@ -38,11 +38,15 @@ impl TranscodeManager {
         // Register before the monitor starts so an immediately exiting process
         // cannot leave behind a stale task entry.
         self.active_tasks.insert(session_id.clone(), task);
+        self.transcode_started_notify.notify_waiters();
 
+        let clock_base = self.clock_base;
         let tasks = Arc::clone(&self.active_tasks);
         let controls = Arc::clone(&self.process_controls);
         let hls_outputs = Arc::clone(&self.hls_outputs);
         let hls_sessions = Arc::clone(&self.hls_sessions);
+        let hls_reaper_notify = Arc::clone(&self.hls_reaper_notify);
+        let transcode_ended = Arc::clone(&self.transcode_ended_notify);
         tokio::spawn(async move {
             let mut was_cancelled = false;
             let status = tokio::select! {
@@ -89,14 +93,21 @@ impl TranscodeManager {
                         .remove_if(&session_id, |_, session| session.storage_id == storage_id);
                 }
                 if let Some(output) = hls_outputs.get(&storage_id) {
+                    let prev_completed = output.completed_at_unix.load(Ordering::Acquire);
                     output
                         .completed_successfully
                         .store(completed_successfully, Ordering::Release);
-                    output
-                        .completed_at_unix
-                        .store(chrono::Utc::now().timestamp(), Ordering::Release);
+                    if prev_completed <= 0 {
+                        output
+                            .completed_at_unix
+                            .store(monotonic_now_secs(clock_base), Ordering::Release);
+                    }
+                    if !completed_successfully || prev_completed > 0 {
+                        hls_reaper_notify.notify_one();
+                    }
                 }
             }
+            transcode_ended.notify_waiters();
             if let Some(outcome_tx) = hls_outcome_tx {
                 let _ = outcome_tx.send(outcome.clone());
             }

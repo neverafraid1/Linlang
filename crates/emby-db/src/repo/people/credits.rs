@@ -3,8 +3,8 @@
 
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    ExprTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
-    sea_query::{Expr, Query},
+    ExprTrait, Order, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    sea_query::{Expr, LockType, Query, SelectStatement},
 };
 use serde_json::Value;
 use sqlx::PgPool;
@@ -610,13 +610,7 @@ async fn resolve_stubs(
         [rows.into()],
     );
     tx.execute_raw(stmt).await.map_err(orm_err)?;
-    let ids = people::Entity::find()
-        .select_only()
-        .columns([people::Column::IdentityKey, people::Column::Id])
-        .filter(col_eq_any(
-            people::Column::IdentityKey,
-            canonical.keys().cloned().collect::<Vec<_>>(),
-        ))
+    let ids = lock_canonical_people_query(canonical.keys().cloned().collect())
         .into_tuple::<(String, i64)>()
         .all(tx)
         .await
@@ -747,6 +741,25 @@ pub struct ResolvedCredit {
     pub identity_key: String,
 }
 
+fn lock_canonical_people_query(keys: Vec<String>) -> sea_orm::Select<people::Entity> {
+    people::Entity::find()
+        .select_only()
+        .columns([people::Column::IdentityKey, people::Column::Id])
+        .filter(col_eq_any(people::Column::IdentityKey, keys))
+        .order_by(people::Column::IdentityKey, Order::Asc)
+        .lock(LockType::NoKeyUpdate)
+}
+
+fn pin_resolved_query(ids: Vec<i64>) -> SelectStatement {
+    Query::select()
+        .columns([people::Column::IdentityKey, people::Column::Id])
+        .from(people::Entity)
+        .and_where(col_eq_any(people::Column::Id, ids))
+        .order_by(people::Column::IdentityKey, Order::Asc)
+        .lock(LockType::KeyShare)
+        .take()
+}
+
 async fn pin_resolved(
     tx: &DatabaseTransaction,
     known: &[ResolvedCredit],
@@ -755,13 +768,7 @@ async fn pin_resolved(
         return Ok(BTreeMap::new());
     }
     let ids: Vec<_> = known.iter().map(|p| p.person_id).collect();
-    let query = Query::select()
-        .columns([people::Column::IdentityKey, people::Column::Id])
-        .from(people::Entity)
-        .and_where(col_eq_any(people::Column::Id, ids))
-        .order_by(people::Column::Id, sea_orm::Order::Asc)
-        .lock(sea_orm::sea_query::LockType::Share)
-        .take();
+    let query = pin_resolved_query(ids);
     let live: BTreeMap<_, _> = fetch_values::<(String, i64)>(tx, &query)
         .await?
         .into_iter()
@@ -1138,5 +1145,29 @@ mod tests {
                 ..
             }) if provider == "tmdb" && existing == "100"
         ));
+    }
+
+    #[test]
+    fn people_row_locks_share_identity_key_order_and_compatible_modes() {
+        use sea_orm::{QueryTrait as _, sea_query::PostgresQueryBuilder};
+
+        let stub_lock_sql = lock_canonical_people_query(vec!["b".into(), "a".into()])
+            .build(DbBackend::Postgres)
+            .sql;
+        assert!(
+            stub_lock_sql.contains(r#"ORDER BY "people"."identity_key" ASC"#),
+            "{stub_lock_sql}"
+        );
+        assert!(
+            stub_lock_sql.contains("FOR NO KEY UPDATE"),
+            "{stub_lock_sql}"
+        );
+
+        let pin_sql = pin_resolved_query(vec![2, 1]).to_string(PostgresQueryBuilder);
+        assert!(
+            pin_sql.contains(r#"ORDER BY "identity_key" ASC"#),
+            "{pin_sql}"
+        );
+        assert!(pin_sql.contains("FOR KEY SHARE"), "{pin_sql}");
     }
 }

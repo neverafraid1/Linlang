@@ -7,13 +7,39 @@ pub(crate) struct RenderedTarget {
     contributors: Vec<i64>,
 }
 
+impl RenderedTarget {
+    pub(super) fn with_target_guard(
+        self,
+        target_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> GuardedRenderedTarget {
+        GuardedRenderedTarget {
+            rendered: self,
+            #[cfg(not(test))]
+            target_guard,
+            #[cfg(test)]
+            target_guard: Some(target_guard),
+        }
+    }
+}
+
+pub(crate) struct GuardedRenderedTarget {
+    rendered: RenderedTarget,
+    #[cfg(not(test))]
+    target_guard: tokio::sync::OwnedMutexGuard<()>,
+    #[cfg(test)]
+    target_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
 // The settings corruption regression supplies a synthetic, poster-free render.
 #[cfg(test)]
-impl From<RenderedCover> for RenderedTarget {
+impl From<RenderedCover> for GuardedRenderedTarget {
     fn from(image: RenderedCover) -> Self {
         Self {
-            image,
-            contributors: Vec::new(),
+            rendered: RenderedTarget {
+                image,
+                contributors: Vec::new(),
+            },
+            target_guard: None,
         }
     }
 }
@@ -239,7 +265,7 @@ pub async fn generate_and_apply_cover(
     let (kind, id) = parse_target_key_checked(&params.overrides.target_key)?;
     let canonical_key = format_cover_target_key(kind, id);
     let target_lock = target_cover_lock(&canonical_key);
-    let _target_guard = target_lock.lock().await;
+    let target_guard = target_lock.lock_owned().await;
 
     let descriptor = resolve_target_by_id(state, kind, id).await?;
     let cfg = load_config(state).await?;
@@ -261,7 +287,14 @@ pub async fn generate_and_apply_cover(
         .then(|| effective.saved_overrides.map(Box::new))
         .flatten();
     let action = CoverAction::Generate(saved_overrides);
-    match apply_rendered_cover(state, &descriptor, rendered, action).await? {
+    match apply_rendered_cover(
+        state,
+        &descriptor,
+        rendered.with_target_guard(target_guard),
+        action,
+    )
+    .await?
+    {
         CoverPublication::Generated(result) => Ok(result),
         CoverPublication::Skipped(..) => Err(AppError::InternalError(
             "Unexpected skipped single cover".into(),
@@ -319,26 +352,50 @@ pub(super) fn finalize_generated_cover_config(
     cfg.normalized()
 }
 
+pub(super) async fn run_owned_with_target_guard<T, F>(
+    jobs: &crate::runtime::JobRuntime,
+    target_guard: tokio::sync::OwnedMutexGuard<()>,
+    work: F,
+) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = AppResult<T>> + Send + 'static,
+{
+    jobs.run_owned(async move {
+        let _target_guard = target_guard;
+        work.await
+    })
+    .await
+}
+
 pub(crate) async fn apply_rendered_cover(
     state: &ImageStore,
     descriptor: &TargetDescriptor,
-    rendered: impl Into<RenderedTarget>,
+    rendered: impl Into<GuardedRenderedTarget>,
     action: CoverAction,
 ) -> AppResult<CoverPublication> {
-    let RenderedTarget {
-        image: rendered,
-        contributors,
+    let GuardedRenderedTarget {
+        rendered: RenderedTarget {
+            image: rendered,
+            contributors,
+        },
+        target_guard,
     } = rendered.into();
     let kind = descriptor.kind;
     let owner_type = kind.owner_type();
     let id = descriptor.target_id;
     let target_key = descriptor.target_key.clone();
+    #[cfg(test)]
+    let target_guard = match target_guard {
+        Some(guard) => guard,
+        None => target_cover_lock(&target_key).lock_owned().await,
+    };
     // Reject malformed settings before creating a blob. Concurrent edits are
     // checked again at publication, under the same lock as config changes.
     load_config(state).await?;
     let jobs = state.jobs.clone();
     let state = state.clone();
-    jobs.run_owned(async move {
+    run_owned_with_target_guard(&jobs, target_guard, async move {
         // Staging writes an immutable shared blob. On skip, rollback or
         // failure only the grace-period pruner can safely reclaim it.
         let image = state
@@ -448,8 +505,7 @@ pub(crate) fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: 
     };
     let store = state.clone();
     let Some(task) = admitted_repair(Arc::clone(admission), async move {
-        let _guard = guard;
-        if let Err(error) = repair_cover(&store, &key, stale_tag).await {
+        if let Err(error) = repair_cover(&store, &key, stale_tag, guard).await {
             warn!(%key, %error, "Cannot refresh stale generated cover");
         }
     }) else {
@@ -460,7 +516,12 @@ pub(crate) fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: 
     }
 }
 
-async fn repair_cover(state: &ImageStore, key: &str, stale_tag: String) -> AppResult<()> {
+async fn repair_cover(
+    state: &ImageStore,
+    key: &str,
+    stale_tag: String,
+    target_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> AppResult<()> {
     let target = resolve_target_descriptor(state, key).await?;
     let tx = emby_db::DbTransaction::begin_repeatable_read_read_only(&state.db).await?;
     let cfg = load_config_tx(&tx).await?;
@@ -495,7 +556,13 @@ async fn repair_cover(state: &ImageStore, key: &str, stale_tag: String) -> AppRe
     }
     let resolved = cfg.resolve_target(target.kind, target.target_id, &target.name);
     if let Some(rendered) = render_resolved_target(state, &target, resolved, 0, None).await? {
-        apply_rendered_cover(state, &target, rendered, action).await?;
+        apply_rendered_cover(
+            state,
+            &target,
+            rendered.with_target_guard(target_guard),
+            action,
+        )
+        .await?;
     }
     Ok(())
 }

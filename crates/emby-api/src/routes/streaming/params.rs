@@ -200,10 +200,30 @@ impl PreparedTranscode {
     }
 }
 
+pub(super) type AuthenticatedCaller = (
+    Extension<AuthenticatedUser>,
+    Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
+);
+
+pub(super) async fn revalidate_stream_auth_epoch(
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
+) -> Result<(), Response> {
+    if let Some(Extension(emby_app::authentication::RequestAuthEpoch(ep))) = auth_epoch
+        && ep != state.delivery.auth_cache_epoch()
+        && let Err(error) = state.delivery.accounts.revalidate_active_auth(auth).await
+    {
+        return Err(ApiError::from(error).into_response());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_prepare_reusable_hls(
     state: &StreamState,
     auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     q: &StreamQuery,
     parsed_id: i64,
     media_source_id: &Option<String>,
@@ -245,6 +265,8 @@ pub(super) async fn try_prepare_reusable_hls(
     if remote_cap.is_some() {
         return Ok(None);
     }
+    let session_id = candidate.session_id.clone();
+    let device_id = candidate.device_id.clone();
     let Some(reusable) = state
         .match_reusable_hls(
             q,
@@ -269,15 +291,26 @@ pub(super) async fn try_prepare_reusable_hls(
     if head {
         return Ok(Some(ReusedPlaylist::Head(reusable.head_path())));
     }
+    let version_id = reusable.version_id();
     let (outcome, fallback_target) = reusable.resolve_body().await;
-    if matches!(outcome, emby_core::hls::PlaylistOutcome::Ready(_))
-        && let Some(mut permit) = state
+    if matches!(outcome, emby_core::hls::PlaylistOutcome::Ready(_)) {
+        let mut permit = state
             .delivery
-            .reserve_stream(auth, &permissions, parsed_id, q.play_session_id.as_deref())
-            .map_err(|e| Box::new(ApiError::from(e).into_response()))?
-        && !permit.deliver()
-    {
-        return Err(Box::new(StatusCode::GONE.into_response()));
+            .reserve_stream(auth, &permissions, version_id, q.play_session_id.as_deref())
+            .map_err(|e| Box::new(ApiError::from(e).into_response()))?;
+        if let Err(response) = revalidate_stream_auth_epoch(state, auth, auth_epoch).await {
+            drop(permit);
+            state
+                .execution
+                .retire_hls_output(&session_id, auth.user_id, &device_id)
+                .await;
+            return Err(Box::new(response));
+        }
+        if let Some(permit) = permit.as_mut()
+            && !permit.deliver()
+        {
+            return Err(Box::new(StatusCode::GONE.into_response()));
+        }
     }
     Ok(Some(ReusedPlaylist::Body {
         outcome,

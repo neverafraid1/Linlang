@@ -1,4 +1,8 @@
 //! PostgreSQL repository for Trakt & DuckLog per-user bindings and sync state.
+//!
+//! Write transactions acquire locks strictly in global hierarchy order:
+//! Tier 2 catalog (`libraries -> media_entities -> media_versions`) before
+//! Tier 3 user state (`users -> user_scrobble_accounts -> user_item_data`).
 
 use std::collections::HashMap;
 
@@ -1075,9 +1079,10 @@ pub enum RemoteBatch<'a> {
     Resume(&'a [RemoteResumeUpdate]),
 }
 
-/// Lock the user before the binding, then libraries, versions and entities. User deletion
-/// locks the parent before cascading to the binding, so waiting for the
-/// user_item_data foreign key check to lock the parent can deadlock.
+/// Lock Tier 2 catalog targets (`libraries -> media_entities -> media_versions`)
+/// strictly before Tier 3 user rows (`users -> user_scrobble_accounts`) so
+/// concurrent library/metadata mutations and user deletions never invert lock
+/// tiers and deadlock (`40P01`).
 async fn lock_remote_targets(
     tx: &DatabaseTransaction,
     user_id: Uuid,
@@ -1085,6 +1090,22 @@ async fn lock_remote_targets(
     expected_binding_version: i64,
     version_ids: Vec<i64>,
 ) -> Result<HashMap<i64, i64>, BindingWriteError> {
+    // Discover the catalog scope without taking version locks. Skip versions
+    // whose library was deleted while waiting for ordered Tier 2 parent locks.
+    let scope = Query::select()
+        .columns([VerCol::Id, VerCol::LibraryId])
+        .from(MediaVersions)
+        .and_where(col_in_scope(VerCol::Id, version_ids))
+        .take();
+    let versions: Vec<(i64, i64)> = fetch_values(tx, &scope).await?;
+    let libraries: Vec<_> = versions.iter().map(|&(_, library)| library).collect();
+    let pinned = pin_libraries_ordered(tx, &libraries).await?;
+    let version_ids: Vec<_> = versions
+        .into_iter()
+        .filter_map(|(id, library)| pinned.binary_search(&library).is_ok().then_some(id))
+        .collect();
+    let content_ids = resolve_version_content_ids_locked_orm(tx, &version_ids).await?;
+
     if !lock_id_exists(tx, Users, UserCol::Id, user_id, LockType::KeyShare).await? {
         return Err(BindingWriteError::StaleBinding);
     }
@@ -1101,21 +1122,7 @@ async fn lock_remote_targets(
         .map_err(orm_err)?
         .ok_or(BindingWriteError::StaleBinding)?;
 
-    // Discover the scope without taking version locks. Skip versions whose
-    // library was deleted while we waited for the ordered parent locks.
-    let scope = Query::select()
-        .columns([VerCol::Id, VerCol::LibraryId])
-        .from(MediaVersions)
-        .and_where(col_in_scope(VerCol::Id, version_ids))
-        .take();
-    let versions: Vec<(i64, i64)> = fetch_values(tx, &scope).await?;
-    let libraries: Vec<_> = versions.iter().map(|&(_, library)| library).collect();
-    let pinned = pin_libraries_ordered(tx, &libraries).await?;
-    let version_ids: Vec<_> = versions
-        .into_iter()
-        .filter_map(|(id, library)| pinned.binary_search(&library).is_ok().then_some(id))
-        .collect();
-    Ok(resolve_version_content_ids_locked_orm(tx, &version_ids).await?)
+    Ok(content_ids)
 }
 
 pub async fn apply_remote_batch(

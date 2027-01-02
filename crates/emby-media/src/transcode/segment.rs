@@ -160,7 +160,7 @@ impl TranscodeManager {
         }
         output
             .last_access_unix
-            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+            .store(self.now_secs(), Ordering::Relaxed);
         let path = output.output_dir.join(segment.file_name);
         drop(output);
 

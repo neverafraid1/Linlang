@@ -62,6 +62,7 @@ pub(crate) struct RemovalEffects {
     config: Arc<emby_core::config::AppConfig>,
     pub(crate) events: crate::runtime::LibraryEvents,
     websocket: Arc<broadcast::Sender<String>>,
+    streams: crate::streaming::StreamSlots,
 }
 
 impl ServiceFactory {
@@ -81,10 +82,14 @@ impl ServiceFactory {
             config: self.config.clone(),
             events: self.library_events(),
             websocket: self.ws_broadcast_tx.clone(),
+            streams: self.session_cache.streams.clone(),
         }
     }
 }
 impl ContentDeletion {
+    pub fn attach_transcode_manager(&self, tm: Arc<emby_media::transcode::TranscodeManager>) {
+        self.removals.streams.attach_transcode_manager(tm);
+    }
     pub async fn delete_items(&self, user_id: Uuid, is_admin: bool, ids: &[i64]) -> AppResult<()> {
         let mut seen = HashSet::with_capacity(ids.len());
         let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
@@ -443,6 +448,53 @@ fn deduplicate_plans(plans: Vec<Plan>) -> Vec<Plan> {
 }
 
 impl RemovalEffects {
+    pub(crate) fn attach_transcode_manager(
+        &self,
+        tm: Arc<emby_media::transcode::TranscodeManager>,
+    ) {
+        self.streams.attach_transcode_manager(tm);
+    }
+
+    pub(crate) fn evict_active_items(&self, item_ids: &HashSet<i64>) {
+        if item_ids.is_empty() {
+            return;
+        }
+        self.streams.evict_items(item_ids);
+        if let Some(tm) = self.streams.transcode_manager() {
+            tm.cancel_by_items(item_ids);
+        }
+    }
+
+    pub(crate) async fn evict_missing_items(&self, db: &PgPool) {
+        let mut candidates = self.streams.active_item_ids(tokio::time::Instant::now());
+        if let Some(tm) = self.streams.transcode_manager() {
+            for entry in tm.active_tasks.iter() {
+                if let Ok(id) = entry.value().item_id.trim().parse::<i64>()
+                    && id > 0
+                {
+                    candidates.insert(id);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let query_ids: Vec<i64> = candidates.iter().copied().collect();
+        match items::get_by_ids_projected(db, &query_ids, items::MediaItemFields::ACCESS).await {
+            Ok(existing) => {
+                let existing_ids: HashSet<i64> = existing.into_iter().map(|row| row.id).collect();
+                let missing: HashSet<i64> = candidates
+                    .into_iter()
+                    .filter(|id| !existing_ids.contains(id))
+                    .collect();
+                self.evict_active_items(&missing);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Failed to inspect active stream items after library removal");
+            }
+        }
+    }
+
     async fn clean_images(&self, db: &PgPool, paths: &[String]) {
         if !paths.is_empty()
             && let Err(error) =
@@ -469,6 +521,8 @@ impl RemovalEffects {
         if cleanup.version_ids.is_empty() {
             return;
         }
+        let deleted_ids: HashSet<i64> = cleanup.version_ids.iter().copied().collect();
+        self.evict_active_items(&deleted_ids);
         if !summaries.is_empty() {
             self.events.emit_webhook(WebhookEvent::LibraryDeleted {
                 library_id,

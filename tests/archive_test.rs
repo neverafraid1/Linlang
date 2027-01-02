@@ -258,13 +258,15 @@ impl Case {
 
     // Move the business deadline into the past. Never advance Tokio's SQLx timers.
     async fn due(&self, id: Uuid) -> Result<chrono::DateTime<chrono::Utc>> {
-        Ok(sqlx::query_scalar(
+        let at = sqlx::query_scalar(
             "UPDATE archive_jobs SET observe_after_at=now()
                  WHERE id=$1 AND status='observing' RETURNING observe_after_at",
         )
         .bind(id)
         .fetch_one(&self.db)
-        .await?)
+        .await?;
+        self.app.state.archive().notify_observations_changed();
+        Ok(at)
     }
 
     async fn claim(&self, name: &str, bytes: &[u8]) -> Result<ArchiveJobRow> {
@@ -293,8 +295,10 @@ impl Case {
     }
 
     async fn wait_status(&self, id: Uuid, expected: &str) -> Result<ArchiveJobRow> {
+        let mut progress = self.app.state.archive().subscribe_progress();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
+            let _ = *progress.borrow_and_update();
             let row = self.job(id).await?;
             if row.status == expected {
                 return Ok(row);
@@ -312,7 +316,18 @@ impl Case {
                 ) && tokio::time::Instant::now() < deadline,
                 "expected {expected}, got {row:?}"
             );
-            tokio::task::yield_now().await;
+            tokio::select! {
+                changed = progress.changed() => {
+                    changed.context("archive progress channel closed")?;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let latest = self.job(id).await?;
+                    if latest.status == expected {
+                        return Ok(latest);
+                    }
+                    anyhow::bail!("timed out waiting for {expected}, got {latest:?}");
+                }
+            }
         }
     }
 
@@ -2235,11 +2250,7 @@ async fn reconcile_echo(c: &Case, path: PathBuf) -> Result<()> {
     tokio::pin!(scans);
     tokio::select! {
         result = &mut scans => result,
-        _ = async {
-            while budget.background_probe_gate.active() == 0 {
-                tokio::task::yield_now().await;
-            }
-        } => {
+        _ = budget.background_probe_gate.wait_until_active() => {
             drop(permits);
             scans.await?;
             anyhow::bail!("late CD2 event started a second media probe")

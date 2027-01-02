@@ -157,6 +157,119 @@ async fn evict_timed_out_sessions(
     session_updates.invalidate();
 }
 
+const SESSION_ACTIVE_POLL_PERIOD: Duration = Duration::from_secs(60);
+const SESSION_FULL_MAINTENANCE_PERIOD: Duration = Duration::from_secs(15 * 60);
+
+async fn wait_for_next_session_maintenance_pass(
+    next_full_deadline: tokio::time::Instant,
+    active: &mut (impl FnMut() -> bool + Send),
+    had_active_or_stale_playback: &mut bool,
+    playback_started: &tokio::sync::Notify,
+    transcode_started: &tokio::sync::Notify,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    let sleep_step = |deadline: tokio::time::Instant| {
+        (tokio::time::Instant::now() + SESSION_ACTIVE_POLL_PERIOD).min(deadline)
+    };
+    if *had_active_or_stale_playback || active() {
+        let target = sleep_step(next_full_deadline);
+        return tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown) => false,
+            _ = tokio::time::sleep_until(target) => true,
+        };
+    }
+
+    let playback_wake = playback_started.notified();
+    let transcode_wake = transcode_started.notified();
+    tokio::pin!(playback_wake);
+    tokio::pin!(transcode_wake);
+    playback_wake.as_mut().enable();
+    transcode_wake.as_mut().enable();
+
+    if active() {
+        let target = sleep_step(next_full_deadline);
+        return tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown) => false,
+            _ = tokio::time::sleep_until(target) => true,
+        };
+    }
+
+    let woke_for_playback = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => return false,
+        _ = &mut playback_wake => true,
+        _ = &mut transcode_wake => true,
+        _ = tokio::time::sleep_until(next_full_deadline) => false,
+    };
+    if woke_for_playback {
+        *had_active_or_stale_playback = true;
+        let target = sleep_step(next_full_deadline);
+        return tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown) => false,
+            _ = tokio::time::sleep_until(target) => true,
+        };
+    }
+    true
+}
+
+async fn run_session_maintenance_loop<C, CFut, F, FFut>(
+    mut active: impl FnMut() -> bool + Send,
+    (playback_started, transcode_started): (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>),
+    mut session_shutdown_rx: watch::Receiver<bool>,
+    mut clear_stale_now_playing: C,
+    mut run_full_maintenance: F,
+) where
+    C: FnMut() -> CFut,
+    CFut: std::future::Future<Output = Result<usize, ()>>,
+    F: FnMut() -> FFut,
+    FFut: std::future::Future<Output = ()>,
+{
+    if *session_shutdown_rx.borrow() {
+        return;
+    }
+    let mut next_full_deadline = tokio::time::Instant::now();
+    let mut had_active_or_stale_playback = true;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let is_full_maintenance_tick = now >= next_full_deadline;
+        if is_full_maintenance_tick {
+            while next_full_deadline <= now {
+                next_full_deadline += SESSION_FULL_MAINTENANCE_PERIOD;
+            }
+        }
+        let has_active_playback = active();
+        if is_full_maintenance_tick || has_active_playback || had_active_or_stale_playback {
+            match clear_stale_now_playing().await {
+                Ok(cleared_count) => {
+                    had_active_or_stale_playback = has_active_playback || cleared_count > 0;
+                }
+                Err(()) => {
+                    had_active_or_stale_playback = true;
+                }
+            }
+        }
+        if is_full_maintenance_tick {
+            run_full_maintenance().await;
+        }
+        if !wait_for_next_session_maintenance_pass(
+            next_full_deadline,
+            &mut active,
+            &mut had_active_or_stale_playback,
+            &playback_started,
+            &transcode_started,
+            &mut session_shutdown_rx,
+        )
+        .await
+        {
+            break;
+        }
+    }
+}
+
 pub fn spawn_session_maintenance_worker(
     clean_pool: emby_db::PgPool,
     sessions: crate::runtime::SessionRegistry,
@@ -164,70 +277,78 @@ pub fn spawn_session_maintenance_worker(
     transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
     playback: Arc<emby_playback::PlaybackRuntime>,
     active: impl Fn() -> bool + Send + 'static,
-    mut session_shutdown_rx: watch::Receiver<bool>,
+    session_shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    let wakeups = (
+        playback.subscribe_playback_started(),
+        transcode_manager.subscribe_transcode_started(),
+    );
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tick_count: u64 = 0;
-        let mut had_active_or_stale_playback = true;
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut session_shutdown_rx) => break,
-                _ = interval.tick() => {}
-            }
-            let is_full_maintenance_tick = tick_count.is_multiple_of(15);
-            let has_active_playback = active();
-            if is_full_maintenance_tick || has_active_playback || had_active_or_stale_playback {
-                let playback_cutoff = chrono::Utc::now()
-                    - chrono::Duration::seconds(
-                        emby_playback::PLAYBACK_SESSION_STALE_TTL.as_secs() as i64,
-                    );
-                match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
-                    .await
-                {
-                    Ok(cleared_ids) => {
-                        let cleared_count = cleared_ids.len();
-                        if cleared_count > 0 {
-                            playback.mark_db_bindings_cleared(&cleared_ids);
-                            info!("Cleared {cleared_count} stale now-playing sessions");
+        let pool_for_stale = clean_pool.clone();
+        run_session_maintenance_loop(
+            active,
+            wakeups,
+            session_shutdown_rx,
+            move || {
+                let pool = pool_for_stale.clone();
+                let playback = Arc::clone(&playback);
+                async move {
+                    let playback_cutoff = chrono::Utc::now()
+                        - chrono::Duration::seconds(
+                            emby_playback::PLAYBACK_SESSION_STALE_TTL.as_secs() as i64,
+                        );
+                    match emby_db::repo::sessions::clear_stale_now_playing(&pool, playback_cutoff)
+                        .await
+                    {
+                        Ok(cleared_ids) => {
+                            let cleared_count = cleared_ids.len();
+                            if cleared_count > 0 {
+                                playback.mark_db_bindings_cleared(&cleared_ids);
+                                info!("Cleared {cleared_count} stale now-playing sessions");
+                            }
+                            Ok(cleared_count)
                         }
-                        had_active_or_stale_playback = has_active_playback || cleared_count > 0;
-                    }
-                    Err(e) => {
-                        warn!("Now-playing cleanup failed: {e}");
-                        had_active_or_stale_playback = true;
+                        Err(e) => {
+                            warn!("Now-playing cleanup failed: {e}");
+                            Err(())
+                        }
                     }
                 }
-            }
-            if is_full_maintenance_tick {
-                // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
-                let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
-                match emby_db::repo::sessions::timeout_inactive(&clean_pool, timeout_cutoff).await {
-                    Ok(ids) if !ids.is_empty() => {
-                        let n = ids.len();
-                        evict_timed_out_sessions(
-                            &sessions,
-                            &session_updates,
-                            &transcode_manager,
-                            &ids,
-                        )
-                        .await;
-                        info!("Timed out {n} inactive sessions");
+            },
+            move || {
+                let pool = clean_pool.clone();
+                let sessions = sessions.clone();
+                let session_updates = Arc::clone(&session_updates);
+                let transcode_manager = Arc::clone(&transcode_manager);
+                async move {
+                    // 超时：活跃 session 超过 24 小时未活跃 → 标记为非活跃并驱逐内存/WS 缓存
+                    let timeout_cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
+                    match emby_db::repo::sessions::timeout_inactive(&pool, timeout_cutoff).await {
+                        Ok(ids) if !ids.is_empty() => {
+                            let n = ids.len();
+                            evict_timed_out_sessions(
+                                &sessions,
+                                &session_updates,
+                                &transcode_manager,
+                                &ids,
+                            )
+                            .await;
+                            info!("Timed out {n} inactive sessions");
+                        }
+                        Err(e) => warn!("Session timeout failed: {e}"),
+                        _ => {}
                     }
-                    Err(e) => warn!("Session timeout failed: {e}"),
-                    _ => {}
+                    // 清理：非活跃 session 超过 30 天 → 物理删除
+                    let delete_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+                    match emby_db::repo::sessions::delete_old(&pool, delete_cutoff).await {
+                        Ok(n) if n > 0 => info!("Deleted {n} old sessions"),
+                        Err(e) => warn!("Session cleanup failed: {e}"),
+                        _ => {}
+                    }
                 }
-                // 清理：非活跃 session 超过 30 天 → 物理删除
-                let delete_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
-                match emby_db::repo::sessions::delete_old(&clean_pool, delete_cutoff).await {
-                    Ok(n) if n > 0 => info!("Deleted {n} old sessions"),
-                    Err(e) => warn!("Session cleanup failed: {e}"),
-                    _ => {}
-                }
-            }
-            tick_count = tick_count.wrapping_add(1);
-        }
+            },
+        )
+        .await;
     })
 }
 
@@ -2322,5 +2443,95 @@ mod tests {
             indexing.take_tv_orphan_prune_needed(library_id),
             "failed DB prune must re-mark deferred TV orphan prune flag"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_maintenance_sleeps_full_15m_when_idle_and_resumes_60s_on_playback_or_transcode()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        let is_active = Arc::new(AtomicBool::new(false));
+        let playback_started = Arc::new(tokio::sync::Notify::new());
+        let transcode_started = Arc::new(tokio::sync::Notify::new());
+        let stale_runs = Arc::new(AtomicUsize::new(0));
+        let full_runs = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let active_flag = Arc::clone(&is_active);
+        let stale_counter = Arc::clone(&stale_runs);
+        let full_counter = Arc::clone(&full_runs);
+        let mut loop_fut = std::pin::pin!(run_session_maintenance_loop(
+            move || active_flag.load(Ordering::Acquire),
+            (
+                Arc::clone(&playback_started),
+                Arc::clone(&transcode_started)
+            ),
+            shutdown_rx,
+            move || {
+                stale_counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(0) }
+            },
+            move || {
+                full_counter.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        ));
+
+        // Boot pass at t=0 runs both stale cleanup and full maintenance once, then enters 15m idle sleep.
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        assert_eq!(stale_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(full_runs.load(Ordering::SeqCst), 1);
+
+        // Across 14 consecutive 60s steps while idle, ZERO intermediate passes execute!
+        for _ in 0..14 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(futures_util::poll!(&mut loop_fut).is_pending());
+            assert_eq!(stale_runs.load(Ordering::SeqCst), 1);
+            assert_eq!(full_runs.load(Ordering::SeqCst), 1);
+        }
+
+        // At t=15m, full maintenance and stale sweep run exactly once.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        assert_eq!(stale_runs.load(Ordering::SeqCst), 2);
+        assert_eq!(full_runs.load(Ordering::SeqCst), 2);
+
+        // Waking via playback_started at t=17m enters 60s cadence, runs active ticks, plus one post-drain tick.
+        tokio::time::advance(Duration::from_secs(2 * 60)).await;
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        is_active.store(true, Ordering::Release);
+        playback_started.notify_waiters();
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        assert_eq!(
+            stale_runs.load(Ordering::SeqCst),
+            2,
+            "start wakeup arms 60s timer without immediate 0ms DB hit"
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        assert_eq!(stale_runs.load(Ordering::SeqCst), 3);
+
+        // Playback ends; one final post-drain 60s check runs, then 0 wakeups until t=30m.
+        is_active.store(false, Ordering::Release);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        assert_eq!(stale_runs.load(Ordering::SeqCst), 4);
+
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(futures_util::poll!(&mut loop_fut).is_pending());
+            assert_eq!(stale_runs.load(Ordering::SeqCst), 4);
+        }
+
+        // Transcode start notification also wakes from idle into 60s cadence.
+        transcode_started.notify_waiters();
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut loop_fut).is_pending());
+        assert_eq!(stale_runs.load(Ordering::SeqCst), 5);
+
+        shutdown_tx.send(true).unwrap();
+        loop_fut.await;
     }
 }

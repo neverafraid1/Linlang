@@ -69,14 +69,48 @@ pub(super) async fn save_local_nfo(
     save_local_nfo_data(path, &build_nfo_data(merged, item_type)).await
 }
 
+#[cfg(test)]
 pub(super) async fn save_local_nfo_data(
     path: Option<&Path>,
     data: &NfoWriteData,
 ) -> anyhow::Result<()> {
     if let Some(path) = path {
-        write_nfo(path, data).await?;
+        emby_scanner::nfo_writer::write_nfo(path, data).await?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifiedNfoExportOutcome {
+    Written,
+    SkippedStaleSnapshot,
+}
+
+/// Acquire the canonical sidecar path lock for `path`, re-verify the caller's
+/// authoritative entity/version snapshot while holding that lock, and either
+/// skip writing on concurrent drift or publish the NFO under the same held lock.
+pub(super) async fn export_local_nfo_with_verifier<B, V, VFut>(
+    path: &Path,
+    build_data: B,
+    verify_snapshot: V,
+) -> anyhow::Result<Result<VerifiedNfoExportOutcome, emby_scanner::ScannerError>>
+where
+    B: FnOnce() -> NfoWriteData,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    let lock = match emby_scanner::sidecar::lock_sidecar_path(path).await {
+        Ok(lock) => lock,
+        Err(error) => return Ok(Err(emby_scanner::ScannerError::IoError(error))),
+    };
+    if !verify_snapshot().await? {
+        return Ok(Ok(VerifiedNfoExportOutcome::SkippedStaleSnapshot));
+    }
+    let data = build_data();
+    match write_nfo_with_held_lock(lock, path, &data).await {
+        Ok(()) => Ok(Ok(VerifiedNfoExportOutcome::Written)),
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 /// 把 NfoMetadata 转换为 MetadataResult

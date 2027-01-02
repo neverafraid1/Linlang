@@ -908,13 +908,16 @@ pub struct CacheInvalidation {
 }
 impl CacheInvalidation {
     pub async fn invalidate_all_caches(&self) {
+        let _update = self.runtime_config.lock_updates().await;
         self.session_cache.clear_local();
         self.authorization.invalidate_all();
         self.media_cache.clear_local();
         let mut rt = self.runtime_config.write().await;
+        self.runtime_config.bump_generation();
         rt.client_network = None;
         rt.remote_client_bitrate_limit = None;
         rt.enable_remote_access = None;
+        rt.ui_culture = None;
     }
 }
 
@@ -1274,5 +1277,35 @@ mod ws_and_revocation_tests {
         );
         worker_a.await.unwrap();
         worker_b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalidate_all_caches_serializes_with_update_lock_bumps_generation_and_clears_ui_culture()
+     {
+        let state = test_state();
+        {
+            let mut rt = state.runtime_config.write().await;
+            rt.client_network = Some(ClientNetworkConfig::default());
+            rt.remote_client_bitrate_limit = Some(Ok(4_000_000));
+            rt.enable_remote_access = Some(Ok(true));
+            rt.ui_culture = Some("en-US".into());
+        }
+        let gen_before = state.runtime_config.generation();
+        let update_guard = state.runtime_config.lock_updates().await;
+        let caches = state.caches();
+        let mut inv = std::pin::pin!(caches.invalidate_all_caches());
+        assert!(
+            futures_util::poll!(&mut inv).is_pending(),
+            "invalidate_all_caches must wait for active runtime_config update lock"
+        );
+        drop(update_guard);
+        inv.await;
+
+        assert!(state.runtime_config.generation() > gen_before);
+        let rt = state.runtime_config.read().await;
+        assert!(rt.client_network.is_none());
+        assert!(rt.remote_client_bitrate_limit.is_none());
+        assert!(rt.enable_remote_access.is_none());
+        assert!(rt.ui_culture.is_none());
     }
 }

@@ -654,40 +654,57 @@ pub async fn cancel_import_job(
     state: &MigrationService,
     job_id: Uuid,
 ) -> AppResult<EmbyImportAccepted> {
-    if state
-        .jobs
-        .cancel_job(&format!("import:{job_id}"), CancelReason::UserRequested)
-    {
+    let key = format!("import:{job_id}");
+    if state.jobs.cancel_job(&key, CancelReason::UserRequested) {
         return Ok(EmbyImportAccepted {
             id: job_id,
             state: EmbyImportAcceptedState::Cancelling,
         });
     }
-    state.recover_if_idle().await?;
-    let cancelled = import_jobs::mark_cancelled(&state.db, job_id, "已手动停止导入任务").await?;
-    if !cancelled {
-        return Err(AppError::NotFound(
-            "Running or queued Emby import job not found".into(),
-        ));
-    }
-    state.broadcast_admin_ws(crate::runtime::WsMessage {
-        message_type: "EmbyMigrationProgress".into(),
-        data: json!({
-            "JobId": job_id,
-            "State": "Cancelled",
-            "Phase": "cancelled",
-            "CurrentName": null,
-            "CurrentType": null,
-            "Message": "已手动停止导入任务",
-            "Done": true,
-            "Error": null,
-        }),
-        message_id: Uuid::new_v4().to_string(),
-    });
-    Ok(EmbyImportAccepted {
-        id: job_id,
-        state: EmbyImportAcceptedState::Cancelled,
+    let state = state.clone();
+    let jobs = state.jobs.clone();
+    jobs.run_owned(async move {
+        let _permit = state
+            .admission
+            .permit
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::ServiceUnavailable("Migration admission closed".into()))?;
+        if state.jobs.cancel_job(&key, CancelReason::UserRequested) {
+            return Ok(EmbyImportAccepted {
+                id: job_id,
+                state: EmbyImportAcceptedState::Cancelling,
+            });
+        }
+        state.recover_unowned().await?;
+        let cancelled =
+            import_jobs::mark_cancelled(&state.db, job_id, "已手动停止导入任务").await?;
+        if !cancelled {
+            return Err(AppError::NotFound(
+                "Running or queued Emby import job not found".into(),
+            ));
+        }
+        state.broadcast_admin_ws(crate::runtime::WsMessage {
+            message_type: "EmbyMigrationProgress".into(),
+            data: json!({
+                "JobId": job_id,
+                "State": "Cancelled",
+                "Phase": "cancelled",
+                "CurrentName": null,
+                "CurrentType": null,
+                "Message": "已手动停止导入任务",
+                "Done": true,
+                "Error": null,
+            }),
+            message_id: Uuid::new_v4().to_string(),
+        });
+        Ok(EmbyImportAccepted {
+            id: job_id,
+            state: EmbyImportAcceptedState::Cancelled,
+        })
     })
+    .await
 }
 
 fn decode_job_field<T: serde::de::DeserializeOwned>(value: Value) -> AppResult<T> {
@@ -999,6 +1016,41 @@ mod tests {
             let job = job_details(row, vec![job_library(library)?])?;
             assert_eq!(json!(job), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_fallback_waits_for_exclusive_admission_permit_instead_of_bypassing_settlement()
+    -> AppResult<()> {
+        let app = crate::runtime::tests::test_state();
+        app.db.close().await;
+        let state = app.migration_service(Default::default());
+        let job_id = Uuid::new_v4();
+
+        // Simulate the brief window right after registration drops while the supervisor
+        // still holds `admission.permit`. With a closed DB pool, any unserialized
+        // `mark_cancelled` call would immediately resolve with `Err(AppError::Db(_))`.
+        let held_permit = state.try_begin_emby_migration()?;
+        let cancel_state = state.clone();
+        let cancel_fut =
+            tokio::spawn(async move { cancel_import_job(&cancel_state, job_id).await });
+        tokio::task::yield_now().await;
+        assert!(
+            !cancel_fut.is_finished(),
+            "cancel_import_job must block on admission.permit when live registration is absent"
+        );
+
+        // If a new or still-registered job publishes registration before permit release,
+        // the post-permit check intercepts without touching the database.
+        let (_rx, _guard) = state
+            .jobs
+            .register_job_cancellation(format!("import:{job_id}"));
+        drop(held_permit);
+        let accepted = cancel_fut
+            .await
+            .map_err(|e| AppError::InternalError(e.to_string()))??;
+        assert_eq!(accepted.id, job_id);
+        assert_eq!(accepted.state, EmbyImportAcceptedState::Cancelling);
         Ok(())
     }
 }

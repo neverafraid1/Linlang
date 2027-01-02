@@ -167,6 +167,7 @@ mod tests {
             is_locked: false,
             locked_fields: vec!["Name".into()],
             scrape_state: None,
+            entity_date_modified: None,
             series_entity_id: series,
             parent_provider_ids: series.map(|n| vec![("tmdb".into(), n.to_string())]),
             parent_index_number: None,

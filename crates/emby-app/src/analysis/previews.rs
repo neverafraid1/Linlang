@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::time::Instant;
 
-use super::Analysis;
+use super::{Analysis, AnalysisTaskScope};
 use anyhow::{Result, anyhow, bail};
 use emby_core::concurrency::lock_unpoisoned;
 use emby_db::{
@@ -97,27 +97,43 @@ impl ChapterFlushAccumulator {
 /// editor: ten-second previews produce BIF files; chapter-marker previews are
 /// stored as individual chapter images.
 pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &str) -> Result<()> {
-    let _run_permit = analysis
-        .budget
-        .video_preview_semaphore
-        .acquire()
+    extract_video_preview_thumbnails_with_scope(analysis, AnalysisTaskScope::Key(task_key), None)
         .await
-        .map_err(|_| anyhow!("video preview worker is unavailable"))?;
-    let libraries = libraries::get_all(&analysis.db)
-        .await?
-        .into_iter()
-        .filter(|library| !library.is_virtual())
-        .filter_map(|library| preview_mode(&library.options).map(|mode| (library.id, mode)))
-        .collect::<Vec<_>>();
-    if libraries.is_empty() {
-        tasks::set_progress_by_key(&analysis.db, task_key, 100.0).await?;
-        return Ok(());
-    }
+}
 
+/// Run `RefreshChapterImages` scoped to a specific [`tasks::ClaimedTaskRun`] so
+/// progress updates and cancellation checks enforce `(key, started_at)` run identity.
+pub async fn extract_video_preview_thumbnails_for_run(
+    analysis: &Analysis,
+    task_run: &tasks::ClaimedTaskRun,
+) -> Result<()> {
+    extract_video_preview_thumbnails_with_scope(analysis, AnalysisTaskScope::Run(task_run), None)
+        .await
+}
+
+/// Variant of [`extract_video_preview_thumbnails_for_run`] accepting an optional
+/// pre-registered run-scoped cancellation receiver.
+pub async fn extract_video_preview_thumbnails_with_cancel_for_run(
+    analysis: &Analysis,
+    task_run: &tasks::ClaimedTaskRun,
+    external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    extract_video_preview_thumbnails_with_scope(
+        analysis,
+        AnalysisTaskScope::Run(task_run),
+        external_cancel_rx,
+    )
+    .await
+}
+
+async fn count_video_preview_items(
+    db: &emby_db::PgPool,
+    libraries: &[(i64, PreviewMode)],
+) -> Result<i64> {
     let mut total = 0i64;
-    for &(library_id, _) in &libraries {
+    for &(library_id, _) in libraries {
         let count = items::query_items(
-            &analysis.db,
+            db,
             &items::ItemQuery {
                 library_id: Some(library_id),
                 item_types: Some(VIDEO_ITEM_TYPES.into_iter().map(str::to_owned).collect()),
@@ -130,14 +146,56 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
         .total_count;
         total = total.saturating_add(count);
     }
+    Ok(total)
+}
 
-    if total == 0 {
-        tasks::set_progress_by_key(&analysis.db, task_key, 100.0).await?;
+async fn extract_video_preview_thumbnails_with_scope(
+    analysis: &Analysis,
+    task_scope: AnalysisTaskScope<'_>,
+    external_cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    let (cancel_rx, _cancel_guard) = match external_cancel_rx {
+        Some(rx) => (rx, None),
+        None => {
+            let (rx, guard) = analysis.jobs.register_task_cancellation(task_scope.key());
+            (rx, Some(guard))
+        }
+    };
+    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
+        return Ok(());
+    }
+    let Some(run_permit) = emby_core::concurrency::until_cancelled(
+        Some(&cancel_rx),
+        analysis.budget.video_preview_semaphore.acquire(),
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let _run_permit = run_permit.map_err(|_| anyhow!("video preview worker is unavailable"))?;
+    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
         return Ok(());
     }
 
-    let (cancel_rx, _cancel_guard) = analysis.jobs.register_task_cancellation(task_key);
-    if tasks::is_cancelling(&analysis.db, task_key).await? {
+    let libraries = libraries::get_all(&analysis.db)
+        .await?
+        .into_iter()
+        .filter(|library| !library.is_virtual())
+        .filter_map(|library| preview_mode(&library.options).map(|mode| (library.id, mode)))
+        .collect::<Vec<_>>();
+    if libraries.is_empty() {
+        task_scope.set_progress(&analysis.db, 100.0).await?;
+        return Ok(());
+    }
+
+    let total = count_video_preview_items(&analysis.db, &libraries).await?;
+    if total == 0 {
+        if !*cancel_rx.borrow() && !task_scope.is_cancelling(&analysis.db).await? {
+            task_scope.set_progress(&analysis.db, 100.0).await?;
+        }
+        return Ok(());
+    }
+    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
         return Ok(());
     }
 
@@ -225,8 +283,13 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
                         // after the final page and its chapter flush succeed.
                         if done < total {
                             super::report_progress(
-                                &analysis.db, task_key, done, total, progress_throttle,
-                            ).await;
+                                &analysis.db,
+                                task_scope,
+                                done,
+                                total,
+                                progress_throttle,
+                            )
+                            .await;
                         }
                     }
                 })
@@ -243,7 +306,7 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
             break;
         }
     }
-    if *cancel_rx.borrow() {
+    if *cancel_rx.borrow() || task_scope.is_cancelling(&analysis.db).await? {
         return Ok(());
     }
     let failed_count = failed.load(Ordering::Relaxed);
@@ -251,7 +314,7 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
     if failed_count > 0 && succeeded_count == 0 {
         bail!("Video preview extraction failed for all {failed_count} attempted items");
     }
-    tasks::set_progress_by_key(&analysis.db, task_key, 100.0).await?;
+    task_scope.set_progress(&analysis.db, 100.0).await?;
     Ok(())
 }
 

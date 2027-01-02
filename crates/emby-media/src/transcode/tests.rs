@@ -645,4 +645,272 @@ async fn completed_hls_output(
     (storage_id, completed)
 }
 
+#[tokio::test(start_paused = true)]
+async fn hls_reaper_sleeps_until_exact_deadline_with_single_wakeup_for_idle_vod() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::new("/unused/ffmpeg", dir.path());
+    manager.ensure_hls_reaper();
+
+    // 1. Empty `hls_outputs`: 0 wakeups across an entire idle hour.
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert_eq!(manager.reaper_wakeups.load(Ordering::Relaxed), 0);
+
+    // 2. Insert a completed VOD output (30-minute = 1800s retention) and notify reaper once.
+    let storage_id = Uuid::new_v4().simple().to_string();
+    let output_dir = dir.path().join(&storage_id);
+    tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    let now_secs = manager.now_secs();
+    let access = HlsAccessContext::new(
+        "device-a".into(),
+        "101".into(),
+        "user-a".into(),
+        HlsRequestMetadata {
+            requested_item_id: "100".into(),
+            ..Default::default()
+        },
+    );
+    let generation = Uuid::new_v4();
+    manager.hls_outputs.insert(
+        storage_id.clone(),
+        HlsOutputInfo {
+            session_id: "vod-session".into(),
+            generation,
+            access: Arc::clone(&access),
+            plan: test_plan(false),
+            output_dir: output_dir.clone(),
+            last_access_unix: Arc::new(AtomicI64::new(now_secs)),
+            completed_at_unix: Arc::new(AtomicI64::new(now_secs)),
+            completed_successfully: Arc::new(AtomicBool::new(true)),
+        },
+    );
+    let (outcome_tx, _) = watch::channel(ProcessOutcome::Succeeded);
+    manager.hls_sessions.insert(
+        "vod-session".into(),
+        HlsSessionInfo {
+            storage_id: storage_id.clone(),
+            generation,
+            access,
+            params: TranscodeParams::default(),
+            fell_back_to_software: false,
+            playlist_path: output_dir.join("main.m3u8"),
+            outcome_tx,
+        },
+    );
+    manager.hls_reaper_notify.notify_one();
+    // Let the initial notify wakeup schedule `sleep_until(now + 1800s)`.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let baseline_wakeups = manager.reaper_wakeups.load(Ordering::Relaxed);
+    assert!(manager.is_version_transcoding(101));
+    assert!(manager.is_version_transcoding(100));
+
+    // After 121s (> ACTIVE_HLS_IDLE_TIMEOUT = 120s) without segment fetches,
+    // the completed VOD cache no longer blocks archive wash (`is_version_transcoding == false`),
+    // AND the reaper has STILL NOT woken up during the 30-minute window!
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert!(!manager.is_version_transcoding(101));
+    assert_eq!(
+        manager.reaper_wakeups.load(Ordering::Relaxed),
+        baseline_wakeups
+    );
+
+    // Advance up to 1799s total elapsed: still 0 intermediate timer wakeups (down from 60!).
+    tokio::time::advance(Duration::from_secs(1678)).await;
+    assert!(manager.hls_outputs.contains_key(&storage_id));
+    assert_eq!(
+        manager.reaper_wakeups.load(Ordering::Relaxed),
+        baseline_wakeups
+    );
+
+    // At 1800s, a single exact wakeup removes the expired VOD directory and suspends again.
+    let ended = manager.subscribe_transcode_ended();
+    let reaped = ended.notified();
+    tokio::pin!(reaped);
+    reaped.as_mut().enable();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    reaped.await;
+
+    assert!(!manager.hls_outputs.contains_key(&storage_id));
+    assert!(!manager.hls_sessions.contains_key("vod-session"));
+    assert!(!tokio::fs::try_exists(&output_dir).await.unwrap());
+    assert_eq!(
+        manager.reaper_wakeups.load(Ordering::Relaxed),
+        baseline_wakeups + 1,
+        "30-minute idle VOD retention must wake the reaper exactly once"
+    );
+
+    // 3. Subsequent idle hour incurs 0 wakeups.
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert_eq!(
+        manager.reaper_wakeups.load(Ordering::Relaxed),
+        baseline_wakeups + 1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hls_reaper_shortens_deadline_to_60s_when_active_ffmpeg_exits_with_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::new("/bin/false", dir.path());
+
+    let mut handle = manager
+        .start_hls(
+            TranscodeParams::default(),
+            "failed-hls".into(),
+            "device-a".into(),
+            "202".into(),
+            "user-a".into(),
+            HlsRequestMetadata::default(),
+        )
+        .await
+        .unwrap();
+    let output_dir = handle.playlist_path.parent().unwrap().to_path_buf();
+    let ended = manager.subscribe_transcode_ended();
+    assert!(
+        handle
+            .outcome_rx
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
+    assert!(!manager.is_version_transcoding(202));
+
+    // Still retained at 59s, then reaped promptly at 60s (not delayed until 120s).
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(manager.hls_outputs.len(), 1);
+
+    let reaped = ended.notified();
+    tokio::pin!(reaped);
+    reaped.as_mut().enable();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    reaped.await;
+    assert!(manager.hls_outputs.is_empty());
+    assert!(!tokio::fs::try_exists(&output_dir).await.unwrap());
+}
+
+#[tokio::test]
+async fn version_transcoding_probe_cancel_by_items_and_lifecycle_notifications() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::new("/bin/sh", dir.path());
+    let started = manager.subscribe_transcode_started();
+    let ended = manager.subscribe_transcode_ended();
+
+    let started_fut = started.notified();
+    tokio::pin!(started_fut);
+    started_fut.as_mut().enable();
+
+    let mut keep_child = Command::new("/bin/sh");
+    keep_child
+        .args(["-c", "kill -STOP $$"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let keep_proc = keep_child.spawn().unwrap();
+    let mut keep_task = test_task("keep-ps");
+    keep_task.item_id = "500".into();
+    let (_, mut keep_outcome) = manager.track_child(
+        keep_proc,
+        None,
+        "stream",
+        keep_task,
+        None,
+        None,
+        manager.acquire_transcode_slot().unwrap(),
+    );
+    started_fut.await;
+    assert!(manager.is_version_transcoding(500));
+    assert!(!manager.is_version_transcoding(404));
+
+    let mut del_child = Command::new("/bin/sh");
+    del_child
+        .args(["-c", "kill -STOP $$"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let del_proc = del_child.spawn().unwrap();
+    let generation = Uuid::new_v4();
+    let storage_id = Uuid::new_v4().simple().to_string();
+    let hls_dir = dir.path().join(&storage_id);
+    tokio::fs::create_dir_all(&hls_dir).await.unwrap();
+    let access = HlsAccessContext::new(
+        "dev-1".into(),
+        "601".into(),
+        "user-1".into(),
+        HlsRequestMetadata {
+            requested_item_id: "600".into(),
+            ..Default::default()
+        },
+    );
+    manager.hls_outputs.insert(
+        storage_id.clone(),
+        HlsOutputInfo {
+            session_id: "del-hls".into(),
+            generation,
+            access: Arc::clone(&access),
+            plan: test_plan(false),
+            output_dir: hls_dir.clone(),
+            last_access_unix: Arc::new(AtomicI64::new(manager.now_secs())),
+            completed_at_unix: Arc::new(AtomicI64::new(0)),
+            completed_successfully: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    let (hls_outcome_tx, mut hls_outcome_rx) = watch::channel(ProcessOutcome::Running);
+    manager.hls_sessions.insert(
+        "del-hls".into(),
+        HlsSessionInfo {
+            storage_id: storage_id.clone(),
+            generation,
+            access,
+            params: TranscodeParams::default(),
+            fell_back_to_software: false,
+            playlist_path: hls_dir.join("main.m3u8"),
+            outcome_tx: hls_outcome_tx.clone(),
+        },
+    );
+    let mut hls_task = test_task("del-hls");
+    hls_task.item_id = "601".into();
+    hls_task.generation = generation;
+    manager.track_child(
+        del_proc,
+        None,
+        "HLS",
+        hls_task,
+        Some(storage_id.clone()),
+        Some(hls_outcome_tx),
+        manager.acquire_transcode_slot().unwrap(),
+    );
+
+    // Matches both physical version ID (601) and requested primary item ID (600).
+    assert!(manager.is_version_transcoding(601));
+    assert!(manager.is_version_transcoding(600));
+
+    let ended_fut = ended.notified();
+    tokio::pin!(ended_fut);
+    ended_fut.as_mut().enable();
+
+    // Deleting logical item 600 must terminate the running physical version 601 HLS session
+    // while sparing version 500.
+    let deleted = std::collections::HashSet::from([600_i64]);
+    manager.cancel_by_items(&deleted);
+    assert!(
+        hls_outcome_rx
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
+    ended_fut.await;
+    assert!(!manager.is_version_transcoding(601));
+    assert!(!manager.is_version_transcoding(600));
+    assert!(!manager.hls_sessions.contains_key("del-hls"));
+    assert!(manager.is_version_transcoding(500));
+
+    // Clean up version 500 via cancel_by_items as well.
+    manager.cancel_by_items(&std::collections::HashSet::from([500_i64]));
+    assert!(
+        keep_outcome
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
+    assert!(!manager.is_version_transcoding(500));
+}
+
 mod lifecycle;

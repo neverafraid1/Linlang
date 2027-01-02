@@ -55,9 +55,8 @@ impl TaskSupervisor {
                 };
                 let service = service.clone();
                 let key = cmd.task_key;
-                let worker = execution
-                    .clone()
-                    .run(service.context().clone(), key.clone());
+                let run = claim.run().clone();
+                let worker = execution.clone().run(service.context().clone(), run);
                 tokio::spawn(async move {
                     let worker = run_scheduled_worker(&key, worker, &claim.cancel_rx);
                     let outcome = enforce_runtime(

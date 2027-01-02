@@ -19,6 +19,12 @@ pub struct LibraryAdmin {
     pub(crate) server_id: String,
 }
 impl LibraryAdmin {
+    pub fn attach_transcode_manager(
+        &self,
+        tm: std::sync::Arc<emby_media::transcode::TranscodeManager>,
+    ) {
+        self.removals.attach_transcode_manager(tm);
+    }
     pub(crate) fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         emby_catalog::access::AccessService {
             db: &self.db,
@@ -34,6 +40,7 @@ impl LibraryAdmin {
     pub async fn library_removed(&self, removed: emby_catalog::library_admin::DeletedLibrary) {
         self.media_cache.clear_media_resource_kinds();
         self.invalidate_all_visible_library_ids().await;
+        self.removals.evict_missing_items(&self.db).await;
         self.indexing.notify_library_watchers();
         crate::image_store::remove_unreferenced_image_paths(&self.images, &removed.image_paths)
             .await;

@@ -146,6 +146,12 @@ struct TombstoneKey {
     play_session_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TombstoneEntry {
+    stopped_at: DateTime<Utc>,
+    was_unbound: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActivePlaybackTracker {
     pub row_id: i64,
@@ -351,12 +357,29 @@ fn settle_tracker(
 struct WorkerState {
     policy: PlaybackReportingConfig,
     active: HashMap<TrackerKey, ActivePlaybackTracker>,
-    recently_stopped: HashMap<TombstoneKey, DateTime<Utc>>,
+    recently_stopped: HashMap<TombstoneKey, TombstoneEntry>,
     pending_settlements: Vec<Settlement>,
+    retry_at: Option<tokio::time::Instant>,
     write_error: Option<crate::AppError>,
 }
 
+fn utc_to_instant(
+    due_utc: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+    now_instant: tokio::time::Instant,
+) -> tokio::time::Instant {
+    match (due_utc - now_utc).to_std() {
+        Ok(delta) => now_instant + delta.max(Duration::from_millis(1)),
+        Err(_) => now_instant + Duration::from_millis(1),
+    }
+}
+
 impl WorkerState {
+    fn arm_retry_backoff(&mut self) {
+        let next = tokio::time::Instant::now() + STALE_SWEEP_INTERVAL;
+        self.retry_at = Some(self.retry_at.map_or(next, |cur| cur.min(next)));
+    }
+
     fn settlement_failed(
         &mut self,
         error: emby_db::DbError,
@@ -370,6 +393,9 @@ impl WorkerState {
         };
         warn!(%error, count, retry, "Playback settlement write failed");
         self.pending_settlements.extend(failed.take(retry));
+        if !self.pending_settlements.is_empty() {
+            self.arm_retry_backoff();
+        }
         if retry < count {
             self.write_error = Some(error.into());
         }
@@ -378,7 +404,53 @@ impl WorkerState {
     fn prune_tombstones(&mut self, now: DateTime<Utc>) {
         let ttl = ChronoDuration::seconds(STOPPED_PLAYBACK_TTL_SECS);
         self.recently_stopped
-            .retain(|_, stopped_at| (now - *stopped_at) <= ttl);
+            .retain(|_, entry| (now - entry.stopped_at) <= ttl);
+    }
+
+    fn next_deadline(
+        &self,
+        now_utc: DateTime<Utc>,
+        now_instant: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        let mut earliest: Option<tokio::time::Instant> = None;
+        let mut consider = |candidate: tokio::time::Instant| {
+            earliest = Some(earliest.map_or(candidate, |cur| cur.min(candidate)));
+        };
+
+        if !self.pending_settlements.is_empty() {
+            consider(self.retry_at.unwrap_or(now_instant + STALE_SWEEP_INTERVAL));
+        }
+
+        let stale_ttl =
+            ChronoDuration::seconds(STALE_PLAYBACK_TIMEOUT_SECS) + ChronoDuration::milliseconds(1);
+        let flush_ttl = ChronoDuration::seconds(PERIODIC_FLUSH_INTERVAL_SECS);
+        for tracker in self.active.values() {
+            consider(utc_to_instant(
+                tracker.last_seen_at + stale_ttl,
+                now_utc,
+                now_instant,
+            ));
+            if tracker.dirty {
+                let flush_at =
+                    utc_to_instant(tracker.last_flushed_at + flush_ttl, now_utc, now_instant);
+                consider(match self.retry_at {
+                    Some(retry_deadline) => flush_at.max(retry_deadline),
+                    None => flush_at,
+                });
+            }
+        }
+
+        let tombstone_ttl =
+            ChronoDuration::seconds(STOPPED_PLAYBACK_TTL_SECS) + ChronoDuration::milliseconds(1);
+        for entry in self.recently_stopped.values() {
+            consider(utc_to_instant(
+                entry.stopped_at + tombstone_ttl,
+                now_utc,
+                now_instant,
+            ));
+        }
+
+        earliest
     }
 
     fn is_recently_stopped(
@@ -390,18 +462,37 @@ impl WorkerState {
         now: DateTime<Utc>,
     ) -> bool {
         let ttl = ChronoDuration::seconds(STOPPED_PLAYBACK_TTL_SECS);
-        let key = TombstoneKey {
+        let normalized_ps = play_session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let exact_key = TombstoneKey {
             session_id: session_id.to_string(),
             user_id,
             logical_item_id,
-            play_session_id: play_session_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            play_session_id: normalized_ps.clone(),
         };
-        self.recently_stopped
-            .get(&key)
-            .is_some_and(|stopped_at| now - *stopped_at <= ttl)
+        if self
+            .recently_stopped
+            .get(&exact_key)
+            .is_some_and(|entry| now - entry.stopped_at <= ttl)
+        {
+            return true;
+        }
+        if normalized_ps.is_some() {
+            let unbound_key = TombstoneKey {
+                play_session_id: None,
+                ..exact_key
+            };
+            if self
+                .recently_stopped
+                .get(&unbound_key)
+                .is_some_and(|entry| entry.was_unbound && now - entry.stopped_at <= ttl)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn record_stopped(&mut self, tracker: &ActivePlaybackTracker, recorded_at: DateTime<Utc>) {
@@ -409,17 +500,32 @@ impl WorkerState {
             self.prune_tombstones(recorded_at);
         }
         // Index both the exact instance and reports that omit PlaySessionId.
-        // An explicit new ID only consults its own entry.
+        // If the stopped tracker never bound a PlaySessionId, late Progress
+        // reports carrying an explicit PlaySessionId for the same item within
+        // the tombstone window are also suppressed.
+        let was_unbound = tracker.play_session_id.is_none();
         let mut key = TombstoneKey {
             session_id: tracker.session_id.clone(),
             user_id: tracker.user_id,
             logical_item_id: tracker.logical_item_id,
             play_session_id: None,
         };
-        self.recently_stopped.insert(key.clone(), recorded_at);
+        self.recently_stopped.insert(
+            key.clone(),
+            TombstoneEntry {
+                stopped_at: recorded_at,
+                was_unbound,
+            },
+        );
         if let Some(id) = &tracker.play_session_id {
             key.play_session_id = Some(id.clone());
-            self.recently_stopped.insert(key, recorded_at);
+            self.recently_stopped.insert(
+                key,
+                TombstoneEntry {
+                    stopped_at: recorded_at,
+                    was_unbound: false,
+                },
+            );
         }
     }
 
@@ -502,11 +608,6 @@ pub fn start_playback_reporting_worker(
         ..WorkerState::default()
     };
     tokio::spawn(async move {
-        let mut sweep_interval = tokio::time::interval(STALE_SWEEP_INTERVAL);
-        sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume initial immediate tick.
-        sweep_interval.tick().await;
-
         loop {
             // Stop admission before draining, including under sustained load.
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
@@ -522,9 +623,16 @@ pub fn start_playback_reporting_worker(
             if closed_and_empty {
                 break;
             }
+            let next_deadline = ws.next_deadline(Utc::now(), tokio::time::Instant::now());
             tokio::select! {
                 _ = queue.notified() => {}
-                _ = sweep_interval.tick() => {
+                _ = async {
+                    match next_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    ws.retry_at = None;
                     let now = Utc::now();
                     flush_pending_settlements(&pool, &mut ws).await;
                     sweep_stale_and_dirty_trackers(&pool, &mut ws, now).await;
@@ -592,15 +700,22 @@ async fn sweep_stale_and_dirty_trackers(pool: &PgPool, ws: &mut WorkerState, now
     )
     .await;
 
+    let flush_window = ChronoDuration::seconds(PERIODIC_FLUSH_INTERVAL_SECS);
     let mut due: Vec<_> = ws
         .active
         .values_mut()
-        .filter(|tracker| tracker.dirty && tracker.flush_due())
+        .filter(|tracker| {
+            tracker.dirty && (tracker.flush_due() || now - tracker.last_flushed_at >= flush_window)
+        })
         .collect();
-    if let Err(err) = persist_snapshots(pool, &mut due).await
-        && !err.is_retryable_db_error()
+    if !due.is_empty()
+        && let Err(err) = persist_snapshots(pool, &mut due).await
     {
-        ws.write_error = Some(err);
+        if err.is_retryable_db_error() {
+            ws.arm_retry_backoff();
+        } else {
+            ws.write_error = Some(err);
+        }
     }
 }
 
@@ -829,9 +944,12 @@ async fn flush_tracker_if_due(pool: &PgPool, ws: &mut WorkerState, key: &Tracker
         && tracker.dirty
         && (force || tracker.flush_due())
         && let Err(err) = persist_snapshots(pool, &mut [tracker]).await
-        && !err.is_retryable_db_error()
     {
-        ws.write_error = Some(err);
+        if err.is_retryable_db_error() {
+            ws.arm_retry_backoff();
+        } else {
+            ws.write_error = Some(err);
+        }
     }
 }
 
@@ -1372,7 +1490,11 @@ mod tests {
         restart(&ws, 149);
         assert_eq!(ws.sweep_stale(at(150)).len(), 1);
         assert_eq!(ws.recently_stopped.len(), 2);
-        assert!(ws.recently_stopped.values().all(|at| *at == start));
+        assert!(
+            ws.recently_stopped
+                .values()
+                .all(|entry| entry.stopped_at == start)
+        );
         restart(&ws, 151);
     }
 
@@ -1483,5 +1605,101 @@ mod tests {
             ws.progress_action(&key, Some(101), Some(101), Some("a"), at(341)),
             ProgressAction::Begin { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbound_stop_tombstone_blocks_late_bound_progress_and_next_deadline_is_zero_idle() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 22, 10, 0, 0).unwrap();
+        let at = |secs| t0 + ChronoDuration::seconds(secs);
+        let now_inst = tokio::time::Instant::now();
+        let key = TrackerKey {
+            session_id: "sess-unbound".into(),
+            user_id: Uuid::new_v4(),
+        };
+        let mut ws = WorkerState::default();
+
+        // Idle WorkerState has no timer wakeup at all.
+        assert_eq!(ws.next_deadline(t0, now_inst), None);
+
+        // Tracker stopped before any PlaySessionId was bound (`was_unbound == true`).
+        let unbound = ActivePlaybackTracker::new(
+            11,
+            key.session_id.clone(),
+            key.user_id,
+            501,
+            501,
+            None,
+            "DirectPlay".into(),
+            t0,
+            false,
+        );
+        ws.record_stopped(&unbound, at(10));
+
+        // Within 30s tombstone window, both omitted and late-arriving explicit PlaySessionId
+        // `Progress` reports for the same item are suppressed so no ghost session opens.
+        assert_eq!(
+            ws.progress_action(&key, Some(501), Some(501), None, at(25)),
+            ProgressAction::Ignore
+        );
+        assert_eq!(
+            ws.progress_action(&key, Some(501), Some(501), Some("ps-1"), at(25)),
+            ProgressAction::Ignore
+        );
+        // A different item on the same session is NOT blocked.
+        assert_eq!(
+            ws.progress_action(&key, Some(502), Some(502), Some("ps-2"), at(25)),
+            ProgressAction::Begin {
+                logical: 502,
+                physical: 502
+            }
+        );
+
+        // Tombstone schedules exact expiry deadline (+30s + 1ms from stopped_at).
+        let tombstone_deadline = ws.next_deadline(at(10), now_inst).unwrap();
+        assert_eq!(
+            tombstone_deadline,
+            now_inst
+                + Duration::from_secs(STOPPED_PLAYBACK_TTL_SECS as u64)
+                + Duration::from_millis(1)
+        );
+
+        // Once tombstone expires, progress with `ps-1` can begin again and idle deadline returns None.
+        ws.prune_tombstones(at(41));
+        assert_eq!(ws.next_deadline(at(41), now_inst), None);
+        assert_eq!(
+            ws.progress_action(&key, Some(501), Some(501), Some("ps-1"), at(41)),
+            ProgressAction::Begin {
+                logical: 501,
+                physical: 501
+            }
+        );
+
+        // Active clean tracker schedules stale deadline (+120s + 1ms); dirty tracker schedules +30s flush.
+        let mut active = ActivePlaybackTracker::new(
+            12,
+            key.session_id.clone(),
+            key.user_id,
+            501,
+            501,
+            Some("ps-1".into()),
+            "DirectPlay".into(),
+            at(50),
+            false,
+        );
+        ws.active.insert(key.clone(), active.clone());
+        assert_eq!(
+            ws.next_deadline(at(50), now_inst),
+            Some(
+                now_inst
+                    + Duration::from_secs(STALE_PLAYBACK_TIMEOUT_SECS as u64)
+                    + Duration::from_millis(1)
+            )
+        );
+        active.apply_heartbeat(at(55), None, None);
+        ws.active.insert(key, active);
+        assert_eq!(
+            ws.next_deadline(at(55), now_inst),
+            Some(now_inst + Duration::from_secs(25))
+        );
     }
 }

@@ -39,6 +39,8 @@ pub struct KeyedRateLimiter {
     device_code_spacing: Duration,
 }
 
+const IDLE_RECLAIM_THRESHOLD: usize = 64;
+
 impl KeyedRateLimiter {
     pub fn new(write_spacing: Duration, device_code_spacing: Duration) -> Self {
         Self {
@@ -50,12 +52,25 @@ impl KeyedRateLimiter {
     }
 
     fn slot(&self, key: &str) -> Arc<AsyncMutex<RateLimitSlot>> {
+        if let Some(existing) = self.slots.get(key) {
+            return Arc::clone(&*existing);
+        }
+        if self.slots.len() >= IDLE_RECLAIM_THRESHOLD {
+            self.reclaim_idle();
+        }
         Arc::clone(
             &*self
                 .slots
                 .entry(key.to_string())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(RateLimitSlot::default()))),
         )
+    }
+
+    pub async fn active_cooldown_remaining(&self, key: &str) -> Option<Duration> {
+        let existing = self.slots.get(key).map(|entry| Arc::clone(&*entry))?;
+        let slot = existing.lock().await;
+        let now = Instant::now();
+        (slot.cooldown_until > now).then(|| slot.cooldown_until.saturating_duration_since(now))
     }
 
     /// Computes the rate-limit bucket key for an account. Trakt enforces rate
@@ -254,5 +269,24 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         limiter.reclaim_idle();
         assert!(limiter.slots.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_demand_reclaim_clears_expired_slots_when_inserting_at_threshold() {
+        let limiter = KeyedRateLimiter::new(Duration::from_secs(1), Duration::ZERO);
+        for idx in 0..IDLE_RECLAIM_THRESHOLD {
+            let key = format!("trakt:local:{idx}");
+            let _ = limiter
+                .try_reserve_write_now(&key, Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+        assert_eq!(limiter.slots.len(), IDLE_RECLAIM_THRESHOLD);
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // Inserting a new key once len >= 64 triggers on-demand reclaim_idle().
+        let _ = limiter.slot("trakt:local:fresh");
+        assert_eq!(limiter.slots.len(), 1);
+        assert!(limiter.slots.contains_key("trakt:local:fresh"));
     }
 }

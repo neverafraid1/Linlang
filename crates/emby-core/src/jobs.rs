@@ -214,6 +214,13 @@ impl Drop for ActiveJobGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Waker};
+
+    fn assert_pending(wait: Pin<&mut impl Future>) {
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(wait.poll(&mut context).is_pending());
+    }
 
     #[test]
     fn cancellation_handle_targets_one_run_and_preserves_an_initial_user_request() {
@@ -297,21 +304,23 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn active_job_tracker_waits_for_guards_and_times_out_cleanly() {
         let tracker = ActiveJobTracker::new();
         let first = tracker.track();
         let second = tracker.clone().track();
         assert_eq!(tracker.active_count(), 2);
+
+        let start = tokio::time::Instant::now();
         assert!(!tracker.wait_for_drain(Duration::from_millis(20)).await);
+        assert_eq!(start.elapsed(), Duration::from_millis(20));
         drop(first);
         assert_eq!(tracker.active_count(), 1);
 
-        let (drained, ()) = tokio::join!(tracker.wait_for_drain(Duration::from_secs(1)), async {
-            tokio::task::yield_now().await;
-            drop(second);
-        });
-        assert!(drained);
+        let mut drain = pin!(tracker.wait_for_drain(Duration::from_secs(1)));
+        assert_pending(drain.as_mut());
+        drop(second);
+        assert!(drain.await);
         assert_eq!(tracker.active_count(), 0);
         assert!(tracker.wait_for_drain(Duration::ZERO).await);
     }

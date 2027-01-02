@@ -82,7 +82,9 @@ impl CachedAccountPolicy {
             provider: self.provider,
             expected_binding_version: self.binding_version,
             rate_wait_budget,
+            retry_on_rate_limit: true,
             delivery_stop: Some(stop),
+            delivery_superseded: None,
         }
     }
 
@@ -160,6 +162,7 @@ pub struct ScrobbleState {
     accounts: RwLock<CachedAccountsSnapshot>,
     logs: DashMap<(Uuid, ScrobbleProvider), StdMutex<VecDeque<ScrobbleLogEntry>>>,
     progress_backoff_until: DashMap<AccountKey, Instant>,
+    post_scrape_sync_seq: tokio::sync::watch::Sender<u64>,
     pub sync_inflight: InflightClaimSet<(Uuid, ScrobbleProvider)>,
 }
 
@@ -177,14 +180,28 @@ impl ScrobbleState {
     /// Test-only constructor allowing integration tests to inject mock server
     /// base URLs and custom pacing without exposing any runtime override route.
     pub fn new_with_overrides(overrides: ScrobbleRuntimeOverrides) -> Self {
+        let post_scrape_sync_seq = overrides
+            .post_scrape_sync_tx
+            .clone()
+            .unwrap_or_else(|| tokio::sync::watch::channel(0).0);
         Self {
             client: ScrobbleClient::new(overrides),
             snapshots: Default::default(),
             accounts: RwLock::new(CachedAccountsSnapshot::default()),
             logs: DashMap::new(),
             progress_backoff_until: DashMap::new(),
+            post_scrape_sync_seq,
             sync_inflight: InflightClaimSet::new(),
         }
+    }
+
+    pub fn subscribe_post_scrape_sync(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.post_scrape_sync_seq.subscribe()
+    }
+
+    pub(super) fn notify_post_scrape_sync_completed(&self) {
+        self.post_scrape_sync_seq
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     pub fn is_progress_backed_off(&self, key: AccountKey) -> bool {

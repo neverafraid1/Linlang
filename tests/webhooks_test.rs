@@ -145,8 +145,10 @@ async fn wait_for_admin_deliveries(
     ids: &[&str],
     count: usize,
 ) -> Vec<Value> {
+    let mut seq_rx = app.webhooks.subscribe_deliveries();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
+        let _ = *seq_rx.borrow_and_update();
         let records: Vec<Value> = app
             .get_auth("/Linlang/Webhooks/Deliveries", token)
             .send()
@@ -168,11 +170,10 @@ async fn wait_for_admin_deliveries(
         }) {
             return records;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "missing delivery record for {ids:?}: {records:?}"
-        );
-        tokio::task::yield_now().await;
+        tokio::time::timeout_at(deadline, seq_rx.changed())
+            .await
+            .unwrap_or_else(|_| panic!("missing delivery record for {ids:?}: {records:?}"))
+            .expect("webhook delivery sequence sender closed");
     }
 }
 
@@ -1862,8 +1863,10 @@ async fn wait_for_telegram_deliveries(
     endpoint_id: &str,
     predicate: impl Fn(&[Value]) -> bool,
 ) -> anyhow::Result<Vec<Value>> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seq_rx = app.webhooks.subscribe_deliveries();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
+        let _ = *seq_rx.borrow_and_update();
         let request = app.get_auth("/Linlang/Webhooks/Deliveries", token);
         let Value::Array(mut records) = redacted_telegram_json(request).await? else {
             bail!("expected a delivery array");
@@ -1872,11 +1875,12 @@ async fn wait_for_telegram_deliveries(
         if predicate(&records) {
             return Ok(records);
         }
-        ensure!(
-            Instant::now() < deadline,
-            "missing Telegram delivery for {endpoint_id}, received {records:?}"
-        );
-        tokio::task::yield_now().await;
+        tokio::time::timeout_at(deadline, seq_rx.changed())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("missing Telegram delivery for {endpoint_id}, received {records:?}")
+            })?
+            .context("webhook delivery sequence sender closed")?;
     }
 }
 

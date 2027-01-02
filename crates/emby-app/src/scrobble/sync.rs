@@ -75,7 +75,9 @@ fn sync_request<'a>(
         provider,
         expected_binding_version: account.binding_version,
         rate_wait_budget: SYNC_RATE_WAIT_BUDGET,
+        retry_on_rate_limit: true,
         delivery_stop: None,
+        delivery_superseded: None,
     }
 }
 
@@ -1670,7 +1672,7 @@ pub async fn run_scheduled_provider_sync(
     app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     provider: ScrobbleProvider,
-    task_key: &str,
+    task_run: &emby_db::repo::tasks::ClaimedTaskRun,
     sync_direction: SyncDirection,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -1747,7 +1749,7 @@ pub async fn run_scheduled_provider_sync(
             }
         }
         let progress = (((idx + 1) as f32) / (total as f32)) * 100.0;
-        let _ = emby_db::repo::tasks::set_progress_by_key(&app_state.db, task_key, progress).await;
+        let _ = emby_db::repo::tasks::set_progress_for_run(&app_state.db, task_run, progress).await;
     }
     if failures.is_empty() {
         Ok(())

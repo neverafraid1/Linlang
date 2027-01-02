@@ -781,6 +781,36 @@ impl Deliveries {
         true
     }
 
+    pub(super) fn has_active_telegram_series(
+        &self,
+        id: Uuid,
+        updated_at: DateTime<Utc>,
+        library_id: i64,
+        series_entity_id: i64,
+    ) -> bool {
+        let Some(q) = self.endpoints.get(&id) else {
+            return false;
+        };
+        let in_flight = self.is_in_flight(id);
+        q.items.iter().enumerate().any(|(idx, delivery)| {
+            ((idx == 0 && in_flight) || delivery.attempts > 0)
+                && delivery.updated_at == updated_at
+                && matches!(
+                    &delivery.job,
+                    DeliveryJob::Telegram {
+                        job: TelegramDeliveryJob::Library(ReadyTelegramJob::Unit(
+                            BulkDigestUnit::SeriesBatch {
+                                library_id: lib,
+                                series_entity_id: sid,
+                                ..
+                            }
+                        )),
+                        ..
+                    } if *lib == library_id && *sid == series_entity_id
+                )
+        })
+    }
+
     pub(super) fn try_merge_pending_telegram_series(
         &mut self,
         id: Uuid,
@@ -1749,5 +1779,45 @@ mod tests {
                 .next_ready(&snapshot, &throttle, Deadline::now())
                 .is_some()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn has_active_telegram_series_tracks_in_flight_and_retrying_head_only()
+    -> anyhow::Result<()> {
+        let endpoint = Arc::new(telegram_endpoint()?);
+        let id = endpoint.id;
+        let rev = endpoint.updated_at;
+        let mut snapshot = ConfigSnapshot::default();
+        snapshot.endpoints.insert(id, Arc::clone(&endpoint));
+        let throttle = Arc::new(Mutex::new(ChatThrottle::new()));
+
+        let mut queues = Deliveries::default();
+        assert!(queues.push_or_merge_telegram_series(series_key(id, rev), vec![1], 0, 0, 0));
+        // Queued at attempts == 0 before worker starts -> not active (eligible for direct merge).
+        assert!(!queues.has_active_telegram_series(id, rev, 1, 2));
+
+        let _ = queues
+            .next_ready(&snapshot, &throttle, Deadline::now())
+            .expect("ready series batch");
+        let dummy = tokio::spawn(async {});
+        let task_id = dummy.id();
+        dummy.await?;
+        queues.started(task_id, id, None);
+        assert!(queues.has_active_telegram_series(id, rev, 1, 2));
+        assert!(!queues.has_active_telegram_series(id, rev, 1, 8));
+        assert!(!queues.has_active_telegram_series(id, rev + chrono::Duration::seconds(1), 1, 2));
+
+        // Worker fails with retryable error -> head parked with attempts == 1 -> still active!
+        let retry_attempt = Attempt {
+            retryable: true,
+            ..Attempt::skipped()
+        };
+        assert!(
+            queues
+                .finish(Ok((task_id, retry_attempt)), &snapshot)
+                .is_none()
+        );
+        assert!(queues.has_active_telegram_series(id, rev, 1, 2));
+        Ok(())
     }
 }

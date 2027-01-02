@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::Arc;
 
 mod provider_tests {
     use std::collections::HashMap;
@@ -2212,23 +2211,17 @@ mod decoupling_unit_tests {
 
     #[tokio::test]
     async fn single_flight_serializes_same_key_and_prunes_after_drop() {
-        let gate = Arc::new(ScrapeSingleFlight::new());
+        let gate = ScrapeSingleFlight::new();
         let g1 = gate.lock("movie:27205").await;
         assert_eq!(gate.live_entries(), 1);
 
-        let gate_clone = Arc::clone(&gate);
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let entered_clone = Arc::clone(&entered);
-        let waiter = tokio::spawn(async move {
-            let _g2 = gate_clone.lock("movie:27205").await;
-            entered_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
-        tokio::task::yield_now().await;
-        assert!(!entered.load(std::sync::atomic::Ordering::SeqCst));
+        let mut wait = std::pin::pin!(gate.lock("movie:27205"));
+        assert!(futures_util::poll!(&mut wait).is_pending());
 
         drop(g1);
-        waiter.await.unwrap();
-        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        let g2 = wait.await;
+        assert_eq!(gate.live_entries(), 1);
+        drop(g2);
         assert_eq!(gate.live_entries(), 0);
     }
 
@@ -2925,6 +2918,109 @@ mod decoupling_unit_tests {
         let mut spanned = base.clone();
         spanned.index_number_end = Some(4);
         assert!(!observed.matches_media_row(&spanned)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sidecar_nfo_and_overwrite_artwork_exports_reverify_snapshot_under_held_path_lock()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nfo_path = dir.path().join("movie.nfo");
+        let user_nfo = "<movie><title>User Edited Priority 0</title></movie>";
+        tokio::fs::write(&nfo_path, user_nfo).await?;
+
+        // 1. NFO export acquires `SidecarPathLock` BEFORE running snapshot verification,
+        //    and skips disk write on stale snapshot (`Ok(false)`), preserving user's NFO.
+        let (verify_entered_tx, verify_entered_rx) = tokio::sync::oneshot::channel();
+        let (verify_resume_tx, verify_resume_rx) = tokio::sync::oneshot::channel::<bool>();
+        let nfo_for_stale = nfo_path.clone();
+        let stale_task = tokio::spawn(async move {
+            export_local_nfo_with_verifier(
+                &nfo_for_stale,
+                || NfoWriteData {
+                    item_type: "movie".into(),
+                    title: Some("Stale Scrape Snapshot".into()),
+                    ..Default::default()
+                },
+                || async move {
+                    let _ = verify_entered_tx.send(());
+                    Ok(verify_resume_rx.await.unwrap_or(false))
+                },
+            )
+            .await
+        });
+        verify_entered_rx.await?;
+        let _ = verify_resume_tx.send(false);
+        let outcome = stale_task.await???;
+        assert_eq!(outcome, VerifiedNfoExportOutcome::SkippedStaleSnapshot);
+        assert_eq!(tokio::fs::read_to_string(&nfo_path).await?, user_nfo);
+        // Lock was released cleanly on stale skip.
+        let held = emby_scanner::sidecar::lock_sidecar_path(&nfo_path).await?;
+        drop(held);
+
+        // Fail-closed: DB verification error propagates without modifying the priority-0 NFO.
+        let db_err = export_local_nfo_with_verifier(
+            &nfo_path,
+            || NfoWriteData {
+                item_type: "movie".into(),
+                title: Some("Never Written".into()),
+                ..Default::default()
+            },
+            || async { Err(anyhow::anyhow!("transient db verification error")) },
+        )
+        .await;
+        assert!(db_err.is_err());
+        assert_eq!(tokio::fs::read_to_string(&nfo_path).await?, user_nfo);
+
+        // 2. When snapshot verification succeeds (`Ok(true)`), held lock is reused to patch NFO.
+        let fresh_outcome = export_local_nfo_with_verifier(
+            &nfo_path,
+            || NfoWriteData {
+                item_type: "movie".into(),
+                title: Some("Verified Fresh Scrape".into()),
+                ..Default::default()
+            },
+            || async { Ok(true) },
+        )
+        .await??;
+        assert_eq!(fresh_outcome, VerifiedNfoExportOutcome::Written);
+        assert!(
+            tokio::fs::read_to_string(&nfo_path)
+                .await?
+                .contains("<title>Verified Fresh Scrape</title>")
+        );
+
+        // 3. Overwrite artwork export re-verifies identity + slot tag per slot before replacing:
+        //    slot 1 (`poster.jpg`) matches and overwrites; slot 2 (`clearlogo.png`) sees a
+        //    concurrent user upload (`Ok(false)`) and leaves the user's new logo intact.
+        let poster_path = dir.path().join("poster.jpg");
+        let logo_path = dir.path().join("clearlogo.png");
+        tokio::fs::write(&poster_path, b"old-poster").await?;
+        tokio::fs::write(&logo_path, b"user-uploaded-new-logo").await?;
+
+        let poster_written = publish_artwork_copy_with_verifier(
+            &poster_path,
+            b"scraped-new-poster".to_vec(),
+            true,
+            Some(|| async { Ok(true) }),
+        )
+        .await?;
+        assert!(poster_written);
+        assert_eq!(tokio::fs::read(&poster_path).await?, b"scraped-new-poster");
+
+        let logo_written = publish_artwork_copy_with_verifier(
+            &logo_path,
+            b"stale-scraped-logo".to_vec(),
+            true,
+            Some(|| async { Ok(false) }),
+        )
+        .await?;
+        assert!(!logo_written);
+        assert_eq!(
+            tokio::fs::read(&logo_path).await?,
+            b"user-uploaded-new-logo",
+            "concurrently uploaded user artwork must not be clobbered by stale batch overwrite"
+        );
         Ok(())
     }
 }

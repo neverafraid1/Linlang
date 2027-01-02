@@ -484,6 +484,13 @@ impl crate::runtime::ServiceFactory {
         encoders: Arc<crate::encoder::EncoderService>,
         tm: Arc<TranscodeManager>,
     ) -> StreamState {
+        self.archive.attach_transcode_manager(tm.clone());
+        self.session_cache
+            .streams
+            .attach_transcode_manager(tm.clone());
+        self.session_cache
+            .streams
+            .attach_direct_link(delivery.direct_link.clone());
         StreamState {
             access: emby_catalog::access::CatalogAccess::new(
                 self.db.clone(),
@@ -651,11 +658,16 @@ pub async fn build_transcode_params(
 pub struct ReusableHlsSession {
     handle: HlsSessionHandle,
     retry_hw: bool,
+    version_id: i64,
 }
 
 impl ReusableHlsSession {
     pub fn plan(&self) -> &PlaybackPlan {
         &self.handle.plan
+    }
+
+    pub fn version_id(&self) -> i64 {
+        self.version_id
     }
 
     pub fn head_path(self) -> std::path::PathBuf {
@@ -666,6 +678,25 @@ impl ReusableHlsSession {
         let fallback_target = self.handle.fallback_target();
         let outcome = self.handle.playlist(self.retry_hw).await;
         (outcome, fallback_target)
+    }
+}
+
+impl StreamExecution {
+    pub fn owns_hls_session(&self, session_id: &str, user_id: uuid::Uuid, device_id: &str) -> bool {
+        self.transcode_manager
+            .hls_session_plan(session_id, &user_id.to_string(), device_id)
+            .is_some()
+    }
+
+    pub async fn retire_hls_output(
+        &self,
+        session_id: &str,
+        user_id: uuid::Uuid,
+        device_id: &str,
+    ) -> bool {
+        self.transcode_manager
+            .stop_for_caller(session_id, user_id, device_id)
+            .await
     }
 }
 
@@ -722,11 +753,27 @@ impl StreamState {
         ) else {
             return Ok(None);
         };
+        let version_id = handle
+            .playlist_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|storage_id| {
+                self.execution
+                    .transcode_manager
+                    .hls_segment_owner_meta(user_id_str, &format!("{storage_id}_0"))
+            })
+            .and_then(|meta| emby_catalog::resource_ids::parse_media_id(&meta.item_id))
+            .or_else(|| emby_catalog::resource_ids::parse_media_id(&request_meta.requested_item_id))
+            .unwrap_or(0);
         let retry_hw = self
             .execution
             .retry_hardware(candidate_params.hw_accel.is_some())
             .await;
-        Ok(Some(ReusableHlsSession { handle, retry_hw }))
+        Ok(Some(ReusableHlsSession {
+            handle,
+            retry_hw,
+            version_id,
+        }))
     }
 }
 

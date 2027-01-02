@@ -172,19 +172,20 @@ impl ArchiveService {
                 recycle_paths: plan.recycle_paths()?,
             };
             let _admission = self.playback.admit_version(old.id).await;
-            if self
-                .playback
-                .is_version_active_at(old.id, std::time::Instant::now())
-            {
+            if self.is_version_in_use_in_memory(old.id) {
                 return Ok(ArchiveWashCommitOutcome::ActivePlayback);
             }
-            return Ok(catalog::commit_archive_wash_tx(&self.db, input).await?);
+            let outcome = catalog::commit_archive_wash_tx(&self.db, input).await?;
+            if matches!(outcome, ArchiveWashCommitOutcome::Committed { .. }) {
+                self.runtime.bump_progress();
+            }
+            return Ok(outcome);
         }
         let input = arrival(place, Path::new(path), job.target_entity_id)?;
         let tx = emby_db::begin_tx(&self.db).await?;
         let inserted = async {
             let (id, entity, revision) = catalog::insert_arrival_in_tx(&tx, input).await?;
-            if !catalog::complete_arrival_job_in_tx(
+            if !catalog::stage_arrival_job_in_tx(
                 &tx,
                 job.id,
                 execution_id,
@@ -208,6 +209,7 @@ impl ArchiveService {
         match inserted {
             Ok(outcome) => {
                 tx.commit().await?;
+                self.runtime.bump_progress();
                 Ok(outcome)
             }
             Err(e) => {
@@ -237,8 +239,54 @@ impl ArchiveService {
         Ok(row)
     }
 
-    pub(super) async fn publish(&self, job: &ArchiveJobRow, plan: &mut Plan) -> AppResult<()> {
-        self.index.media_cache.invalidate_media_read_cache().await;
+    pub(super) async fn publish_committed(
+        &self,
+        job: &ArchiveJobRow,
+        plan: &mut Plan,
+        complete_job: bool,
+    ) -> AppResult<()> {
+        let revision = job
+            .committed_content_revision
+            .ok_or_else(|| conflict("No committed revision"))?;
+        if job.status != "disposing_old" {
+            return Err(conflict("Invalid publication state"));
+        }
+        if let Some(version_id) = plan.version_id {
+            if plan.summary.is_none()
+                || Some(version_id) != job.target_version_id
+                || plan
+                    .expected_content_revision
+                    .and_then(|v| v.checked_add(1))
+                    != Some(revision)
+            {
+                return Err(conflict("Invalid wash publication checkpoint"));
+            }
+        } else if plan.summary.is_some() || plan.expected_content_revision.is_some() {
+            return Err(conflict("Invalid arrival publication checkpoint"));
+        }
+        match plan.published_revision {
+            Some(previous) if previous == revision => {
+                if complete_job {
+                    self.transition(
+                        job,
+                        "completed",
+                        emby_db::repo::archive::JobPatch {
+                            operation_plan: Some(json(&*plan)?),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+            Some(_) => return Err(conflict("Unexpected published revision")),
+            None => {}
+        }
+
+        let initial_row = self.verified_committed_item(job).await?;
+        if let Err(error) = self.enrich(&initial_row).await {
+            warn!(%error, id = initial_row.id, "Archive post-scan work failed");
+        }
         let row = self.verified_committed_item(job).await?;
         let id = row.id;
         let library_id = row.library_id;
@@ -248,9 +296,6 @@ impl ArchiveService {
         } else {
             (&changed[..], &[][..])
         };
-        if let Err(error) = self.enrich(&row).await {
-            warn!(%error,id,"Archive post-scan work failed")
-        }
         let event = if let Some(mut summary) = plan.summary.clone() {
             summary.committed_content_revision = row.content_revision;
             summary.runtime_minutes = row.run_time_ticks.map(|v| v / 600_000_000);
@@ -267,11 +312,27 @@ impl ArchiveService {
                 item_ids: vec![id],
             }
         };
-        // Persist the wash revision before handing notifications to the synchronous
-        // queues. A retry after cleanup failure must not enqueue another wash.
-        if plan.summary.is_some() {
-            self.mark_published(job, plan).await?;
-        }
+
+        // Persist the published revision (and CAS `'disposing_old' -> 'completed'`
+        // when physical disposal succeeded) before handing notifications to queues,
+        // then notify progress watchers once cache invalidation and event emission finish.
+        plan.published_revision = Some(revision);
+        let next_status = if complete_job {
+            "completed"
+        } else {
+            &job.status
+        };
+        self.transition_without_notify(
+            job,
+            next_status,
+            emby_db::repo::archive::JobPatch {
+                operation_plan: Some(json(&*plan)?),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        self.index.media_cache.invalidate_media_read_cache().await;
         crate::runtime::broadcast_library_changed(
             &self.index.ws_broadcast_tx,
             added,
@@ -282,6 +343,7 @@ impl ArchiveService {
         self.events.emit_webhook(event);
         self.events
             .emit_scrobble_library_items(library_id, vec![id]);
+        self.runtime.bump_progress();
         Ok(())
     }
     async fn enrich(&self, row: &MediaItemRow) -> AppResult<()> {

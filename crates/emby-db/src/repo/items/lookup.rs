@@ -532,6 +532,7 @@ struct MigrationCandidate {
     provider_ids: JsonValue,
     locked_fields: JsonValue,
     is_locked: bool,
+    date_modified: Option<chrono::DateTime<chrono::Utc>>,
     series_entity_id: Option<i64>,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
@@ -567,6 +568,7 @@ pub async fn migration_targets_by_paths(
             [
                 EntCol::LockedFields,
                 EntCol::IsLocked,
+                EntCol::DateModified,
                 EntCol::IndexNumber,
                 EntCol::IndexNumberEnd,
             ]
@@ -583,6 +585,7 @@ pub async fn migration_targets_by_paths(
                 locked_fields: super::decode_locked_fields(&row.locked_fields)?,
                 is_locked: row.is_locked,
                 scrape_state: None,
+                entity_date_modified: Some(row.date_modified),
                 series_entity_id: row.series_entity_id,
                 parent_provider_ids: None,
                 parent_index_number: row.parent_index_number,

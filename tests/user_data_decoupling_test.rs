@@ -4476,15 +4476,16 @@ async fn http_playlist_move_pins_middle_offline_slot() {
     let _ = emby_db::repo::users::delete(&pool, user_id).await;
 }
 
-/// Deterministically poll PostgreSQL `pg_stat_activity` until at least one
-/// backend is blocked on `barrier_pid` via `pg_blocking_pids(pid)`.
+/// Deterministically poll PostgreSQL `pg_locks` until at least one backend has
+/// an ungranted lock request blocked on `barrier_pid` via `pg_blocking_pids(pid)`.
 async fn wait_until_blocked_on_pid(pool: &sqlx::PgPool, barrier_pid: i32) {
-    for _ in 0..200 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         let blocked: bool = sqlx::query_scalar(
             r#"SELECT EXISTS (
                    SELECT 1
-                     FROM pg_stat_activity
-                    WHERE pid <> $1
+                     FROM pg_locks
+                    WHERE NOT granted
                       AND $1 = ANY(pg_blocking_pids(pid))
                )"#,
         )
@@ -5866,15 +5867,14 @@ async fn commit_after_peer_blocks(mut writer: sqlx::Transaction<'_, sqlx::Postgr
 }
 
 async fn wait_for_blocked_peer(writer: &mut sqlx::PgConnection) {
-    for _ in 0..300 {
-        sqlx::query("SELECT pg_stat_clear_snapshot()")
-            .execute(&mut *writer)
-            .await
-            .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         let blocked: bool = sqlx::query_scalar(
             r#"SELECT EXISTS (
-                   SELECT 1 FROM pg_stat_activity
-                   WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                   SELECT 1
+                     FROM pg_locks
+                    WHERE NOT granted
+                      AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
                )"#,
         )
         .fetch_one(&mut *writer)

@@ -167,25 +167,62 @@ impl ClientNetworkPolicy {
     }
 }
 
+pub(crate) const NETWORK_POLICY_SCOPE: &str = "network_policy";
+
+async fn read_network_policy_setting(
+    db: &emby_db::PgPool,
+    key: &str,
+) -> crate::AppResult<Option<String>> {
+    let tx = emby_db::begin_tx(db).await?;
+    emby_db::repo::settings::lock_publication_tx(&tx, NETWORK_POLICY_SCOPE).await?;
+    let raw = emby_db::repo::settings::get_tx(&tx, key).await?;
+    tx.rollback().await?;
+    Ok(raw)
+}
+
+async fn read_network_policy_values(
+    db: &emby_db::PgPool,
+    keys: &[&str],
+) -> crate::AppResult<HashMap<String, String>> {
+    let tx = emby_db::begin_tx(db).await?;
+    emby_db::repo::settings::lock_publication_tx(&tx, NETWORK_POLICY_SCOPE).await?;
+    let values = emby_db::repo::settings::get_values_tx(&tx, keys).await?;
+    tx.rollback().await?;
+    Ok(values)
+}
+
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
 #[derive(Default)]
 pub struct RuntimeConfigStore {
     system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
+    generation: AtomicU64,
     snapshot: RwLock<RuntimeConfig>,
 }
 
 impl RuntimeConfigStore {
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Read only these policies on startup recovery, serialized with admin saves.
     pub async fn reload_network_services(&self, db: &emby_db::PgPool) -> crate::AppResult<()> {
         let _owner = self.lock_updates().await;
         let settings = match emby_db::repo::settings::get_values(db, &NETWORK_SERVICES).await {
             Ok(settings) => settings,
             Err(error) => {
-                self.write().await.suspend_network_services();
+                let mut rt = self.write().await;
+                self.bump_generation();
+                rt.suspend_network_services();
                 return Err(error.into());
             }
         };
-        self.write().await.load_network_services(&settings)?;
+        let mut rt = self.write().await;
+        self.bump_generation();
+        rt.load_network_services(&settings)?;
         Ok(())
     }
 
@@ -196,8 +233,8 @@ impl RuntimeConfigStore {
     async fn get_or_load_cached<C, S, Fut>(
         &self,
         mut read_slot: impl FnMut(&RuntimeConfig) -> Option<C>,
-        load: impl FnOnce() -> Fut,
-        write_slot: impl FnOnce(&mut RuntimeConfig, S) -> C,
+        mut load: impl FnMut() -> Fut,
+        mut write_slot: impl FnMut(&mut RuntimeConfig, S) -> C,
     ) -> crate::AppResult<C>
     where
         Fut: std::future::Future<Output = crate::AppResult<S>>,
@@ -209,15 +246,23 @@ impl RuntimeConfigStore {
             return Ok(cached);
         }
         let _update = self.lock_updates().await;
-        if let Some(cached) = {
-            let rt = self.read().await;
-            read_slot(&rt)
-        } {
-            return Ok(cached);
+        loop {
+            let expected_gen = {
+                let rt = self.read().await;
+                if let Some(cached) = read_slot(&rt) {
+                    return Ok(cached);
+                }
+                self.generation()
+            };
+            let loaded = load().await?;
+            let mut rt = self.write().await;
+            if let Some(cached) = read_slot(&rt) {
+                return Ok(cached);
+            }
+            if self.generation() == expected_gen {
+                return Ok(write_slot(&mut rt, loaded));
+            }
         }
-        let loaded = load().await?;
-        let mut rt = self.write().await;
-        Ok(write_slot(&mut rt, loaded))
     }
 
     pub(crate) async fn ui_culture(&self, db: &emby_db::PgPool) -> crate::AppResult<String> {
@@ -246,8 +291,7 @@ impl RuntimeConfigStore {
                     .map(ClientNetworkConfig::to_policy)
             },
             || async {
-                let settings =
-                    emby_db::repo::settings::get_values(db, &ClientNetworkConfig::KEYS).await?;
+                let settings = read_network_policy_values(db, &ClientNetworkConfig::KEYS).await?;
                 Ok(ClientNetworkConfig::from_settings(&settings)?)
             },
             |rt, config| {
@@ -278,7 +322,7 @@ impl RuntimeConfigStore {
             .get_or_load_cached(
                 |rt| rt.remote_client_bitrate_limit.clone(),
                 || async {
-                    let raw = emby_db::repo::settings::get(db, Scalar::BITRATE.key).await?;
+                    let raw = read_network_policy_setting(db, Scalar::BITRATE.key).await?;
                     Ok(Scalar::BITRATE.decode(raw.as_deref()))
                 },
                 |rt, decoded| {
@@ -309,7 +353,7 @@ impl RuntimeConfigStore {
             .get_or_load_cached(
                 |rt| rt.enable_remote_access.clone(),
                 || async {
-                    let raw = emby_db::repo::settings::get(db, Flag::REMOTE.key).await?;
+                    let raw = read_network_policy_setting(db, Flag::REMOTE.key).await?;
                     Ok(Flag::REMOTE.decode(raw.as_deref()))
                 },
                 |rt, decoded| {
@@ -1148,6 +1192,94 @@ mod tests {
         store.write().await.ui_culture = None;
         assert!(store.ui_culture(&state.db).await.is_err());
         assert!(store.read().await.ui_culture.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generation_bump_prevents_stale_cold_load_from_overwriting_newer_config()
+    -> crate::AppResult<()> {
+        let store = Arc::new(RuntimeConfigStore::default());
+
+        // Case 1: Generation advances and a newer value is published while load() is suspended.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<String>();
+        let store_loader = Arc::clone(&store);
+        let mut loader = std::pin::pin!(async move {
+            let mut started = Some(started_tx);
+            let mut resume = Some(resume_rx);
+            store_loader
+                .get_or_load_cached(
+                    |rt| rt.ui_culture.clone(),
+                    || {
+                        let started = started.take();
+                        let resume = resume.take();
+                        async move {
+                            if let Some(tx) = started {
+                                let _ = tx.send(());
+                            }
+                            let rx = resume.expect("single suspended load");
+                            Ok(rx.await.expect("resume value"))
+                        }
+                    },
+                    |rt, culture| {
+                        rt.ui_culture = Some(culture.clone());
+                        culture
+                    },
+                )
+                .await
+        });
+        assert!(futures_util::poll!(&mut loader).is_pending());
+        started_rx.await.unwrap();
+        {
+            let mut rt = store.write().await;
+            store.bump_generation();
+            rt.ui_culture = Some("ja-JP".into());
+        }
+        resume_tx.send("stale-zh-CN".into()).unwrap();
+        let observed = loader.await?;
+        assert_eq!(observed, "ja-JP");
+        assert_eq!(store.read().await.ui_culture.as_deref(), Some("ja-JP"));
+
+        // Case 2: Generation advances due to invalidation (slot remains None) while load() is in flight;
+        // get_or_load_cached discards the stale snapshot and reloads fresh storage.
+        store.write().await.ui_culture = None;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let (inv_started_tx, inv_started_rx) = tokio::sync::oneshot::channel();
+        let (inv_resume_tx, inv_resume_rx) = tokio::sync::oneshot::channel();
+        let mut inv_started = Some(inv_started_tx);
+        let mut inv_resume = Some(inv_resume_rx);
+        let mut reload = std::pin::pin!(store.get_or_load_cached(
+            |rt| rt.ui_culture.clone(),
+            || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let started = inv_started.take();
+                let resume = inv_resume.take();
+                async move {
+                    if attempt == 0 {
+                        let _ = started.unwrap().send(());
+                        resume.unwrap().await.unwrap();
+                        Ok("stale-before-invalidation".to_owned())
+                    } else {
+                        Ok("fresh-after-invalidation".to_owned())
+                    }
+                }
+            },
+            |rt, culture| {
+                rt.ui_culture = Some(culture.clone());
+                culture
+            },
+        ));
+        assert!(futures_util::poll!(&mut reload).is_pending());
+        inv_started_rx.await.unwrap();
+        store.bump_generation();
+        inv_resume_tx.send(()).unwrap();
+        let reloaded = reload.await?;
+        assert_eq!(reloaded, "fresh-after-invalidation");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            store.read().await.ui_culture.as_deref(),
+            Some("fresh-after-invalidation")
+        );
         Ok(())
     }
 }

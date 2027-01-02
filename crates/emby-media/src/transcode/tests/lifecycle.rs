@@ -1295,6 +1295,7 @@ async fn cancel_by_auth_session_and_user_except_session_scope_transcodes_precise
             auth_session_id: "auth-a1".into(),
             user_id: Some(user_a),
             device_id: "shared-tv".into(),
+            item_id: "10".into(),
         },
     );
 

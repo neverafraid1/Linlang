@@ -10,14 +10,14 @@ use emby_clouddrive::{CloudFsChange, CloudFsChangeKind};
 use emby_db::repo::archive as db;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     task::JoinHandle,
-    time::{self, Instant, Interval, MissedTickBehavior},
+    time::{self, Instant},
 };
 use tracing::{error, warn};
 
@@ -30,23 +30,66 @@ pub(super) struct DiscoverOptions {
     pub max_visited_entries: Option<usize>,
 }
 
-fn stability_timer() -> Interval {
-    let mut timer = time::interval(Duration::from_secs(1));
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    timer
-}
-async fn run_stability_timer<F: Future<Output = AppResult<()>>>(
+async fn run_observation_scheduler<D, DFut, P, PFut>(
     mut stop: watch::Receiver<bool>,
-    mut verify_due: impl FnMut() -> F,
-) {
-    let mut timer = stability_timer();
+    wake: &Notify,
+    mut next_delay: D,
+    mut promote_due: P,
+) where
+    D: FnMut() -> DFut,
+    DFut: Future<Output = AppResult<Option<Duration>>>,
+    P: FnMut() -> PFut,
+    PFut: Future<Output = AppResult<bool>>,
+{
     while !*stop.borrow() {
-        tokio::select! {
-            _ = stop.changed() => break,
-            _ = timer.tick() => {}
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let delay = match next_delay().await {
+            Ok(delay) => delay,
+            Err(error) => {
+                error!(%error, "Archive observation schedule query failed");
+                Some(Duration::from_secs(5))
+            }
+        };
+
+        let should_promote = match delay {
+            Some(Duration::ZERO) => true,
+            Some(wait) => {
+                let deadline = Instant::now() + wait;
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = &mut notified => false,
+                    _ = time::sleep_until(deadline) => true,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = &mut notified => false,
+                }
+            }
+        };
+        if !should_promote {
+            continue;
         }
-        // Never race a running DB query against a shutdown future.
-        report(verify_due().await);
+        let backoff = match promote_due().await {
+            Ok(true) => continue,
+            Ok(false) => Duration::from_millis(10),
+            Err(error) => {
+                error!(%error, "Archive discovery failed");
+                Duration::from_secs(1)
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = &mut notified => {}
+            _ = time::sleep_until(Instant::now() + backoff) => {}
+        }
     }
 }
 fn report<T>(result: AppResult<T>) {
@@ -63,14 +106,15 @@ struct Watch {
 
 async fn watch_local(
     path: PathBuf,
-    events: mpsc::Sender<PathBuf>,
+    generation: u64,
+    events: mpsc::Sender<(u64, PathBuf)>,
 ) -> AppResult<RecommendedWatcher> {
     storage::read_local(move || {
         let mut watcher =
             notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
                 Ok(e) if matches!(e.kind, EventKind::Create(_) | EventKind::Modify(_)) => {
                     for p in e.paths {
-                        if let Err(error) = events.try_send(p) {
+                        if let Err(error) = events.try_send((generation, p)) {
                             warn!(%error,"Archive event overflow or shutdown")
                         }
                     }
@@ -97,7 +141,12 @@ impl ArchiveService {
             tokio::spawn(async move {
                 tokio::join!(
                     service.events_loop(cloud, stop.clone()),
-                    run_stability_timer(stop.clone(), || service.promote()),
+                    run_observation_scheduler(
+                        stop.clone(),
+                        &service.runtime.observe_wake,
+                        || async { Ok(db::next_due_observation_delay(&service.db).await?) },
+                        || service.promote(),
+                    ),
                     service.writer_loop(stop)
                 );
             })
@@ -110,8 +159,8 @@ impl ArchiveService {
         mut stop: watch::Receiver<bool>,
     ) {
         let (tx, mut rx) = mpsc::channel(1024);
-        let mut watches = vec![];
-        let mut timer = stability_timer();
+        let mut watches: Vec<Watch> = vec![];
+        let mut watch_generation: u64 = 0;
         let mut config = self
             .index
             .indexing
@@ -120,10 +169,13 @@ impl ArchiveService {
             .map(|c| c.subscribe_config_reload());
         self.runtime.reload.notify_one();
         while !*stop.borrow() {
+            let next_poll = watches.iter().filter_map(|w| w.next_poll).min();
             tokio::select! {
+                biased;
                 _ = stop.changed() => break,
                 _ = self.runtime.reload.notified() => {
-                    match self.watches(&tx).await {
+                    watch_generation = watch_generation.wrapping_add(1);
+                    match self.watches(&tx, watch_generation).await {
                         Ok(next) => watches = next,
                         Err(error) => {
                             watches.clear();
@@ -133,12 +185,16 @@ impl ArchiveService {
                 }
                 _ = async {
                     if let Some(c) = &mut config {
-                        c.changed().await;
+                        let _ = c.changed().await;
                     } else {
                         std::future::pending::<()>().await;
                     }
                 } => self.runtime.reload.notify_one(),
-                Some(p) = rx.recv() => self.event(&watches, &p).await,
+                Some((generation, p)) = rx.recv() => {
+                    if generation == watch_generation {
+                        self.event(&watches, &p).await;
+                    }
+                }
                 Some(change) = cloud.recv() => {
                     let paths = match change.kind {
                         CloudFsChangeKind::Create => change.server_paths,
@@ -149,30 +205,44 @@ impl ArchiveService {
                         self.event(&watches, Path::new(&p)).await;
                     }
                 }
-                _ = timer.tick() => {
-                    for watch in &mut watches {
-                        if watch.next_poll.is_some_and(|at| at <= Instant::now()) {
-                            let secs = watch.task.filter.fallback_poll_interval_secs;
-                            watch.next_poll = Some(Instant::now() + Duration::from_secs(secs.into()));
-                            report(
-                                self.discover(
-                                    &watch.task,
-                                    &[],
-                                    DiscoverOptions {
-                                        recursive: true,
-                                        refresh_dirs: true,
-                                        max_visited_entries: None,
-                                    },
-                                )
-                                .await,
-                            );
-                        }
+                _ = async {
+                    match next_poll {
+                        Some(at) => time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
                     }
+                } => {
+                    self.run_due_fallback_polls(&mut watches).await;
                 }
             }
         }
     }
-    async fn watches(&self, tx: &mpsc::Sender<PathBuf>) -> AppResult<Vec<Watch>> {
+
+    async fn run_due_fallback_polls(&self, watches: &mut [Watch]) {
+        for watch in watches {
+            if watch.next_poll.is_some_and(|at| at <= Instant::now()) {
+                let secs = watch.task.filter.fallback_poll_interval_secs;
+                watch.next_poll = Some(Instant::now() + Duration::from_secs(secs.into()));
+                report(
+                    self.discover(
+                        &watch.task,
+                        &[],
+                        DiscoverOptions {
+                            recursive: true,
+                            refresh_dirs: true,
+                            max_visited_entries: None,
+                        },
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+
+    async fn watches(
+        &self,
+        tx: &mpsc::Sender<(u64, PathBuf)>,
+        generation: u64,
+    ) -> AppResult<Vec<Watch>> {
         let mut result = vec![];
         let storage = self.storage();
         for row in db::list_tasks(&self.db)
@@ -180,16 +250,17 @@ impl ArchiveService {
             .into_iter()
             .filter(|t| t.config.enabled)
         {
-            let task = Task::decode(row.id, &row.config)?;
+            let task = Task::from_row(&row)?;
             let local = match storage.locate(task.source()).await {
-                Ok(loc) if loc.local() => match watch_local(task.source().into(), tx.clone()).await
-                {
-                    Ok(w) => Some(w),
-                    Err(error) => {
-                        error!(%error,task=%task.id,"Archive watcher unavailable");
-                        None
+                Ok(loc) if loc.local() => {
+                    match watch_local(task.source().into(), generation, tx.clone()).await {
+                        Ok(w) => Some(w),
+                        Err(error) => {
+                            error!(%error,task=%task.id,"Archive watcher unavailable");
+                            None
+                        }
                     }
-                },
+                }
                 Ok(_) => None,
                 Err(error) => {
                     error!(%error,task=%task.id,"Cannot resolve staging route");
@@ -233,18 +304,80 @@ impl ArchiveService {
         let store = self.storage();
         let db = &self.db;
         let task_id = task.id;
-        walk_discover(task, &store, paths, options, |source| async move {
+        let count = walk_discover(task, &store, paths, options, |source| async move {
             Ok(db::upsert_observed_job(db, task_id, source)
                 .await?
                 .is_some())
         })
-        .await
+        .await?;
+        if count > 0 {
+            self.runtime.observe_wake.notify_one();
+            self.runtime.bump_progress();
+        }
+        Ok(count)
     }
 
-    async fn promote(&self) -> AppResult<()> {
+    async fn load_cached_task<'a>(
+        &self,
+        cache: &'a mut HashMap<uuid::Uuid, Option<Task>>,
+        task_id: uuid::Uuid,
+    ) -> AppResult<Option<&'a Task>> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(task_id) {
+            let loaded = db::get_task(&self.db, task_id)
+                .await?
+                .map(|row| Task::from_row(&row))
+                .transpose()?;
+            entry.insert(loaded);
+        }
+        Ok(cache.get(&task_id).and_then(Option::as_ref))
+    }
+
+    async fn filter_still_promotable(
+        &self,
+        candidates: Vec<(uuid::Uuid, String, db::VerifiedObservation)>,
+    ) -> AppResult<Vec<db::VerifiedObservation>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let distinct_ids: HashSet<uuid::Uuid> =
+            candidates.iter().map(|(task_id, _, _)| *task_id).collect();
+        let mut latest_tasks: HashMap<uuid::Uuid, Option<Task>> = HashMap::new();
+        for task_id in distinct_ids {
+            let _ = self.load_cached_task(&mut latest_tasks, task_id).await?;
+        }
+        let mut ready = Vec::with_capacity(candidates.len());
+        for (task_id, source_path, check) in candidates {
+            let Some(task) = latest_tasks.get(&task_id).and_then(Option::as_ref) else {
+                continue;
+            };
+            if !task.enabled {
+                continue;
+            }
+            if task.relative(Path::new(&source_path)).is_err() {
+                db::record_observation_failure(
+                    &self.db,
+                    &check,
+                    db::ObservationFailure::Missing,
+                    "Source path outside task staging root",
+                )
+                .await?;
+                self.runtime.bump_progress();
+                continue;
+            }
+            ready.push(check);
+        }
+        Ok(ready)
+    }
+
+    async fn promote(&self) -> AppResult<bool> {
+        let due = db::list_due_observations(&self.db, 128).await?;
+        if due.is_empty() {
+            return Ok(false);
+        }
         let mut verified = Vec::new();
+        let mut task_cache: HashMap<uuid::Uuid, Option<Task>> = HashMap::new();
         let storage = self.storage();
-        for job in db::list_due_observations(&self.db, 128).await? {
+        for job in due {
             let check = db::VerifiedObservation {
                 id: job.id,
                 source_fingerprint: job.source_fingerprint,
@@ -253,10 +386,31 @@ impl ArchiveService {
                     .ok_or_else(|| conflict("Missing stability deadline"))?,
             };
             let task_id = job.task_id.ok_or_else(|| conflict("Missing task"))?;
+            let Some(task) = self.load_cached_task(&mut task_cache, task_id).await? else {
+                continue;
+            };
+            if !task.enabled {
+                continue;
+            }
+            if task.relative(Path::new(&job.source_path)).is_err() {
+                db::record_observation_failure(
+                    &self.db,
+                    &check,
+                    db::ObservationFailure::Missing,
+                    "Source path outside task staging root",
+                )
+                .await?;
+                self.runtime.bump_progress();
+                continue;
+            }
             match storage.stat(Path::new(&job.source_path)).await {
-                Ok(Some(s)) if s.fp() == check.source_fingerprint => verified.push(check),
+                Ok(Some(s)) if s.fp() == check.source_fingerprint => {
+                    verified.push((task_id, job.source_path, check));
+                }
                 Ok(Some(s)) => {
                     db::upsert_observed_job(&self.db, task_id, s.source).await?;
+                    self.runtime.observe_wake.notify_one();
+                    self.runtime.bump_progress();
                 }
                 Ok(None) => {
                     db::record_observation_failure(
@@ -265,7 +419,8 @@ impl ArchiveService {
                         db::ObservationFailure::Missing,
                         "Source disappeared",
                     )
-                    .await?
+                    .await?;
+                    self.runtime.bump_progress();
                 }
                 Err(e) => {
                     let (failure, reason) =
@@ -275,15 +430,22 @@ impl ArchiveService {
                                 (db::ObservationFailure::Review, format!("{invalid}: {e}"))
                             }
                         };
+                    let is_retry = matches!(failure, db::ObservationFailure::Retry { .. });
                     error!(%reason, id=%job.id, "Cannot verify observation");
                     db::record_observation_failure(&self.db, &check, failure, &reason).await?;
+                    if is_retry {
+                        self.runtime.observe_wake.notify_one();
+                    }
+                    self.runtime.bump_progress();
                 }
             }
         }
-        if db::promote_due_observations(&self.db, &verified).await? > 0 {
-            self.runtime.wake.notify_one()
+        let ready = self.filter_still_promotable(verified).await?;
+        if db::promote_due_observations(&self.db, &ready).await? > 0 {
+            self.runtime.wake.notify_one();
+            self.runtime.bump_progress();
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -475,25 +637,71 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn archive_one_shot_observation_needs_no_second_event() -> anyhow::Result<()> {
-        tokio::time::pause();
+    #[tokio::test(start_paused = true)]
+    async fn archive_one_shot_observation_needs_no_second_event_and_parks_when_idle()
+    -> anyhow::Result<()> {
         let (tx, stop) = watch::channel(false);
-        let (ticks, mut rx) = mpsc::channel(8);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let wake = std::sync::Arc::new(Notify::new());
+        let worker_wake = std::sync::Arc::clone(&wake);
+        let (events, mut rx) = mpsc::channel(8);
+        let scheduled_at = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let worker_deadline = std::sync::Arc::clone(&scheduled_at);
         let worker = tokio::spawn(async move {
-            run_stability_timer(stop, || async {
-                let now = Instant::now();
-                ticks.send((now, now >= deadline)).await.map_err(internal)
-            })
+            run_observation_scheduler(
+                stop,
+                &worker_wake,
+                || {
+                    let deadline = *worker_deadline.lock().unwrap();
+                    let events = events.clone();
+                    async move {
+                        events
+                            .send(("query", Instant::now()))
+                            .await
+                            .map_err(internal)?;
+                        Ok(deadline.map(|at| at.saturating_duration_since(Instant::now())))
+                    }
+                },
+                || {
+                    *worker_deadline.lock().unwrap() = None;
+                    let events = events.clone();
+                    async move {
+                        events
+                            .send(("promote", Instant::now()))
+                            .await
+                            .map_err(internal)?;
+                        Ok(true)
+                    }
+                },
+            )
             .await;
         });
-        // Wait for the real timer's initial pass to register the next tick.
-        let (_, queued) = rx.recv().await.ok_or_else(|| internal("timer stopped"))?;
-        assert!(!queued);
-        tokio::time::advance(Duration::from_secs(5)).await;
-        let (at, queued) = rx.recv().await.ok_or_else(|| internal("timer stopped"))?;
-        assert!(queued && at <= deadline + Duration::from_secs(1));
+        // 1. Initial idle query returns None and parks with 0 wakeups across 24 hours.
+        assert_eq!(rx.recv().await.unwrap().0, "query");
+        tokio::time::advance(Duration::from_secs(86_400)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "idle scheduler must perform 0 polls"
+        );
+
+        // 2. Observing a new file wakes the scheduler once, sleeps exact window, and promotes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        *scheduled_at.lock().unwrap() = Some(deadline);
+        wake.notify_one();
+        assert_eq!(rx.recv().await.unwrap().0, "query");
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (kind, promoted_at) = rx.recv().await.unwrap();
+        assert_eq!(kind, "promote");
+        assert!(
+            promoted_at >= deadline && promoted_at - deadline <= Duration::from_millis(2),
+            "promoted_at={promoted_at:?}, deadline={deadline:?}"
+        );
+        // After promoting, scheduler sees None and returns to 0-wakeup idle state.
+        assert_eq!(rx.recv().await.unwrap().0, "query");
+
         tx.send_replace(true);
         worker.await?;
         Ok(())
@@ -507,6 +715,8 @@ mod tests {
         };
         Task {
             id: uuid::Uuid::new_v4(),
+            enabled: true,
+            updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
             source_path: source.to_path_buf(),
             default_library_id: 1,
             default_dest_root: "/dest".into(),

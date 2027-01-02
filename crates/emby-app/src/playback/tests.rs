@@ -1026,4 +1026,57 @@ async fn monotonic_guard_rejects_duplicate_start_retry_cross_item_stale_progress
         Some(650_000_000),
         "NTP wall-clock rollback must not reject monotonically newer progress"
     );
+
+    // 4. Out-of-order stale `Start` arriving after `Stop` (`binding == Unbound`,
+    // `received_at < session_last_received_at`) MUST be discarded (`Ok(false)`)
+    // without reviving the stopped session or querying the closed database.
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    let t4 = tokio::time::Instant::now();
+    service
+        .playback
+        .finish_report("sess-i2", 200, Some("ps-200".into()), t4);
+    let stale_start_accepted = service
+        .clone()
+        .report(
+            PlaybackCaller {
+                user_id: Uuid::nil(),
+                session_id: "sess-i2".into(),
+                device_id: "tv".into(),
+                client_name: Some("Emby".into()),
+                is_api_key: false,
+            },
+            PlaybackReport {
+                kind: PlaybackReportKind::Start,
+                item_id: Some(200),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-200".into()),
+                    position_ticks: Some(0),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                received_at: t3,
+                occurred_at: wall_now,
+                playback_user: None,
+                inherit: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !stale_start_accepted,
+        "out-of-order Start older than Stop must be rejected"
+    );
+    assert!(
+        service
+            .playback
+            .target(
+                "sess-i2",
+                PlaybackReportKind::Progress,
+                Some(200),
+                Some("ps-200")
+            )
+            .is_none(),
+        "rejected stale Start must not resurrect stopped playback"
+    );
 }

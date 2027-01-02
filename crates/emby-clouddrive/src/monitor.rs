@@ -123,6 +123,7 @@ impl MonitorState {
 
 pub struct FileSystemChangeMonitor {
     state: Mutex<MonitorState>,
+    state_notify: tokio::sync::Notify,
     initial_backoff: Duration,
     max_backoff: Duration,
     stable_connection_duration: Duration,
@@ -139,11 +140,41 @@ impl FileSystemChangeMonitor {
     pub fn new(initial_backoff: Duration, max_backoff: Duration) -> Self {
         Self {
             state: Mutex::new(MonitorState::default()),
+            state_notify: tokio::sync::Notify::new(),
             initial_backoff,
             max_backoff,
             stable_connection_duration: DEFAULT_STABLE_CONNECTION_DURATION,
             mount_retry_delay: crate::client::MOUNT_FAILURE_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_status(
+        &self,
+        timeout: Duration,
+        predicate: impl Fn(&ChangeMonitorStatusDto, u64) -> bool,
+    ) {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.state_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let status = self.status();
+                let dropped = self.dropped_changes();
+                if predicate(&status, dropped) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for monitor status: {:?} (dropped={})",
+                self.status(),
+                self.dropped_changes()
+            )
+        });
     }
 
     #[cfg(test)]
@@ -161,8 +192,11 @@ impl FileSystemChangeMonitor {
     }
 
     fn record_dropped_changes(&self, count: usize) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.dropped_changes = guard.dropped_changes.saturating_add(count as u64);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dropped_changes = guard.dropped_changes.saturating_add(count as u64);
+        }
+        self.state_notify.notify_waiters();
     }
 
     pub fn status(&self) -> ChangeMonitorStatusDto {
@@ -180,36 +214,48 @@ impl FileSystemChangeMonitor {
     }
 
     fn set_idle(&self, enabled: bool) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.enabled = enabled;
-        guard.running = false;
-        guard.connected = false;
-        // Clear any stale error from a previously configured/enabled endpoint.
-        guard.last_error = None;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enabled = enabled;
+            guard.running = false;
+            guard.connected = false;
+            // Clear any stale error from a previously configured/enabled endpoint.
+            guard.last_error = None;
+        }
+        self.state_notify.notify_waiters();
     }
 
     fn set_connecting(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.enabled = true;
-        guard.running = true;
-        guard.connected = false;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enabled = true;
+            guard.running = true;
+            guard.connected = false;
+        }
+        self.state_notify.notify_waiters();
     }
 
     fn set_connected(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.enabled = true;
-        guard.running = true;
-        guard.connected = true;
-        guard.last_error = None;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.enabled = true;
+            guard.running = true;
+            guard.connected = true;
+            guard.last_error = None;
+        }
+        self.state_notify.notify_waiters();
     }
 
     fn set_disconnected(&self, error: Option<String>, retry: bool) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.connected = false;
-        guard.running = retry;
-        if let Some(err) = error {
-            guard.last_error = Some(err);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.connected = false;
+            guard.running = retry;
+            if let Some(err) = error {
+                guard.last_error = Some(err);
+            }
         }
+        self.state_notify.notify_waiters();
     }
 
     pub(crate) async fn run(
@@ -290,6 +336,7 @@ impl FileSystemChangeMonitor {
         if let Err(error) = client.get_mount_points_cached().await {
             debug!(%error, "Initial mount refresh after CloudDrive2 push connect failed");
         }
+        self.state_notify.notify_waiters();
         info!("Connected to CloudDrive2 file-system change stream");
         let connected_at = Instant::now();
         let mut mount_retries: VecDeque<PendingMountRetry> = VecDeque::new();
@@ -473,6 +520,7 @@ impl FileSystemChangeMonitor {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.last_error = Some(format!("mount lookup failed: {error}"));
                 }
+                self.state_notify.notify_waiters();
                 self.enqueue_mount_retry(mount_retries, change, kind, attempt, &error);
                 return;
             }
@@ -518,6 +566,7 @@ impl FileSystemChangeMonitor {
             };
             guard.record(summary);
         }
+        self.state_notify.notify_waiters();
 
         if server_paths.is_empty() && new_server_paths.is_empty() {
             return;
@@ -569,16 +618,12 @@ mod tests {
     }
 
     async fn wait_for_terminal_error(monitor: &FileSystemChangeMonitor) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let status = monitor.status();
-            if !status.running && status.last_error.is_some() {
-                assert!(!status.connected);
-                return;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "{status:?}");
-            tokio::task::yield_now().await;
-        }
+        monitor
+            .wait_for_status(Duration::from_secs(3), |status, _| {
+                !status.running && status.last_error.is_some()
+            })
+            .await;
+        assert!(!monitor.status().connected);
     }
 
     #[tokio::test]
@@ -653,15 +698,9 @@ mod tests {
             }
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !monitor.status().connected {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for monitor connect: {:?}",
-                monitor.status()
-            );
-            tokio::task::yield_now().await;
-        }
+        monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| st.connected)
+            .await;
 
         {
             let push_tx = state.push_tx.lock().unwrap().clone().unwrap();
@@ -762,17 +801,11 @@ mod tests {
             }
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state.get_token_calls.load(Ordering::SeqCst) < 2 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "monitor must invalidate cached JWT on trailer Unauthenticated and re-mint (get_token_calls={}, push_calls={}, status={:?})",
-                state.get_token_calls.load(Ordering::SeqCst),
-                state.push_stream_calls.load(Ordering::SeqCst),
-                monitor.status(),
-            );
-            tokio::task::yield_now().await;
-        }
+        state
+            .wait_until(Duration::from_secs(2), |s| {
+                s.get_token_calls.load(Ordering::SeqCst) >= 2
+            })
+            .await;
 
         let _ = shut_tx.send(true);
         let _ = handle.await;
@@ -848,11 +881,14 @@ mod tests {
         });
 
         // Wait for 2 failures so backoff escalates beyond initial_backoff (80ms -> 160ms -> 320ms).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state.push_stream_calls.load(Ordering::SeqCst) < 2 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        state
+            .wait_until(Duration::from_secs(2), |s| {
+                s.push_stream_calls.load(Ordering::SeqCst) >= 2
+            })
+            .await;
+        monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| st.last_error.is_some())
+            .await;
         assert!(monitor.status().last_error.is_some());
 
         // Reload interrupts transient backoff. A permanent error on the
@@ -885,11 +921,9 @@ mod tests {
             client: Err("CloudDrive2 URL is not configured.".into()),
             prefetch: Arc::new(PlaybackPrefetchService::new()),
         }));
-        let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while monitor.status().last_error.is_some() {
-            assert!(tokio::time::Instant::now() < clear_deadline);
-            tokio::task::yield_now().await;
-        }
+        monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| st.last_error.is_none())
+            .await;
         assert_eq!(
             monitor.status().last_error,
             None,
@@ -945,11 +979,19 @@ mod tests {
             }
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !monitor.status().connected || client.last_known_good_mounts().await.is_none() {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = monitor.state_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if monitor.status().connected && client.last_known_good_mounts().await.is_some() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for initial mount cache warm");
         assert!(client.last_known_good_mounts().await.is_some());
 
         // Server sends gRPC Cancelled trailer (code 1) on the push stream.
@@ -961,15 +1003,14 @@ mod tests {
         }
 
         // Monitor must reconnect instead of permanently stopping, and last_good mounts stay intact.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state.push_stream_calls.load(Ordering::SeqCst) < 2 || !monitor.status().connected {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "expected reconnect after server Cancelled trailer: status={:?}",
-                monitor.status()
-            );
-            tokio::task::yield_now().await;
-        }
+        state
+            .wait_until(Duration::from_secs(2), |s| {
+                s.push_stream_calls.load(Ordering::SeqCst) >= 2
+            })
+            .await;
+        monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| st.connected)
+            .await;
         assert!(client.last_known_good_mounts().await.is_some());
 
         let _ = shut_tx.send(true);
@@ -1062,12 +1103,14 @@ mod tests {
             }
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !monitor.status().connected || state.get_mount_points_calls.load(Ordering::SeqCst) < 1
-        {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        state
+            .wait_until(Duration::from_secs(2), |s| {
+                s.get_mount_points_calls.load(Ordering::SeqCst) >= 1
+            })
+            .await;
+        monitor
+            .wait_for_status(Duration::from_secs(2), |st, _| st.connected)
+            .await;
 
         // Emit a push change while mount lookup is transiently failing -> must retry and deliver!
         {
@@ -1107,11 +1150,9 @@ mod tests {
                 ))
                 .unwrap();
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while monitor.dropped_changes() == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        monitor
+            .wait_for_status(Duration::from_secs(2), |_, dropped| dropped >= 1)
+            .await;
         assert_eq!(monitor.dropped_changes(), 1);
         assert!(rx.try_recv().is_err());
 

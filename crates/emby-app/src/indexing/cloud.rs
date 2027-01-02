@@ -25,8 +25,7 @@ use tracing::{debug, warn};
 use emby_core::concurrency::wait_for_shutdown;
 
 pub const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
-const PREFETCH_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
-const BRIDGE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const BRIDGE_RETRY_BASE_DELAY: Duration = Duration::from_secs(5);
 const MAX_BRIDGE_RETRY_EVENTS: usize = 128;
 const MAX_BRIDGE_RETRY_ATTEMPTS: u8 = 3;
 
@@ -69,11 +68,16 @@ impl CloudEvents {
 }
 
 pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
-    is_media_file(path)
-        || emby_scanner::formats::is_nfo_file(path)
-        || emby_scanner::formats::is_subtitle_file(path)
-        || emby_scanner::formats::is_image_file(path)
-        || emby_scanner::formats::is_mediainfo_sidecar_file(path)
+    !emby_scanner::is_linlang_atomic_temp_path(path)
+        && (is_media_file(path)
+            || emby_scanner::formats::is_nfo_file(path)
+            || emby_scanner::formats::is_subtitle_file(path)
+            || emby_scanner::formats::is_image_file(path)
+            || emby_scanner::formats::is_mediainfo_sidecar_file(path))
+}
+
+fn is_non_temp_cloud_path(raw: &str) -> bool {
+    !emby_scanner::is_linlang_atomic_temp_path(Path::new(raw))
 }
 
 /// Pre-filter confirmed no-op CloudDrive2 push events (such as empty directory
@@ -90,7 +94,10 @@ pub(crate) fn is_relevant_cloud_change(change: &CloudFsChange) -> bool {
         }
         CloudFsChangeKind::Delete => {
             if change.is_directory {
-                !change.server_paths.is_empty()
+                change
+                    .server_paths
+                    .iter()
+                    .any(|p| is_non_temp_cloud_path(p))
             } else {
                 change
                     .server_paths
@@ -100,9 +107,18 @@ pub(crate) fn is_relevant_cloud_change(change: &CloudFsChange) -> bool {
         }
         CloudFsChangeKind::Rename => {
             if change.is_directory {
-                !change.rename_pairs.is_empty()
-                    || !change.server_paths.is_empty()
-                    || !change.new_server_paths.is_empty()
+                change
+                    .rename_pairs
+                    .iter()
+                    .any(|(old, new)| is_non_temp_cloud_path(old) || is_non_temp_cloud_path(new))
+                    || change
+                        .server_paths
+                        .iter()
+                        .any(|p| is_non_temp_cloud_path(p))
+                    || change
+                        .new_server_paths
+                        .iter()
+                        .any(|p| is_non_temp_cloud_path(p))
             } else {
                 change.rename_pairs.iter().any(|(old, new)| {
                     should_ingest_created_file(Path::new(old))
@@ -123,7 +139,12 @@ pub(crate) fn is_relevant_cloud_change(change: &CloudFsChange) -> bool {
 // Preserve the original event path through debounce. Only the scanner
 // knows whether parent-directory discovery authorizes reconciliation.
 fn delete_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEvent> {
-    (is_directory || should_ingest_created_file(path)).then(|| FsEvent {
+    let relevant = if is_directory {
+        !emby_scanner::is_linlang_atomic_temp_path(path)
+    } else {
+        should_ingest_created_file(path)
+    };
+    relevant.then(|| FsEvent {
         library_id: Some(library_id),
         path: path.to_path_buf(),
         kind: FsEventKind::Deleted,
@@ -139,7 +160,7 @@ fn create_event(
     // An empty directory creation is followed by individual file events.
     // Moving a populated directory can emit only the directory event.
     let scan = if is_directory {
-        is_rename_destination
+        is_rename_destination && !emby_scanner::is_linlang_atomic_temp_path(path)
     } else {
         should_ingest_created_file(path)
     };
@@ -215,13 +236,10 @@ pub fn start_clouddrive_bridge(
     let mut bridge = CloudEvents::new(db, indexing, shutdown_rx.clone());
 
     tokio::spawn(async move {
-        let mut retry_interval = tokio::time::interval(BRIDGE_RETRY_INTERVAL);
-        retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        retry_interval.tick().await;
-
         let mut retries: VecDeque<RetryChange> = VecDeque::new();
         let mut changes = Vec::new();
         loop {
+            let next_retry_at = retries.iter().map(|r| r.retry_at).min();
             tokio::select! {
                 _ = wait_for_shutdown(&mut shutdown_rx) => break,
                 reloaded = config_reload.changed() => {
@@ -230,18 +248,37 @@ pub fn start_clouddrive_bridge(
                     }
                     clear_retries_on_config_reload(&mut retries);
                 }
-                _ = retry_interval.tick(), if !retries.is_empty() => {
-                    let now = Instant::now();
-                    let (due, deferred): (VecDeque<_>, _) = retries.drain(..)
-                        .partition(|item| item.retry_at <= now);
+                _ = async {
+                    if let Some(at) = next_retry_at {
+                        tokio::time::sleep_until(at.into()).await;
+                    }
+                }, if next_retry_at.is_some() => {
+                    let cutoff = Instant::now()
+                        .max(tokio::time::Instant::now().into_std())
+                        .max(next_retry_at.unwrap_or_else(Instant::now));
+                    let (due, deferred): (VecDeque<_>, _) = retries
+                        .drain(..)
+                        .partition(|item| item.retry_at <= cutoff);
                     retries = deferred;
-                    dispatch_batch(&mut bridge, &mut roots_cache, due.into_iter().map(|item| (item.change, item.attempts)), &mut retries).await;
+                    dispatch_batch(
+                        &mut bridge,
+                        &mut roots_cache,
+                        due.into_iter().map(|item| (item.change, item.attempts)),
+                        &mut retries,
+                    )
+                    .await;
                 }
                 count = change_rx.recv_many(&mut changes, MAX_BRIDGE_RETRY_EVENTS) => {
                     if count == 0 {
                         break;
                     }
-                    dispatch_batch(&mut bridge, &mut roots_cache, changes.drain(..).map(|change| (change, 0)), &mut retries).await;
+                    dispatch_batch(
+                        &mut bridge,
+                        &mut roots_cache,
+                        changes.drain(..).map(|change| (change, 0)),
+                        &mut retries,
+                    )
+                    .await;
                 }
             }
         }
@@ -252,25 +289,57 @@ pub fn start_clouddrive_bridge(
     })
 }
 
-/// A single outstanding RPC sweep never competes with change intake.
+/// A single outstanding RPC sweep never competes with change intake and
+/// performs zero background wakeups when prefetch is disabled or idle.
 pub async fn prefetch_worker(service: Arc<CloudDriveService>, shutdown: watch::Receiver<bool>) {
-    let first = tokio::time::Instant::now() + PREFETCH_SWEEP_INTERVAL;
-    sweep_loop(shutdown, first, || service.sweep_stale_prefetch_sessions()).await;
+    let notify = service.prefetch_activity_notify();
+    sweep_loop(
+        shutdown,
+        notify,
+        || service.next_stale_prefetch_deadline(),
+        || service.sweep_stale_prefetch_sessions(),
+    )
+    .await;
 }
 
 async fn sweep_loop<F: Future<Output = ()>>(
     mut shutdown: watch::Receiver<bool>,
-    first: tokio::time::Instant,
+    notify: Arc<tokio::sync::Notify>,
+    mut next_deadline: impl FnMut() -> Option<tokio::time::Instant>,
     mut sweep: impl FnMut() -> F,
 ) {
-    let mut interval = tokio::time::interval_at(first, PREFETCH_SWEEP_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {biased;_=wait_for_shutdown(&mut shutdown)=>return,_=interval.tick()=>{}}
-        tokio::select! {biased;_=wait_for_shutdown(&mut shutdown)=>return,
-        result=tokio::time::timeout(Duration::from_secs(60),sweep())=>{
-        if result.is_err(){warn!("CloudDrive prefetch sweep exceeded deadline");}
-        }}
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        match next_deadline() {
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown) => return,
+                    _ = &mut notified => continue,
+                }
+            }
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown) => return,
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = &mut notified => continue,
+                }
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return,
+            result = tokio::time::timeout(Duration::from_secs(60), sweep()) => {
+                if result.is_err() {
+                    warn!("CloudDrive prefetch sweep exceeded deadline");
+                }
+            }
+        }
     }
 }
 
@@ -325,7 +394,7 @@ fn enqueue_retry(
             "Evicting oldest queued CloudDrive2 change from bounded retry queue"
         );
     }
-    let delay = BRIDGE_RETRY_INTERVAL.saturating_mul(u32::from(attempts));
+    let delay = BRIDGE_RETRY_BASE_DELAY.saturating_mul(u32::from(attempts));
     retries.push_back(RetryChange {
         change,
         attempts,
@@ -708,10 +777,15 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let signal = entered.clone();
         let worker = tokio::spawn(async move {
-            sweep_loop(shutdown, tokio::time::Instant::now(), || {
-                signal.notify_one();
-                std::future::pending::<()>()
-            })
+            sweep_loop(
+                shutdown,
+                Arc::new(tokio::sync::Notify::new()),
+                || Some(tokio::time::Instant::now()),
+                || {
+                    signal.notify_one();
+                    std::future::pending::<()>()
+                },
+            )
             .await;
         });
         entered.notified().await;
@@ -1239,5 +1313,122 @@ mod tests {
         );
         assert!(retries.is_empty());
         assert_eq!(clear_retries_on_config_reload(&mut retries), 0);
+    }
+
+    #[test]
+    fn linlang_atomic_temp_paths_are_ignored_across_cloud_events_while_preserving_atomic_rename_handoff()
+     {
+        for temp in [
+            "/media/Movies/.movie.nfo.linlang-7c9f2a.tmp",
+            "/media/Movies/.linlang-7c9f2a.tmp",
+            "/media/Movies/.poster.jpg.linlang-111.tmp",
+        ] {
+            assert!(!should_ingest_created_file(Path::new(temp)));
+            assert!(delete_event(1, Path::new(temp), false).is_none());
+            assert!(delete_event(1, Path::new(temp), true).is_none());
+            assert!(create_event(1, Path::new(temp), false, false).is_none());
+            assert!(create_event(1, Path::new(temp), true, true).is_none());
+            assert!(!is_relevant_cloud_change(&CloudFsChange {
+                kind: CloudFsChangeKind::Create,
+                is_directory: false,
+                server_paths: vec![temp.into()],
+                new_server_paths: Vec::new(),
+                rename_pairs: Vec::new(),
+            }));
+            assert!(!is_relevant_cloud_change(&CloudFsChange {
+                kind: CloudFsChangeKind::Delete,
+                is_directory: false,
+                server_paths: vec![temp.into()],
+                new_server_paths: Vec::new(),
+                rename_pairs: Vec::new(),
+            }));
+            assert!(!is_relevant_cloud_change(&CloudFsChange {
+                kind: CloudFsChangeKind::Delete,
+                is_directory: true,
+                server_paths: vec![temp.into()],
+                new_server_paths: Vec::new(),
+                rename_pairs: Vec::new(),
+            }));
+        }
+
+        // Atomic publish `.movie.nfo.linlang-<uuid>.tmp -> movie.nfo` forwards `Renamed { from: temp }`
+        // so `emby_scanner::watcher::driver` normalizes and drops self-write echoes cleanly.
+        let atomic_publish = CloudFsChange {
+            kind: CloudFsChangeKind::Rename,
+            is_directory: false,
+            server_paths: vec!["/media/Movies/.movie.nfo.linlang-7c9f2a.tmp".into()],
+            new_server_paths: vec!["/media/Movies/movie.nfo".into()],
+            rename_pairs: vec![(
+                "/media/Movies/.movie.nfo.linlang-7c9f2a.tmp".into(),
+                "/media/Movies/movie.nfo".into(),
+            )],
+        };
+        assert!(is_relevant_cloud_change(&atomic_publish));
+        let events = plan_rename_events(
+            &[1],
+            &[1],
+            Path::new("/media/Movies/.movie.nfo.linlang-7c9f2a.tmp"),
+            Path::new("/media/Movies/movie.nfo"),
+            false,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].path, Path::new("/media/Movies/movie.nfo"));
+        assert!(matches!(
+            &events[0].kind,
+            FsEventKind::Renamed { from }
+                if from == Path::new("/media/Movies/.movie.nfo.linlang-7c9f2a.tmp")
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefetch_sweep_loop_incurs_zero_idle_wakeups_and_wakes_on_activity_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (stop, shutdown) = watch::channel(false);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let deadline: Arc<std::sync::Mutex<Option<tokio::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sweeps = Arc::new(AtomicUsize::new(0));
+
+        let loop_notify = Arc::clone(&notify);
+        let read_deadline = Arc::clone(&deadline);
+        let clear_deadline = Arc::clone(&deadline);
+        let loop_sweeps = Arc::clone(&sweeps);
+        let mut fut = std::pin::pin!(sweep_loop(
+            shutdown,
+            loop_notify,
+            move || *emby_core::concurrency::lock_unpoisoned(&read_deadline),
+            move || {
+                *emby_core::concurrency::lock_unpoisoned(&clear_deadline) = None;
+                loop_sweeps.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        ));
+
+        // Idle for 2 hours: zero sweeps.
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        tokio::time::advance(Duration::from_secs(7_200)).await;
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert_eq!(sweeps.load(Ordering::SeqCst), 0);
+
+        // Activity registers a deadline at +45s and notifies.
+        let due = tokio::time::Instant::now() + Duration::from_secs(45);
+        *emby_core::concurrency::lock_unpoisoned(&deadline) = Some(due);
+        notify.notify_one();
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        tokio::time::advance(Duration::from_secs(44)).await;
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert_eq!(sweeps.load(Ordering::SeqCst), 0);
+
+        // Reaching +45s runs the sweep once and returns to 0-wakeup idle (`None`).
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(3_600)).await;
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        assert_eq!(sweeps.load(Ordering::SeqCst), 1);
+
+        stop.send_replace(true);
+        fut.await;
     }
 }

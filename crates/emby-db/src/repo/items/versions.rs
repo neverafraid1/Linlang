@@ -137,6 +137,7 @@ pub(super) struct CanonicalResolveOptions<'a> {
 struct LockedEntitySnapshot {
     id: i64,
     item_type: String,
+    entity_date_modified: Option<DateTime<Utc>>,
     scrape_status: Option<String>,
     scrape_error: Option<String>,
     scrape_attempted_at: Option<DateTime<Utc>>,
@@ -182,6 +183,7 @@ impl LockedEntitySnapshot {
                 attempted_at: self.scrape_attempted_at,
                 next_retry_at: self.scrape_next_retry_at,
             }),
+            entity_date_modified: Some(self.entity_date_modified),
             locked_fields: super::decode_locked_fields(&self.locked_fields)?,
             series_entity_id: self.series_entity_id,
             parent_provider_ids,
@@ -238,6 +240,10 @@ async fn load_locked_entity_snapshots(
         .column((MediaEntities, EntCol::Id))
         .column((MediaEntities, EntCol::LockedFields))
         .column((MediaEntities, EntCol::IsLocked))
+        .expr_as(
+            Expr::col((MediaEntities, EntCol::DateModified)),
+            "entity_date_modified",
+        )
         .column((MediaEntities, EntCol::ScrapeStatus))
         .column((MediaEntities, EntCol::ScrapeError))
         .column((MediaEntities, EntCol::ScrapeAttemptedAt))
@@ -1896,6 +1902,7 @@ mod tests {
     fn observed_scrape_identity_detects_entity_provider_hierarchy_and_lock_drift() -> DbResult<()> {
         use crate::repo::scrape_tracking::normalize_observed_provider_map;
 
+        let t0 = Utc::now();
         let observed = ObservedScrapeIdentity {
             version_id: 100,
             entity_id: 42,
@@ -1907,6 +1914,7 @@ mod tests {
             is_locked: false,
             locked_fields: vec!["Overview".into()],
             scrape_state: Some(EntityScrapeState::default()),
+            entity_date_modified: Some(Some(t0)),
             series_entity_id: Some(7),
             parent_provider_ids: Some(vec![("tmdb".into(), "1396".into())]),
             parent_index_number: Some(1),
@@ -1924,6 +1932,7 @@ mod tests {
             is_locked: false,
             locked_fields: vec!["Overview".into()],
             scrape_state: Some(EntityScrapeState::default()),
+            entity_date_modified: Some(Some(t0)),
             series_entity_id: Some(7),
             parent_provider_ids: Some(vec![("tmdb".into(), "1396".into())]),
             parent_index_number: Some(1),
@@ -1931,6 +1940,14 @@ mod tests {
             index_number_end: None,
         };
         assert!(observed.matches_live(&base_live));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            entity_date_modified: Some(Some(t0 + chrono::Duration::microseconds(1))),
+            ..base_live.clone()
+        }));
+        assert!(!observed.matches_live(&ObservedScrapeIdentity {
+            entity_date_modified: Some(None),
+            ..base_live.clone()
+        }));
         assert!(!observed.matches_live(&ObservedScrapeIdentity {
             scrape_state: None,
             ..base_live.clone()

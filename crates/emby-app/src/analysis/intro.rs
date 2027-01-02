@@ -1,4 +1,4 @@
-use super::Analysis;
+use super::{Analysis, AnalysisTaskScope};
 use anyhow::{Result, anyhow};
 use emby_core::library_options::library_option_bool;
 use emby_db::repo::{items, libraries, tasks};
@@ -58,7 +58,31 @@ pub async fn detect_intro_markers_for_task(
     library_scope: Option<i64>,
     task_key: Option<&str>,
 ) -> Result<()> {
-    detect_intro_markers_scoped(analysis, library_scope, None, None, task_key).await
+    detect_intro_markers_with_scope(
+        analysis,
+        library_scope,
+        None,
+        None,
+        task_key.map(AnalysisTaskScope::Key),
+    )
+    .await
+}
+
+/// Detect intro/credits markers scoped to a specific [`tasks::ClaimedTaskRun`]
+/// so progress updates and cancellation checks enforce `(key, started_at)` run identity.
+pub async fn detect_intro_markers_for_run(
+    analysis: &Analysis,
+    library_scope: Option<i64>,
+    task_run: &tasks::ClaimedTaskRun,
+) -> Result<()> {
+    detect_intro_markers_with_scope(
+        analysis,
+        library_scope,
+        None,
+        None,
+        Some(AnalysisTaskScope::Run(task_run)),
+    )
+    .await
 }
 
 pub async fn detect_intro_markers_scoped(
@@ -67,6 +91,40 @@ pub async fn detect_intro_markers_scoped(
     series_scope: Option<&HashSet<i64>>,
     external_cancel_rx: Option<watch::Receiver<bool>>,
     task_key: Option<&str>,
+) -> Result<()> {
+    detect_intro_markers_with_scope(
+        analysis,
+        library_scope,
+        series_scope,
+        external_cancel_rx,
+        task_key.map(AnalysisTaskScope::Key),
+    )
+    .await
+}
+
+pub async fn detect_intro_markers_scoped_for_run(
+    analysis: &Analysis,
+    library_scope: Option<i64>,
+    series_scope: Option<&HashSet<i64>>,
+    external_cancel_rx: Option<watch::Receiver<bool>>,
+    task_run: Option<&tasks::ClaimedTaskRun>,
+) -> Result<()> {
+    detect_intro_markers_with_scope(
+        analysis,
+        library_scope,
+        series_scope,
+        external_cancel_rx,
+        task_run.map(AnalysisTaskScope::Run),
+    )
+    .await
+}
+
+async fn detect_intro_markers_with_scope(
+    analysis: &Analysis,
+    library_scope: Option<i64>,
+    series_scope: Option<&HashSet<i64>>,
+    external_cancel_rx: Option<watch::Receiver<bool>>,
+    task_scope: Option<AnalysisTaskScope<'_>>,
 ) -> Result<()> {
     if series_scope.is_some_and(HashSet::is_empty) {
         return Ok(());
@@ -104,8 +162,10 @@ pub async fn detect_intro_markers_scoped(
     let series =
         items::list_marker_series(&analysis.db, &enabled_library_ids, series_scope).await?;
     if series.is_empty() {
-        if let Some(key) = task_key {
-            tasks::set_progress_by_key(&analysis.db, key, 100.0).await?;
+        if let Some(scope) = task_scope
+            && !scope.is_cancelling(&analysis.db).await?
+        {
+            scope.set_progress(&analysis.db, 100.0).await?;
         }
         return Ok(());
     }
@@ -119,12 +179,12 @@ pub async fn detect_intro_markers_scoped(
         CancellationMonitor(None)
     };
     let mut _task_cancel_guard = None;
-    let _cancellation_monitor = if let Some(task_key) = task_key {
-        let (task_rx, guard) = analysis.jobs.register_task_cancellation(task_key);
+    let _cancellation_monitor = if let Some(scope) = task_scope {
+        let (task_rx, guard) = analysis.jobs.register_task_cancellation(scope.key());
         _task_cancel_guard = Some(guard);
         // Perform one DB check after registering the watch channel so a cancel
-        // request that arrived before registration is still observed.
-        let already_cancelled = tasks_is_cancelling(&analysis.db, task_key).await?;
+        // request or superseding run before registration is still observed.
+        let already_cancelled = scope.is_cancelling(&analysis.db).await?;
         CancellationMonitor::new(task_rx, already_cancelled, &cancelled, &cancel_tx)
     } else {
         CancellationMonitor(None)
@@ -199,12 +259,12 @@ pub async fn detect_intro_markers_scoped(
             );
         }
         result?;
-        if let Some(key) = task_key
+        if let Some(scope) = task_scope
             && !cancelled.load(Ordering::Relaxed)
         {
             super::report_progress(
                 &analysis.db,
-                key,
+                scope,
                 (series_index + 1) as i64,
                 total_series as i64,
                 &progress,
@@ -370,6 +430,13 @@ pub(crate) async fn tasks_is_cancelling(
     task_key: &str,
 ) -> emby_db::DbResult<bool> {
     tasks::is_cancelling(pool, task_key).await
+}
+
+pub(crate) async fn tasks_is_run_cancelling(
+    pool: &emby_db::PgPool,
+    task_run: &tasks::ClaimedTaskRun,
+) -> emby_db::DbResult<bool> {
+    tasks::is_run_cancelling_or_superseded(pool, task_run).await
 }
 
 fn external_ids(provider_ids: &Value, series_id: i64) -> Vec<String> {

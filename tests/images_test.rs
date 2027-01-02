@@ -4,7 +4,7 @@ use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::common::{TestApp, empty_media_insert, insert_test_library, test_pool};
@@ -435,22 +435,29 @@ async fn assert_poster_access(
     let first = app.get_auth(&url, admin).send().await.unwrap();
     let etag = variant_etag(&first, &row.tag, IMMUTABLE);
     let bytes = first.bytes().await.unwrap();
-    // Publication precedes the asynchronous atomic rename.
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(mut entries) = tokio::fs::read_dir(rendered).await {
-                while let Some(file) = entries.next_entry().await.unwrap() {
-                    if file.file_name().to_string_lossy().starts_with("v2_") {
-                        assert_eq!(bytes, tokio::fs::read(file.path()).await.unwrap());
-                        return;
-                    }
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    // Publication precedes the asynchronous atomic rename; drain the render lease.
+    timeout(
+        Duration::from_secs(5),
+        app.state.jobs.maintenance.drain_leases(),
+    )
     .await
     .unwrap();
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(5))
+            .await
+    );
+    let mut found_rendered = false;
+    let mut entries = tokio::fs::read_dir(rendered).await.unwrap();
+    while let Some(file) = entries.next_entry().await.unwrap() {
+        if file.file_name().to_string_lossy().starts_with("v2_") {
+            assert_eq!(bytes, tokio::fs::read(file.path()).await.unwrap());
+            found_rendered = true;
+            break;
+        }
+    }
+    assert!(found_rendered, "rendered variant must be persisted to disk");
     for request in [
         app.get_auth(&url, limited),
         app.get_auth(&url, limited).header(IF_NONE_MATCH, etag),
@@ -479,14 +486,15 @@ async fn assert_lazy_backfill(app: &TestApp, pool: &sqlx::PgPool, token: &str, l
     let url = format!("{url}?maxWidth=100");
     let first = app.get_auth(&url, token).send().await.unwrap();
     let etag = variant_etag(&first, &row.tag, REVALIDATE);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while dimensions().await.unwrap() != (Some(204), Some(306)) {
-        assert!(
-            Instant::now() < deadline,
-            "image dimensions were not published"
-        );
-        tokio::task::yield_now().await;
-    }
+    let _ = first.bytes().await.unwrap();
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(5))
+            .await,
+        "image dimensions were not published"
+    );
+    assert_eq!(dimensions().await.unwrap(), (Some(204), Some(306)));
     let second = app.get_auth(&url, token).send().await.unwrap();
     assert_eq!(variant_etag(&second, &row.tag, REVALIDATE), etag);
     assert!(

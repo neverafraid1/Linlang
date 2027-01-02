@@ -137,7 +137,7 @@ impl AccountSchedule {
         &mut self,
         joined: Result<(tokio::task::Id, AccountKey), tokio::task::JoinError>,
         queues: &HashMap<AccountKey, VecDeque<QueuedWork>>,
-    ) {
+    ) -> Option<AccountKey> {
         let id = match joined {
             Ok((id, _)) => id,
             Err(error) => {
@@ -145,11 +145,70 @@ impl AccountSchedule {
                 error.id()
             }
         };
-        if let Some(key) = self.owners.remove(&id) {
-            self.active.remove(&key);
-            if queues.contains_key(&key) {
-                self.queued(key);
-            }
+        let key = self.owners.remove(&id)?;
+        self.active.remove(&key);
+        if queues.contains_key(&key) {
+            self.queued(key);
+        }
+        Some(key)
+    }
+}
+
+struct ActiveNonTerminalPlayback {
+    generation: u64,
+    kind: ScrobblePlaybackKind,
+    item_id: i64,
+    session_id: String,
+    play_session_id: Option<String>,
+    superseded: watch::Sender<bool>,
+}
+
+impl ActiveNonTerminalPlayback {
+    fn session_key(&self) -> (i64, &str, Option<&str>) {
+        (
+            self.item_id,
+            self.session_id.as_str(),
+            self.play_session_id.as_deref(),
+        )
+    }
+
+    fn superseded_by_incoming(&self, incoming: &QueuedWork) -> bool {
+        let ScrobbleEvent::Playback { kind, .. } = &incoming.event else {
+            return false;
+        };
+        if incoming.playback_session_key() != Some(self.session_key()) {
+            return false;
+        }
+        match kind {
+            ScrobblePlaybackKind::Progress => self.kind == ScrobblePlaybackKind::Progress,
+            ScrobblePlaybackKind::Pause
+            | ScrobblePlaybackKind::Unpause
+            | ScrobblePlaybackKind::Stop => matches!(
+                self.kind,
+                ScrobblePlaybackKind::Progress
+                    | ScrobblePlaybackKind::Pause
+                    | ScrobblePlaybackKind::Unpause
+            ),
+            ScrobblePlaybackKind::Start => false,
+        }
+    }
+
+    fn superseded_on_shutdown(&self, queue: &VecDeque<QueuedWork>) -> bool {
+        match self.kind {
+            ScrobblePlaybackKind::Progress
+            | ScrobblePlaybackKind::Pause
+            | ScrobblePlaybackKind::Unpause => queue.iter().any(QueuedWork::is_terminal),
+            ScrobblePlaybackKind::Start => queue.iter().any(|work| {
+                matches!(
+                    work.event,
+                    ScrobbleEvent::Playback {
+                        kind: ScrobblePlaybackKind::Stop,
+                        ..
+                    }
+                ) && work.generation == self.generation
+                    && work.playback_session_key() == Some(self.session_key())
+            }),
+            ScrobblePlaybackKind::Stop => false,
         }
     }
 }
@@ -158,6 +217,7 @@ impl AccountSchedule {
 struct DeliveryWindow<'a> {
     budget: Duration,
     stop: &'a watch::Receiver<bool>,
+    superseded: Option<&'a watch::Receiver<bool>>,
 }
 
 /// Admit the dispatcher once, including the work it accepts on its channel.
@@ -176,13 +236,15 @@ pub fn start_scrobble_dispatcher(
                 rx,
                 stop,
                 shutdown_rx,
-                |key, batch, budget, stop| {
+                |key, mut batch, budget, stop| {
                     let state = app_state.clone();
                     let scrobble = Arc::clone(&scrobble_state);
                     async move {
+                        let superseded = batch.superseded.take();
                         let window = DeliveryWindow {
                             budget,
                             stop: &stop,
+                            superseded: superseded.as_ref(),
                         };
                         deliver_batch(&state, &scrobble, key, batch, window).await;
                     }
@@ -197,12 +259,32 @@ pub fn start_scrobble_dispatcher(
 struct Deliveries {
     queues: HashMap<AccountKey, VecDeque<QueuedWork>>,
     schedule: AccountSchedule,
+    in_flight_playback: HashMap<AccountKey, ActiveNonTerminalPlayback>,
     active: JoinSet<AccountKey>,
 }
 
 impl Deliveries {
     async fn enqueue(&mut self, scrobble: &ScrobbleState, event: ScrobbleEvent) {
-        enqueue_event(scrobble, &mut self.queues, &mut self.schedule, event).await;
+        enqueue_event(
+            scrobble,
+            &mut self.queues,
+            &mut self.schedule,
+            &self.in_flight_playback,
+            event,
+        )
+        .await;
+    }
+
+    fn supersede_for_shutdown_drain(&self) {
+        for (key, active) in &self.in_flight_playback {
+            if self
+                .queues
+                .get(key)
+                .is_some_and(|queue| active.superseded_on_shutdown(queue))
+            {
+                active.superseded.send_replace(true);
+            }
+        }
     }
 
     fn spawn_ready<F>(
@@ -222,12 +304,35 @@ impl Deliveries {
             let Some(key) = self.schedule.take(&self.queues, shutting_down) else {
                 break;
             };
-            let Some(batch) = pop_next_batch(&mut self.queues, key, shutting_down) else {
+            let Some(mut batch) = pop_next_batch(&mut self.queues, key, shutting_down) else {
                 self.queues.remove(&key);
                 continue;
             };
             if self.queues.get(&key).is_some_and(VecDeque::is_empty) {
                 self.queues.remove(&key);
+            }
+            if let BatchEvents::Single(ScrobbleEvent::Playback {
+                kind,
+                item_id,
+                session_id,
+                play_session_id,
+                ..
+            }) = &batch.events
+                && *kind != ScrobblePlaybackKind::Stop
+            {
+                let (superseded_tx, superseded_rx) = watch::channel(false);
+                self.in_flight_playback.insert(
+                    key,
+                    ActiveNonTerminalPlayback {
+                        generation: batch.generation,
+                        kind: *kind,
+                        item_id: *item_id,
+                        session_id: session_id.clone(),
+                        play_session_id: play_session_id.clone(),
+                        superseded: superseded_tx,
+                    },
+                );
+                batch.superseded = Some(superseded_rx);
             }
             self.schedule.active.insert(key);
             let work = deliver(key, batch, budget, stop.clone());
@@ -240,8 +345,10 @@ impl Deliveries {
     }
 
     async fn reap(&mut self) {
-        if let Some(joined) = self.active.join_next_with_id().await {
-            self.schedule.reap(joined, &self.queues);
+        if let Some(joined) = self.active.join_next_with_id().await
+            && let Some(key) = self.schedule.reap(joined, &self.queues)
+        {
+            self.in_flight_playback.remove(&key);
         }
     }
 }
@@ -269,8 +376,6 @@ async fn run_dispatcher<F>(
     let mut pending = LibrarySyncBatch::default();
     let mut next_sync = None;
     let debounce = scrobble.client.library_sync_debounce();
-    let mut idle = tokio::time::interval(Duration::from_secs(60));
-    idle.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !super::client::is_cancelled(Some(&shutdown)) && !super::client::is_cancelled(Some(&jobs))
     {
         if !app.jobs.maintenance.worker_drain_allowed() {
@@ -282,7 +387,6 @@ async fn run_dispatcher<F>(
             _ = wait_for_shutdown(&mut jobs) => break,
             _ = wait_for_shutdown(&mut shutdown) => break,
             _ = deliveries.reap(), if !deliveries.active.is_empty() => {}
-            _ = idle.tick() => scrobble.client.rate_limiter.reclaim_idle(),
             _ = wait_for_optional_deadline(next_sync), if next_sync.is_some() && library.is_empty() => {
                 next_sync = None;
                 if !spawn_library_sync(app, scrobble, &mut pending, &mut library, &library_stop) {
@@ -338,6 +442,7 @@ async fn drain_dispatcher_on_shutdown<F>(
         while let Ok(event) = rx.try_recv() {
             deliveries.enqueue(scrobble, event).await;
         }
+        deliveries.supersede_for_shutdown_drain();
     }
     while app.jobs.maintenance.worker_drain_allowed() && tokio::time::Instant::now() < deadline {
         deliveries.spawn_ready(deliver, true, stop);
@@ -399,7 +504,10 @@ async fn run_post_scrape_library_sync(
     batch: LibrarySyncBatch,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> LibrarySyncBatch {
-    match import_newly_identified_items(&app_state, &scrobble_state, batch, shutdown_rx).await {
+    let outcome =
+        import_newly_identified_items(&app_state, &scrobble_state, batch, shutdown_rx).await;
+    scrobble_state.notify_post_scrape_sync_completed();
+    match outcome {
         Ok(retry) => return retry,
         Err(ScrobbleClientError::Cancelled) => {}
         Err(ScrobbleClientError::Database(error)) => {
@@ -437,6 +545,7 @@ async fn enqueue_event(
     scrobble_state: &ScrobbleState,
     queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
     schedule: &mut AccountSchedule,
+    in_flight_playback: &HashMap<AccountKey, ActiveNonTerminalPlayback>,
     event: ScrobbleEvent,
 ) {
     let Some(user_id) = event.user_id() else {
@@ -464,6 +573,11 @@ async fn enqueue_event(
             policy,
             event: item_event,
         };
+        if let Some(active) = in_flight_playback.get(&key)
+            && active.superseded_by_incoming(&work)
+        {
+            active.superseded.send_replace(true);
+        }
         if let Some(dropped_critical) = enqueue_with_coalescing(queue, work, MAX_QUEUE_PER_ACCOUNT)
         {
             warn!(
@@ -568,6 +682,7 @@ struct WorkBatch {
     generation: u64,
     policy: CachedAccountPolicy,
     events: BatchEvents,
+    superseded: Option<watch::Receiver<bool>>,
 }
 
 enum BatchEvents {
@@ -688,6 +803,7 @@ fn pop_next_batch(
         generation,
         policy,
         events,
+        superseded: None,
     })
 }
 
@@ -703,6 +819,7 @@ async fn deliver_batch(
         generation,
         policy,
         events,
+        ..
     } = batch;
     if scrobble_state.current_account_generation(key).await != Some(generation) {
         debug!(%user_id, %provider, "Dropping stale batch after account config reload");
@@ -839,12 +956,14 @@ async fn deliver_playback(
     payload["progress"] = json!(rounded_progress);
 
     let action_path = playback_action_path(kind);
-    let ctx = policy.request_context(
+    let mut ctx = policy.request_context(
         app_state,
         scrobble_state,
         rate_budget.budget,
         rate_budget.stop,
     );
+    ctx.retry_on_rate_limit = kind != ScrobblePlaybackKind::Progress;
+    ctx.delivery_superseded = rate_budget.superseded;
     let outcome = scrobble_state
         .client
         .scrobble(ctx, action_path, &payload)
@@ -2033,5 +2152,105 @@ mod tests {
 
         assert_eq!(pending, LibrarySyncBatch::from(vec![10, 20, 30]));
         assert!(deadline.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_preempts_in_flight_progress_rate_wait_and_shutdown_preempts_start_before_stop()
+    -> anyhow::Result<()> {
+        let app = crate::runtime::tests::test_state().scrobble_context();
+        let jobs = app.jobs.clone();
+        let scrobble = Arc::new(ScrobbleState::new());
+        let user = Uuid::from_u128(99);
+        scrobble.seed_policy(dummy_policy(user)).await;
+        let (tx, rx) = mpsc::channel(8);
+        let (observed_tx, mut observed_rx) = mpsc::channel(4);
+
+        let worker = jobs.maintenance.start_worker(|shutdown| {
+            tokio::spawn(async move {
+                run_dispatcher(
+                    &app,
+                    &scrobble,
+                    rx,
+                    shutdown,
+                    app.jobs.subscribe_job_shutdown(),
+                    move |_, mut batch, _, mut stop| {
+                        let observed_tx = observed_tx.clone();
+                        async move {
+                            let label = match &batch.events {
+                                BatchEvents::Single(ev) => ev.kind_label(),
+                                _ => "batch",
+                            };
+                            let mut superseded = batch.superseded.take();
+                            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                            let _ = observed_tx.send((label, started_tx)).await;
+                            // Wait in pre-send rate-limit phase: wakes on either superseded or stop.
+                            tokio::select! {
+                                _ = started_rx => {}
+                                _ = wait_for_shutdown(&mut stop) => {}
+                                _ = async {
+                                    if let Some(rx) = superseded.as_mut() {
+                                        wait_for_shutdown(rx).await;
+                                    } else {
+                                        std::future::pending::<()>().await;
+                                    }
+                                } => {}
+                            }
+                        }
+                    },
+                )
+                .await;
+            })
+        })?;
+
+        // 1. In-flight Progress on session "s1" is preempted in 0ms when same-session Stop arrives.
+        tx.send(playback_work(user, 1, "s1", ScrobblePlaybackKind::Progress, 200).event)
+            .await?;
+        let (first_label, _hold_progress) = observed_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing progress start"))?;
+        assert_eq!(first_label, "scrobble.progress");
+
+        // Different session Stop must NOT preempt s1's Progress.
+        tx.send(playback_work(user, 1, "s2", ScrobblePlaybackKind::Stop, 900).event)
+            .await?;
+        tokio::task::yield_now().await;
+        assert!(observed_rx.try_recv().is_err());
+
+        // Same-session Stop immediately preempts s1's waiting Progress!
+        tx.send(playback_work(user, 1, "s1", ScrobblePlaybackKind::Stop, 950).event)
+            .await?;
+        let (second_label, release_s2_stop) = observed_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("progress was not preempted by same-session stop"))?;
+        assert_eq!(second_label, "scrobble.stop");
+        let _ = release_s2_stop.send(());
+        let (third_label, release_s1_stop) = observed_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing s1 stop"))?;
+        assert_eq!(third_label, "scrobble.stop");
+        let _ = release_s1_stop.send(());
+
+        // 2. In-flight Start on session "s3" is preempted on shutdown drain when s3 Stop is queued.
+        tx.send(playback_work(user, 2, "s3", ScrobblePlaybackKind::Start, 0).event)
+            .await?;
+        let (start_label, _hold_start) = observed_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing s3 start"))?;
+        assert_eq!(start_label, "scrobble.start");
+        tx.send(playback_work(user, 2, "s3", ScrobblePlaybackKind::Stop, 1000).event)
+            .await?;
+        jobs.maintenance.stop_workers();
+
+        let (drained_stop_label, release_s3_stop) = observed_rx.recv().await.ok_or_else(|| {
+            anyhow::anyhow!("shutdown drain did not preempt s3 start for s3 stop")
+        })?;
+        assert_eq!(drained_stop_label, "scrobble.stop");
+        let _ = release_s3_stop.send(());
+        worker.await?;
+        Ok(())
     }
 }

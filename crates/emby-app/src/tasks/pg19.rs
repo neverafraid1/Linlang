@@ -153,6 +153,14 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
         pause_duration_secs: 0,
     };
     let id = history::insert_activity(&state.db, &old_play).await?;
+    let task_row = tasks::get_by_key(&state.db, CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+        .await?
+        .context("missing clean playback reporting task")?;
+    let tasks::StartTaskRunResult::Started(run) =
+        tasks::start_returning_run(&state.db, &task_row.id).await?
+    else {
+        anyhow::bail!("expected clean playback reporting task to start");
+    };
     let key = PLAYBACK_REPORTING_SETTING_KEY;
     for raw in [
         r#"{"RetentionDays":0,"Enabled":"#,
@@ -162,14 +170,13 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
         r#"{"RetentionDays":90,"Unknown":0}"#,
     ] {
         settings::set(&state.db, key, raw).await?;
-        let result =
-            prune_playback_history(&state.task_context(), CLEAN_PLAYBACK_REPORTING_TASK_KEY).await;
+        let result = prune_playback_history(&state.task_context(), &run).await;
         assert!(matches!(result, Err(error) if error.contains("Malformed persisted playback")));
         assert_eq!(settings::get(&state.db, key).await?.as_deref(), Some(raw));
     }
     settings::set(&state.db, key, r#"{"RetentionDays":0}"#).await?;
     assert!(
-        prune_playback_history(&state.task_context(), CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+        prune_playback_history(&state.task_context(), &run)
             .await
             .is_ok()
     );
@@ -178,7 +185,7 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
 
     settings::apply_batch(&state.db, &[(key, None)]).await?;
     let expired = history::insert_activity(&state.db, &old_play).await?;
-    prune_playback_history(&state.task_context(), CLEAN_PLAYBACK_REPORTING_TASK_KEY)
+    prune_playback_history(&state.task_context(), &run)
         .await
         .map_err(anyhow::Error::msg)?;
     assert!(!history::delete_activity(&state.db, expired).await?);
@@ -1436,6 +1443,30 @@ impl BackgroundTaskHooks for FakeServer {
     }
 
     fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
+        self.complete(super::REFRESH_RECENT_EPISODES_TASK_KEY)
+    }
+
+    fn detect_markers_for_run<'a>(
+        &'a self,
+        run: &'a tasks::ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        assert_eq!(run.key, super::INTRO_MARKERS_TASK_KEY);
+        self.complete(super::INTRO_MARKERS_TASK_KEY)
+    }
+
+    fn refresh_chapter_images_for_run<'a>(
+        &'a self,
+        run: &'a tasks::ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        assert_eq!(run.key, super::REFRESH_CHAPTER_IMAGES_TASK_KEY);
+        self.complete(super::REFRESH_CHAPTER_IMAGES_TASK_KEY)
+    }
+
+    fn refresh_recent_episodes_for_run<'a>(
+        &'a self,
+        run: &'a tasks::ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        assert_eq!(run.key, super::REFRESH_RECENT_EPISODES_TASK_KEY);
         self.complete(super::REFRESH_RECENT_EPISODES_TASK_KEY)
     }
 }

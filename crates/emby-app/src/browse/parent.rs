@@ -127,12 +127,15 @@ impl<'a> ResolvedParent<'a> {
                 {
                     return Ok(None);
                 }
+                let expected_epoch = state.media_cache.snapshot_resource_kind_epoch();
                 let Some(lib) = emby_db::repo::libraries::get_by_id(&state.db, id).await? else {
                     return Ok(None);
                 };
-                state
-                    .media_cache
-                    .cache_media_resource_kind(id, MediaResourceKind::Library);
+                state.media_cache.cache_media_resource_kind_if_current(
+                    id,
+                    MediaResourceKind::Library,
+                    expected_epoch,
+                );
                 let config = lib.virtual_library_config()?;
                 Ok(Some((lib, config)))
             })
@@ -182,35 +185,39 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
                 | MediaResourceKind::Genre
                 | MediaResourceKind::ExternalListItem
         )
-    ) && let Some(kind) = emby_db::repo::items::item_type_for_version(&state.db, parsed).await?
-    {
-        state
-            .media_cache
-            .cache_media_resource_kind(parsed, MediaResourceKind::MediaVersion);
-        if recursive {
-            match kind.as_str() {
-                "Series" => {
-                    query.series_id = Some(parsed);
-                    if query
-                        .sort_by
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or_default()
-                        .is_empty()
-                    {
-                        query.sort_by = Some("SeriesPresentation".into());
+    ) {
+        let expected_epoch = state.media_cache.snapshot_resource_kind_epoch();
+        if let Some(kind) = emby_db::repo::items::item_type_for_version(&state.db, parsed).await? {
+            state.media_cache.cache_media_resource_kind_if_current(
+                parsed,
+                MediaResourceKind::MediaVersion,
+                expected_epoch,
+            );
+            if recursive {
+                match kind.as_str() {
+                    "Series" => {
+                        query.series_id = Some(parsed);
+                        if query
+                            .sort_by
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .is_empty()
+                        {
+                            query.sort_by = Some("SeriesPresentation".into());
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
+                    "Season" => {
+                        query.season_id = Some(parsed);
+                        return Ok(None);
+                    }
+                    _ => {}
                 }
-                "Season" => {
-                    query.season_id = Some(parsed);
-                    return Ok(None);
-                }
-                _ => {}
             }
+            query.parent_id = Some(parsed);
+            return Ok(None);
         }
-        query.parent_id = Some(parsed);
-        return Ok(None);
     }
 
     query.parent_id = Some(parsed);

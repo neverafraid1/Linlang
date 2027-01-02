@@ -2,9 +2,9 @@
 
 use super::IndexingService;
 use super::deletion::{
-    BatchMutationEffects, DELETE_RETRY_INTERVAL, DeleteContext, PendingDeleteRetry,
-    append_delete_retries, delete_file_batch_locked, emit_deleted_media_event,
-    flush_single_delete_effects, process_deleted_fs_event,
+    BatchMutationEffects, DeleteContext, PendingDeleteRetry, append_delete_retries,
+    delete_file_batch_locked, emit_deleted_media_event, flush_single_delete_effects,
+    process_deleted_fs_event,
 };
 use super::dispatcher::{InterruptedScans, merge_interrupted};
 use super::rename::{RenameExecution, RenameHandoffStore, notify_renamed_items};
@@ -328,6 +328,40 @@ async fn admit_fs_event(
     }
 }
 
+#[derive(Clone, Default)]
+struct DeleteRetryQueue {
+    items: Arc<std::sync::Mutex<VecDeque<PendingDeleteRetry>>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl DeleteRetryQueue {
+    fn next_retry_at(&self) -> Option<Instant> {
+        lock_unpoisoned(&self.items)
+            .iter()
+            .map(|item| item.retry_at)
+            .min()
+    }
+
+    fn flush_effects(&self, effects: &mut BatchMutationEffects) {
+        if effects.failed_retries.is_empty() {
+            return;
+        }
+        {
+            let mut retries = lock_unpoisoned(&self.items);
+            effects.flush_retries(&mut retries);
+        }
+        self.notify.notify_one();
+    }
+
+    fn append(&self, local: VecDeque<PendingDeleteRetry>) {
+        if local.is_empty() {
+            return;
+        }
+        append_delete_retries(&self.items, local);
+        self.notify.notify_one();
+    }
+}
+
 /// Route each library to its own bounded sequential worker.
 pub(super) async fn run_fs_event_router(
     mut debounced_rx: mpsc::Receiver<DebouncedFsEvent>,
@@ -335,21 +369,30 @@ pub(super) async fn run_fs_event_router(
     events_done: oneshot::Sender<InterruptedScans>,
 ) {
     let mut interrupted = InterruptedScans::new();
-    let mut delete_retry_interval = tokio::time::interval(DELETE_RETRY_INTERVAL);
-    delete_retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    delete_retry_interval.tick().await;
-
     let queues = Arc::new(std::sync::Mutex::new(LibraryEventQueues::default()));
-    let delete_retries = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
-        PendingDeleteRetry,
-    >::new()));
+    let delete_retries = DeleteRetryQueue::default();
     let mut worker_tasks = tokio::task::JoinSet::<InterruptedScans>::new();
 
     loop {
-        let has_retries = !lock_unpoisoned(&delete_retries).is_empty();
+        let retry_notified = delete_retries.notify.notified();
+        tokio::pin!(retry_notified);
+        retry_notified.as_mut().enable();
+        let next_retry_at = delete_retries.next_retry_at();
+
         tokio::select! {
-            _ = delete_retry_interval.tick(), if has_retries => {
-                route_due_delete_retries(&queues, &delete_retries, &ctx, &mut worker_tasks);
+            _ = &mut retry_notified => {}
+            _ = async {
+                if let Some(at) = next_retry_at {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+            }, if next_retry_at.is_some() => {
+                route_due_delete_retries(
+                    &queues,
+                    &delete_retries,
+                    &ctx,
+                    &mut worker_tasks,
+                    next_retry_at,
+                );
             }
             Some(joined) = worker_tasks.join_next(), if !worker_tasks.is_empty() => {
                 match joined {
@@ -377,7 +420,7 @@ pub(super) async fn run_fs_event_router(
                         &mut worker_tasks,
                         target,
                         Arc::clone(&queues),
-                        Arc::clone(&delete_retries),
+                        delete_retries.clone(),
                         ctx.clone(),
                     );
                 }
@@ -386,7 +429,7 @@ pub(super) async fn run_fs_event_router(
     }
 
     drain_router_workers(&queues, &ctx, &mut worker_tasks, &mut interrupted).await;
-    for retry in lock_unpoisoned(&delete_retries).drain(..) {
+    for retry in lock_unpoisoned(&delete_retries.items).drain(..) {
         interrupted.entry(retry.library_id).or_default();
     }
     let _ = events_done.send(interrupted);
@@ -429,20 +472,24 @@ fn record_joined_router_worker(
 
 fn route_due_delete_retries(
     queues: &Arc<std::sync::Mutex<LibraryEventQueues>>,
-    delete_retries: &Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
+    delete_retries: &DeleteRetryQueue,
     ctx: &EventRouterContext,
     worker_tasks: &mut tokio::task::JoinSet<InterruptedScans>,
+    scheduled_at: Option<Instant>,
 ) {
     if ctx.is_shutting_down() {
         return;
     }
-    let now = std::time::Instant::now();
+    let mut cutoff = Instant::now().max(tokio::time::Instant::now().into_std());
+    if let Some(at) = scheduled_at {
+        cutoff = cutoff.max(at);
+    }
     let mut due = Vec::new();
     {
-        let mut retries = lock_unpoisoned(delete_retries);
+        let mut retries = lock_unpoisoned(&delete_retries.items);
         let mut deferred = std::collections::VecDeque::with_capacity(retries.len());
         while let Some(item) = retries.pop_front() {
-            if item.retry_at <= now {
+            if item.retry_at <= cutoff {
                 due.push(item);
             } else {
                 deferred.push_back(item);
@@ -458,7 +505,7 @@ fn route_due_delete_retries(
                 worker_tasks,
                 target,
                 Arc::clone(queues),
-                Arc::clone(delete_retries),
+                delete_retries.clone(),
                 ctx.clone(),
             );
         }
@@ -469,7 +516,7 @@ fn spawn_library_event_worker(
     worker_tasks: &mut tokio::task::JoinSet<InterruptedScans>,
     target: Option<i64>,
     queues: Arc<std::sync::Mutex<LibraryEventQueues>>,
-    delete_retries: Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
+    delete_retries: DeleteRetryQueue,
     ctx: EventRouterContext,
 ) {
     match target {
@@ -759,7 +806,7 @@ fn next_library_batch(
 async fn run_library_event_worker(
     library_id: i64,
     queues: Arc<std::sync::Mutex<LibraryEventQueues>>,
-    delete_retries: Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
+    delete_retries: DeleteRetryQueue,
     mut ctx: EventRouterContext,
 ) -> InterruptedScans {
     let mut interrupted = InterruptedScans::new();
@@ -827,10 +874,9 @@ async fn run_library_event_worker(
             drop(mutation_guard);
         }
 
-        // Record any transient DB delete retries after releasing the scan lock.
-        if !effects.failed_retries.is_empty() {
-            effects.flush_retries(&mut lock_unpoisoned(&delete_retries));
-        }
+        // Record any transient DB delete retries after releasing the scan lock
+        // and immediately wake the event router to re-arm `sleep_until`.
+        delete_retries.flush_effects(&mut effects);
 
         // Emit DeletedMediaEvents AFTER dropping library_scan_lock (M3-P2-7).
         for removed in effects.deleted_events {
@@ -956,7 +1002,7 @@ async fn handoff_library_batch_scans(
 
 async fn run_unresolved_deleted_event(
     ctx: &EventRouterContext,
-    delete_retries: &Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
+    delete_retries: &DeleteRetryQueue,
     path: &Path,
     attempt: u8,
 ) {
@@ -980,7 +1026,7 @@ async fn run_unresolved_deleted_event(
         )
         .await;
     }
-    append_delete_retries(delete_retries, local_retries);
+    delete_retries.append(local_retries);
 }
 
 enum UnresolvedEventOutcome {
@@ -992,7 +1038,7 @@ enum UnresolvedEventOutcome {
 async fn process_unresolved_event_item(
     item: QueuedLibraryEvent,
     ctx: &mut EventRouterContext,
-    delete_retries: &Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
+    delete_retries: &DeleteRetryQueue,
     next_backoff_warning: &mut Instant,
 ) -> UnresolvedEventOutcome {
     let DebouncedFsEvent {
@@ -1038,7 +1084,7 @@ async fn process_unresolved_event_item(
 
 async fn run_unresolved_event_worker(
     queues: Arc<std::sync::Mutex<LibraryEventQueues>>,
-    delete_retries: Arc<std::sync::Mutex<std::collections::VecDeque<PendingDeleteRetry>>>,
+    delete_retries: DeleteRetryQueue,
     mut ctx: EventRouterContext,
 ) -> InterruptedScans {
     let mut interrupted = InterruptedScans::new();

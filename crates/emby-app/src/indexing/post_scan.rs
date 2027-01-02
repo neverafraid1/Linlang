@@ -11,16 +11,17 @@ use std::sync::{
 use emby_core::concurrency::{lock_unpoisoned, until_cancelled};
 use emby_db::models::MediaItemRow;
 use emby_db::repo::items;
-use emby_scraping::execution::ScrapeMode;
+use emby_scraping::execution::{ScrapeMode, SingleScrapeDisposition};
 use emby_scraping::scraper::ScrapeOutcome;
 use emby_scraping::scraper::ScrapeRequest;
 use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use super::scan::{LibraryScan, scan_is_cancelled};
+use super::scan::{LibraryScan, library_changed_item_ids, scan_is_cancelled};
 use super::source::media_info_requires_background_probe;
 use crate::analysis::{intro as intro_detection, previews as video_previews};
+use crate::workers::{MAX_LIBRARY_CHANGED_ITEM_IDS, broadcast_library_changed};
 use emby_library::mount::{check_probe_mount, path_backed_off};
 use emby_library::reconcile::ScanChanges;
 use emby_scraping::queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
@@ -67,6 +68,8 @@ trait MediaPhaseOps: Send + Sync + 'static {
         queued: QueuedMetadataItem,
         preloaded_row: Self::Phase2Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static;
+
+    fn on_phase2_complete(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 }
 
 enum PreloadedPhaseBatch<P1, P2> {
@@ -327,15 +330,73 @@ async fn run_two_phase_media<O: MediaPhaseOps>(
             MediaPhase::Probe,
         )
         .await?;
+        if !media_phase_cancelled(cancel_rx) {
+            ops.on_phase2_complete().await?;
+        }
     }
     Ok(())
+}
+
+struct LibraryScrapeLockGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    scrape_queue_notify: Arc<tokio::sync::Notify>,
+}
+
+impl LibraryScrapeLockGuard {
+    fn new(
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        scrape_queue_notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            guard: Some(guard),
+            scrape_queue_notify,
+        }
+    }
+}
+
+impl Drop for LibraryScrapeLockGuard {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            drop(guard);
+            // Wake the event-driven resume worker AFTER releasing `LIBRARY_SCRAPES`
+            // even if `PostScan` is cancelled or dropped mid-flight.
+            self.scrape_queue_notify.notify_one();
+        }
+    }
+}
+
+#[derive(Default)]
+struct ChangedVersionSet {
+    seen: HashSet<i64>,
+    ids: Vec<i64>,
+    count: usize,
+}
+
+impl ChangedVersionSet {
+    fn record(&mut self, version_id: i64) {
+        if !self.seen.insert(version_id) {
+            return;
+        }
+        self.count += 1;
+        if self.ids.len() <= MAX_LIBRARY_CHANGED_ITEM_IDS {
+            self.ids.push(version_id);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
 }
 
 struct PostScanState {
     missing_parents: HashSet<PathBuf>,
     pending_new_entities: HashSet<i64>,
     deferred_edits: HashSet<i64>,
-    scrape_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    suppressed_probe_notifications: HashSet<i64>,
+    phase1_ready_notifications: Vec<(i64, String)>,
+    phase2_ready_notifications: Vec<(i64, String)>,
+    changed_versions: ChangedVersionSet,
+    scrape_guard: Option<LibraryScrapeLockGuard>,
 }
 
 impl PostScanState {
@@ -344,6 +405,10 @@ impl PostScanState {
             pending_new_entities,
             missing_parents: HashSet::new(),
             deferred_edits: HashSet::new(),
+            suppressed_probe_notifications: HashSet::new(),
+            phase1_ready_notifications: Vec::new(),
+            phase2_ready_notifications: Vec::new(),
+            changed_versions: ChangedVersionSet::default(),
             scrape_guard: None,
         })
     }
@@ -376,9 +441,22 @@ fn apply_item_scrape_flags(
 
 struct PostScan {
     scan: LibraryScan,
+    scan_new_entities: HashSet<i64>,
     touched_tmdb_collections: tokio::sync::Mutex<HashMap<String, Option<String>>>,
     metadata_updated: AtomicBool,
+    had_deferred_scrapes: AtomicBool,
     tracking: std::sync::Mutex<PostScanState>,
+}
+
+impl Drop for PostScan {
+    fn drop(&mut self) {
+        let keep_deferred = self.had_deferred_scrapes.load(Ordering::Acquire)
+            || scan_is_cancelled(&self.scan.cancel_rx);
+        self.scan
+            .state
+            .indexing
+            .finish_scan_new_entities(&self.scan_new_entities, keep_deferred);
+    }
 }
 
 impl LibraryScan {
@@ -396,10 +474,16 @@ impl LibraryScan {
             }
             return Ok(HashSet::new());
         };
+        self.state
+            .indexing
+            .register_scan_new_entities(&changes.new_entity_ids);
+        let scan_new_entities = changes.new_entity_ids.clone();
         let post = Arc::new(PostScan {
             scan: self,
+            scan_new_entities,
             touched_tmdb_collections: Default::default(),
             metadata_updated: AtomicBool::new(false),
+            had_deferred_scrapes: AtomicBool::new(false),
             tracking: PostScanState::shared(changes.new_entity_ids),
         });
         post.process_work(work).await?;
@@ -517,31 +601,72 @@ impl MediaPhaseOps for PostScan {
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         PostScan::probe_and_maybe_notify_item(self, queued, preloaded_row)
     }
+
+    async fn on_phase2_complete(&self) -> anyhow::Result<()> {
+        self.publish_post_probe_updates().await;
+        Ok(())
+    }
 }
 
 impl PostScan {
     fn release_scrape_guard(&self) {
         let guard = lock_unpoisoned(&self.tracking).scrape_guard.take();
-        if let Some(guard) = guard {
-            drop(guard);
-            // Wake the event-driven resume worker AFTER releasing `LIBRARY_SCRAPES`
-            // so any remaining queued items are resumed immediately without hitting
-            // the lock and sleeping through a busy-retry interval.
-            self.scan.state.indexing.notify_scrape_queue();
-        }
+        drop(guard);
     }
 
-    async fn publish_phase1_metadata(&self) -> anyhow::Result<()> {
-        self.release_scrape_guard();
-        if self.metadata_updated.swap(false, Ordering::AcqRel) {
-            self.sync_collections().await;
+    fn record_catalog_change(&self, version_id: i64) {
+        self.metadata_updated.store(true, Ordering::Release);
+        lock_unpoisoned(&self.tracking)
+            .changed_versions
+            .record(version_id);
+    }
+
+    async fn publish_settled_stage(&self, phase1: bool) {
+        let collections_synced = self.sync_collections().await;
+        let was_updated = self.metadata_updated.swap(false, Ordering::AcqRel);
+        let (changed, ready_notifications) = {
+            let mut tracking = lock_unpoisoned(&self.tracking);
+            let changed = std::mem::take(&mut tracking.changed_versions);
+            let notifications = if phase1 {
+                std::mem::take(&mut tracking.phase1_ready_notifications)
+            } else {
+                std::mem::take(&mut tracking.phase2_ready_notifications)
+            };
+            (changed, notifications)
+        };
+        let should_broadcast = collections_synced || !changed.is_empty();
+        if was_updated || should_broadcast || !ready_notifications.is_empty() {
             self.scan
                 .state
                 .media_cache
                 .invalidate_media_read_cache()
                 .await;
         }
+        if should_broadcast {
+            let updated_ids = library_changed_item_ids(&changed.ids, changed.count);
+            broadcast_library_changed(
+                &self.scan.state,
+                &[],
+                &[],
+                &updated_ids,
+                &[self.scan.lib.id.to_string()],
+            );
+        }
+        if !scan_is_cancelled(&self.scan.cancel_rx) {
+            for (item_id, item_type) in ready_notifications {
+                self.notify_new_item(item_id, &item_type).await;
+            }
+        }
+    }
+
+    async fn publish_phase1_metadata(&self) -> anyhow::Result<()> {
+        self.release_scrape_guard();
+        self.publish_settled_stage(true).await;
         Ok(())
+    }
+
+    async fn publish_post_probe_updates(&self) {
+        self.publish_settled_stage(false).await;
     }
 
     async fn persist_work(&self, work: &mut MetadataWork) -> anyhow::Result<HashSet<i64>> {
@@ -584,7 +709,10 @@ impl PostScan {
             let Some(guard) = until_cancelled(cancel_rx.as_ref(), lock.lock_owned()).await else {
                 return Ok(());
             };
-            lock_unpoisoned(&self.tracking).scrape_guard = Some(guard);
+            lock_unpoisoned(&self.tracking).scrape_guard = Some(LibraryScrapeLockGuard::new(
+                guard,
+                Arc::clone(&state.indexing.scrape_queue_notify),
+            ));
         }
         // Even a failed batch may follow committed ones. Always release the
         // library and wake the resume worker before propagating the error.
@@ -607,10 +735,7 @@ impl PostScan {
         .await;
         self.release_scrape_guard();
         media_result?;
-        if self.metadata_updated.swap(false, Ordering::AcqRel) {
-            state.media_cache.invalidate_media_read_cache().await;
-        }
-        self.sync_collections().await;
+        self.publish_post_probe_updates().await;
         if !scan_is_cancelled(cancel_rx)
             && let Some(ids) = captured_ids
             && let Err(error) = video_previews::extract_new_video_previews(
@@ -631,13 +756,28 @@ impl PostScan {
         media_items: Vec<QueuedMetadataItem>,
         spool: Option<tokio::fs::File>,
     ) -> anyhow::Result<()> {
+        let refresh_metadata = self.scan.refresh_metadata;
+        let skip_both: Vec<(i64, String)> = media_items
+            .iter()
+            .filter(|item| {
+                item.is_new
+                    && item.probe == ProbePlan::Skip
+                    && (!refresh_metadata || item.metadata == MetadataPlan::Skip)
+            })
+            .map(|item| (item.id, item.item_type.clone()))
+            .collect();
+        if !skip_both.is_empty() {
+            lock_unpoisoned(&self.tracking)
+                .phase2_ready_notifications
+                .extend(skip_both);
+        }
         let enhancements = &self.scan.enhancements;
         run_two_phase_media(
             self,
             media_items,
             spool,
             MediaPipelineConfig {
-                refresh_metadata: self.scan.refresh_metadata,
+                refresh_metadata,
                 metadata_scrape_concurrency: enhancements.metadata_scrape_concurrency,
                 media_info_concurrency: enhancements.media_info_concurrency,
             },
@@ -655,9 +795,29 @@ impl PostScan {
         if scan_is_cancelled(cancel_rx) {
             return;
         }
-        self.scrape_item(&queued, stored_path.as_deref()).await;
-        if !scan_is_cancelled(cancel_rx) && queued.is_new {
-            self.notify_new_item(queued.id, &queued.item_type).await;
+        let disposition = self.scrape_item(&queued, stored_path.as_deref()).await;
+        if !queued.is_new {
+            return;
+        }
+        match disposition {
+            SingleScrapeDisposition::DeferredToRetryQueue => {
+                self.had_deferred_scrapes.store(true, Ordering::Release);
+                lock_unpoisoned(&self.tracking)
+                    .suppressed_probe_notifications
+                    .insert(queued.id);
+            }
+            SingleScrapeDisposition::SkippedOrCancelled => {
+                lock_unpoisoned(&self.tracking)
+                    .suppressed_probe_notifications
+                    .insert(queued.id);
+            }
+            SingleScrapeDisposition::Ready { .. } => {
+                if !scan_is_cancelled(cancel_rx) && queued.probe == ProbePlan::Skip {
+                    lock_unpoisoned(&self.tracking)
+                        .phase1_ready_notifications
+                        .push((queued.id, queued.item_type));
+                }
+            }
         }
     }
 
@@ -671,8 +831,43 @@ impl PostScan {
             return;
         }
         self.probe_item(&queued, &stored_row).await;
-        if !self.scan.refresh_metadata && !scan_is_cancelled(cancel_rx) && queued.is_new {
-            self.notify_new_item(queued.id, &queued.item_type).await;
+        if !scan_is_cancelled(cancel_rx) && queued.is_new {
+            let mut tracking = lock_unpoisoned(&self.tracking);
+            if !tracking.suppressed_probe_notifications.contains(&queued.id) {
+                tracking
+                    .phase2_ready_notifications
+                    .push((queued.id, queued.item_type));
+            }
+        }
+    }
+
+    async fn should_skip_already_probed_version(
+        &self,
+        queued: &QueuedMetadataItem,
+        stored_row: &MediaItemRow,
+    ) -> bool {
+        if self.scan.refresh_metadata && queued.probe == ProbePlan::Live {
+            return false;
+        }
+        let fields = items::MediaItemFields {
+            images: false,
+            media_streams: true,
+            ..items::MediaItemFields::BASIC
+        };
+        match items::get_by_id_projected(&self.scan.state.db, queued.id, fields).await {
+            Ok(Some(fresh)) => {
+                fresh.content_revision == stored_row.content_revision
+                    && !emby_library::source::media_streams_are_missing(&fresh.media_streams)
+            }
+            Ok(None) => true,
+            Err(error) => {
+                warn!(
+                    item_id = queued.id,
+                    %error,
+                    "Failed to recheck media_streams under item probe lock"
+                );
+                false
+            }
         }
     }
 
@@ -706,10 +901,29 @@ impl PostScan {
             );
             return;
         }
+        let Some(_item_probe_guard) = until_cancelled(
+            self.scan.cancel_rx.as_ref(),
+            crate::media_probe::lock_item_probe(queued.id),
+        )
+        .await
+        else {
+            return;
+        };
+        if self
+            .should_skip_already_probed_version(queued, stored_row)
+            .await
+        {
+            debug!(
+                item_id = queued.id,
+                "Skipping background probe after concurrent on-demand probe populated media_streams"
+            );
+            return;
+        }
         let known_sibling_sidecar = queued
             .sibling_sidecar_checked
             .then_some(queued.mediainfo_sidecar_path.as_deref());
         let cloud = self.scan.state.indexing.cloud.clone();
+        let direct_link = state.effective_direct_link();
         let is_local_strm = !source.is_remote()
             && (stored_row.strm_target().is_some()
                 || stored_row
@@ -752,7 +966,7 @@ impl PostScan {
                 library_id: stored_row.library_id,
                 is_local_strm,
                 cloud: cloud.as_deref(),
-                direct_link: None,
+                direct_link: direct_link.as_deref(),
             },
         );
         // Only interrupt read-only remote work. Once persistence starts it
@@ -798,7 +1012,10 @@ impl PostScan {
         match outcome {
             Ok(Some(resolved)) => match resolved.persist(&self.scan.state.db, stored_row).await {
                 Err(e) => warn!("Failed to update media info for {}: {e}", stored_row.id),
-                Ok(true) => info!("Probed media info for '{name}'"),
+                Ok(true) => {
+                    self.record_catalog_change(stored_row.id);
+                    info!("Probed media info for '{name}'");
+                }
                 Ok(false) => {}
             },
             Ok(None) => {}
@@ -817,12 +1034,40 @@ impl PostScan {
         }
     }
 
-    async fn scrape_item(&self, queued: &QueuedMetadataItem, stored_path: Option<&str>) {
+    async fn record_scrape_outcome(&self, item_id: i64, item_type: &str, outcome: &ScrapeOutcome) {
+        if !outcome.catalog_changed() {
+            return;
+        }
+        self.record_catalog_change(item_id);
+        if let ScrapeOutcome::Updated {
+            tmdb_collection_id: Some(collection_id),
+            tmdb_collection_name,
+            ..
+        } = outcome
+            && self.scan.defer_movie_collection_sync
+            && item_type.eq_ignore_ascii_case("Movie")
+        {
+            let mut guard = self.touched_tmdb_collections.lock().await;
+            guard
+                .entry(collection_id.clone())
+                .and_modify(|existing| {
+                    if existing.is_none() && tmdb_collection_name.is_some() {
+                        *existing = tmdb_collection_name.clone();
+                    }
+                })
+                .or_insert_with(|| tmdb_collection_name.clone());
+        }
+    }
+
+    async fn scrape_item(
+        &self,
+        queued: &QueuedMetadataItem,
+        stored_path: Option<&str>,
+    ) -> SingleScrapeDisposition {
         let state = &self.scan.state;
         let item_id = queued.id;
         let name = &queued.name;
         let item_type = &queued.item_type;
-        let defer_movie_collection_sync = self.scan.defer_movie_collection_sync;
         let mut scrape_opts = self.scan.scrape_plan.for_item_type(item_type);
 
         // Explicit edits must be read even if the canonical work is complete.
@@ -872,7 +1117,10 @@ impl PostScan {
             && edited_images.is_empty()
         {
             debug!("No providers or local metadata configured, skipping scrape for '{name}'");
-            return;
+            return SingleScrapeDisposition::Ready {
+                changed: false,
+                outcome: None,
+            };
         }
         let mpath = queued
             .media_path
@@ -893,34 +1141,23 @@ impl PostScan {
         };
         match state
             .scraping
-            .run(request, scrape_mode, self.scan.cancel_rx.as_ref())
+            .scrape_single_item(request, scrape_mode, self.scan.cancel_rx.as_ref())
             .await
         {
-            Ok(Some(ScrapeOutcome::Updated {
-                tmdb_collection_id,
-                tmdb_collection_name,
-                ..
-            })) => {
-                self.metadata_updated.store(true, Ordering::Relaxed);
-                if let Some(collection_id) = tmdb_collection_id.filter(|_| {
-                    defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie")
-                }) {
-                    let mut guard = self.touched_tmdb_collections.lock().await;
-                    guard
-                        .entry(collection_id)
-                        .and_modify(|existing| {
-                            if existing.is_none() && tmdb_collection_name.is_some() {
-                                *existing = tmdb_collection_name.clone();
-                            }
-                        })
-                        .or_insert(tmdb_collection_name);
+            Ok(disposition) => {
+                if let Some(outcome) = disposition.outcome() {
+                    self.record_scrape_outcome(item_id, item_type, outcome)
+                        .await;
+                }
+                disposition
+            }
+            Err(e) => {
+                warn!("Scrape failed for '{name}': {e}");
+                SingleScrapeDisposition::Ready {
+                    changed: false,
+                    outcome: None,
                 }
             }
-            Ok(Some(outcome)) if outcome.catalog_changed() => {
-                self.metadata_updated.store(true, Ordering::Relaxed);
-            }
-            Ok(_) => {}
-            Err(e) => warn!("Scrape failed for '{name}': {e}"),
         }
     }
 
@@ -947,7 +1184,11 @@ impl PostScan {
                 return;
             }
         };
-        if lock_unpoisoned(&self.tracking).claim_notification(final_entity_id) {
+        let claimed = lock_unpoisoned(&self.tracking).claim_notification(final_entity_id)
+            && state
+                .indexing
+                .claim_scan_new_entity(final_entity_id, &self.scan_new_entities);
+        if claimed {
             if want_webhook {
                 state
                     .events
@@ -964,16 +1205,16 @@ impl PostScan {
         }
     }
 
-    async fn sync_collections(&self) {
+    async fn sync_collections(&self) -> bool {
         if !self.scan.defer_movie_collection_sync || scan_is_cancelled(&self.scan.cancel_rx) {
-            return;
+            return false;
         }
         let lib = &self.scan.lib;
         let opts = &self.scan.opts;
         let metadata_lang = &self.scan.metadata_lang;
         let collections: Vec<_> = self.touched_tmdb_collections.lock().await.drain().collect();
         if collections.is_empty() {
-            return;
+            return false;
         }
         let min_items = opts
             .get("MinCollectionItems")
@@ -987,11 +1228,12 @@ impl PostScan {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .unwrap_or(metadata_lang);
+        let mut synced_any = false;
         for (collection_tmdb_id, fallback_name) in collections {
             if scan_is_cancelled(&self.scan.cancel_rx) {
                 break;
             }
-            if let Err(error) = emby_scraping::scraper::sync_library_tmdb_collection(
+            match emby_scraping::scraper::sync_library_tmdb_collection(
                 &self.scan.state.db,
                 lib.id,
                 &collection_tmdb_id,
@@ -1005,19 +1247,24 @@ impl PostScan {
             )
             .await
             {
-                if error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<emby_metadata::MetadataError>()
-                        .is_some_and(emby_metadata::MetadataError::is_cancelled)
-                }) {
-                    break;
+                Ok(()) => synced_any = true,
+                Err(error) => {
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<emby_metadata::MetadataError>()
+                            .is_some_and(emby_metadata::MetadataError::is_cancelled)
+                    }) {
+                        break;
+                    }
+                    warn!(
+                        collection_tmdb_id,
+                        "Failed to sync automatic TMDB collection for library '{}': {error}",
+                        lib.name
+                    );
                 }
-                warn!(
-                    collection_tmdb_id,
-                    "Failed to sync automatic TMDB collection for library '{}': {error}", lib.name
-                );
             }
         }
+        synced_any
     }
 }
 
@@ -1039,8 +1286,8 @@ mod tests {
     }
 
     struct MockPostScan {
-        refresh_metadata: bool,
         rows: std::sync::Mutex<HashMap<i64, MockRow>>,
+        deferred_scrape_ids: HashSet<i64>,
         tracking: std::sync::Mutex<PostScanState>,
         notified_events: std::sync::Mutex<Vec<(i64, &'static str)>>,
         timeline: std::sync::Mutex<Vec<&'static str>>,
@@ -1062,7 +1309,7 @@ mod tests {
     }
 
     impl MockPostScan {
-        fn new(refresh_metadata: bool, entity_map: &[(i64, i64)], new_entities: &[i64]) -> Self {
+        fn new(_refresh_metadata: bool, entity_map: &[(i64, i64)], new_entities: &[i64]) -> Self {
             let rows = entity_map
                 .iter()
                 .map(|&(item_id, entity_id)| {
@@ -1077,8 +1324,8 @@ mod tests {
                 })
                 .collect();
             Self {
-                refresh_metadata,
                 rows: std::sync::Mutex::new(rows),
+                deferred_scrape_ids: HashSet::new(),
                 tracking: PostScanState::shared(new_entities.iter().copied().collect()),
                 notified_events: Default::default(),
                 timeline: Default::default(),
@@ -1100,23 +1347,22 @@ mod tests {
             }
         }
 
-        fn maybe_notify(&self, queued: &QueuedMetadataItem, phase: &'static str) {
-            if !queued.is_new {
-                return;
-            }
-            let entity_id = self
-                .rows
-                .lock()
-                .unwrap()
-                .get(&queued.id)
-                .map(|row| row.entity_id);
-            if let Some(entity_id) = entity_id
-                && lock_unpoisoned(&self.tracking).claim_notification(entity_id)
-            {
-                self.notified_events
+        fn emit_ready_notifications(&self, ready: Vec<(i64, String)>, stage: &'static str) {
+            for (item_id, _) in ready {
+                let entity_id = self
+                    .rows
                     .lock()
                     .unwrap()
-                    .push((entity_id, phase));
+                    .get(&item_id)
+                    .map(|row| row.entity_id);
+                if let Some(entity_id) = entity_id
+                    && lock_unpoisoned(&self.tracking).claim_notification(entity_id)
+                {
+                    self.notified_events
+                        .lock()
+                        .unwrap()
+                        .push((entity_id, stage));
+                }
             }
         }
     }
@@ -1192,7 +1438,17 @@ mod tests {
                 .unwrap()
                 .push((queued.id, stored_path));
             self.timeline.lock().unwrap().push("scrape");
-            self.maybe_notify(&queued, "phase1");
+            if queued.is_new {
+                if self.deferred_scrape_ids.contains(&queued.id) {
+                    lock_unpoisoned(&self.tracking)
+                        .suppressed_probe_notifications
+                        .insert(queued.id);
+                } else if queued.probe == ProbePlan::Skip {
+                    lock_unpoisoned(&self.tracking)
+                        .phase1_ready_notifications
+                        .push((queued.id, queued.item_type));
+                }
+            }
             if let Some(cancel_tx) = self.cancel_on_first_scrape.as_ref() {
                 let _ = cancel_tx.send(true);
             }
@@ -1203,6 +1459,9 @@ mod tests {
             &self,
         ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
             self.timeline.lock().unwrap().push("publish");
+            let ready =
+                std::mem::take(&mut lock_unpoisoned(&self.tracking).phase1_ready_notifications);
+            self.emit_ready_notifications(ready, "phase1_publish");
             async { Ok(()) }
         }
 
@@ -1221,10 +1480,24 @@ mod tests {
                 .push(preloaded_row.scraped);
             self.probed_ids.lock().unwrap().push(queued.id);
             self.timeline.lock().unwrap().push("probe");
-            if !self.refresh_metadata {
-                self.maybe_notify(&queued, "phase2");
+            if queued.is_new {
+                let mut tracking = lock_unpoisoned(&self.tracking);
+                if !tracking.suppressed_probe_notifications.contains(&queued.id) {
+                    tracking
+                        .phase2_ready_notifications
+                        .push((queued.id, queued.item_type));
+                }
             }
             self.active_probes.fetch_sub(1, Ordering::AcqRel);
+        }
+
+        fn on_phase2_complete(
+            &self,
+        ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
+            let ready =
+                std::mem::take(&mut lock_unpoisoned(&self.tracking).phase2_ready_notifications);
+            self.emit_ready_notifications(ready, "phase2_publish");
+            async { Ok(()) }
         }
     }
 
@@ -1414,8 +1687,10 @@ mod tests {
 
             let mut notified = ops.notified_events.lock().unwrap().clone();
             notified.sort_unstable();
-            let expected_phase = if refresh_metadata { "phase1" } else { "phase2" };
-            assert_eq!(notified, vec![(100, expected_phase), (200, expected_phase)]);
+            assert_eq!(
+                notified,
+                vec![(100, "phase2_publish"), (200, "phase2_publish")]
+            );
             assert_eq!(
                 ops.scraped_ids.lock().unwrap().len(),
                 if refresh_metadata { 5 } else { 0 }
@@ -1423,6 +1698,106 @@ mod tests {
             assert_eq!(ops.probed_ids.lock().unwrap().len(), 5);
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_scrape_suppresses_post_scan_notification_while_probe_skip_publishes_after_phase1()
+    -> anyhow::Result<()> {
+        let mut deferred_ep = queued_episode(1, true);
+        deferred_ep.probe = ProbePlan::Resolve;
+        let mut probe_skip_ep = queued_episode(2, true);
+        probe_skip_ep.probe = ProbePlan::Skip;
+        let probed_ready_ep = queued_episode(3, true);
+
+        let entities = [(1, 100), (2, 200), (3, 300)];
+        let mut mock = MockPostScan::new(true, &entities, &[100, 200, 300]);
+        mock.deferred_scrape_ids.insert(1);
+        let ops = Arc::new(mock);
+
+        run_two_phase_media(
+            &ops,
+            vec![deferred_ep, probe_skip_ep, probed_ready_ep],
+            None,
+            MediaPipelineConfig {
+                refresh_metadata: true,
+                metadata_scrape_concurrency: 2,
+                media_info_concurrency: 1,
+            },
+            None,
+        )
+        .await?;
+
+        // Deferred item 1 STILL probed its streams in Phase 2, but NEVER consumed entity 100's notification.
+        assert_eq!(*ops.probed_ids.lock().unwrap(), vec![1, 3]);
+        assert_eq!(
+            *ops.notified_events.lock().unwrap(),
+            vec![(200, "phase1_publish"), (300, "phase2_publish")]
+        );
+        assert!(
+            lock_unpoisoned(&ops.tracking)
+                .pending_new_entities
+                .contains(&100),
+            "deferred entity must remain unclaimed for ScrapeHooks::batch_settled"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn library_scrape_lock_guard_releases_mutex_before_waking_resume_on_normal_and_drop_exit()
+    {
+        let lock = emby_scraping::resume::LIBRARY_SCRAPES.lock_for(-92_401);
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        // 1. Explicit release via `PostScanState.scrape_guard.take()`.
+        let waited = notify.notified();
+        tokio::pin!(waited);
+        waited.as_mut().enable();
+        let guard = lock.clone().lock_owned().await;
+        let state = PostScanState::shared(HashSet::new());
+        lock_unpoisoned(&state).scrape_guard =
+            Some(LibraryScrapeLockGuard::new(guard, Arc::clone(&notify)));
+        assert!(lock.try_lock().is_err());
+        let taken = lock_unpoisoned(&state).scrape_guard.take();
+        drop(taken);
+        assert!(futures_util::poll!(&mut waited).is_ready());
+        assert!(
+            lock.try_lock().is_ok(),
+            "mutex must already be unlocked when wakeup fires"
+        );
+
+        // 2. Implicit Drop on early return / cancellation without explicit `release_scrape_guard()`.
+        let waited2 = notify.notified();
+        tokio::pin!(waited2);
+        waited2.as_mut().enable();
+        let guard2 = lock.clone().lock_owned().await;
+        {
+            let _aborted = LibraryScrapeLockGuard::new(guard2, Arc::clone(&notify));
+            assert!(lock.try_lock().is_err());
+        }
+        assert!(futures_util::poll!(&mut waited2).is_ready());
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[test]
+    fn changed_version_set_deduplicates_and_degrades_past_ws_cap() {
+        let mut set = ChangedVersionSet::default();
+        assert!(set.is_empty());
+        for id in 1..=MAX_LIBRARY_CHANGED_ITEM_IDS as i64 {
+            set.record(id);
+            set.record(id); // duplicate ignored
+        }
+        assert_eq!(set.count, MAX_LIBRARY_CHANGED_ITEM_IDS);
+        assert_eq!(
+            library_changed_item_ids(&set.ids, set.count).len(),
+            MAX_LIBRARY_CHANGED_ITEM_IDS
+        );
+
+        set.record(MAX_LIBRARY_CHANGED_ITEM_IDS as i64 + 1);
+        assert_eq!(set.count, MAX_LIBRARY_CHANGED_ITEM_IDS + 1);
+        assert!(
+            library_changed_item_ids(&set.ids, set.count).is_empty(),
+            "exceeding MAX_LIBRARY_CHANGED_ITEM_IDS must degrade cleanly to library-level refresh"
+        );
     }
 
     #[tokio::test]

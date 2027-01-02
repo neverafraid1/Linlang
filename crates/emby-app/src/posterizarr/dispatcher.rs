@@ -198,7 +198,6 @@ struct DispatchLoop {
     config: Weak<PosterizarrConfig>,
     pending: VecDeque<QueuedEvent>,
     rx: mpsc::Receiver<PosterizarrDispatchEvent>,
-    prune: tokio::time::Interval,
 }
 
 impl DispatchLoop {
@@ -208,7 +207,6 @@ impl DispatchLoop {
             config: Weak::new(),
             pending: VecDeque::new(),
             rx,
-            prune: tokio::time::interval(WINDOW),
         }
     }
 
@@ -218,6 +216,13 @@ impl DispatchLoop {
             self.seen.clear();
             self.config = current;
         }
+    }
+
+    fn next_prune_deadline(&self) -> Option<tokio::time::Instant> {
+        self.seen
+            .values()
+            .min()
+            .map(|&t| tokio::time::Instant::from_std(t + WINDOW))
     }
 
     async fn next_event(
@@ -231,11 +236,19 @@ impl DispatchLoop {
             if let Some(queued) = self.pending.pop_front() {
                 return Some(queued.event);
             }
+            let prune_at = self.next_prune_deadline();
             tokio::select! {
                 biased;
                 _ = stop.changed() => return None,
-                _ = self.prune.tick() => {
-                    self.seen.retain(|_, last: &mut Instant| last.elapsed() < WINDOW);
+                _ = async {
+                    if let Some(deadline) = prune_at {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if prune_at.is_some() => {
+                    let now = tokio::time::Instant::now();
+                    self.seen.retain(|_, &mut last| {
+                        tokio::time::Instant::from_std(last + WINDOW) > now
+                    });
                 }
                 event = self.rx.recv() => return event,
             }
@@ -854,5 +867,50 @@ mod tests {
         remember_dispatch(&mut seen, &plan.record_keys, later, &Ok(()));
         assert!(!may_dispatch(&seen, episode, false, later));
         assert!(!may_dispatch(&seen, second, false, later));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_loop_prunes_seen_on_exact_deadline_and_stays_idle_when_empty() {
+        let (_tx, rx) = mpsc::channel(4);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let mut worker = DispatchLoop::new(rx);
+        assert_eq!(worker.next_prune_deadline(), None);
+
+        let base = tokio::time::Instant::now().into_std();
+        remember_dispatch(&mut worker.seen, &[DispatchKey::Movie(1)], base, &Ok(()));
+        remember_dispatch(
+            &mut worker.seen,
+            &[DispatchKey::Movie(2)],
+            base + Duration::from_secs(30),
+            &Ok(()),
+        );
+        assert_eq!(worker.seen.len(), 2);
+
+        {
+            let mut next = std::pin::pin!(worker.next_event(&mut stop_rx));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            tokio::time::advance(WINDOW - Duration::from_secs(1)).await;
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+        assert_eq!(worker.seen.len(), 2);
+
+        {
+            let mut next = std::pin::pin!(worker.next_event(&mut stop_rx));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+        assert_eq!(worker.seen.len(), 1);
+        assert!(worker.seen.contains_key(&DispatchKey::Movie(2)));
+
+        {
+            let mut next = std::pin::pin!(worker.next_event(&mut stop_rx));
+            tokio::time::advance(Duration::from_secs(30)).await;
+            assert!(futures_util::poll!(&mut next).is_pending());
+        }
+        assert!(worker.seen.is_empty());
+        assert_eq!(worker.next_prune_deadline(), None);
+
+        let _ = stop_tx.send(true);
+        assert!(worker.next_event(&mut stop_rx).await.is_none());
     }
 }

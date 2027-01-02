@@ -3,7 +3,7 @@ use crate::{
     media_probe::{ProbeResult, media_source_for_probe},
     runtime::{JobRuntime, RuntimeConfigStore},
 };
-use emby_core::concurrency::{InflightClaimSet, KeyedAsyncLocks};
+use emby_core::concurrency::InflightClaimSet;
 use emby_db::models::MediaItemRow;
 use emby_media::probe::media_info_facts_are_complete;
 use serde_json::Value;
@@ -16,10 +16,11 @@ pub struct PlaybackProbes {
     data_dir: std::path::PathBuf,
     media_cache: emby_catalog::MediaReadCache,
     pending: Arc<InflightClaimSet<i64>>,
-    locks: Arc<KeyedAsyncLocks<i64>>,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
     jobs: JobRuntime,
     cloud: Option<Arc<emby_clouddrive::CloudDriveService>>,
+    streams: crate::streaming::StreamSlots,
+    direct_link: Option<Arc<emby_playback::direct_link::DirectLinkService>>,
 }
 impl crate::runtime::ServiceFactory {
     pub(crate) fn playback_probes(&self) -> PlaybackProbes {
@@ -29,14 +30,28 @@ impl crate::runtime::ServiceFactory {
             data_dir: self.config.data_dir.clone(),
             media_cache: self.media_cache.clone(),
             pending: Arc::new(InflightClaimSet::new()),
-            locks: Arc::new(KeyedAsyncLocks::default()),
             probe_semaphore: self.budget.probe_semaphore.clone(),
             jobs: self.jobs.clone(),
             cloud: self.indexing.cloud.clone(),
+            streams: self.session_cache.streams.clone(),
+            direct_link: None,
         }
     }
 }
 impl PlaybackProbes {
+    pub fn with_direct_link(
+        mut self,
+        direct_link: Arc<emby_playback::direct_link::DirectLinkService>,
+    ) -> Self {
+        self.direct_link = Some(direct_link);
+        self
+    }
+
+    fn effective_direct_link(&self) -> Option<Arc<emby_playback::direct_link::DirectLinkService>> {
+        self.direct_link
+            .clone()
+            .or_else(|| self.streams.direct_link())
+    }
     /// Enrich playback sources in their original order. A selected source
     /// limits the probe, but each sibling detail contains the full source list.
     pub async fn hydrate(
@@ -68,8 +83,7 @@ impl PlaybackProbes {
                 let mut hydrated = Vec::new();
                 for (index, probe) in pending {
                     let row = &versions[start + index];
-                    let item_lock = state.locks.lock_for(row.id);
-                    let _guard = item_lock.lock().await;
+                    let _guard = crate::media_probe::lock_item_probe(row.id).await;
                     match persist_probe_result(&state, row, &probe).await {
                         Ok(false) => {}
                         Ok(true) => hydrated.push(row.id),
@@ -329,8 +343,7 @@ async fn probe_media_info_on_demand(
     // an item.  Serialize probes for this item, then re-read after waiting so
     // followers reuse the first request's persisted result instead of opening
     // the same local file or remote STRM target again.
-    let item_lock = state.locks.lock_for(item_id);
-    let _item_guard = item_lock.lock().await;
+    let _item_guard = crate::media_probe::lock_item_probe(item_id).await;
 
     let Some(current) = emby_db::repo::items::get_by_id_projected(
         &state.db,
@@ -391,7 +404,7 @@ async fn probe_media_info_on_demand(
             library_id: current.library_id,
             is_local_strm,
             cloud: state.cloud.as_deref(),
-            direct_link: None,
+            direct_link: state.effective_direct_link().as_deref(),
         },
     )
     .await?

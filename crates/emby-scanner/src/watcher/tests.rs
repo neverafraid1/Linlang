@@ -1283,3 +1283,105 @@ async fn suppresses_self_written_mediainfo_sidecars_without_hiding_external_edit
     assert_eq!(delivered.path, dash_sidecar);
     assert!(matches!(delivered.kind, FsEventKind::Modified));
 }
+
+#[tokio::test]
+async fn raw_rx_suppresses_over_1000_self_written_sidecars_before_debounce_without_full_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let library_id = 42_i64;
+    let sidecar_count = 1_100_usize;
+
+    let (raw_tx, raw_rx) = mpsc::channel(4_096);
+    let (debounced_tx, mut debounced_rx) = mpsc::channel(16);
+
+    for idx in 0..sidecar_count {
+        let path = match idx % 3 {
+            0 => root.join(format!("movie-{idx}.nfo")),
+            1 => root.join(format!("movie-{idx}-poster.jpg")),
+            _ => root.join(format!("movie-{idx}.zh.srt")),
+        };
+        let payload = format!("linlang-sidecar-payload-{idx}");
+        crate::atomic_write_bytes(&path, payload.as_bytes(), "sidecar")
+            .await
+            .unwrap();
+
+        let temp_path = root.join(format!(".linlang-{idx:032x}.tmp"));
+        // Simulate CloudDrive2 push burst: temp staging write + atomic rename + modified echo.
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: temp_path.clone(),
+                kind: FsEventKind::Created,
+            })
+            .await
+            .unwrap();
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path: path.clone(),
+                kind: FsEventKind::Renamed { from: temp_path },
+            })
+            .await
+            .unwrap();
+        raw_tx
+            .send(FsEvent {
+                library_id: Some(library_id),
+                path,
+                kind: FsEventKind::Modified,
+            })
+            .await
+            .unwrap();
+    }
+    drop(raw_tx);
+
+    run_debounce_loop_until(
+        raw_rx,
+        closed_watcher_rx(),
+        debounced_tx,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        1_000,
+        std::future::pending(),
+    )
+    .await;
+
+    assert!(
+        debounced_rx.recv().await.is_none(),
+        "over 1,000 CD2 raw_rx self-write sidecar events must be dropped before DebounceState without triggering ManualRefresh"
+    );
+
+    // An immediate external edit on one of those sidecars via raw_rx must still be delivered.
+    let edited_nfo = root.join("movie-0.nfo");
+    tokio::fs::write(&edited_nfo, b"<movie><title>User Edited</title></movie>")
+        .await
+        .unwrap();
+    let (raw_tx2, raw_rx2) = mpsc::channel(4);
+    let (debounced_tx2, mut debounced_rx2) = mpsc::channel(4);
+    raw_tx2
+        .send(FsEvent {
+            library_id: Some(library_id),
+            path: edited_nfo.clone(),
+            kind: FsEventKind::Modified,
+        })
+        .await
+        .unwrap();
+    drop(raw_tx2);
+
+    run_debounce_loop_until(
+        raw_rx2,
+        closed_watcher_rx(),
+        debounced_tx2,
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        1_000,
+        std::future::pending(),
+    )
+    .await;
+    let delivered = debounced_rx2
+        .recv()
+        .await
+        .expect("external edit over raw_rx must not be suppressed");
+    assert_eq!(delivered.path, edited_nfo);
+    assert!(matches!(delivered.kind, FsEventKind::Modified));
+    assert!(debounced_rx2.recv().await.is_none());
+}

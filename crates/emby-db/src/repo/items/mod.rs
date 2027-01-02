@@ -26,7 +26,7 @@ pub mod archive {
         ArchiveWashCommitInput, ArchiveWashCommitOutcome, Arrival, IncumbentLookupQuery,
         IncumbentLookupResult, commit_archive_wash_tx, complete_arrival_job_in_tx,
         find_incumbents_for_entity_or_episode, insert_arrival_in_tx, is_path_referenced_elsewhere,
-        is_version_actively_playing,
+        is_version_actively_playing, stage_arrival_job_in_tx,
     };
 }
 

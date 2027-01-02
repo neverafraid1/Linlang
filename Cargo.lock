@@ -1190,6 +1190,8 @@ dependencies = [
  "dashmap",
  "dotenvy",
  "fast2s",
+ "futures-util",
+ "libc",
  "pinyin",
  "regex",
  "serde",

@@ -65,12 +65,32 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
     write_nfo_with_read(path, data, crate::nfo::read_xml(path)).await
 }
 
+/// Write or patch `path` using a [`crate::sidecar::SidecarPathLock`] already
+/// acquired by the caller (e.g. so database snapshot verification and disk
+/// publication share one atomic sidecar path ownership window).
+pub async fn write_nfo_with_held_lock(
+    lock: crate::sidecar::SidecarPathLock,
+    path: &Path,
+    data: &NfoWriteData,
+) -> ScannerResult<()> {
+    write_nfo_locked_with_read(lock, path, data, crate::nfo::read_xml(path)).await
+}
+
 async fn write_nfo_with_read(
     path: &Path,
     data: &NfoWriteData,
     read_existing: impl std::future::Future<Output = ScannerResult<String>>,
 ) -> ScannerResult<()> {
     let lock = crate::sidecar::lock_sidecar_path(path).await?;
+    write_nfo_locked_with_read(lock, path, data, read_existing).await
+}
+
+async fn write_nfo_locked_with_read(
+    lock: crate::sidecar::SidecarPathLock,
+    path: &Path,
+    data: &NfoWriteData,
+    read_existing: impl std::future::Future<Output = ScannerResult<String>>,
+) -> ScannerResult<()> {
     let existing = match read_existing.await {
         Ok(xml) => Some(xml),
         Err(ScannerError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,

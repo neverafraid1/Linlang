@@ -166,14 +166,24 @@ impl MigrationService {
     }
 }
 
+const MIGRATION_DB_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
+
+async fn sleep_retry_backoff(delay: Duration) {
+    tokio::time::sleep_until(tokio::time::Instant::now() + delay).await;
+}
+
 async fn retry_creation<F, Fut, T>(job_id: Uuid, mut create: F) -> emby_db::DbResult<T>
 where
     F: FnMut(Uuid) -> Fut,
     Fut: Future<Output = emby_db::DbResult<T>>,
 {
-    for _ in 0..2 {
+    for delay in MIGRATION_DB_RETRY_DELAYS {
         match create(job_id).await {
-            Err(error) if error.is_retryable_db_error() => tokio::task::yield_now().await,
+            Err(error) if error.is_retryable_db_error() => sleep_retry_backoff(delay).await,
             result => return result,
         }
     }
@@ -217,33 +227,40 @@ where
     R: FnMut() -> RF,
     RF: Future<Output = emby_db::DbResult<Option<bool>>>,
 {
-    for attempt in 1..=3 {
+    let max_attempts = MIGRATION_DB_RETRY_DELAYS.len() + 1;
+    for attempt in 0..max_attempts {
         let error = match write().await {
-            Ok(false) if attempt > 1 => {
+            Ok(false) if attempt > 0 => {
                 // An earlier committed write may have lost both its ACK and
                 // the first readback. Retry only the failed observation now.
-                for read in attempt..=3 {
+                for &delay in &MIGRATION_DB_RETRY_DELAYS[attempt - 1..] {
                     match reconcile().await {
-                        Err(error) if read < 3 && error.is_retryable_db_error() => continue,
+                        Err(error) if error.is_retryable_db_error() => {
+                            sleep_retry_backoff(delay).await;
+                        }
                         result => return result.map(|v| v == Some(true)),
                     }
                 }
-                unreachable!("last read returns")
+                return reconcile().await.map(|v| v == Some(true));
             }
             Ok(changed) => return Ok(changed),
             Err(error) if error.is_retryable_db_error() => error,
             Err(error) => return Err(error),
         };
+        let Some(&delay) = MIGRATION_DB_RETRY_DELAYS.get(attempt) else {
+            return match reconcile().await {
+                Ok(Some(committed)) => Ok(committed),
+                Ok(None) => Err(error),
+                Err(check) => Err(check),
+            };
+        };
         match reconcile().await {
             Ok(Some(committed)) => return Ok(committed),
             Ok(None) => {}
-            Err(check) if check.is_retryable_db_error() && attempt < 3 => {}
+            Err(check) if check.is_retryable_db_error() => {}
             Err(check) => return Err(check),
         }
-        if attempt == 3 {
-            return Err(error);
-        }
-        tokio::task::yield_now().await;
+        sleep_retry_backoff(delay).await;
     }
     unreachable!("final attempt always returns")
 }
@@ -312,6 +329,27 @@ where
     publish.await;
 }
 
+async fn settle_with_registration<I, P, PFut>(
+    invalidate: I,
+    cancellation: (ImportCancellation, emby_core::jobs::JobCancelGuard),
+    persist: P,
+) where
+    I: Future<Output = ()>,
+    P: FnOnce(Option<CancelReason>) -> PFut,
+    PFut: Future<Output = ()>,
+{
+    settle_in_order(invalidate, async move {
+        // Lock the cancellation verdict after cache invalidation, while keeping
+        // `registration` alive until terminal DB writes finish so concurrent
+        // `cancel_import_job` never falls through to an unserialized DB write.
+        let (receiver, registration) = cancellation;
+        let reason = *receiver.borrow();
+        persist(reason).await;
+        drop(registration);
+    })
+    .await;
+}
+
 /// Authoritative terminal settlement owned by the migration supervisor (while
 /// holding the exclusive migration permit). Always invalidates visible library
 /// and resource-kind caches BEFORE persisting terminal DB state or broadcasting
@@ -323,17 +361,13 @@ pub(super) async fn settle_import_job(
     outcome: WorkerOutcome,
     cancellation: (ImportCancellation, emby_core::jobs::JobCancelGuard),
 ) {
-    settle_in_order(
+    settle_with_registration(
         async {
             state.invalidate_all_visible_library_ids().await;
             state.media_cache.clear_media_resource_kinds();
         },
-        async {
-            // Stop accepting live-worker cancellation after invalidation.
-            // A request already acknowledged by the registry still wins.
-            let (receiver, registration) = cancellation;
-            drop(registration);
-            let reason = *receiver.borrow();
+        cancellation,
+        |reason| async move {
             let mut progress = match outcome {
                 WorkerOutcome::Terminal(progress) => *progress,
                 WorkerOutcome::Fatal(failure) if reason.is_none() => {
@@ -625,11 +659,17 @@ impl ProgressReporter<'_> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn creation_retries_the_same_uuid_only_for_transient_errors() {
         use std::future::ready;
         let id = Uuid::new_v4();
-        for (code, attempts) in [("40003", 2), ("08006", 2), ("23505", 1), ("08P01", 1)] {
+        for (code, attempts, expected_backoff) in [
+            ("40003", 2, Duration::from_millis(150)),
+            ("08006", 2, Duration::from_millis(150)),
+            ("23505", 1, Duration::ZERO),
+            ("08P01", 1, Duration::ZERO),
+        ] {
+            let start = tokio::time::Instant::now();
             let mut ids = Vec::new();
             let result = retry_creation(id, |observed| {
                 ids.push(observed);
@@ -642,7 +682,9 @@ mod tests {
             .await;
             assert_eq!(ids, vec![id; attempts]);
             assert_eq!(result.ok(), (attempts == 2).then_some(id));
+            assert_eq!(tokio::time::Instant::now() - start, expected_backoff);
         }
+        let start = tokio::time::Instant::now();
         let mut calls = 0;
         let exhausted = retry_creation(id, |_| {
             calls += 1;
@@ -650,7 +692,11 @@ mod tests {
         })
         .await;
         assert!(exhausted.is_err());
-        assert_eq!(calls, 3);
+        assert_eq!(calls, 4);
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(1550)
+        );
     }
 
     #[tokio::test]
@@ -720,9 +766,10 @@ mod tests {
         assert!(progress.due_for_report(Some(&(now, progress.phase.clone())), now));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn terminal_retry_distinguishes_unknown_commit_conflict_and_permanent_errors() {
         use std::future::ready;
+        let start = tokio::time::Instant::now();
         let mut writes = 0;
         let mut reads = 0;
         let recovered = terminal_transition(
@@ -736,7 +783,7 @@ mod tests {
             },
             || {
                 reads += 1;
-                ready(if reads == 1 {
+                ready(if reads <= 2 {
                     Err(emby_db::DbError::test_sqlstate("08006"))
                 } else {
                     Ok(Some(true))
@@ -745,14 +792,19 @@ mod tests {
         )
         .await;
         assert!(matches!(recovered, Ok(true)));
-        assert_eq!((writes, reads), (2, 2));
-        for (code, observed, writes, success) in [
-            ("40003", Some(true), 1, true),
-            ("08006", Some(false), 1, false),
-            ("40001", None, 3, false),
-            ("23505", None, 1, false),
-            ("57014", None, 1, false),
+        assert_eq!((writes, reads), (2, 3));
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(300)
+        );
+        for (code, observed, writes, success, expected_backoff) in [
+            ("40003", Some(true), 1, true, Duration::ZERO),
+            ("08006", Some(false), 1, false, Duration::ZERO),
+            ("40001", None, 4, false, Duration::from_millis(1550)),
+            ("23505", None, 1, false, Duration::ZERO),
+            ("57014", None, 1, false, Duration::ZERO),
         ] {
+            let t0 = tokio::time::Instant::now();
             let mut count = 0;
             let result = terminal_transition(
                 || {
@@ -765,6 +817,7 @@ mod tests {
             assert_eq!(count, writes);
             assert_eq!(result.is_ok(), observed.is_some());
             assert_eq!(result.is_ok_and(|ok| ok), success);
+            assert_eq!(tokio::time::Instant::now() - t0, expected_backoff);
         }
     }
 
@@ -818,6 +871,38 @@ mod tests {
                 "unexpected settlement order for {label}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settle_retains_cancellation_registration_until_terminal_db_write_completes()
+    -> anyhow::Result<()> {
+        let state = crate::runtime::tests::test_state().migration_service(Default::default());
+        let job_id = Uuid::new_v4();
+        let key = format!("import:{job_id}");
+        let cancellation = state.jobs.register_job_cancellation(key.clone());
+
+        let (persist_started_tx, persist_started_rx) = tokio::sync::oneshot::channel();
+        let (release_persist_tx, release_persist_rx) = tokio::sync::oneshot::channel();
+        let (locked_reason_tx, locked_reason_rx) = tokio::sync::oneshot::channel();
+
+        let settle_task = tokio::spawn(async move {
+            settle_with_registration(async {}, cancellation, |reason| async move {
+                let _ = locked_reason_tx.send(reason);
+                let _ = persist_started_tx.send(());
+                let _ = release_persist_rx.await;
+            })
+            .await;
+        });
+
+        persist_started_rx.await?;
+        assert_eq!(locked_reason_rx.await?, None);
+        // While terminal persistence is in flight, registration MUST still be alive
+        // so `cancel_job` intercepts instead of falling through to `mark_cancelled`.
+        assert!(state.jobs.cancel_job(&key, CancelReason::UserRequested));
+        let _ = release_persist_tx.send(());
+        settle_task.await?;
+        assert!(!state.jobs.cancel_job(&key, CancelReason::UserRequested));
         Ok(())
     }
 }

@@ -18,10 +18,17 @@ use serde_json::Value;
 pub use sidecar::*;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+
+static PROBE_ITEM_LOCKS: LazyLock<emby_core::concurrency::KeyedAsyncLocks<i64>> =
+    LazyLock::new(emby_core::concurrency::KeyedAsyncLocks::default);
+
+pub(crate) async fn lock_item_probe(item_id: i64) -> OwnedMutexGuard<()> {
+    PROBE_ITEM_LOCKS.lock_owned(item_id).await
+}
 /// Extracted media information from a probe operation.
 #[derive(Debug, Clone)]
 pub struct ProbeResult {

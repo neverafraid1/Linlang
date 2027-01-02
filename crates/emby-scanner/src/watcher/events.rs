@@ -8,11 +8,13 @@ use notify::{
     event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 
-/// Pure in-memory check (zero syscalls) on the native `notify` callback thread.
-fn is_self_write_candidate(path: &Path, kind: &FsEventKind) -> bool {
+/// Pure in-memory check (zero syscalls) on the native `notify` callback thread
+/// and on raw external push channels before debounce insertion.
+pub(super) fn is_self_write_candidate(path: &Path, kind: &FsEventKind) -> bool {
     matches!(kind, FsEventKind::Created | FsEventKind::Modified)
         && (crate::formats::is_nfo_file(path)
             || crate::formats::is_image_file(path)
+            || crate::formats::is_subtitle_file(path)
             || crate::formats::is_mediainfo_sidecar_file(path))
         && crate::has_recent_linlang_self_write_candidate(path)
 }

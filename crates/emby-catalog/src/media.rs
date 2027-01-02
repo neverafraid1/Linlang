@@ -7,6 +7,7 @@ use crate::detail::SharedDetail;
 use bytes::Bytes;
 use dashmap::DashMap;
 use emby_core::{
+    concurrency::lock_unpoisoned,
     config::{
         DEFAULT_ITEM_DETAIL_CACHE_LIMIT, DEFAULT_MEDIA_CACHE_BYTES, DEFAULT_MEDIA_ENTRY_BYTES,
         MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT,
@@ -76,6 +77,8 @@ pub struct MediaReadCache {
     /// Cleared on deleted/bulk removals; callers still enforce existence and
     /// authorization on the resolved resource.
     media_resource_kinds: Arc<DashMap<i64, MediaResourceKind>>,
+    resource_kind_epoch: Arc<AtomicU64>,
+    resource_kind_publication: Arc<std::sync::Mutex<()>>,
 
     /// Bounded in-process cache for typed shared catalog details, TV folders,
     /// and short-lived per-user encoded detail/episode responses.
@@ -104,6 +107,8 @@ impl MediaReadCache {
             max_bytes: DEFAULT_MEDIA_CACHE_BYTES,
             max_entry_bytes: DEFAULT_MEDIA_ENTRY_BYTES,
             media_resource_kinds: Arc::new(DashMap::new()),
+            resource_kind_epoch: Arc::new(AtomicU64::new(0)),
+            resource_kind_publication: Arc::new(std::sync::Mutex::new(())),
             item_detail_local_cache: Arc::default(),
             media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
             catalog_media_cache_epoch: Arc::new(AtomicU64::new(0)),
@@ -121,7 +126,7 @@ impl MediaReadCache {
     }
 
     pub fn clear_local(&self) {
-        self.media_resource_kinds.clear();
+        self.clear_media_resource_kinds();
         self.clear_local_media_read_cache();
     }
 }
@@ -724,8 +729,12 @@ impl MediaReadCache {
         {
             return;
         }
-        for &id in deleted_version_ids {
-            self.media_resource_kinds.remove(&id);
+        {
+            let _guard = lock_unpoisoned(&self.resource_kind_publication);
+            self.resource_kind_epoch.fetch_add(1, Ordering::AcqRel);
+            for &id in deleted_version_ids {
+                self.media_resource_kinds.remove(&id);
+            }
         }
         let mut cache = self.local_item_cache_mut();
         self.advance_media_read_cache_epoch();
@@ -758,11 +767,15 @@ impl MediaReadCache {
         }
     }
 
+    pub fn snapshot_resource_kind_epoch(&self) -> u64 {
+        self.resource_kind_epoch.load(Ordering::Acquire)
+    }
+
     pub fn cached_media_resource_kind(&self, id: i64) -> Option<MediaResourceKind> {
         self.media_resource_kinds.get(&id).map(|kind| *kind)
     }
 
-    pub fn cache_media_resource_kind(&self, id: i64, kind: MediaResourceKind) {
+    fn insert_media_resource_kind_locked(&self, id: i64, kind: MediaResourceKind) {
         if !self.media_resource_kinds.contains_key(&id)
             && self.media_resource_kinds.len() >= LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT
         {
@@ -771,12 +784,35 @@ impl MediaReadCache {
         self.media_resource_kinds.insert(id, kind);
     }
 
+    pub fn cache_media_resource_kind_if_current(
+        &self,
+        id: i64,
+        kind: MediaResourceKind,
+        expected_epoch: u64,
+    ) {
+        let _guard = lock_unpoisoned(&self.resource_kind_publication);
+        if self.resource_kind_epoch.load(Ordering::Acquire) == expected_epoch {
+            self.insert_media_resource_kind_locked(id, kind);
+        }
+    }
+
+    pub fn cache_media_resource_kind(&self, id: i64, kind: MediaResourceKind) {
+        let _guard = lock_unpoisoned(&self.resource_kind_publication);
+        self.insert_media_resource_kind_locked(id, kind);
+    }
+
     pub fn clear_media_resource_kinds(&self) {
+        let _guard = lock_unpoisoned(&self.resource_kind_publication);
+        self.resource_kind_epoch.fetch_add(1, Ordering::AcqRel);
         self.media_resource_kinds.clear();
     }
 
     pub fn invalidate_media_resource_kind(&self, id: i64) {
-        self.media_resource_kinds.remove(&id);
+        {
+            let _guard = lock_unpoisoned(&self.resource_kind_publication);
+            self.resource_kind_epoch.fetch_add(1, Ordering::AcqRel);
+            self.media_resource_kinds.remove(&id);
+        }
         let mut cache = self.local_item_cache_mut();
         self.advance_media_read_cache_epoch();
         self.advance_catalog_media_cache_epoch();
@@ -1347,5 +1383,89 @@ mod tests {
         });
         assert!(estimate_json_value_bytes(&small) >= 15);
         assert!(estimate_json_value_bytes(&large) > estimate_json_value_bytes(&small) + 40);
+    }
+
+    #[tokio::test]
+    async fn resource_kind_epoch_rejects_stale_concurrent_backfill_after_delete_or_invalidation() {
+        let state = MediaReadCache::new();
+        let reader = state.clone();
+        let deleted_id = 4242_i64;
+        let surviving_id = 9999_i64;
+
+        state.cache_media_resource_kind(deleted_id, MediaResourceKind::MediaVersion);
+        state.cache_media_resource_kind(surviving_id, MediaResourceKind::Library);
+
+        // Concurrent reader snapshots E0 before deletion invalidates `deleted_id` -> E1.
+        let snapshot_ready = Arc::new(tokio::sync::Barrier::new(2));
+        let invalidation_done = Arc::new(tokio::sync::Barrier::new(2));
+        let ready_for_reader = Arc::clone(&snapshot_ready);
+        let done_for_reader = Arc::clone(&invalidation_done);
+        let reader_task = tokio::spawn(async move {
+            let e0 = reader.snapshot_resource_kind_epoch();
+            ready_for_reader.wait().await;
+            done_for_reader.wait().await;
+            reader.cache_media_resource_kind_if_current(
+                deleted_id,
+                MediaResourceKind::MediaVersion,
+                e0,
+            );
+            e0
+        });
+
+        snapshot_ready.wait().await;
+        let before = state.snapshot_resource_kind_epoch();
+        state.invalidate_deleted_media(&[deleted_id], &[100], &[]);
+        let e1 = state.snapshot_resource_kind_epoch();
+        assert_eq!(e1, before + 1);
+        invalidation_done.wait().await;
+
+        let e0 = reader_task.await.expect("stale reader task completed");
+        assert_eq!(e0, before);
+        assert!(
+            state.cached_media_resource_kind(deleted_id).is_none(),
+            "stale reader holding E0 must never resurrect deleted ID after epoch advanced to E1"
+        );
+        assert_eq!(
+            state.cached_media_resource_kind(surviving_id),
+            Some(MediaResourceKind::Library)
+        );
+
+        // Fresh reader at E1 succeeds; subsequent single-ID, bulk, and local clears
+        // each bump the epoch and reject stale backfills.
+        state.cache_media_resource_kind_if_current(5001, MediaResourceKind::Person, e1);
+        assert_eq!(
+            state.cached_media_resource_kind(5001),
+            Some(MediaResourceKind::Person)
+        );
+
+        let e_before_single = state.snapshot_resource_kind_epoch();
+        state.invalidate_media_resource_kind(5001);
+        assert_eq!(state.snapshot_resource_kind_epoch(), e_before_single + 1);
+        state.cache_media_resource_kind_if_current(
+            5001,
+            MediaResourceKind::Person,
+            e_before_single,
+        );
+        assert!(state.cached_media_resource_kind(5001).is_none());
+
+        let e_before_clear = state.snapshot_resource_kind_epoch();
+        state.clear_media_resource_kinds();
+        assert_eq!(state.snapshot_resource_kind_epoch(), e_before_clear + 1);
+        state.cache_media_resource_kind_if_current(
+            surviving_id,
+            MediaResourceKind::Library,
+            e_before_clear,
+        );
+        assert!(state.cached_media_resource_kind(surviving_id).is_none());
+
+        let e_before_local = state.snapshot_resource_kind_epoch();
+        state.clear_local();
+        assert_eq!(state.snapshot_resource_kind_epoch(), e_before_local + 1);
+        state.cache_media_resource_kind_if_current(
+            surviving_id,
+            MediaResourceKind::Library,
+            e_before_local,
+        );
+        assert!(state.cached_media_resource_kind(surviving_id).is_none());
     }
 }

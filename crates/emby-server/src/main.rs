@@ -349,6 +349,7 @@ async fn load_runtime_config(
     settings_loaded: bool,
 ) {
     let mut rt = config.write().await;
+    config.bump_generation();
     if !settings_loaded {
         rt.suspend_network_services();
         rt.delete_settings_ready = false;
@@ -924,7 +925,9 @@ async fn main() -> ExitCode {
         task_service.clone(),
         task_wiring.commands,
         Arc::new(scan_handle),
-        Arc::new(app_state.background_jobs()),
+        Arc::new(emby_app::tasks::RunScopedBackgroundJobs(
+            app_state.background_jobs(),
+        )),
         Arc::clone(&scrobble_state),
         task_shutdown_rx.clone(),
     );
@@ -1032,6 +1035,20 @@ async fn main() -> ExitCode {
     );
 
     flush_handles.push(("session_maintenance", sessions));
+    let flushable = Arc::new(tokio::sync::Mutex::new(Some(FlushableRuntime {
+        scheduler,
+        supervisor,
+        worker_shutdown_tx,
+        flush_handles,
+    })));
+    install_restore_quiesce_hooks_for_server(
+        &admission,
+        &task_service,
+        &task_shutdown_tx,
+        &app_state.session_cache,
+        &transcode_manager,
+        &flushable,
+    );
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
     let services = wiring.finish();
     let backups = services.backups.clone();
@@ -1100,16 +1117,22 @@ async fn main() -> ExitCode {
     backups.wait_for_restore().await;
     let backups_clean = backups.drain_operations().await;
     admission.drain_leases().await;
-    drain_jobs_and_flush_workers(
-        &app_state.jobs,
-        &task_service,
-        scheduler,
-        supervisor,
-        worker_shutdown_tx,
-        flush_handles,
-        started,
-    )
-    .await;
+    if let Some(rt) = flushable.lock().await.take() {
+        drain_jobs_and_flush_workers(
+            &app_state.jobs,
+            &task_service,
+            rt.scheduler,
+            rt.supervisor,
+            rt.worker_shutdown_tx,
+            rt.flush_handles,
+            started,
+        )
+        .await;
+    } else {
+        let remaining = (started + ACTIVE_JOB_SHUTDOWN_TIMEOUT)
+            .saturating_duration_since(tokio::time::Instant::now());
+        let _ = app_state.jobs.wait_for_active_jobs(remaining).await;
+    }
 
     // Final sweep after the HTTP listener and background jobs have stopped,
     // ensuring no FFmpeg child survives across `System/Restart` `exec()`.
@@ -1229,6 +1252,110 @@ async fn drain_jobs_and_flush_workers(
         },
     )
     .await;
+}
+
+struct FlushableRuntime {
+    scheduler: tokio::task::JoinHandle<()>,
+    supervisor: tokio::task::JoinHandle<()>,
+    worker_shutdown_tx: watch::Sender<bool>,
+    flush_handles: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+}
+
+fn install_restore_quiesce_hooks_for_server(
+    admission: &Arc<emby_app::runtime::MaintenanceAdmission>,
+    task_service: &emby_app::tasks::TaskService,
+    task_shutdown_tx: &watch::Sender<bool>,
+    session_cache: &emby_app::runtime::SessionRegistry,
+    transcode_manager: &Arc<TranscodeManager>,
+    flushable: &Arc<tokio::sync::Mutex<Option<FlushableRuntime>>>,
+) {
+    let pre_tasks = task_service.clone();
+    let pre_task_shutdown = task_shutdown_tx.clone();
+    let pre_sessions = session_cache.clone();
+    let pre_transcodes = Arc::clone(transcode_manager);
+
+    let post_tasks = task_service.clone();
+    let post_transcodes = Arc::clone(transcode_manager);
+    let post_flushable = Arc::clone(flushable);
+
+    admission.install_restore_quiesce_hooks(
+        move || async move {
+            begin_server_shutdown(
+                &pre_tasks,
+                &pre_task_shutdown,
+                async {},
+                pre_transcodes.shutdown_all(),
+                async {
+                    let remaining = pre_sessions
+                        .shutdown_websockets(WS_SHUTDOWN_DRAIN_TIMEOUT)
+                        .await;
+                    if remaining > 0 {
+                        warn!(
+                            remaining,
+                            timeout_secs = WS_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                            "Timed out waiting for active WebSocket connections to drain before restore"
+                        );
+                    }
+                },
+            )
+            .await;
+            true
+        },
+        move || async move {
+            flush_runtime_before_restore(&post_tasks, &post_transcodes, &post_flushable).await
+        },
+    );
+}
+
+async fn flush_runtime_before_restore(
+    tasks: &emby_app::tasks::TaskService,
+    transcode_manager: &Arc<TranscodeManager>,
+    flushable: &tokio::sync::Mutex<Option<FlushableRuntime>>,
+) -> bool {
+    let Some(rt) = flushable.lock().await.take() else {
+        return transcode_manager.shutdown_all().await.is_clean();
+    };
+    let diagnostic_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    tokio::join!(
+        stop_task_producer("scheduler", rt.scheduler, diagnostic_deadline),
+        stop_task_producer("supervisor", rt.supervisor, diagnostic_deadline),
+    );
+    TaskSupervisor::settle_queued(tasks);
+
+    let _ = rt.worker_shutdown_tx.send(true);
+    let mut workers_clean = true;
+    let join_all = futures_util::future::join_all(
+        rt.flush_handles
+            .into_iter()
+            .map(|(worker, handle)| async move { (worker, handle.await) }),
+    );
+    tokio::pin!(join_all);
+    let mut diagnostics = tokio::time::interval_at(diagnostic_deadline, Duration::from_secs(30));
+    diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let outcomes = loop {
+        tokio::select! {
+            outcomes = &mut join_all => break outcomes,
+            _ = diagnostics.tick() => {
+                warn!("Waiting for background batch writers to flush before closing database pool for restore");
+            }
+        }
+    };
+    for (worker, outcome) in outcomes {
+        if let Err(error) = outcome {
+            workers_clean = false;
+            warn!(worker, %error, "Background worker failed during pre-restore flush");
+        }
+    }
+    let transcode_report = transcode_manager.shutdown_all().await;
+    if !transcode_report.is_clean() {
+        warn!(
+            remaining_processes = transcode_report.remaining_processes,
+            remaining_launches = transcode_report.remaining_launches,
+            "Transcode shutdown did not drain cleanly before restore"
+        );
+        workers_clean = false;
+    }
+    workers_clean
 }
 
 struct ShutdownBudgets {

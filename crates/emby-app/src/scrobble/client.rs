@@ -233,6 +233,46 @@ impl reqwest::dns::Resolve for ProviderDns {
     }
 }
 
+struct CombinedCancelGuard {
+    rx: watch::Receiver<bool>,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for CombinedCancelGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.forwarder.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn combine_cancel_receivers(
+    primary: Option<&watch::Receiver<bool>>,
+    secondary: Option<&watch::Receiver<bool>>,
+) -> Option<CombinedCancelGuard> {
+    match (primary.cloned(), secondary.cloned()) {
+        (None, None) => None,
+        (Some(rx), None) | (None, Some(rx)) => Some(CombinedCancelGuard {
+            rx,
+            forwarder: None,
+        }),
+        (Some(mut a), Some(mut b)) => {
+            let initial = is_cancelled(Some(&a)) || is_cancelled(Some(&b));
+            let (tx, rx) = watch::channel(initial);
+            let forwarder = (!initial).then(|| {
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = emby_core::concurrency::wait_for_shutdown(&mut a) => {}
+                        _ = emby_core::concurrency::wait_for_shutdown(&mut b) => {}
+                    }
+                    tx.send_replace(true);
+                })
+            });
+            Some(CombinedCancelGuard { rx, forwarder })
+        }
+    }
+}
+
 pub async fn sleep_cancellable(
     duration: Duration,
     cancel_rx: Option<&mut watch::Receiver<bool>>,
@@ -420,7 +460,9 @@ pub(crate) struct ScrobbleRequestContext<'a> {
     pub(super) provider: ScrobbleProvider,
     pub(super) expected_binding_version: i64,
     pub(super) rate_wait_budget: Duration,
+    pub(super) retry_on_rate_limit: bool,
     pub(super) delivery_stop: Option<&'a watch::Receiver<bool>>,
+    pub(super) delivery_superseded: Option<&'a watch::Receiver<bool>>,
 }
 
 enum AccountBindingSource<'a> {
@@ -430,6 +472,7 @@ enum AccountBindingSource<'a> {
         user_id: Uuid,
         provider: ScrobbleProvider,
         rate_wait_budget: Duration,
+        retry_on_rate_limit: bool,
         load: &'a (dyn Fn() -> Result<RequestCredentials, ScrobbleClientError> + Send + Sync),
     },
 }
@@ -458,6 +501,17 @@ impl<'a> AccountBindingSource<'a> {
             Self::Mock {
                 rate_wait_budget, ..
             } => *rate_wait_budget,
+        }
+    }
+
+    fn retry_on_rate_limit(&self) -> bool {
+        match self {
+            Self::Db(ctx) => ctx.retry_on_rate_limit,
+            #[cfg(test)]
+            Self::Mock {
+                retry_on_rate_limit,
+                ..
+            } => *retry_on_rate_limit,
         }
     }
 
@@ -744,8 +798,11 @@ impl ScrobbleClient {
         if_none_match: Option<&str>,
         cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), ScrobbleClientError> {
-        let mut delivery_stop = ctx.delivery_stop.cloned();
-        let cancel_rx = cancel_rx.or(delivery_stop.as_mut());
+        let mut combined = combine_cancel_receivers(
+            cancel_rx.as_deref().or(ctx.delivery_stop),
+            ctx.delivery_superseded,
+        );
+        let cancel_rx = combined.as_mut().map(|guard| &mut guard.rx);
         let client = self.http_client(ctx.state).await?;
         self.authorized_request_with_source(
             &client,
@@ -773,6 +830,7 @@ impl ScrobbleClient {
         let user_id = binding.user_id();
         let provider = binding.provider();
         let rate_wait_budget = binding.rate_wait_budget();
+        let allow_rate_limit_retry = binding.retry_on_rate_limit();
         let is_write = method != Method::GET;
         let client_id = self.require_client_id(provider)?;
         let url = format!("{}{}", self.api_base_url(provider), path_and_query);
@@ -780,13 +838,12 @@ impl ScrobbleClient {
         let mut transient_retries = 0usize;
         let mut rate_limit_retries = 0usize;
         let mut refreshed_for_expiry = false;
+        let wait_deadline = Instant::now() + rate_wait_budget;
 
         loop {
             if is_cancelled(cancel_rx.as_deref()) {
                 return Err(ScrobbleClientError::Cancelled);
             }
-
-            let wait_deadline = Instant::now() + rate_wait_budget;
 
             // Never retain credentials across a concurrency or rate-limit wait.
             // Release the HTTP slot before waiting for an account refresh.
@@ -813,6 +870,13 @@ impl ScrobbleClient {
                     user_id,
                     account.remote_username.as_deref(),
                 );
+                if is_write
+                    && !allow_rate_limit_retry
+                    && let Some(retry_after) =
+                        self.rate_limiter.active_cooldown_remaining(&key).await
+                {
+                    return Err(ScrobbleClientError::RateLimited { retry_after });
+                }
                 let wait = if is_write {
                     self.rate_limiter
                         .try_reserve_write_now(&key, wait_deadline)
@@ -887,7 +951,10 @@ impl ScrobbleClient {
                 self.rate_limiter
                     .record_retry_after(&rate_key, retry_after)
                     .await;
-                if rate_limit_retries < 2 && retry_after <= rate_wait_budget {
+                if allow_rate_limit_retry
+                    && rate_limit_retries < 2
+                    && Instant::now() + retry_after <= wait_deadline
+                {
                     rate_limit_retries += 1;
                     continue;
                 }
@@ -1479,6 +1546,7 @@ mod tests {
             user_id: Uuid::new_v4(),
             provider: ScrobbleProvider::Trakt,
             rate_wait_budget: Duration::from_secs(1),
+            retry_on_rate_limit: true,
             load: &load,
         };
         let http = reqwest::Client::new();
@@ -1629,6 +1697,7 @@ mod tests {
                     user_id: user_a,
                     provider: ScrobbleProvider::Trakt,
                     rate_wait_budget: Duration::from_secs(5),
+                    retry_on_rate_limit: true,
                     load: &load_stale,
                 },
                 Method::POST,
@@ -1672,6 +1741,7 @@ mod tests {
                     user_id: user_b,
                     provider: ScrobbleProvider::Trakt,
                     rate_wait_budget: Duration::from_secs(5),
+                    retry_on_rate_limit: true,
                     load: &load_disconnected,
                 },
                 Method::POST,
@@ -1699,6 +1769,7 @@ mod tests {
             user_id: user_b,
             provider: ScrobbleProvider::Trakt,
             rate_wait_budget: Duration::from_secs(5),
+            retry_on_rate_limit: true,
             load: &unchanged,
         };
         let post = client
@@ -1768,5 +1839,119 @@ mod tests {
             r#"{"error":"validation_failed"}"#
         ));
         assert!(!super::is_progress_too_low_response("not json"));
+    }
+
+    #[tokio::test]
+    async fn fixed_wait_deadline_prevents_multi_429_budget_inflation_and_progress_skips_429_sleep()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let response = concat!(
+                    "HTTP/1.1 429 Too Many Requests\r\n",
+                    "Retry-After: 1\r\n",
+                    "Content-Type: application/json\r\n",
+                    "Content-Length: 22\r\n",
+                    "Connection: close\r\n\r\n",
+                    "{\"error\":\"rate_limit\"}",
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mut overrides = ScrobbleRuntimeOverrides::default();
+        overrides.endpoints.insert(
+            ScrobbleProvider::Trakt,
+            crate::scrobble::provider::ScrobbleEndpointOverride {
+                api_base_url: format!("http://{addr}"),
+                auth_base_url: format!("http://{addr}"),
+                client_id: Some("test-client-id".into()),
+            },
+        );
+        overrides.write_spacing = Some(Duration::from_millis(5));
+        let client = ScrobbleClient::new(overrides);
+        let http = reqwest::Client::new();
+        let make_account = || {
+            Ok(RequestCredentials {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                token_expires_at: Utc::now() + ChronoDuration::hours(1),
+                enabled: true,
+                binding_version: 1,
+                remote_username: None,
+            })
+        };
+
+        // 1. Progress keepalive (`retry_on_rate_limit = false`) returns RateLimited immediately
+        //    on the first 429 without sleeping for Retry-After.
+        let started = std::time::Instant::now();
+        let progress_res = client
+            .authorized_request_with_source(
+                &http,
+                AccountBindingSource::Mock {
+                    user_id: Uuid::new_v4(),
+                    provider: ScrobbleProvider::Trakt,
+                    rate_wait_budget: Duration::from_secs(10),
+                    retry_on_rate_limit: false,
+                    load: &make_account,
+                },
+                Method::POST,
+                "/scrobble/start",
+                Some(&json!({"progress": 50.0})),
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            progress_res,
+            Err(ScrobbleClientError::RateLimited { retry_after }) if retry_after == Duration::from_secs(1)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Fixed outer `wait_deadline`: with a 1500ms total budget and 1000ms Retry-After,
+        //    the first 429 retries once (~1000ms), and the second 429 sees `now + 1s > wait_deadline`
+        //    and fails fast without sleeping a second second!
+        hits.store(0, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let bounded_res = client
+            .authorized_request_with_source(
+                &http,
+                AccountBindingSource::Mock {
+                    user_id: Uuid::new_v4(),
+                    provider: ScrobbleProvider::Trakt,
+                    rate_wait_budget: Duration::from_millis(1500),
+                    retry_on_rate_limit: true,
+                    load: &make_account,
+                },
+                Method::POST,
+                "/scrobble/start",
+                Some(&json!({"progress": 0.0})),
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            bounded_res,
+            Err(ScrobbleClientError::RateLimited { .. })
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() < Duration::from_millis(1900));
+
+        server.abort();
+        Ok(())
     }
 }

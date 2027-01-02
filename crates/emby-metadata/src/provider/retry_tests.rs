@@ -317,30 +317,34 @@ async fn cancellation_aborts_429_wait_and_preserves_shared_cooldown() {
         ..Default::default()
     };
     let job = bundle.clone().with_cancellation(rx);
-    let task = tokio::spawn(async move {
-        let provider = job
-            .available()
-            .next()
-            .unwrap()
-            .tmdb_collection_provider()
-            .unwrap();
-        provider.get_collection_metadata("1", None).await
-    });
-    assert_eq!(server.finish().await.len(), 1);
+    let provider = job
+        .available()
+        .next()
+        .unwrap()
+        .tmdb_collection_provider()
+        .unwrap();
     let sibling = bundle.tmdb.unwrap();
     assert!(sibling.http.cancel_rx.is_none());
-    // Wait until the client records the shared 429 cooldown before cancelling.
-    timeout(TIMEOUT, async {
-        while sibling.http.rate_limiter.cooldown_remaining().is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
+
+    let mut req_fut = std::pin::pin!(provider.get_collection_metadata("1", None));
+    // Wake solely on socket readiness until the client records the shared 429 cooldown.
+    timeout(
+        TIMEOUT,
+        std::future::poll_fn(|cx| {
+            assert!(req_fut.as_mut().poll(cx).is_pending());
+            if sibling.http.rate_limiter.cooldown_remaining().is_some() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
     .await
     .unwrap();
+    assert_eq!(server.finish().await.len(), 1);
     tx.send(true).unwrap();
-    let error = timeout(Duration::from_millis(100), task)
+    let error = timeout(Duration::from_millis(100), req_fut)
         .await
-        .unwrap()
         .unwrap()
         .unwrap_err();
     assert!(error.is_cancelled());

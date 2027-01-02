@@ -60,6 +60,7 @@ pub(super) async fn run_library_watcher_loop(
             &watcher_shutdown_rx,
         );
         let desired = desired_library_watches(&watcher_state, &libraries, initial_reconciliation);
+        let was_empty = reconcile_state.registered.is_empty();
         let interrupt = reconcile_watchers_with_backend(
             &desired,
             &mut reconcile_state,
@@ -77,6 +78,9 @@ pub(super) async fn run_library_watcher_loop(
             },
         )
         .await;
+        if was_empty && !reconcile_state.registered.is_empty() {
+            verification.reset();
+        }
         initial_reconciliation = false;
         reset_degraded = interrupt == ReconcileInterrupt::Reload;
         match interrupt {
@@ -137,7 +141,9 @@ async fn wait_for_root_maintenance<B: WatchRootBackend>(
                 }
             }, if deadline.is_some() => return,
             _ = signal.notified() => backend.take_invalidated_roots(),
-            _ = verification.tick() => backend.verify_root_identities(MOUNT_PROBE_TIMEOUT).await,
+            _ = verification.tick(), if !state.registered.is_empty() => {
+                backend.verify_root_identities(MOUNT_PROBE_TIMEOUT).await
+            }
         };
         // Healthy verification ticks and coalesced notifications require no DB reads.
         if !lost.is_empty() {

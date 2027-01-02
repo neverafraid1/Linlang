@@ -155,6 +155,7 @@ pub struct ScrobbleRuntimeOverrides {
     pub write_spacing: Option<Duration>,
     pub device_code_spacing: Option<Duration>,
     pub library_sync_debounce: Option<Duration>,
+    pub post_scrape_sync_tx: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 impl ScrobbleRuntimeOverrides {

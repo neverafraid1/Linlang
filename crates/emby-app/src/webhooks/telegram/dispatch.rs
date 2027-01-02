@@ -37,7 +37,7 @@ use super::format::{
     prepare_single_episode_card_with_spec, prepare_wash_card, render_bulk_digest,
     render_generic_event, render_test_card,
 };
-use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg_with_abort};
+use super::media::{TelegramPhotoTarget, load_telegram_photo_jpeg_with_maintenance};
 use super::rate_limit::{ChatThrottle, reserve_chat_for_test};
 use super::transport::{
     TELEGRAM_JSON_API_TIMEOUT, TelegramApiAction, TelegramSendOutcome, execute_telegram_action,
@@ -46,7 +46,7 @@ use super::transport::{
 use crate::{
     artwork::{assets::Artwork, remote::RemoteImages},
     http_client::ProxyHttpClientCache,
-    runtime::RuntimeConfigStore,
+    runtime::{MaintenanceAdmission, RuntimeConfigStore},
     webhooks::{
         NotificationEndpoint, WebhookDeliveryRecord, WebhookTestResult,
         dispatcher::{ConfigSnapshot, delivery_record, test_result},
@@ -81,6 +81,7 @@ impl TelegramWorkerFeedback {
 
 pub(in crate::webhooks) struct TelegramDispatchDeps<'a> {
     pub db: &'a PgPool,
+    pub maintenance: &'a MaintenanceAdmission,
     pub artwork: &'a Artwork,
     pub remote_images: &'a RemoteImages,
     pub runtime_config: &'a RuntimeConfigStore,
@@ -241,7 +242,8 @@ impl TelegramDispatchDeps<'_> {
         if mode == TelegramImageMode::TextOnly {
             return None;
         }
-        load_telegram_photo_jpeg_with_abort(
+        load_telegram_photo_jpeg_with_maintenance(
+            Some(self.maintenance),
             self.artwork,
             self.remote_images,
             self.db,

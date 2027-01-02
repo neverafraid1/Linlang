@@ -6,7 +6,6 @@ use dashmap::DashMap;
 use emby_app::configuration::normalize_log_level;
 use emby_core::concurrency::KeyedAsyncLocks;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::oneshot;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -191,16 +190,10 @@ async fn keyed_locks_serialize_same_cache_miss() {
     let first = locks.lock_for("poster-variant".into());
     let first_guard = first.lock().await;
     let second = locks.lock_for("poster-variant".into());
-    let (entered_tx, mut entered_rx) = oneshot::channel();
-    tokio::spawn(async move {
-        let _second_guard = second.lock().await;
-        let _ = entered_tx.send(());
-    });
-    tokio::task::yield_now().await;
-    assert!(entered_rx.try_recv().is_err());
-
+    let mut waiter = std::pin::pin!(second.lock());
+    assert!(futures_util::poll!(&mut waiter).is_pending());
     drop(first_guard);
-    assert!(entered_rx.await.is_ok());
+    let _second_guard = waiter.await;
 }
 
 #[tokio::test]

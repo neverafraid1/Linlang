@@ -5,7 +5,8 @@ use crate::runtime::non_empty_config_value;
 use crate::{
     AppError, AppResult,
     runtime::{
-        ClientNetworkConfig, JobRuntime, RuntimeConfig, RuntimeConfigStore, ScanDeleteSettings,
+        ClientNetworkConfig, JobRuntime, NETWORK_POLICY_SCOPE, RuntimeConfig, RuntimeConfigStore,
+        ScanDeleteSettings,
     },
 };
 use emby_core::config::HARDWARE_TOGGLE;
@@ -587,6 +588,7 @@ async fn publish_committed_configuration(
 ) -> AppResult<()> {
     let revoke_sessions = {
         let mut rt = state.runtime_config.write().await;
+        state.runtime_config.bump_generation();
         publish_configuration(&mut rt, updates, network, tracks)?
     };
     if revoke_sessions {
@@ -597,8 +599,6 @@ async fn publish_committed_configuration(
 
 // A lost acknowledgement can precede the commit becoming visible. Serialize
 // the readback with the writer, including first inserts and cleared settings.
-const NETWORK_POLICY_SCOPE: &str = "network_policy";
-
 async fn persist_configuration(
     state: &Configuration,
     updates: &[(&str, Option<&str>)],
@@ -728,6 +728,7 @@ async fn reconcile_configuration(
     }
     let revoke = {
         let mut rt = state.runtime_config.write().await;
+        state.runtime_config.bump_generation();
         invalidate_configuration(&mut rt, &keys)
     };
     if revoke {
@@ -770,6 +771,7 @@ async fn reconcile_configuration(
         .transpose()?;
     {
         let mut rt = state.runtime_config.write().await;
+        state.runtime_config.bump_generation();
         publish_configuration(&mut rt, &values, next, None)?;
         if let Some(policy) = policy {
             policy.publish(&mut rt);

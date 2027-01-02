@@ -178,7 +178,11 @@ impl<'a> ServiceWiring<'a> {
             cloud: app.cloud_admin(self.clouddrive),
             posterizarr: app.posterizarr_admin(self.posterizarr),
             migration: app.migration_service(self.playback_reporting.clone()),
-            backups: app.backups(Arc::default(), self.server_control_tx.clone()),
+            backups: app.backups_with_transcode(
+                Arc::default(),
+                self.server_control_tx.clone(),
+                Some(tm.clone()),
+            ),
             server_control_tx: self.server_control_tx,
             lists: app.lists(),
             devices: app.devices(updates.clone(), tm.clone()),

@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn video_stream(
     method: Method,
     State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    (Extension(auth), auth_epoch): AuthenticatedCaller,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
@@ -13,6 +13,7 @@ pub(super) async fn video_stream(
         method,
         &state,
         &auth,
+        auth_epoch,
         &id,
         q,
         "mp4",
@@ -27,7 +28,7 @@ pub(super) async fn video_stream(
 pub(super) async fn stream_container(
     method: Method,
     State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    (Extension(auth), auth_epoch): AuthenticatedCaller,
     Path((id, container)): Path<(String, String)>,
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
@@ -38,6 +39,7 @@ pub(super) async fn stream_container(
         method,
         &state,
         &auth,
+        auth_epoch,
         &id,
         q,
         &container,
@@ -62,7 +64,7 @@ fn is_direct_stream_request(q: &StreamQuery) -> bool {
 pub(super) async fn video_stream_file(
     method: Method,
     state: State<StreamState>,
-    auth: Extension<AuthenticatedUser>,
+    caller: AuthenticatedCaller,
     Path((id, stream_file_name)): Path<(String, String)>,
     Query(mut q): Query<StreamQuery>,
     headers: HeaderMap,
@@ -75,7 +77,7 @@ pub(super) async fn video_stream_file(
     stream_container(
         method,
         state,
-        auth,
+        caller,
         Path((id, container)),
         Query(q),
         headers,
@@ -87,7 +89,7 @@ pub(super) async fn video_stream_file(
 pub(super) async fn audio_stream(
     method: Method,
     State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
+    (Extension(auth), auth_epoch): AuthenticatedCaller,
     Path(id): Path<String>,
     Query(q): Query<StreamQuery>,
     headers: HeaderMap,
@@ -97,6 +99,7 @@ pub(super) async fn audio_stream(
         method,
         &state,
         &auth,
+        auth_epoch,
         &id,
         q,
         "mp3",
@@ -191,6 +194,7 @@ async fn stream_item(
     method: Method,
     state: &StreamState,
     auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     id: &str,
     q: StreamQuery,
     container: &str,
@@ -204,6 +208,7 @@ async fn stream_item(
             method,
             state,
             auth,
+            auth_epoch,
             id,
             q,
             content_type,
@@ -217,6 +222,7 @@ async fn stream_item(
             method,
             state,
             auth,
+            auth_epoch,
             id,
             q,
             container,
@@ -233,6 +239,7 @@ async fn serve_direct_stream(
     method: Method,
     state: &StreamState,
     auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     id: &str,
     q: StreamQuery,
     content_type: &str,
@@ -240,7 +247,7 @@ async fn serve_direct_stream(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     explicit_container: bool,
 ) -> Response {
-    let (item_id, row, permissions) = match resolve_streaming_item(
+    let (_, row, permissions) = match resolve_streaming_item(
         state.catalog_access(),
         auth,
         id,
@@ -300,12 +307,15 @@ async fn serve_direct_stream(
     let permit = match state.delivery.reserve_stream(
         auth,
         &permissions,
-        item_id,
+        row.id,
         q.play_session_id.as_deref(),
     ) {
         Ok(permit) => permit,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if let Err(response) = revalidate_stream_auth_epoch(state, auth, auth_epoch).await {
+        return response;
+    }
     if let Some(response) = try_direct_link_redirect(
         &state.delivery,
         auth,
@@ -352,6 +362,7 @@ async fn serve_transcoded_stream(
     method: Method,
     state: &StreamState,
     auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     id: &str,
     mut q: StreamQuery,
     container: &str,
@@ -409,6 +420,7 @@ async fn serve_transcoded_stream(
     let session_id = session
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let session_id_for_recheck = session_id.clone();
     let target = StreamTarget {
         session_id,
         auth_session_id: auth.session_id.clone(),
@@ -416,15 +428,24 @@ async fn serve_transcoded_stream(
         item_id,
         user_id: auth.user_id,
     };
-    let response = match state.execution.progressive(target, prepared.params).await {
-        Ok(stream) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(header::TRANSFER_ENCODING, "chunked")
-            .body(Body::from_stream(stream))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Err(error) => ApiError::from(emby_app::AppError::from(error)).into_response(),
+    let stream = match state.execution.progressive(target, prepared.params).await {
+        Ok(stream) => stream,
+        Err(error) => return ApiError::from(emby_app::AppError::from(error)).into_response(),
     };
+    if let Err(response) = revalidate_stream_auth_epoch(state, auth, auth_epoch).await {
+        drop(stream);
+        state
+            .execution
+            .retire_hls_output(&session_id_for_recheck, auth.user_id, device)
+            .await;
+        return response;
+    }
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::TRANSFER_ENCODING, "chunked")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     playback_response(permit, response)
 }
 

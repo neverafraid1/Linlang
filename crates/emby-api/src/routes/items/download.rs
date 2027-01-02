@@ -21,17 +21,29 @@ use emby_app::browse::items::query::parse_item_resource_id;
 pub(super) async fn download_item(
     State(state): State<ItemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     method: Method,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    serve_item_file(state, auth, method, headers, connect_info, id, true).await
+    serve_item_file(
+        state,
+        auth,
+        auth_epoch,
+        method,
+        headers,
+        connect_info,
+        id,
+        true,
+    )
+    .await
 }
 
 pub(super) async fn file_item(
     State(state): State<ItemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     method: Method,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -39,12 +51,37 @@ pub(super) async fn file_item(
 ) -> ApiResult<Response> {
     // `/Items/{Id}/File` is a content URL, not the policy-gated download
     // feature. Real Emby keeps it accessible when downloads are disabled.
-    serve_item_file(state, auth, method, headers, connect_info, id, false).await
+    serve_item_file(
+        state,
+        auth,
+        auth_epoch,
+        method,
+        headers,
+        connect_info,
+        id,
+        false,
+    )
+    .await
 }
 
+async fn revalidate_download_auth_epoch(
+    delivery: &emby_app::delivery::Delivery,
+    auth: &AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
+) -> ApiResult<()> {
+    if let Some(Extension(emby_app::authentication::RequestAuthEpoch(ep))) = auth_epoch
+        && ep != delivery.auth_cache_epoch()
+    {
+        delivery.accounts.revalidate_active_auth(auth).await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_item_file(
     state: ItemRoutes,
     auth: AuthenticatedUser,
+    auth_epoch: Option<Extension<emby_app::authentication::RequestAuthEpoch>>,
     method: Method,
     headers: HeaderMap,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -113,13 +150,15 @@ pub(super) async fn serve_item_file(
             other => ApiError::from(other),
         })?;
     let permit = if method == Method::GET {
-        if enforce_download_policy {
+        let reserved = if enforce_download_policy {
             state.delivery.reserve_download_transfer(&auth, row.id)?
         } else {
             state
                 .delivery
                 .reserve_stream(&auth, &permissions, row.id, None)?
-        }
+        };
+        revalidate_download_auth_epoch(&state.delivery, &auth, auth_epoch).await?;
+        reserved
     } else {
         None
     };

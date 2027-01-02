@@ -314,6 +314,10 @@ impl SessionUpdates {
         *running = false;
         true
     }
+
+    pub(crate) fn retire_on_shutdown(&self) {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
 }
 
 pub(crate) fn session_state_object_mut(

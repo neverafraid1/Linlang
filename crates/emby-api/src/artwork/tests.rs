@@ -89,20 +89,14 @@ fn jpeg_plan(width: u32, height: u32, max_width: u32) -> RenderPlan {
     plan_render(Some((width, height)), "image/jpeg", &query).unwrap()
 }
 
-async fn published_bytes(path: &FsPath) -> Vec<u8> {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match tokio::fs::read(path).await {
-                Ok(data) => return data,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    tokio::task::yield_now().await;
-                }
-                Err(error) => panic!("Cannot read rendered image: {error}"),
-            }
-        }
-    })
+async fn published_bytes(state: &ArtworkRoutes, key: &str, path: &FsPath) -> Vec<u8> {
+    timeout(
+        Duration::from_secs(5),
+        state.wait_for_inflight_queued_waiters(key, None),
+    )
     .await
-    .unwrap()
+    .unwrap();
+    tokio::fs::read(path).await.unwrap()
 }
 
 async fn cached_jpeg(state: &ArtworkRoutes, key: &str) -> CachedRenderedImage {
@@ -192,11 +186,12 @@ async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
     let (resume, paused) = oneshot::channel();
     let (finished, mut completion) = oneshot::channel();
     let request_state = state.clone();
+    let request_key = key.clone();
     let request = tokio::spawn(async move {
         render_or_fetch_cached_variant(
             &request_state,
             AccessPrincipal::UnboundAdminApiKey,
-            key,
+            request_key,
             "image/jpeg",
             true,
             None,
@@ -224,7 +219,7 @@ async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
         .unwrap()
         .unwrap();
     assert!(completion.try_recv().unwrap());
-    assert!(!published_bytes(&path).await.is_empty());
+    assert!(!published_bytes(&state, &key, &path).await.is_empty());
 }
 
 #[tokio::test]
@@ -267,7 +262,7 @@ async fn cancelled_render_publishes_to_memory_lru_and_disk_for_returning_scroll(
     assert!(request.await.unwrap_err().is_cancelled());
     resume.send(()).unwrap();
 
-    let disk = published_bytes(&path).await;
+    let disk = published_bytes(&state, &key, &path).await;
     let cached = state.get_cached_rendered_image(&key).unwrap();
     assert_eq!(cached.bytes, disk);
     assert_eq!(
@@ -324,7 +319,7 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
     let second = cached_jpeg(&state, &key).await;
     assert_eq!(second.bytes.as_ptr(), first.bytes.as_ptr());
     drop(permits);
-    let disk = published_bytes(&path).await;
+    let disk = published_bytes(&state, &key, &path).await;
     assert_eq!(first.bytes, disk);
 
     // A fresh state shares only the disk cache with the original owner.
@@ -566,9 +561,9 @@ async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() 
         .await
         .unwrap();
     let wait_for = async |count| {
-        while state.inflight_render_queued_waiters(&key) != Some(count) {
-            tokio::task::yield_now().await;
-        }
+        state
+            .wait_for_inflight_queued_waiters(&key, Some(count))
+            .await;
     };
     let (leader, follower, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -613,7 +608,7 @@ async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() 
         (16, 24)
     );
     let disk_path = rendered_image_cache_path(&state, &key);
-    assert_eq!(bytes, published_bytes(&disk_path).await);
+    assert_eq!(bytes, published_bytes(&state, &key, &disk_path).await);
 }
 
 #[cfg(unix)]
@@ -1393,9 +1388,9 @@ async fn anonymous_renders_never_write_disk_cache_unless_authenticated_caller_pa
     let wait_for = |key: String, count: usize| {
         let state = state.clone();
         async move {
-            while state.inflight_render_queued_waiters(&key) != Some(count) {
-                tokio::task::yield_now().await;
-            }
+            state
+                .wait_for_inflight_queued_waiters(&key, Some(count))
+                .await;
         }
     };
     let (a1, a2, ()) = timeout(Duration::from_secs(5), async {
@@ -1475,7 +1470,11 @@ async fn anonymous_renders_never_write_disk_cache_unless_authenticated_caller_pa
     .await
     .unwrap();
     assert!(u1.is_ok() && u2.is_ok());
-    assert!(!published_bytes(&upgraded_disk).await.is_empty());
+    assert!(
+        !published_bytes(&state, &upgraded_key, &upgraded_disk)
+            .await
+            .is_empty()
+    );
 
     // 4. A fresh state with an anonymous caller can read existing valid disk cache.
     let fresh = render_test_state(root.path());
@@ -1515,11 +1514,10 @@ async fn disk_cache_budget_skips_oversized_disk_persistence_while_serving_varian
     .unwrap();
     assert!(matches!(hit, CachedVariantHit::Bytes(_)));
     // Wait until the inflight owner exits after evaluating the disk budget.
-    timeout(Duration::from_secs(5), async {
-        while state.inflight_render_queued_waiters(&key).is_some() {
-            tokio::task::yield_now().await;
-        }
-    })
+    timeout(
+        Duration::from_secs(5),
+        state.wait_for_inflight_queued_waiters(&key, None),
+    )
     .await
     .unwrap();
     assert!(!tokio::fs::try_exists(&disk_path).await.unwrap());
@@ -1554,9 +1552,12 @@ async fn inflight_render_owner_cap_rejects_excess_unique_keys_with_503() {
         )
         .await
     });
-    while state.inflight_render_queued_waiters(&key_a) != Some(1) {
-        tokio::task::yield_now().await;
-    }
+    timeout(
+        Duration::from_secs(5),
+        state.wait_for_inflight_queued_waiters(&key_a, Some(1)),
+    )
+    .await
+    .unwrap();
 
     // Second distinct key exceeds the 1-owner cap and maps to HTTP 503.
     let err = render_or_fetch_cached_variant(

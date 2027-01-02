@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::TaskContext;
 use crate::error::{AppError, AppResult};
 use crate::runtime::TaskCancellationGuard;
-use emby_db::repo::tasks;
+use emby_db::repo::tasks::{self, ClaimedTaskRun};
 use futures_util::future::BoxFuture;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -25,6 +25,64 @@ pub trait BackgroundTaskHooks: Send + Sync {
     fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>>;
     fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>>;
     fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>>;
+
+    fn detect_markers_for_run<'a>(
+        &'a self,
+        _run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.detect_markers()
+    }
+
+    fn refresh_chapter_images_for_run<'a>(
+        &'a self,
+        _run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.refresh_chapter_images()
+    }
+
+    fn refresh_recent_episodes_for_run<'a>(
+        &'a self,
+        _run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.refresh_recent_episodes()
+    }
+}
+
+pub struct RunScopedBackgroundJobs(pub crate::analysis::BackgroundJobs);
+
+impl BackgroundTaskHooks for RunScopedBackgroundJobs {
+    fn detect_markers(&self) -> BoxFuture<'_, Result<(), String>> {
+        BackgroundTaskHooks::detect_markers(&self.0)
+    }
+
+    fn refresh_chapter_images(&self) -> BoxFuture<'_, Result<(), String>> {
+        BackgroundTaskHooks::refresh_chapter_images(&self.0)
+    }
+
+    fn refresh_recent_episodes(&self) -> BoxFuture<'_, Result<(), String>> {
+        BackgroundTaskHooks::refresh_recent_episodes(&self.0)
+    }
+
+    fn detect_markers_for_run<'a>(
+        &'a self,
+        run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.0.detect_markers_for_run(run)
+    }
+
+    fn refresh_chapter_images_for_run<'a>(
+        &'a self,
+        run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.0.refresh_chapter_images_for_run(run)
+    }
+
+    fn refresh_recent_episodes_for_run<'a>(
+        &'a self,
+        run: &'a ClaimedTaskRun,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        self.0.refresh_recent_episodes_for_run(run)
+    }
 }
 
 #[derive(Clone)]
@@ -35,11 +93,11 @@ pub(super) struct TaskExecution {
 }
 
 impl TaskExecution {
-    pub(super) async fn run(self, state: TaskContext, key: String) -> Result<(), String> {
-        let key = key.as_str();
+    pub(super) async fn run(self, state: TaskContext, run: ClaimedTaskRun) -> Result<(), String> {
+        let key = run.key.as_str();
         let (provider, direction) = match key {
             super::REFRESH_LIBRARY_TASK_KEY => {
-                let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, key)
+                let Some((cancel_rx, _guard)) = register_task_unless_cancelling(&state, &run)
                     .await
                     .map_err(cancellation_check_error)?
                 else {
@@ -47,21 +105,21 @@ impl TaskExecution {
                 };
                 return self.scan.refresh_library(cancel_rx).await;
             }
-            super::INTRO_MARKERS_TASK_KEY => return self.hooks.detect_markers().await,
+            super::INTRO_MARKERS_TASK_KEY => return self.hooks.detect_markers_for_run(&run).await,
             super::REFRESH_CHAPTER_IMAGES_TASK_KEY => {
-                return self.hooks.refresh_chapter_images().await;
+                return self.hooks.refresh_chapter_images_for_run(&run).await;
             }
             super::REFRESH_RECENT_EPISODES_TASK_KEY => {
-                return self.hooks.refresh_recent_episodes().await;
+                return self.hooks.refresh_recent_episodes_for_run(&run).await;
             }
             super::CLEAN_PLAYBACK_REPORTING_TASK_KEY => {
-                return prune_playback_history(&state, key).await;
+                return prune_playback_history(&state, &run).await;
             }
             super::REFRESH_EXTERNAL_LISTS_TASK_KEY => {
-                return run_refresh_external_lists_task(&state, key).await;
+                return run_refresh_external_lists_task(&state, &run).await;
             }
             super::REFRESH_LIBRARY_COVERS_TASK_KEY => {
-                return run_refresh_library_covers_task(&state, key).await;
+                return run_refresh_library_covers_task(&state, &run).await;
             }
             super::DUCKLOG_IMPORT_TASK_KEY => (ScrobbleProvider::DuckLog, SyncDirection::Import),
             super::DUCKLOG_EXPORT_TASK_KEY => (ScrobbleProvider::DuckLog, SyncDirection::Export),
@@ -69,7 +127,7 @@ impl TaskExecution {
             super::TRAKT_EXPORT_TASK_KEY => (ScrobbleProvider::Trakt, SyncDirection::Export),
             _ => return Err("Scheduled task is not implemented by Linlang.".into()),
         };
-        let Some((mut cancel_rx, _guard)) = register_task_unless_cancelling(&state, key)
+        let Some((mut cancel_rx, _guard)) = register_task_unless_cancelling(&state, &run)
             .await
             .map_err(cancellation_check_error)?
         else {
@@ -79,7 +137,7 @@ impl TaskExecution {
             &state.scrobble,
             &self.scrobble,
             provider,
-            key,
+            &run,
             direction,
             &mut cancel_rx,
         )
@@ -89,10 +147,10 @@ impl TaskExecution {
 
 async fn register_task_unless_cancelling(
     state: &TaskContext,
-    key: &str,
+    run: &ClaimedTaskRun,
 ) -> AppResult<Option<(watch::Receiver<bool>, TaskCancellationGuard)>> {
-    let registration = state.jobs.register_task_cancellation(key);
-    if tasks::is_cancelling(&state.db, key).await? {
+    let registration = state.jobs.register_task_cancellation(&run.key);
+    if tasks::is_run_cancelling_or_superseded(&state.db, run).await? {
         return Ok(None);
     }
     Ok(Some(registration))
@@ -104,9 +162,9 @@ fn cancellation_check_error(err: AppError) -> String {
 
 async fn run_refresh_external_lists_task(
     state: &TaskContext,
-    task_key: &str,
+    run: &ClaimedTaskRun,
 ) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key)
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, run)
         .await
         .map_err(cancellation_check_error)?
     else {
@@ -154,20 +212,19 @@ async fn run_refresh_external_lists_task(
 
 async fn run_refresh_library_covers_task(
     state: &TaskContext,
-    task_key: &str,
+    run: &ClaimedTaskRun,
 ) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, task_key)
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(state, run)
         .await
         .map_err(cancellation_check_error)?
     else {
         return Ok(());
     };
-    let outcome = crate::cover_generator::generate_batch_covers(
+    let outcome = crate::cover_generator::generate_batch_covers_for_run(
         &state.library.images,
-        None,
-        false,
+        crate::cover_generator::BatchGenerateParams::default(),
+        Some(run),
         Some(cancel_rx.clone()),
-        Some(task_key),
     )
     .await
     .map_err(|err| format!("Failed to refresh library and collection covers: {err}"))?;
@@ -201,9 +258,9 @@ async fn run_refresh_library_covers_task(
 
 pub(super) async fn prune_playback_history(
     task_state: &TaskContext,
-    task_key: &str,
+    run: &ClaimedTaskRun,
 ) -> Result<(), String> {
-    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(task_state, task_key)
+    let Some((cancel_rx, _cancel_guard)) = register_task_unless_cancelling(task_state, run)
         .await
         .map_err(cancellation_check_error)?
     else {

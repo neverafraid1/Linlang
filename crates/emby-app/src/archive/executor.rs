@@ -3,7 +3,7 @@ use super::{
     config::*,
     discovery::{eligibility, paths_to_scan},
     recovery::Winner,
-    service::Task,
+    service::{CategoryTarget, Task},
     storage::{Stamp, Storage, name, text},
     *,
 };

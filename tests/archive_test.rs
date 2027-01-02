@@ -2097,8 +2097,12 @@ mod cd2 {
             path_prefix_overrides: format!("/CloudNAS=>{}", c.library.display()),
             ..Default::default()
         });
-        let before = cloud.stat_cloud_file(SRC).await?.context("remote source")?;
-        let result = cloud
+        let session = cloud.open_write_session();
+        let before = session
+            .stat_cloud_file(SRC)
+            .await?
+            .context("remote source")?;
+        let result = session
             .move_file(SRC, "/drive/Orbit", MoveFileConflictPolicy::Abort)
             .await;
         assert!(
@@ -2109,7 +2113,7 @@ mod cd2 {
             "{result:?}"
         );
         assert_eq!(
-            cloud.reconcile_uncertain_move(&before, DST).await?,
+            session.reconcile_uncertain_move(&before, DST).await?,
             Reconciliation::Applied
         );
         assert_eq!(writes.load(Ordering::SeqCst), 1);

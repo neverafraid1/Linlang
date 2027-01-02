@@ -770,15 +770,6 @@ impl CloudDriveClient {
         })
     }
 
-    /// Like move reconciliation, takes a full destination path.
-    pub async fn reconcile_uncertain_rename(
-        &self,
-        before: &CloudDriveFile,
-        dst: &str,
-    ) -> Result<Reconciliation, GrpcWebError> {
-        self.reconcile_uncertain_move(before, dst).await
-    }
-
     /// Incrementally stream `GetSubFiles`, invoking `on_file` for each child
     /// without buffering the entire directory listing in memory.
     pub async fn stream_sub_files<F>(
@@ -1556,7 +1547,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .reconcile_uncertain_rename(&moved, "/drive/out/b")
+                .reconcile_uncertain_move(&moved, "/drive/out/b")
                 .await
                 .unwrap(),
             Reconciliation::Applied
@@ -1584,7 +1575,7 @@ mod tests {
         let state = MockState::new();
         let (_server, client) = file_client(&state).await;
         let before = MockState::file("/drive/in/a");
-        for (rename, dst) in [(false, "/drive/out/a"), (true, "/drive/in/b")] {
+        for dst in ["/drive/out/a", "/drive/in/b"] {
             let mut moved = MockState::file(dst);
             moved.id.clone_from(&before.id);
             for (files, expected) in [
@@ -1603,12 +1594,10 @@ mod tests {
             ] {
                 *state.remote_files.lock().unwrap() = files;
                 state.stat_paths.lock().unwrap().clear();
-                let result = if rename {
-                    client.reconcile_uncertain_rename(&before, dst).await
-                } else {
-                    client.reconcile_uncertain_move(&before, dst).await
-                };
-                assert_eq!(result.unwrap(), expected);
+                assert_eq!(
+                    client.reconcile_uncertain_move(&before, dst).await.unwrap(),
+                    expected
+                );
                 assert_eq!(*state.stat_paths.lock().unwrap(), ["/drive/in/a", dst]);
             }
         }

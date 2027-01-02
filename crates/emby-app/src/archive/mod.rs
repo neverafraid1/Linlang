@@ -12,7 +12,7 @@ pub use emby_db::repo::archive::{
     ArchiveConfigRow, ArchiveJobRow, ArchiveTaskConfig, ArchiveTaskRow,
 };
 pub(crate) use service::ArchiveRuntime;
-pub use service::{ArchiveService, CategoryTarget, JobFilter, ResolveAction, ResolveRequest};
+pub use service::{ArchiveService, JobFilter, ResolveAction, ResolveRequest};
 
 use crate::{AppError, AppResult};
 use serde_json::Value;

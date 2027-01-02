@@ -337,80 +337,6 @@ impl CloudDriveService {
         }
     }
 
-    /// For a multi-step write use [`CloudDriveWriteSession::classify_route`].
-    pub async fn classify_route(&self, server_path: &Path) -> StorageRoute {
-        self.open_write_session().classify_route(server_path).await
-    }
-
-    pub async fn stat_cloud_file(
-        &self,
-        cloud_path: &str,
-    ) -> Result<Option<CloudDriveFile>, GrpcWebError> {
-        self.open_write_session().stat_cloud_file(cloud_path).await
-    }
-
-    pub async fn list_sub_files(
-        &self,
-        cloud_dir: &str,
-        force_refresh: bool,
-    ) -> Result<Vec<CloudDriveFile>, GrpcWebError> {
-        self.open_write_session()
-            .list_sub_files(cloud_dir, force_refresh)
-            .await
-    }
-
-    pub async fn create_folder(
-        &self,
-        parent: &str,
-        name: &str,
-    ) -> Result<CreateFolderResult, GrpcWebError> {
-        self.open_write_session().create_folder(parent, name).await
-    }
-
-    pub async fn move_file(
-        &self,
-        src: &str,
-        dst_parent: &str,
-        conflict: MoveFileConflictPolicy,
-    ) -> Result<FileOperationResult, GrpcWebError> {
-        self.open_write_session()
-            .move_file(src, dst_parent, conflict)
-            .await
-    }
-
-    pub async fn rename_file(
-        &self,
-        src: &str,
-        new_name: &str,
-    ) -> Result<FileOperationResult, GrpcWebError> {
-        self.open_write_session().rename_file(src, new_name).await
-    }
-
-    pub async fn delete_file(&self, path: &str) -> Result<FileOperationResult, GrpcWebError> {
-        self.open_write_session().delete_file(path).await
-    }
-
-    /// Both authoritative reads use one runtime snapshot, even during reload.
-    pub async fn reconcile_uncertain_move(
-        &self,
-        before: &CloudDriveFile,
-        dst: &str,
-    ) -> Result<Reconciliation, GrpcWebError> {
-        self.open_write_session()
-            .reconcile_uncertain_move(before, dst)
-            .await
-    }
-
-    pub async fn reconcile_uncertain_rename(
-        &self,
-        before: &CloudDriveFile,
-        dst: &str,
-    ) -> Result<Reconciliation, GrpcWebError> {
-        self.open_write_session()
-            .reconcile_uncertain_rename(before, dst)
-            .await
-    }
-
     pub async fn resolve_path(&self, server_path: &str) -> ResolveResultDto {
         if server_path.trim().is_empty() {
             return ResolveResultDto::failed("Path is required.");
@@ -724,16 +650,6 @@ impl CloudDriveWriteSession {
             .reconcile_uncertain_move(before, dst)
             .await
     }
-
-    pub async fn reconcile_uncertain_rename(
-        &self,
-        before: &CloudDriveFile,
-        dst: &str,
-    ) -> Result<Reconciliation, GrpcWebError> {
-        self.file_client()?
-            .reconcile_uncertain_rename(before, dst)
-            .await
-    }
 }
 
 #[cfg(test)]
@@ -776,8 +692,9 @@ mod tests {
             path_prefix_overrides: "/cd=>/media".into(),
             ..Default::default()
         });
+        let session = service.open_write_session();
         assert_eq!(
-            service
+            session
                 .classify_route(Path::new("/media/new/film.mkv"))
                 .await,
             crate::StorageRoute::CloudDrive {
@@ -789,7 +706,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            service.classify_route(Path::new("/media/ro")).await,
+            session.classify_route(Path::new("/media/ro")).await,
             StorageRoute::CloudDrive {
                 read_only: true,
                 is_mounted: true,
@@ -797,14 +714,14 @@ mod tests {
             }
         ));
         assert!(matches!(
-            service.classify_route(Path::new("/media/off/new")).await,
+            session.classify_route(Path::new("/media/off/new")).await,
             StorageRoute::CloudDrive {
                 is_mounted: false,
                 ..
             }
         ));
         assert_eq!(
-            service.classify_route(Path::new("/media2/new")).await,
+            session.classify_route(Path::new("/media2/new")).await,
             StorageRoute::Local
         );
         assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 0);
@@ -812,13 +729,13 @@ mod tests {
         // Even inside the playback TTL, an outage must block writes.
         state.get_mount_points_fail_count.store(4, Ordering::SeqCst);
         assert!(matches!(
-            service.classify_route(Path::new("/media/new")).await,
+            session.classify_route(Path::new("/media/new")).await,
             StorageRoute::CloudDriveUnavailable { .. }
         ));
         assert!(service.get_path_mappings().await.error.is_some());
         assert!(!service.get_path_mappings_cached().await.mappings.is_empty());
         assert!(matches!(
-            service.classify_route(Path::new("/media/new")).await,
+            session.classify_route(Path::new("/media/new")).await,
             StorageRoute::CloudDriveUnavailable { .. }
         ));
     }
@@ -834,26 +751,28 @@ mod tests {
             path_prefix_overrides: "/cd=>/media".into(),
             ..Default::default()
         };
-        let service = CloudDriveService::new(config.clone());
+        let session = CloudDriveService::new(config.clone()).open_write_session();
         assert!(matches!(
-            service.classify_route(path).await,
+            session.classify_route(path).await,
             StorageRoute::CloudDriveUnavailable { .. }
         ));
         state.get_mount_points_fail_count.store(5, Ordering::SeqCst);
-        let service = CloudDriveService::new(config.clone());
+        let session = CloudDriveService::new(config.clone()).open_write_session();
         assert!(
-            matches!(service.classify_route(path).await, StorageRoute::CloudDriveUnavailable { reason } if !reason.is_empty())
+            matches!(session.classify_route(path).await, StorageRoute::CloudDriveUnavailable { reason } if !reason.is_empty())
         );
         assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 0);
         let disabled = CloudDriveService::new(CloudDriveConfig {
             cloud_drive_url: String::new(),
             ..config
-        });
+        })
+        .open_write_session();
         assert!(matches!(
             disabled.classify_route(path).await,
             StorageRoute::CloudDriveUnavailable { .. }
         ));
-        let failed = CloudDriveService::from_initial_config(Err("settings unavailable"));
+        let failed = CloudDriveService::from_initial_config(Err("settings unavailable"))
+            .open_write_session();
         assert!(matches!(
             failed.classify_route(path).await,
             StorageRoute::CloudDriveUnavailable { .. }
@@ -861,6 +780,7 @@ mod tests {
         assert!(failed.delete_file("/115/a").await.is_err());
         assert_eq!(
             CloudDriveService::new(CloudDriveConfig::default())
+                .open_write_session()
                 .classify_route(path)
                 .await,
             StorageRoute::Local
@@ -906,7 +826,8 @@ mod tests {
 
         assert!(session.delete_file(&cloud_path).await?.success);
         assert!(session.stat_cloud_file(&cloud_path).await?.is_none());
-        assert_eq!(service.stat_cloud_file(&cloud_path).await?, Some(file));
+        let new_session = service.open_write_session();
+        assert_eq!(new_session.stat_cloud_file(&cloud_path).await?, Some(file));
         assert_eq!(a.write_calls.lock().unwrap().len(), 1);
         assert!(b.write_calls.lock().unwrap().is_empty());
         assert_eq!(a.get_mount_points_calls.load(Ordering::SeqCst), 1);
@@ -915,7 +836,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_facade_preserves_metadata_and_operation_results() -> Result<(), GrpcWebError> {
+    async fn write_session_preserves_metadata_and_operation_results() -> Result<(), GrpcWebError> {
         let state = MockState::new();
         let server = MockServer::start(state.clone()).await;
         let service = CloudDriveService::new(CloudDriveConfig {
@@ -923,13 +844,14 @@ mod tests {
             api_token: "valid-api-token".into(),
             ..Default::default()
         });
+        let session = service.open_write_session();
         let before = MockState::file("/drive/in/a");
         state.remote_files.lock().unwrap().push(before.clone());
         assert_eq!(
-            service.stat_cloud_file("/drive/in/a").await?,
+            session.stat_cloud_file("/drive/in/a").await?,
             Some(before.clone())
         );
-        let created = service.create_folder("/drive", "out").await?;
+        let created = session.create_folder("/drive", "out").await?;
         assert!(
             created
                 .folder_created
@@ -937,18 +859,18 @@ mod tests {
         );
         assert!(created.result.is_some_and(|result| result.success));
         assert!(
-            service
+            session
                 .move_file("/drive/in/a", "/drive/out", MoveFileConflictPolicy::Skip)
                 .await?
                 .success
         );
         assert_eq!(
-            service
+            session
                 .reconcile_uncertain_move(&before, "/drive/out/a")
                 .await?,
             Reconciliation::Applied
         );
-        let moved = service
+        let moved = session
             .list_sub_files("/drive/out", true)
             .await?
             .pop()
@@ -956,21 +878,21 @@ mod tests {
         assert_eq!(moved.id, before.id);
         assert_eq!(moved.write_time_unix_secs, before.write_time_unix_secs);
         assert_eq!(
-            service
+            session
                 .rename_file("/drive/out/a", "b")
                 .await?
                 .result_file_paths,
             ["/drive/out/b"]
         );
         assert_eq!(
-            service
-                .reconcile_uncertain_rename(&moved, "/drive/out/b")
+            session
+                .reconcile_uncertain_move(&moved, "/drive/out/b")
                 .await?,
             Reconciliation::Applied
         );
-        assert!(service.delete_file("/drive/out/b").await?.success);
-        assert!(service.stat_cloud_file("/drive/out/b").await?.is_none());
-        let missing = service.delete_file("/drive/out/b").await?;
+        assert!(session.delete_file("/drive/out/b").await?.success);
+        assert!(session.stat_cloud_file("/drive/out/b").await?.is_none());
+        let missing = session.delete_file("/drive/out/b").await?;
         assert!(!missing.success && !missing.error_message.is_empty());
         Ok(())
     }

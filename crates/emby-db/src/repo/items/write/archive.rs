@@ -571,11 +571,11 @@ fn catalog_patch(library: i64, entity: i64, version: i64, path: String, revision
     }
 }
 
-/// Call after inserting the arrival in this transaction. A false result
-/// means the caller must roll back the insertion and all hierarchy changes.
+/// Call after inserting the arrival in this transaction. On false or error,
+/// the caller must roll back the insertion and all hierarchy changes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn complete_arrival_job_in_tx(
-    tx: &DatabaseTransaction,
+pub async fn complete_arrival_job_in_tx(
+    tx: &DbTransaction,
     job_id: Uuid,
     execution_id: Uuid,
     target_library_id: i64,
@@ -597,7 +597,15 @@ pub(crate) async fn complete_arrival_job_in_tx(
         target_path.into(),
         committed_revision,
     );
-    transition_job_cas_tx(tx, job_id, execution_id, "moving", "completed", patch).await
+    transition_job_cas_tx(
+        tx.conn(),
+        job_id,
+        execution_id,
+        "moving",
+        "completed",
+        patch,
+    )
+    .await
 }
 
 fn target_changed() -> DbError {

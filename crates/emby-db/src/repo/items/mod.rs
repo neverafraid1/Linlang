@@ -22,41 +22,12 @@ pub(super) use write::archive::lock_playback_admission;
 
 /// Physical versions and atomic catalog checkpoints for archive operations.
 pub mod archive {
-    use uuid::Uuid;
-
     pub use super::write::archive::{
         ArchiveWashCommitInput, ArchiveWashCommitOutcome, Arrival, IncumbentLookupQuery,
-        IncumbentLookupResult, commit_archive_wash_tx, find_incumbents_for_entity_or_episode,
-        insert_arrival_in_tx, is_path_referenced_elsewhere, is_version_actively_playing,
+        IncumbentLookupResult, commit_archive_wash_tx, complete_arrival_job_in_tx,
+        find_incumbents_for_entity_or_episode, insert_arrival_in_tx, is_path_referenced_elsewhere,
+        is_version_actively_playing,
     };
-
-    /// Borrow the caller's `&DbTransaction` for the same transaction that inserted
-    /// the arrival. The wrapper keeps SeaORM private (`emby-db-no-public-sea-orm`).
-    /// The caller must roll back the insertion and hierarchy changes on false
-    /// (lost execution) or error.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn complete_arrival_job_in_tx(
-        tx: &crate::DbTransaction,
-        job_id: Uuid,
-        execution_id: Uuid,
-        target_library_id: i64,
-        target_entity_id: i64,
-        target_version_id: i64,
-        target_path: &str,
-        committed_revision: i64,
-    ) -> crate::DbResult<bool> {
-        super::write::archive::complete_arrival_job_in_tx(
-            tx.conn(),
-            job_id,
-            execution_id,
-            target_library_id,
-            target_entity_id,
-            target_version_id,
-            target_path,
-            committed_revision,
-        )
-        .await
-    }
 }
 
 #[cfg(test)]

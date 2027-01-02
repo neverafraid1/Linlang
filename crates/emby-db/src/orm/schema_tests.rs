@@ -500,7 +500,10 @@ async fn check_archive(pool: &PgPool) -> TestResult {
         .await?
         .ok_or("task missing")?;
     assert_eq!(
-        get_webhook_secret_hash(pool, task.id).await?.as_deref(),
+        get_webhook_task(pool, task.id)
+            .await?
+            .and_then(|t| t.secret_hash)
+            .as_deref(),
         Some("fixture-hash")
     );
     assert!(delete_task(pool, task.id).await?);

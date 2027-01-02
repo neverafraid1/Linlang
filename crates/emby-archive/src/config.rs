@@ -256,13 +256,6 @@ impl Default for ArchiveFilterConfig {
 }
 
 impl ArchiveFilterConfig {
-    pub fn cd2_default() -> Self {
-        Self {
-            stability_window_secs: 30,
-            ..Self::default()
-        }
-    }
-
     pub fn validate(&self) -> Result<(), ArchiveConfigError> {
         if !(60..=86_400).contains(&self.fallback_poll_interval_secs) {
             return Err(Invalid("fallback_poll_interval_secs must be in 60..=86400"));
@@ -1056,7 +1049,6 @@ mod tests {
             ),
             (300, 15)
         );
-        assert_eq!(ArchiveFilterConfig::cd2_default().stability_window_secs, 30);
         assert_eq!(config.min_filesize_mb, 50);
         assert_eq!(
             config.ignore_keywords,

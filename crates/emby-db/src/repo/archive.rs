@@ -237,17 +237,6 @@ pub async fn get_webhook_task(pool: &PgPool, id: Uuid) -> DbResult<Option<Archiv
     }))
 }
 
-/// Retrieve the stored hash only on the webhook authentication path.
-pub async fn get_webhook_secret_hash(pool: &PgPool, id: Uuid) -> DbResult<Option<String>> {
-    Tasks::find_by_id(id)
-        .select_only()
-        .column(Task::WebhookSecretHash)
-        .into_tuple::<Option<String>>()
-        .one(&orm_db(pool))
-        .await?
-        .ok_or_else(|| DbError::NotFound(format!("archive task {id}")))
-}
-
 pub async fn list_tasks(pool: &PgPool) -> DbResult<Vec<ArchiveTaskRow>> {
     let rows = Tasks::find()
         .order_by_asc(Task::Name)
@@ -849,10 +838,6 @@ pub async fn transition_job_cas(
 
 /// Record the catalog revision in the same transaction as the wash or
 /// arrival. The caller must roll back the catalog writes on a lost CAS.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "Pending the archive catalog writer in Task 6")
-)]
 pub(crate) async fn transition_job_cas_tx(
     tx: &DatabaseTransaction,
     id: Uuid,

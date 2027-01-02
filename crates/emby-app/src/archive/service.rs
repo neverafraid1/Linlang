@@ -86,7 +86,7 @@ impl ServiceFactory {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CategoryTarget {
+pub(super) struct CategoryTarget {
     pub library_id: i64,
     pub dest_root: String,
 }
@@ -584,9 +584,6 @@ impl ArchiveService {
             return Err(conflict("Task no longer exists"));
         }
         Ok(count)
-    }
-    pub async fn trigger_scan(&self, id: Uuid) -> AppResult<u64> {
-        self.trigger_manual_run(id).await
     }
     pub async fn list_jobs(
         &self,

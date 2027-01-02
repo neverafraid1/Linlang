@@ -699,28 +699,22 @@ impl Storage {
         {
             return Err(conflict("Cloud destination occupied"));
         }
-        let reconciliation = if parent(src)? == folder {
-            let result = session.rename_file(path, name(dst)?).await;
-            if let Ok(r) = result
-                && !r.success
-            {
-                return Err(conflict(r.error_message));
-            }
-            session.reconcile_uncertain_rename(&before, target).await
+        let result = if parent(src)? == folder {
+            session.rename_file(path, name(dst)?).await
         } else {
             if name(src)? != name(dst)? {
                 return Err(conflict("Cloud move requires a separate rename step"));
             }
-            let result = session
+            session
                 .move_file(path, text(folder)?, MoveFileConflictPolicy::Skip)
-                .await;
-            if let Ok(r) = result
-                && !r.success
-            {
-                return Err(conflict(r.error_message));
-            }
-            session.reconcile_uncertain_move(&before, target).await
+                .await
         };
+        if let Ok(r) = result
+            && !r.success
+        {
+            return Err(conflict(r.error_message));
+        }
+        let reconciliation = session.reconcile_uncertain_move(&before, target).await;
         if reconciliation.map_err(remote_error)? != Reconciliation::Applied {
             return Err(conflict("Cloud mutation could not be verified"));
         }
